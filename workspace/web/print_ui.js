@@ -2058,10 +2058,11 @@ export function createPrintUI(ctx) {
       updateAutoSlicePill();
     },
     finishSlice3DLoad(plateId) {
-      if (!plateId) return;
-      const skey = sliceTrackKey(plateId);
+      const pid = plateId || loading3DPlateId;
+      if (!pid) return;
+      const skey = sliceTrackKey(pid);
       const finalize = () => {
-        if (loading3DPlateId === plateId) loading3DPlateId = null;
+        if (loading3DPlateId === pid) loading3DPlateId = null;
         progMgr.clear(skey);
         updateAutoSlicePill();
         if (drawerOpen) refreshContext().catch(() => {});

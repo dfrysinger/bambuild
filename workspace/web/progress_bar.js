@@ -209,15 +209,18 @@ export function createProgressBarManager() {
       }
     }
     if (anyActive) {
-      if (anyFast && typeof requestAnimationFrame === 'function') {
+      if (anyFast && typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || !document.hidden)) {
         rafId = requestAnimationFrame(stepFrame);
       } else {
-        // Gentle ~6fps timer during slow background waits so mobile WebGL touch rotation stays 60fps!
+        // Gentle timer during slow background waits or hidden tabs (iOS Safari pauses rAF when hidden!)
         rafId = setTimeout(() => {
           rafId = null;
-          if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(stepFrame);
-          else stepFrame();
-        }, 160);
+          if (typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || !document.hidden)) {
+            rafId = requestAnimationFrame(stepFrame);
+          } else {
+            stepFrame();
+          }
+        }, anyFast ? 60 : 160);
       }
     }
   }
@@ -265,9 +268,9 @@ export function createProgressBarManager() {
   function complete(key, onDone = null) {
     const nk = normKey(key);
     const track = tracks.get(nk);
-    if (!track) {
+    if (!track || track.doneFired || track.ctrl.getStatus() === 'done') {
       if (typeof onDone === 'function') onDone(nk);
-      return false;
+      return Boolean(track);
     }
     if (onDone) track.onDone = onDone;
     track.ctrl.completeAll();

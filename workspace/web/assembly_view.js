@@ -2512,9 +2512,7 @@ export class AssemblyView {
   _syncPrimeTowerVisibility() {
     if (!this.primeTowerGroup) return;
     const active = Boolean(this._primeTowerData && this._primeTowerData.active);
-    const inModelOrAlert = (this.view3dMode === 'model' && this.partMeshes.size > 0)
-      || (this.view3dMode === 'sliced' && this._primeTowerAlert);
-    this.primeTowerGroup.visible = Boolean(this.buildPlateMode && active && inModelOrAlert);
+    this.primeTowerGroup.visible = Boolean(this.buildPlateMode && this.view3dMode === 'model' && active && this.partMeshes.size > 0);
   }
 
   _applyPrimeTowerStyle() {
@@ -2910,51 +2908,15 @@ export class AssemblyView {
       if (bx1 > bedW + 0.05) addEdgeStrip(bedW - cx, midZ, stripW, bedH);
       if (by0 < -0.05) addEdgeStrip(midX, cy, bedW, stripW);
       if (by1 > bedH + 0.05) addEdgeStrip(midX, -(bedH - cy), bedW, stripW);
-
-      // In Sliced view when CAD part meshes are not loaded, draw a sleek translucent crimson overhang pad
-      // on the build plane directly beneath the overhanging sliced toolpaths!
-      if (targetSids.length === 0 && this.view3dMode === 'sliced') {
-        const ow = Math.max(2.0, bx1 - bx0);
-        const od = Math.max(2.0, by1 - by0);
-        const ocx = (bx0 + bx1) * 0.5 - cx;
-        const ocz = -((by0 + by1) * 0.5 - cy);
-        const pad = new THREE.Mesh(
-          new THREE.PlaneGeometry(ow, od),
-          new THREE.MeshBasicMaterial({ color: 0xff3b3b, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
-        );
-        pad.rotation.x = -Math.PI / 2;
-        pad.position.set(ocx, 0.07, ocz);
-        pad.renderOrder = 217;
-        const x0t = bx0 - cx, x1t = bx1 - cx;
-        const z0t = -(by1 - cy), z1t = -(by0 - cy);
-        const outlineGeo = new THREE.BufferGeometry();
-        outlineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
-          x0t, 0.09, z0t, x1t, 0.09, z0t,
-          x1t, 0.09, z0t, x1t, 0.09, z1t,
-          x1t, 0.09, z1t, x0t, 0.09, z1t,
-          x0t, 0.09, z1t, x0t, 0.09, z0t,
-        ]), 3));
-        const outline = new THREE.LineSegments(
-          outlineGeo,
-          new THREE.LineBasicMaterial({ color: 0xff8080, transparent: true, opacity: 0.90 })
-        );
-        outline.renderOrder = 219;
-        edgeGrp.add(pad, outline);
-      }
       if (edgeGrp.children.length > 0) {
         this.violationGroup.add(edgeGrp);
         this._violEdgeGroup = edgeGrp;
       }
     }
 
-    if (focus) {
-      if (this.view3dMode === 'model' && partId && this.partMeshes.has(partId)) {
-        this.selectParts([partId]);
-        this.frameSelection(true);
-      } else if (Array.isArray(clipBbox) && clipBbox.length >= 6) {
-        const midZ = (Number(clipBbox[2]) + Number(clipBbox[5])) * 0.5;
-        this.focusCadBbox([Number(clipBbox[0]), Number(clipBbox[1]), Number(clipBbox[3]), Number(clipBbox[4])], midZ, true);
-      }
+    if (focus && partId && this.partMeshes.has(partId)) {
+      this.selectParts([partId]);
+      this.frameSelection(true);
     }
     this.markDirty(2);
   }

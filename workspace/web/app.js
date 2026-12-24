@@ -1750,6 +1750,22 @@ function updatePlateViewControls() {
 
 let viewNavSeq = 0;
 
+async function bumpToModelOnBlockingViolations(violations, { sync = true, focus = false, toastPrefix = 'Switched to Model' } = {}) {
+  const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+  if (!blocking.length) return false;
+  if (state?.world === 'print' && state?.plate_view === '3d_sliced') {
+    slicedIntentPlateId = null;
+    printUI?.finishSlice3DLoad?.(state.active_plate_id);
+    hideLoading({ immediate: true });
+    await setPlateView('3d_model', sync);
+    platesUI?.syncViolations?.(blocking, { focus });
+    const first = blocking[0];
+    toast(`${toastPrefix}: ${first.title || first.part_name} (${first.detail || 'layout error'})`, 3600);
+    return true;
+  }
+  return false;
+}
+
 async function refreshActivePlateViolations(plateId = null) {
   const pid = plateId || state?.active_plate_id;
   if (!pid || state?.world !== 'print') return;
@@ -1760,7 +1776,12 @@ async function refreshActivePlateViolations(plateId = null) {
     const vd = await vr.json();
     if (state?.active_plate_id !== pid || state?.world !== 'print') return;
     if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
-    platesUI?.syncViolations?.(vd.violations || []);
+    const viols = vd.violations || [];
+    if (state.plate_view === '3d_sliced') {
+      const bumped = await bumpToModelOnBlockingViolations(viols, { sync: true, focus: false });
+      if (bumped) return;
+    }
+    platesUI?.syncViolations?.(viols);
   } catch (_) {}
 }
 
@@ -1793,6 +1814,11 @@ async function setPlateView(pv, sync = true) {
     });
 
     if (!needWork) {
+      const curPl = (state.plates || []).find((p) => p.id === state.active_plate_id);
+      if (Array.isArray(curPl?.violations) && curPl.violations.some((v) => v && v.blocking !== false)) {
+        const bumped = await bumpToModelOnBlockingViolations(curPl.violations, { sync, focus: true, toastPrefix: 'Can’t view sliced' });
+        if (bumped) return;
+      }
       if (printView.slice3d) {
         printView.setSlice3DLayerIndex(scrubbers.getActiveLayerIdx(), scrubbers.getActiveLayerProg());
         scrubbers.updateLayerReadouts();
@@ -1811,6 +1837,21 @@ async function setPlateView(pv, sync = true) {
     }
 
     if (state.has_slice) {
+      // Even if a prior slice exists (e.g. from a larger bed like P1S), never enter Sliced view
+      // when the plate violates the currently selected printer's bed/cutter/prime tower!
+      try {
+        const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
+        const vr = await fetch(`/api/plates/violations${q}`);
+        if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+        if (vr.ok) {
+          const vd = await vr.json();
+          if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+          const bumped = await bumpToModelOnBlockingViolations(vd.violations || [], { sync, focus: true, toastPrefix: 'Can’t view sliced' });
+          if (bumped) return;
+        }
+      } catch (_) {
+        if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+      }
       const pk = buildPlateKey(state, true);
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
       if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
@@ -1858,8 +1899,9 @@ async function setPlateView(pv, sync = true) {
     return;
   }
 
-  // Switching to Model view: instant frame-1 navigation; hydrate deferred CAD mesh on-canvas if needed!
+    // Switching to Model view: instant frame-1 navigation; hydrate deferred CAD mesh on-canvas if needed!
   slicedIntentPlateId = null;
+  printUI?.finishSlice3DLoad?.(state?.active_plate_id);
   const needMeshHydrate = Boolean(printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0);
   const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
   const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
@@ -2274,10 +2316,17 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     renderFindingList();
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
+    if (wantSliceNow && printView.slice3d) {
+      printUI?.finishSlice3DLoad?.(st.active_plate_id);
+    }
     if (!canSyncLayoutOnly && st.active_plate_id) {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (Array.isArray(actPl?.violations) && actPl.violations.length > 0) {
-        platesUI?.syncViolations?.(actPl.violations, { focus: false });
+        if (st.plate_view === '3d_sliced') {
+          bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
+        } else {
+          platesUI?.syncViolations?.(actPl.violations, { focus: false });
+        }
       }
       refreshActivePlateViolations(st.active_plate_id);
     }
@@ -2459,7 +2508,12 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
             suppressPushDepth = Math.max(0, suppressPushDepth - 1);
           }
         })
-        .catch((err) => { console.warn('loadPrintWorld failed:', err); });
+        .catch((err) => { console.warn('loadPrintWorld failed:', err); })
+        .finally(() => {
+          if (wasWaitingSliced && st?.has_slice) {
+            printUI?.finishSlice3DLoad?.(st.active_plate_id);
+          }
+        });
       return;
     }
 
@@ -2619,8 +2673,8 @@ async function applyRemoteState(st) {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
         platesUI?.evaluateLiveViolations?.();
-      } else if (Array.isArray(actPl?.violations)) {
-        platesUI?.syncViolations?.(actPl.violations, { focus: false });
+      } else if (state.plate_view === '3d_sliced' && Array.isArray(actPl?.violations) && actPl.violations.some((v) => v && v.blocking !== false)) {
+        bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
       }
       refreshActivePlateViolations(state.active_plate_id);
       refreshSidebarPrinters();
@@ -3511,6 +3565,7 @@ platesUI = createPlatesUI({
   },
   onClickLintFinding: (f) => activateLintFindingFromSidebar(f),
   onShowViolation3D: async (err) => {
+    if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
     platesUI?.showViolationOn3D(err, { focus: true });
     if (isMobileViewport()) setMobDrawer(null);
   },
@@ -3728,6 +3783,7 @@ printUI = createPrintUI({
     return out;
   },
   onShowViolation3D: async (err) => {
+    if (state?.plate_view !== '3d_model') await setPlateView('3d_model', true);
     platesUI?.showViolationOn3D(err, { focus: true });
   },
   onShowLintFinding: async (finding) => {

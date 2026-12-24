@@ -33,11 +33,6 @@ export function createPlateCanvasTools(opts) {
   let autofixRunning = false;
   let zRotState = null;
 
-  function inPrintWorld() {
-    const st = getState();
-    return Boolean(st && st.world === 'print');
-  }
-
   function inPrintModelView() {
     const st = getState();
     return Boolean(st && st.world === 'print' && st.plate_view === '3d_model');
@@ -50,7 +45,7 @@ export function createPlateCanvasTools(opts) {
     const violBar = $('violation-bar');
     const bulkChip = $('print-bulk-chip');
 
-    if (inPrintWorld() && (activeViolation || violationChecking)) {
+    if (inPrintModelView() && (activeViolation || violationChecking)) {
       if (violBar) {
         violBar.classList.remove('hidden');
         const checkingOnly = !activeViolation && violationChecking;
