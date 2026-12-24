@@ -46,6 +46,9 @@ PRIME_TOWER_CFG_KEYS = (
     "timelapse_type",
     "enable_wrapping_detection",
     "wipe_tower_no_sparse_layers",
+    "enable_support",
+    "support_filament",
+    "support_interface_filament",
 )
 
 # Exact BambuStudio WipeTower::min_depth_per_height piecewise-linear stability table
@@ -345,10 +348,20 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
             if max_z > ext_max_z.get(k, 0.0):
                 ext_max_z[k] = max_z
 
+    # Include dedicated support / support-interface filaments (e.g. PLA interface on PETG parts)
+    if _parse_bool_cfg(cfg.get("enable_support"), default=False) and plate_max_z > 0.0:
+        for sk in ("support_filament", "support_interface_filament"):
+            sv = _parse_float_val(cfg.get(sk), 0.0)
+            if sv is not None and int(sv) > 0:
+                k = "ext_%d" % int(sv)
+                if k not in ext_max_z:
+                    ext_max_z[k] = plate_max_z
+
     color_count = len(ext_max_z)
     timelapse_smooth = str(cfg.get("timelapse_type") or "").strip().lower() in ("1", "smooth")
     wrapping_det = _parse_bool_cfg(cfg.get("enable_wrapping_detection"), default=False)
-    needed = (color_count >= 2) or (color_count >= 1 and timelapse_smooth)
+    has_sliced_tower = bool(isinstance(sliced_tower, dict) and sliced_tower.get("rect_mm"))
+    needed = (color_count >= 2) or (color_count >= 1 and timelapse_smooth) or has_sliced_tower
     active = bool(enabled and needed)
 
     if color_count >= 2:
@@ -360,7 +373,7 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         height_mm = 10.0
 
     # If exact sliced prime tower geometry is available AND fits the current printer bed, snap 1:1 to sliced ground truth!
-    if isinstance(sliced_tower, dict) and sliced_tower.get("rect_mm"):
+    if has_sliced_tower:
         sr = sliced_tower["rect_mm"]
         fits_bed = (
             len(sr) >= 4
