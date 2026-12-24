@@ -1660,9 +1660,8 @@ export class AssemblyView {
     if (this._violSurfaceMat?.uniforms?.uBed) {
       this._violSurfaceMat.uniforms.uBed.value.set(nextBed[0], nextBed[1]);
     }
-    if (this._lastViolationArgs) {
-      const a = this._lastViolationArgs;
-      this.highlightViolation(a.partId, a.clipBbox, a.kind, { focus: false, objectId: a.objectId });
+    if (Array.isArray(this._lastViolations) && this._lastViolations.length) {
+      this.highlightViolations(this._lastViolations, { focus: false });
     }
     this.markDirty(2);
   }
@@ -2710,9 +2709,12 @@ export class AssemblyView {
       uniforms: {
         uOrigin: { value: new THREE.Vector3(128, 128, 0) },
         uBed: { value: new THREE.Vector2(256, 256) },
-        uKind: { value: 0 }, // 0=out_of_bounds, 1=cutter_zone, 2=prime_tower_collision
-        uZone: { value: new THREE.Vector4(0, 0, 18, 28) },
-        uMaxZ: { value: 1e5 },
+        uCheckBed: { value: 1.0 },
+        uCheckCutter: { value: 0.0 },
+        uCheckTower: { value: 0.0 },
+        uCutterZone: { value: new THREE.Vector4(0, 0, 18, 28) },
+        uTowerZone: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uTowerMaxZ: { value: 1e5 },
       },
       vertexShader: `
         varying vec3 vWorldPos;
@@ -2727,9 +2729,12 @@ export class AssemblyView {
       fragmentShader: `
         uniform vec3 uOrigin;
         uniform vec2 uBed;
-        uniform int uKind;
-        uniform vec4 uZone;
-        uniform float uMaxZ;
+        uniform float uCheckBed;
+        uniform float uCheckCutter;
+        uniform float uCheckTower;
+        uniform vec4 uCutterZone;
+        uniform vec4 uTowerZone;
+        uniform float uTowerMaxZ;
         varying vec3 vWorldPos;
         varying vec3 vWorldNorm;
         void main() {
@@ -2737,17 +2742,19 @@ export class AssemblyView {
           float cadY = uOrigin.y - vWorldPos.z;
           float cadZ = vWorldPos.y + uOrigin.z;
 
-          float dIn = -1.0;
-          if (uKind == 0) {
-            // Out of build plate: positive outside [0..uBed.x] x [0..uBed.y]
-            dIn = max(max(-cadX, cadX - uBed.x), max(-cadY, cadY - uBed.y));
-          } else if (uKind == 1) {
-            // Front-left cutter exclusion zone
-            dIn = min(min(cadX - uZone.x, uZone.z - cadX), min(cadY - uZone.y, uZone.w - cadY));
-          } else {
-            // Prime tower XY (+ brim) & height Z volume
-            float dXY = min(min(cadX - uZone.x, uZone.z - cadX), min(cadY - uZone.y, uZone.w - cadY));
-            dIn = min(dXY, uMaxZ - cadZ);
+          float dIn = -1e5;
+          if (uCheckBed > 0.5) {
+            float dBed = max(max(-cadX, cadX - uBed.x), max(-cadY, cadY - uBed.y));
+            dIn = max(dIn, dBed);
+          }
+          if (uCheckCutter > 0.5) {
+            float dCut = min(min(cadX - uCutterZone.x, uCutterZone.z - cadX), min(cadY - uCutterZone.y, uCutterZone.w - cadY));
+            dIn = max(dIn, dCut);
+          }
+          if (uCheckTower > 0.5) {
+            float dXY = min(min(cadX - uTowerZone.x, uTowerZone.z - cadX), min(cadY - uTowerZone.y, uTowerZone.w - cadY));
+            float dTow = min(dXY, uTowerMaxZ - cadZ);
+            dIn = max(dIn, dTow);
           }
           if (dIn < 0.0) discard;
 
@@ -2800,7 +2807,7 @@ export class AssemblyView {
 
   clearViolationHighlight() {
     if (!this.violationGroup) return;
-    this._lastViolationArgs = null;
+    this._lastViolations = [];
     this._clearViolationEdgesOnly();
     for (const item of (this._violOverlayMeshes || [])) {
       this.violationGroup.remove(item.mesh);
@@ -2818,54 +2825,71 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
-  highlightViolation(partId, clipBbox, kind = 'out_of_bounds', { focus = true, objectId = null } = {}) {
+  highlightViolations(violations, { focusViolation = null, focus = false } = {}) {
     if (!this.violationGroup) return;
-    this._lastViolationArgs = { partId, clipBbox, kind, objectId };
-    const isCutter = kind === 'cutter_zone';
-    const isTower = kind === 'prime_tower_collision';
-    this.setCutterZoneAlert(isCutter);
-    this.setPrimeTowerAlert(isTower);
-
-    // Resolve all visible sibling sub-parts belonging to the offending rigid object
-    const targetSids = [];
-    const refRec = partId ? this.partMeshes.get(partId) : null;
-    const oidStr = objectId != null
-      ? String(objectId)
-      : (refRec?.meta?.object_id != null ? String(refRec.meta.object_id) : null);
-    if (oidStr != null) {
-      for (const [sid, rec] of this.partMeshes) {
-        if (String(rec.meta?.object_id ?? '') === oidStr) targetSids.push(sid);
-      }
+    const list = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+    if (!list.length) {
+      this.clearViolationHighlight();
+      return;
     }
-    if (!targetSids.length && refRec) targetSids.push(partId);
+    this._lastViolations = list;
 
-    // Update surface highlight shader uniforms (exact per-pixel highlight on ONLY the offending part of the print!)
+    let hasBed = false;
+    let hasCutter = false;
+    let hasTower = false;
+    let towerClip = null;
+    const targetSidSet = new Set();
+
+    for (const v of list) {
+      const k = v.kind || 'out_of_bounds';
+      if (k === 'cutter_zone') hasCutter = true;
+      else if (k === 'prime_tower_collision') {
+        hasTower = true;
+        if (!towerClip && Array.isArray(v.clip_bbox)) towerClip = v.clip_bbox;
+      } else {
+        hasBed = true;
+      }
+
+      const refRec = v.part_id ? this.partMeshes.get(v.part_id) : null;
+      const oidStr = v.object_id != null
+        ? String(v.object_id)
+        : (refRec?.meta?.object_id != null ? String(refRec.meta.object_id) : null);
+      let matchedAny = false;
+      if (oidStr != null) {
+        for (const [sid, rec] of this.partMeshes) {
+          if (String(rec.meta?.object_id ?? '') === oidStr) {
+            targetSidSet.add(sid);
+            matchedAny = true;
+          }
+        }
+      }
+      if (!matchedAny && refRec) targetSidSet.add(v.part_id);
+    }
+
+    this.setCutterZoneAlert(hasCutter);
+    this.setPrimeTowerAlert(hasTower);
+
+    // Update multi-zone surface highlight shader uniforms so ALL offending parts glow simultaneously!
     const { cx, cy, cz } = this.originOffset;
     const bedW = Number(this._bedMm?.[0] ?? this.meta?.bed_mm?.[0] ?? 256.0);
     const bedH = Number(this._bedMm?.[1] ?? this.meta?.bed_mm?.[1] ?? 256.0);
     const mat = this._ensureViolSurfaceMat();
     mat.uniforms.uOrigin.value.set(cx, cy, cz);
     mat.uniforms.uBed.value.set(bedW, bedH);
-    if (isCutter) {
-      const ex = this._excludeMm || this.meta?.exclude_mm || [0, 0, 18, 28];
-      mat.uniforms.uKind.value = 1;
-      mat.uniforms.uZone.value.set(Number(ex[0]), Number(ex[1]), Number(ex[2]), Number(ex[3]));
-      mat.uniforms.uMaxZ.value = 1e5;
-    } else if (isTower) {
-      const pt = this._primeTowerData;
-      const r = (pt?.brim_rect_mm && pt.brim_rect_mm.length >= 4)
-        ? pt.brim_rect_mm
-        : ((pt?.rect_mm && pt.rect_mm.length >= 4) ? pt.rect_mm : (clipBbox || [0, 0, 0, 0]));
-      mat.uniforms.uKind.value = 2;
-      mat.uniforms.uZone.value.set(Number(r[0]), Number(r[1]), Number(r[2]), Number(r[3]));
-      mat.uniforms.uMaxZ.value = Number(pt?.height_mm || clipBbox?.[5] || 256.0) + 0.5;
-    } else {
-      mat.uniforms.uKind.value = 0;
-      mat.uniforms.uZone.value.set(0, 0, bedW, bedH);
-      mat.uniforms.uMaxZ.value = 1e5;
-    }
+    mat.uniforms.uCheckBed.value = hasBed ? 1.0 : 0.0;
+    mat.uniforms.uCheckCutter.value = hasCutter ? 1.0 : 0.0;
+    mat.uniforms.uCheckTower.value = hasTower ? 1.0 : 0.0;
+    const ex = this._excludeMm || this.meta?.exclude_mm || [0, 0, 0, 0];
+    mat.uniforms.uCutterZone.value.set(Number(ex[0]) || 0, Number(ex[1]) || 0, Number(ex[2]) || 0, Number(ex[3]) || 0);
+    const pt = this._primeTowerData;
+    const tr = (pt?.brim_rect_mm && pt.brim_rect_mm.length >= 4)
+      ? pt.brim_rect_mm
+      : ((pt?.rect_mm && pt.rect_mm.length >= 4) ? pt.rect_mm : (towerClip || [0, 0, 0, 0]));
+    mat.uniforms.uTowerZone.value.set(Number(tr[0]) || 0, Number(tr[1]) || 0, Number(tr[2]) || 0, Number(tr[3]) || 0);
+    mat.uniforms.uTowerMaxZ.value = Number(pt?.height_mm || towerClip?.[5] || 256.0) + 0.5;
 
-    // Reuse existing surface overlay meshes when same object is still violating (zero GPU alloc at 60 FPS!)
+    // Reuse existing surface overlay meshes when the offending set hasn't changed (zero GPU alloc at 60 FPS!)
+    const targetSids = [...targetSidSet].sort();
     const nextKey = targetSids.join('|');
     if (nextKey !== this._violTargetKey) {
       for (const item of (this._violOverlayMeshes || [])) {
@@ -2885,11 +2909,19 @@ export class AssemblyView {
     }
     this._syncViolationOverlayTransforms();
 
-    // For out-of-bounds, add a sleek flat glowing red strip along the violated build-plate border(s)
-    // (replaces the distracting giant 3D bounding box!)
+    // Highlight EVERY violated build-plate border across all out-of-bounds parts simultaneously!
     this._clearViolationEdgesOnly();
-    if (!isCutter && !isTower && Array.isArray(clipBbox) && clipBbox.length >= 6) {
-      const [bx0, by0, , bx1, by1] = clipBbox.map(Number);
+    if (hasBed) {
+      let edgeL = false, edgeR = false, edgeF = false, edgeB = false;
+      for (const v of list) {
+        if ((v.kind || 'out_of_bounds') !== 'out_of_bounds') continue;
+        const cb = v.clip_bbox;
+        if (!Array.isArray(cb) || cb.length < 6) continue;
+        if (Number(cb[0]) < -0.05) edgeL = true;
+        if (Number(cb[3]) > bedW + 0.05) edgeR = true;
+        if (Number(cb[1]) < -0.05) edgeF = true;
+        if (Number(cb[4]) > bedH + 0.05) edgeB = true;
+      }
       const edgeGrp = new THREE.Group();
       const addEdgeStrip = (px, pz, w, d) => {
         const m = new THREE.Mesh(
@@ -2904,21 +2936,26 @@ export class AssemblyView {
       const stripW = 2.6;
       const midX = bedW * 0.5 - cx;
       const midZ = -(bedH * 0.5 - cy);
-      if (bx0 < -0.05) addEdgeStrip(-cx, midZ, stripW, bedH);
-      if (bx1 > bedW + 0.05) addEdgeStrip(bedW - cx, midZ, stripW, bedH);
-      if (by0 < -0.05) addEdgeStrip(midX, cy, bedW, stripW);
-      if (by1 > bedH + 0.05) addEdgeStrip(midX, -(bedH - cy), bedW, stripW);
+      if (edgeL) addEdgeStrip(-cx, midZ, stripW, bedH);
+      if (edgeR) addEdgeStrip(bedW - cx, midZ, stripW, bedH);
+      if (edgeF) addEdgeStrip(midX, cy, bedW, stripW);
+      if (edgeB) addEdgeStrip(midX, -(bedH - cy), bedW, stripW);
       if (edgeGrp.children.length > 0) {
         this.violationGroup.add(edgeGrp);
         this._violEdgeGroup = edgeGrp;
       }
     }
 
-    if (focus && partId && this.partMeshes.has(partId)) {
-      this.selectParts([partId]);
+    const focusItem = focusViolation || list[0];
+    if (focus && focusItem?.part_id && this.partMeshes.has(focusItem.part_id)) {
+      this.selectParts([focusItem.part_id]);
       this.frameSelection(true);
     }
     this.markDirty(2);
+  }
+
+  highlightViolation(partId, clipBbox, kind = 'out_of_bounds', { focus = true, objectId = null } = {}) {
+    this.highlightViolations([{ part_id: partId, clip_bbox: clipBbox, kind, object_id: objectId, blocking: true }], { focus });
   }
 
   clearDuplicateGhosts() {

@@ -526,6 +526,11 @@ class WorkspaceHub:
             st["can_redo"] = bool(sess and sess.redo_stack)
             if act_pl is not None:
                 st["bed_type"] = self._bed_type_for_plate_locked(act_pl)
+                pr_for_pt = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
+                bed_for_pt = tuple((pr_for_pt or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+                pt_snap = self._prime_tower_for_plate_locked(act_pl, act_pl.get("_loaded_mesh") or self.print_loaded_mesh, bed_mm=bed_for_pt)
+                if pt_snap is not None:
+                    st["prime_tower"] = pt_snap
             st["plates"] = self._public_plates()
             # Surface any failed background save across ALL sessions (never silently hide an error on another plate!)
             err_status = None

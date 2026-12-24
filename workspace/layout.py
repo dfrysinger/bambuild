@@ -359,25 +359,34 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     else:
         height_mm = 10.0
 
-    # If exact sliced prime tower geometry is available, snap 1:1 to sliced ground truth!
+    # If exact sliced prime tower geometry is available AND fits the current printer bed, snap 1:1 to sliced ground truth!
     if isinstance(sliced_tower, dict) and sliced_tower.get("rect_mm"):
-        out = {
-            "enabled": enabled,
-            "needed": True,
-            "active": bool(enabled),
-            "rect_mm": list(sliced_tower["rect_mm"]),
-            "brim_rect_mm": list(sliced_tower.get("brim_rect_mm") or sliced_tower["rect_mm"]),
-            "height_mm": float(sliced_tower.get("height_mm") or height_mm),
-            "width_mm": float(sliced_tower.get("width_mm") or (sliced_tower["rect_mm"][2] - sliced_tower["rect_mm"][0])),
-            "depth_mm": float(sliced_tower.get("depth_mm") or (sliced_tower["rect_mm"][3] - sliced_tower["rect_mm"][1])),
-            "brim_mm": float(sliced_tower.get("brim_mm") or 0.0),
-            "tiers": sliced_tower.get("tiers") or None,
-            "rotation_deg": float(sliced_tower.get("rotation_deg") or 0.0),
-            "explicit_pos": True,
-            "color_count": color_count,
-            "source": "slice",
-        }
-        return out
+        sr = sliced_tower["rect_mm"]
+        fits_bed = (
+            len(sr) >= 4
+            and float(sr[0]) >= -1.0
+            and float(sr[1]) >= -1.0
+            and float(sr[2]) <= bw + 1.0
+            and float(sr[3]) <= bh + 1.0
+        )
+        if fits_bed:
+            out = {
+                "enabled": enabled,
+                "needed": True,
+                "active": bool(enabled),
+                "rect_mm": list(sliced_tower["rect_mm"]),
+                "brim_rect_mm": list(sliced_tower.get("brim_rect_mm") or sliced_tower["rect_mm"]),
+                "height_mm": float(sliced_tower.get("height_mm") or height_mm),
+                "width_mm": float(sliced_tower.get("width_mm") or (sliced_tower["rect_mm"][2] - sliced_tower["rect_mm"][0])),
+                "depth_mm": float(sliced_tower.get("depth_mm") or (sliced_tower["rect_mm"][3] - sliced_tower["rect_mm"][1])),
+                "brim_mm": float(sliced_tower.get("brim_mm") or 0.0),
+                "tiers": sliced_tower.get("tiers") or None,
+                "rotation_deg": float(sliced_tower.get("rotation_deg") or 0.0),
+                "explicit_pos": True,
+                "color_count": color_count,
+                "source": "slice",
+            }
+            return out
 
     # Pre-slice estimate matching BambuStudio PartPlate::estimate_wipe_tower_size()
     use_rib_wall = _parse_bool_cfg(cfg.get("prime_tower_rib_wall"), default=True)

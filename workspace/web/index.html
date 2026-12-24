@@ -352,17 +352,24 @@
           </div>
         </div>
         <div id="violation-bar" class="violation-bar hidden">
-          <div class="viol-info">
-            <strong id="viol-bar-title">Part</strong>
-            <span id="viol-bar-sub">Outside build plate</span>
-          </div>
-          <div class="viol-acts">
-            <span id="viol-bar-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Fixing…</span></span>
-            <button id="btn-viol-disable-tower" class="viol-link hidden" type="button">Disable tower</button>
-            <button id="btn-viol-autofix" class="viol-btn primary">Auto-Fix</button>
-            <button id="btn-viol-close" class="chip-close-btn" aria-label="Dismiss">×</button>
+          <div id="viol-bar-list" class="viol-list hidden"></div>
+          <div class="viol-bar-main">
+            <button id="btn-viol-expand" class="viol-info viol-info-btn" type="button" title="View all plate errors">
+              <strong id="viol-bar-title">Part</strong>
+              <span id="viol-bar-sub">Outside build plate</span>
+            </button>
+            <div class="viol-acts">
+              <span id="viol-bar-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Fixing…</span></span>
+              <button id="btn-viol-disable-tower" class="viol-link hidden" type="button">Disable tower</button>
+              <button id="btn-viol-autofix" class="viol-btn primary" type="button">Auto-Fix</button>
+              <button id="btn-viol-close" class="chip-close-btn" aria-label="Collapse errors" type="button">×</button>
+            </div>
           </div>
         </div>
+        <button id="viol-revisit-pill" class="viol-revisit-pill hidden" type="button" title="Show plate layout errors">
+          <span class="viol-pill-dot">!</span>
+          <span id="viol-revisit-lbl">1 error</span>
+        </button>
         <div id="save-error-bar" class="violation-bar save-error-bar hidden" role="alert">
           <div class="viol-info">
             <strong>Save failed</strong>

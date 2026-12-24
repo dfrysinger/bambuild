@@ -1027,7 +1027,6 @@ export function createPlatesUI(ctx) {
             printView.selectParts([...next]);
           } else {
             // Single-tap selects & frames this object and closes the mobile drawer like a picker
-            if (canvasTools?.hasActiveViolation()) canvasTools.clearViolation();
             const onlyThisSelected = isSel && activeObjs.filter(isObjSel).length === 1;
             if (onlyThisSelected) {
               printView.selectParts([]);

@@ -2159,6 +2159,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) pm.bed_mm = st.bed_mm;
         if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) pm.exclude_mm = st.exclude_mm;
         if (st.selected_printer_model) pm.printer_model = st.selected_printer_model;
+        if (st.prime_tower !== undefined) pm.prime_tower = st.prime_tower;
         printMeta = pm;
         if (pm.bed_type) printView.setBedType?.(pm.bed_type);
         if (pm.bed_mm || pm.exclude_mm || pm.printer_model) {
@@ -2667,6 +2668,10 @@ async function applyRemoteState(st) {
         if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) printMeta.exclude_mm = st.exclude_mm;
         if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
       }
+    }
+    if (st.prime_tower !== undefined) {
+      if (printMeta) printMeta.prime_tower = st.prime_tower;
+      printView.setPrimeTower?.(st.prime_tower);
     }
     const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm]);
     if ((prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {

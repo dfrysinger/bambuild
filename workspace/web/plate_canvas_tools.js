@@ -28,9 +28,13 @@ export function createPlateCanvasTools(opts) {
   let scaleSelectedIds = [];
   let scaleBaseDims = null;
   let ctxMenuOpen = false;
+  let activeViolations = [];
   let activeViolation = null;
+  let violBarCollapsed = false;
+  let violListOpen = false;
   let violationChecking = false;
   let autofixRunning = false;
+  let autofixFn = null;
   let zRotState = null;
 
   function inPrintModelView() {
@@ -38,46 +42,153 @@ export function createPlateCanvasTools(opts) {
     return Boolean(st && st.world === 'print' && st.plate_view === '3d_model');
   }
 
+  function matchesSelectedPart(v) {
+    if (!v || !printView.selectedIds.size) return false;
+    if (v.part_id && printView.selectedIds.has(v.part_id)) return true;
+    if (v.object_id != null && String(v.object_id) !== '') {
+      const oid = String(v.object_id);
+      for (const sid of printView.selectedIds) {
+        const rec = printView.partMeshes.get(sid);
+        if (rec && String(rec.meta?.object_id ?? '') === oid) return true;
+      }
+    }
+    return false;
+  }
+
+  function summarizeViolations(list) {
+    let nBed = 0, nCut = 0, nTow = 0;
+    for (const v of list) {
+      if (v.kind === 'prime_tower_collision') nTow += 1;
+      else if (v.kind === 'cutter_zone') nCut += 1;
+      else nBed += 1;
+    }
+    const parts = [];
+    if (nBed) parts.push(`${nBed} off plate`);
+    if (nCut) parts.push(`${nCut} in cutter zone`);
+    if (nTow) parts.push(`${nTow} hitting prime tower`);
+    return parts.join(' · ') || 'Layout errors on plate';
+  }
+
+  function renderViolationList(listEl) {
+    if (!listEl) return;
+    if (!violListOpen || activeViolations.length === 0) {
+      listEl.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    listEl.classList.remove('hidden');
+    listEl.innerHTML = activeViolations.map((v, idx) => {
+      const isFocused = matchesSelectedPart(v) || (activeViolation && activeViolation === v);
+      const nm = v.part_name || 'Part';
+      const det = v.detail || 'Outside build plate';
+      return `
+        <div class="viol-list-row ${isFocused ? 'active' : ''}" data-v-idx="${idx}">
+          <span class="viol-list-dot" aria-hidden="true">!</span>
+          <div class="viol-list-copy">
+            <strong>${escapeHtml(nm)}</strong>
+            <span>${escapeHtml(det)}</span>
+          </div>
+          ${v.part_id ? `<button class="viol-row-fix" data-v-fix="${idx}" type="button" ${autofixRunning ? 'disabled' : ''}>Fix</button>` : ''}
+        </div>
+      `;
+    }).join('');
+    listEl.querySelectorAll('[data-v-idx]').forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest('[data-v-fix]')) return;
+        const v = activeViolations[Number(row.dataset.vIdx)];
+        if (!v) return;
+        activeViolation = v;
+        violListOpen = false;
+        printView.highlightViolations?.(activeViolations, { focusViolation: v, focus: true });
+        renderSelectionUI();
+        renderContextChip?.();
+      };
+    });
+    listEl.querySelectorAll('[data-v-fix]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const v = activeViolations[Number(btn.dataset.vFix)];
+        if (v?.part_id) autofixFn?.([v.part_id]);
+      };
+    });
+  }
+
   function renderSelectionUI() {
     const zHandle = $('z-rot-handle');
     const dupDock = $('dup-dock');
     const scaleDock = $('scale-dock');
     const violBar = $('violation-bar');
+    const revisitPill = $('viol-revisit-pill');
     const bulkChip = $('print-bulk-chip');
 
-    if (inPrintModelView() && (activeViolation || violationChecking)) {
-      if (violBar) {
-        violBar.classList.remove('hidden');
-        const checkingOnly = !activeViolation && violationChecking;
-        violBar.classList.toggle('is-checking', checkingOnly);
-        if (checkingOnly) {
-          $('viol-bar-title').textContent = 'Checking layout…';
-          $('viol-bar-sub').textContent = 'Verifying plate bounds & prime tower';
-          $('btn-viol-disable-tower')?.classList.add('hidden');
-          $('btn-viol-autofix')?.classList.add('hidden');
-          const stEl = $('viol-bar-status');
-          if (stEl) {
-            const lbl = stEl.querySelector('span:last-child');
-            if (lbl) lbl.textContent = 'Checking…';
-            stEl.classList.remove('hidden');
-          }
-        } else {
-          $('viol-bar-title').textContent = activeViolation.part_name || 'Part';
-          $('viol-bar-sub').textContent = activeViolation.detail || 'Outside build plate';
-          const isTowerCol = activeViolation.kind === 'prime_tower_collision';
-          const busy = autofixRunning || violationChecking;
-          $('btn-viol-disable-tower')?.classList.toggle('hidden', !isTowerCol || busy);
-          $('btn-viol-autofix')?.classList.toggle('hidden', busy);
-          const stEl = $('viol-bar-status');
-          if (stEl) {
-            const lbl = stEl.querySelector('span:last-child');
-            if (lbl) lbl.textContent = autofixRunning ? 'Fixing…' : 'Checking…';
-            stEl.classList.toggle('hidden', !busy);
-          }
+    const hasViols = activeViolations.length > 0;
+    const showRevisit = inPrintModelView() && hasViols && violBarCollapsed && !autofixRunning;
+    const showBar = inPrintModelView() && ((hasViols && !violBarCollapsed) || violationChecking || autofixRunning);
+
+    if (revisitPill) {
+      revisitPill.classList.toggle('hidden', !showRevisit);
+      if (showRevisit) {
+        const n = activeViolations.length;
+        const lbl = $('viol-revisit-lbl');
+        if (lbl) lbl.textContent = n === 1 ? '1 error' : `${n} errors`;
+      }
+    }
+
+    if (showBar && violBar) {
+      violBar.classList.remove('hidden');
+      const checkingOnly = !hasViols && violationChecking;
+      violBar.classList.toggle('is-checking', checkingOnly);
+      violBar.classList.toggle('list-open', !checkingOnly && violListOpen);
+      const listEl = $('viol-bar-list');
+      if (checkingOnly) {
+        if (listEl) { listEl.classList.add('hidden'); listEl.innerHTML = ''; }
+        $('viol-bar-title').textContent = 'Checking layout…';
+        $('viol-bar-sub').textContent = 'Verifying plate bounds & prime tower';
+        $('btn-viol-disable-tower')?.classList.add('hidden');
+        $('btn-viol-autofix')?.classList.add('hidden');
+        const stEl = $('viol-bar-status');
+        if (stEl) {
+          const lbl = stEl.querySelector('span:last-child');
+          if (lbl) lbl.textContent = 'Checking…';
+          stEl.classList.remove('hidden');
         }
+      } else {
+        const total = activeViolations.length;
+        const selViols = activeViolations.filter(matchesSelectedPart);
+        const selObjCount = getSelectedObjects().length;
+        const singleSelError = (selObjCount === 1 && selViols.length > 0);
+        const chev = total > 1 ? (violListOpen ? ' ▴' : ' ▾') : '';
+        if (singleSelError) {
+          const v0 = selViols[0];
+          const countTag = total > 1 ? ` · ${total} total${chev}` : '';
+          $('viol-bar-title').textContent = `${v0.part_name || 'Part'}${countTag}`;
+          $('viol-bar-sub').textContent = selViols.map((x) => x.detail || 'Outside build plate').join(' · ');
+        } else if (total > 1) {
+          $('viol-bar-title').textContent = `${total} layout errors${chev}`;
+          $('viol-bar-sub').textContent = summarizeViolations(activeViolations);
+        } else {
+          const v0 = activeViolation || activeViolations[0];
+          $('viol-bar-title').textContent = v0?.part_name || 'Part';
+          $('viol-bar-sub').textContent = v0?.detail || 'Outside build plate';
+        }
+        const hasTowerCol = activeViolations.some((v) => v.kind === 'prime_tower_collision');
+        const busy = autofixRunning || violationChecking;
+        $('btn-viol-disable-tower')?.classList.toggle('hidden', !hasTowerCol || busy);
+        const fixBtn = $('btn-viol-autofix');
+        if (fixBtn) {
+          fixBtn.textContent = total > 1 ? 'Fix All' : 'Auto-Fix';
+          fixBtn.classList.toggle('hidden', busy);
+        }
+        const stEl = $('viol-bar-status');
+        if (stEl) {
+          const lbl = stEl.querySelector('span:last-child');
+          if (lbl) lbl.textContent = autofixRunning ? 'Fixing…' : 'Checking…';
+          stEl.classList.toggle('hidden', !busy);
+        }
+        renderViolationList(listEl);
       }
     } else if (violBar) {
-      violBar.classList.remove('is-checking');
+      violBar.classList.remove('is-checking', 'list-open');
       violBar.classList.add('hidden');
     }
 
@@ -848,12 +959,14 @@ export function createPlateCanvasTools(opts) {
       autofixRunning = Boolean(busy);
       renderSelectionUI();
     };
-    const runAutofix = async () => {
-      if (!activeViolation || autofixAbort) return;
+    const runAutofix = async (overridePartIds = undefined) => {
+      if (!activeViolations.length || autofixAbort) return;
       const pid = activePlateId();
-      const targetPartIds = activeViolation.part_id ? [activeViolation.part_id] : undefined;
+      // Default to fixing ALL violating parts on the plate (unless a specific single-part Fix button was clicked)
+      const targetPartIds = Array.isArray(overridePartIds) && overridePartIds.length ? overridePartIds : undefined;
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       autofixAbort = ac;
+      violListOpen = false;
       setAutofixBusy(true);
       const work = async () => {
         const r = await fetch('/api/plates/autofix', {
@@ -868,12 +981,11 @@ export function createPlateCanvasTools(opts) {
         if (res.moved_objects?.length) {
           printView.applyServerMovedObjects(res.moved_objects);
         }
-        clearViolation();
         if (res.state) await onStateUpdated(res.state);
         if (getState()?.plate_view !== '3d_model') {
           await onSwitchToModel?.();
         }
-        syncViolations(res.violations);
+        syncViolations(res.violations || []);
         return res;
       };
       try {
@@ -881,7 +993,8 @@ export function createPlateCanvasTools(opts) {
         if (onBeforePlateEdit) onBeforePlateEdit(p);
         const res = await p;
         if (!res || ac?.signal?.aborted) return;
-        toast(`Auto-fixed ${res.fixed || 1} part`, 1800);
+        const nFixed = Number(res.fixed || 1);
+        toast(`Auto-fixed ${nFixed} part${nFixed === 1 ? '' : 's'}`, 1800);
       } catch (err) {
         if (err?.name === 'AbortError' || ac?.signal?.aborted) return;
         toast(`Auto-Fix failed: ${err.message}`, 3000);
@@ -890,18 +1003,18 @@ export function createPlateCanvasTools(opts) {
         setAutofixBusy(false);
       }
     };
+    autofixFn = runAutofix;
     $('btn-viol-disable-tower')?.addEventListener('click', async () => {
       if (autofixAbort) return;
       const pid = activePlateId();
       try {
         const work = async () => {
           const res = await apiPost('/api/plates/prime-tower', { plate_id: pid, enabled: false });
-          clearViolation();
           if (res.state) await onStateUpdated(res.state);
           if (getState()?.plate_view !== '3d_model') {
             await onSwitchToModel?.();
           }
-          syncViolations(res.violations);
+          syncViolations(res.violations || []);
           toast('Prime tower disabled', 2000);
           return res;
         };
@@ -912,25 +1025,49 @@ export function createPlateCanvasTools(opts) {
         toast(`Disable tower failed: ${err.message}`, 2800);
       }
     });
-    $('btn-viol-autofix')?.addEventListener('click', () => runAutofix());
+    $('btn-viol-expand')?.addEventListener('click', () => {
+      if (!activeViolations.length) return;
+      if (activeViolations.length > 1) {
+        violListOpen = !violListOpen;
+        renderSelectionUI();
+      } else {
+        const v0 = activeViolation || activeViolations[0];
+        if (v0) {
+          printView.highlightViolations?.(activeViolations, { focusViolation: v0, focus: true });
+          renderSelectionUI();
+          renderContextChip?.();
+        }
+      }
+    });
+    $('btn-viol-autofix')?.addEventListener('click', () => runAutofix(undefined));
     $('btn-viol-close')?.addEventListener('click', () => {
       if (autofixAbort) {
         try { autofixAbort.abort(); } catch (_) {}
         autofixAbort = null;
         setAutofixBusy(false);
+        return;
       }
-      clearViolation();
+      // Collapse the bar into the compact revisit pill WITHOUT erasing the 3D crimson highlights!
+      violBarCollapsed = true;
+      violListOpen = false;
+      renderSelectionUI();
+    });
+    $('viol-revisit-pill')?.addEventListener('click', () => {
+      violBarCollapsed = false;
+      if (activeViolations.length > 1) violListOpen = true;
+      renderSelectionUI();
     });
   }
 
   function showViolationOn3D(viol, { focus = true } = {}) {
-    activeViolation = viol;
-    if (viol && (viol.clip_bbox || viol.part_id)) {
-      printView.highlightViolation(viol.part_id, viol.clip_bbox, viol.kind, {
-        focus,
-        objectId: viol.object_id ?? null,
-      });
+    if (!viol) return;
+    if (!activeViolations.some((v) => v === viol || (v.id && v.id === viol.id))) {
+      activeViolations = [viol, ...activeViolations];
     }
+    activeViolation = viol;
+    violBarCollapsed = false;
+    violListOpen = false;
+    printView.highlightViolations?.(activeViolations, { focusViolation: viol, focus });
     renderSelectionUI();
     renderContextChip?.();
   }
@@ -943,7 +1080,10 @@ export function createPlateCanvasTools(opts) {
   }
 
   function clearViolation() {
+    activeViolations = [];
     activeViolation = null;
+    violBarCollapsed = false;
+    violListOpen = false;
     printView.clearViolationHighlight();
     renderSelectionUI();
     renderContextChip?.();
@@ -951,10 +1091,21 @@ export function createPlateCanvasTools(opts) {
 
   function syncViolations(violations, { focus = false } = {}) {
     const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+    const prevCount = activeViolations.length;
     onViolationsSynced?.(blocking);
     if (blocking.length > 0) {
-      showViolationOn3D(blocking[0], { focus });
-    } else if (activeViolation) {
+      activeViolations = blocking;
+      // Preserve focused item if still present; otherwise default to first blocking violation
+      const kept = activeViolation && blocking.find((v) => v.id && v.id === activeViolation.id);
+      activeViolation = kept || blocking[0];
+      if (prevCount === 0 || blocking.length > prevCount) {
+        // Fresh errors appeared -> show the bar so the user notices immediately
+        violBarCollapsed = false;
+      }
+      printView.highlightViolations?.(blocking, { focusViolation: activeViolation, focus });
+      renderSelectionUI();
+      renderContextChip?.();
+    } else if (activeViolations.length > 0 || activeViolation) {
       clearViolation();
     } else {
       // Ensure checking bar hides cleanly once violations are confirmed empty
