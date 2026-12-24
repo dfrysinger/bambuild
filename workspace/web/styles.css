@@ -1621,7 +1621,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     bottom: calc(var(--mob-bottom-hud-h) + 50px);
   }
   #stage:has(#sel-float-chip:not(.hidden), #print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
-    bottom: calc(var(--mob-bottom-hud-h) + 60px);
+    bottom: calc(var(--mob-bottom-hud-h) + 74px);
   }
   #stage:has(#dup-dock:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-bottom-hud-h) + 168px);
@@ -1631,6 +1631,9 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   #stage.slicer-rails-active:has(#sel-float-chip:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-bottom-hud-h) + 104px);
+  }
+  #stage.slicer-rails-active:has(#violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
+    bottom: calc(var(--mob-bottom-hud-h) + 122px);
   }
 
   /* Minimal Full-Width Bottom Progression Scrubber (individual circular frosted pills + rimmed minimap!) */
@@ -2353,6 +2356,9 @@ html.pwa-standalone body {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
+#stage.slicer-rails-active .violation-bar {
+  bottom: 68px;
+}
 .violation-bar.is-checking {
   background: rgba(20, 26, 36, 0.95);
   border-color: rgba(110, 168, 240, 0.45);
@@ -2850,6 +2856,9 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   }
   .dup-dock, .violation-bar, .print-bulk-chip {
     bottom: calc(var(--mob-bottom-hud-h) + 4px);
+  }
+  #stage.slicer-rails-active .violation-bar {
+    bottom: calc(var(--mob-bottom-hud-h) + 48px);
   }
   .part-ctx-menu { bottom: calc(var(--mob-bottom-hud-h) + 56px); }
 }

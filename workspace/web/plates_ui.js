@@ -10,7 +10,7 @@ export function createPlatesUI(ctx) {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
-    onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, getActivePinId,
+    onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
     onTransformsIdle,
   } = ctx;
 
@@ -1839,6 +1839,7 @@ export function createPlatesUI(ctx) {
     enqueuePlateTransform,
     evaluateLiveViolations,
     onViolationsSynced: recordLiveViolations,
+    onSwitchToModel,
   });
 
   initPlatesToolbar();

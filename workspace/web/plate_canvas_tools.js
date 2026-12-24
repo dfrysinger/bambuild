@@ -12,6 +12,7 @@ export function createPlateCanvasTools(opts) {
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
     setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
+    onSwitchToModel,
   } = opts;
 
   let dupBarOpen = false;
@@ -32,6 +33,11 @@ export function createPlateCanvasTools(opts) {
   let autofixRunning = false;
   let zRotState = null;
 
+  function inPrintWorld() {
+    const st = getState();
+    return Boolean(st && st.world === 'print');
+  }
+
   function inPrintModelView() {
     const st = getState();
     return Boolean(st && st.world === 'print' && st.plate_view === '3d_model');
@@ -44,7 +50,7 @@ export function createPlateCanvasTools(opts) {
     const violBar = $('violation-bar');
     const bulkChip = $('print-bulk-chip');
 
-    if (inPrintModelView() && (activeViolation || violationChecking)) {
+    if (inPrintWorld() && (activeViolation || violationChecking)) {
       if (violBar) {
         violBar.classList.remove('hidden');
         const checkingOnly = !activeViolation && violationChecking;
@@ -869,6 +875,9 @@ export function createPlateCanvasTools(opts) {
         }
         clearViolation();
         if (res.state) await onStateUpdated(res.state);
+        if (getState()?.plate_view !== '3d_model') {
+          await onSwitchToModel?.();
+        }
         syncViolations(res.violations);
         return res;
       };
@@ -894,6 +903,9 @@ export function createPlateCanvasTools(opts) {
           const res = await apiPost('/api/plates/prime-tower', { plate_id: pid, enabled: false });
           clearViolation();
           if (res.state) await onStateUpdated(res.state);
+          if (getState()?.plate_view !== '3d_model') {
+            await onSwitchToModel?.();
+          }
           syncViolations(res.violations);
           toast('Prime tower disabled', 2000);
           return res;

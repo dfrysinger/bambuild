@@ -1752,15 +1752,13 @@ let viewNavSeq = 0;
 
 async function refreshActivePlateViolations(plateId = null) {
   const pid = plateId || state?.active_plate_id;
-  if (!pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
-  if (!printView.partMeshes?.size) return;
+  if (!pid || state?.world !== 'print') return;
   if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
   try {
     const vr = await fetch(`/api/plates/violations?plate_id=${encodeURIComponent(pid)}`);
     if (!vr.ok) return;
     const vd = await vr.json();
-    if (state?.active_plate_id !== pid || state?.world !== 'print' || state?.plate_view !== '3d_model') return;
-    if (!printView.partMeshes?.size) return;
+    if (state?.active_plate_id !== pid || state?.world !== 'print') return;
     if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
     platesUI?.syncViolations?.(vd.violations || []);
   } catch (_) {}
@@ -1801,6 +1799,8 @@ async function setPlateView(pv, sync = true) {
         scrubbers.updateProgReadout();
       }
       hideLoading({ immediate: true });
+      platesUI?.renderSelectionUI?.();
+      refreshActivePlateViolations(state.active_plate_id);
       if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
       return;
     }
@@ -2274,7 +2274,11 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     renderFindingList();
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
-    if (!canSyncLayoutOnly && st.plate_view === '3d_model' && st.active_plate_id) {
+    if (!canSyncLayoutOnly && st.active_plate_id) {
+      const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
+      if (Array.isArray(actPl?.violations) && actPl.violations.length > 0) {
+        platesUI?.syncViolations?.(actPl.violations, { focus: false });
+      }
       refreshActivePlateViolations(st.active_plate_id);
     }
     return true;
@@ -2612,8 +2616,11 @@ async function applyRemoteState(st) {
     }
     const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm]);
     if ((prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {
+      const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
         platesUI?.evaluateLiveViolations?.();
+      } else if (Array.isArray(actPl?.violations)) {
+        platesUI?.syncViolations?.(actPl.violations, { focus: false });
       }
       refreshActivePlateViolations(state.active_plate_id);
       refreshSidebarPrinters();
@@ -3504,9 +3511,13 @@ platesUI = createPlatesUI({
   },
   onClickLintFinding: (f) => activateLintFindingFromSidebar(f),
   onShowViolation3D: async (err) => {
-    if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);
     platesUI?.showViolationOn3D(err, { focus: true });
     if (isMobileViewport()) setMobDrawer(null);
+  },
+  onSwitchToModel: async () => {
+    if (state?.world === 'print' && state?.plate_view !== '3d_model') {
+      await setPlateView('3d_model', true);
+    }
   },
   getActivePinId: () => pendingPin?.id || null,
   onStateUpdated: async (st, opts) => {
@@ -3715,8 +3726,7 @@ printUI = createPrintUI({
     return out;
   },
   onShowViolation3D: async (err) => {
-    if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);
-    platesUI?.showViolationOn3D(err);
+    platesUI?.showViolationOn3D(err, { focus: true });
   },
   onShowLintFinding: async (finding) => {
     await focusLintFinding(finding, { sync: true });
