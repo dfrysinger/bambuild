@@ -2249,21 +2249,41 @@ class PlateWorkingSession:
                       exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
                       defer_disk=False, prime_tower=None):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
+        pt_cfg = self.get_prime_tower_cfg()
         pt_info = prime_tower if isinstance(prime_tower, dict) else layout.compute_prime_tower(
-            parts, cfg=self.get_prime_tower_cfg(), plate_num=plate_num, bed_mm=bed_mm,
+            parts, cfg=pt_cfg, plate_num=plate_num, bed_mm=bed_mm,
         )
+        spacing_mm = layout.recommended_autofix_spacing_mm(pt_cfg)
         fixes = layout.compute_autofix_transforms(
             parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
-            prime_tower=pt_info,
+            spacing_mm=spacing_mm, prime_tower=pt_info,
         )
         if not fixes and pt_info.get("active"):
-            # Crowded plate fallback: try repacking all visible parts on this single plate around the prime tower
-            repacked = layout.pack_parts(
-                parts, bed_mm=bed_mm, exclude_mm=exclude_mm,
-                spacing_mm=2.5, auto_rotate=True,
-                split_by_material=False, split_by_color=False,
-                extra_excludes=[pt_info["brim_rect_mm"]],
-            )
+            # Crowded plate fallback: try repacking all visible parts around the prime tower at
+            # comfortable spacing first (e.g. 6mm with supports/brims) before falling back to 2.5mm.
+            pt_pad = max(0.0, float(spacing_mm) - 4.0)
+            pr = pt_info.get("brim_rect_mm") or pt_info.get("rect_mm")
+            excl_pt = [(
+                max(0.0, float(pr[0]) - pt_pad),
+                max(0.0, float(pr[1]) - pt_pad),
+                min(float(bed_mm[0]), float(pr[2]) + pt_pad),
+                min(float(bed_mm[1]), float(pr[3]) + pt_pad),
+            )] if pr and len(pr) >= 4 else None
+            fallback_spacings = []
+            for cand_sp in (float(spacing_mm), 4.0, 2.5):
+                if all(abs(cand_sp - x) > 0.1 for x in fallback_spacings):
+                    fallback_spacings.append(cand_sp)
+            repacked = []
+            for fb_sp in fallback_spacings:
+                cand_rp = layout.pack_parts(
+                    parts, bed_mm=bed_mm, exclude_mm=exclude_mm,
+                    spacing_mm=fb_sp, auto_rotate=True,
+                    split_by_material=False, split_by_color=False,
+                    extra_excludes=excl_pt,
+                )
+                if len(cand_rp) == 1 and cand_rp[0].get("items"):
+                    repacked = cand_rp
+                    break
             if len(repacked) == 1 and repacked[0].get("items"):
                 cand_fixes = [
                     {

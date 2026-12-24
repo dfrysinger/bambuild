@@ -84,9 +84,10 @@ def _stage_clean_send_file(sliced_file, slice_req):
     return staged, tmp_dir
 
 
-def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_filament_profiles):
+def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_filament_profiles,
+                    printer_model=None):
     """Immutable cache/join identity covering every input that alters sliced G-code."""
-    return (
+    base = (
         str(print_sig or ""),
         int(plate_num or 1),
         str(bed_type or "Textured PEI Plate"),
@@ -94,6 +95,8 @@ def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, res
         tuple(sorted(str(x) for x in (skip_objects or ()))),
         tuple(str(x or "") for x in (resolved_filament_profiles or ())),
     )
+    pm = str(printer_model or "").strip().upper()
+    return (base + (pm,)) if pm else base
 
 
 def compute_video_mode(video_opts, host_video_enabled):
@@ -299,6 +302,7 @@ class PrintOrchestrator:
                         sk[3] if len(sk) > 3 else False,
                         sk[4] if len(sk) > 4 else (),
                         sk[5] if len(sk) > 5 else (),
+                        printer_model=(sk[6] if len(sk) > 6 else slice_req.get("printer_model")),
                     )
                 mapping = list(rreq.get("mapping") or job.get("mapping") or [])
                 with self.lock:
@@ -934,7 +938,11 @@ class PrintOrchestrator:
         resolved_profiles = list(req.get("resolved_filament_profiles") or [])
         bed_type = str(req.get("bed_type") or "Textured PEI Plate")
         print_sig = str(req.get("print_sig") or "")
-        pinned_key = build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_profiles)
+        printer_model = str(req.get("printer_model") or pr.get("model") or "").strip().upper()
+        pinned_key = build_slice_key(
+            print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_profiles,
+            printer_model=printer_model,
+        )
 
         slice_req = {
             "plate_id": req.get("plate_id"),
@@ -943,6 +951,10 @@ class PrintOrchestrator:
             "print_sig": print_sig,
             "plate_num": plate_num,
             "bed_type": bed_type,
+            "printer_model": printer_model,
+            "bed_mm": list(req.get("bed_mm") or pr.get("bed_mm") or [256.0, 256.0]),
+            "exclude_mm": list(req.get("exclude_mm") or pr.get("exclude_mm") or [0.0, 0.0, 18.0, 28.0]),
+            "prime_tower": req.get("prime_tower"),
             "timelapse": timelapse,
             "skip_objects": skip_objects,
             "resolved_filament_profiles": resolved_profiles,
@@ -961,7 +973,7 @@ class PrintOrchestrator:
                 "slice_key": [
                     pinned_key[0], pinned_key[1], pinned_key[2], pinned_key[3],
                     list(pinned_key[4]), list(pinned_key[5]),
-                ],
+                ] + ([pinned_key[6]] if len(pinned_key) > 6 else []),
             },
             "mapping": mapping,
         }

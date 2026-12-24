@@ -905,6 +905,40 @@ class WorkspaceHub:
             })
         return out
 
+    def invalidate_slices_for_printer_change_locked(self, new_printer_model=None):
+        """Clear in-memory slices from a different printer model so Sliced view slices/hydrates for the new printer."""
+        active_id = self.state.get("active_plate_id")
+        for pl in self.plates:
+            if not pl.get("has_mesh"):
+                continue
+            pl["_parsed_slice"] = None
+            pl["_lint_report"] = None
+            pl["_layer_cache"] = {}
+            pl["_slice_3d_cache"] = None
+            pl["_cached_gcode_path"] = None
+            pl["_cached_cli_res"] = None
+            pl["has_gcode"] = False
+            self.slice_summaries.pop((pl.get("file"), pl.get("plate_num")), None)
+            if pl.get("id") == active_id:
+                self.parsed_slice = None
+                self.lint_report = None
+                self.layer_cache = {}
+                self._slice_3d_cache = None
+                self.state["has_slice"] = False
+            # Hydrate immediately from disk slice cache if this plate was already sliced for new_printer_model
+            try:
+                skey = self._default_slice_key_for_plate(pl)
+                hit = self._lookup_disk_slice_cache(skey)
+                if hit:
+                    cached_g, cached_meta = hit
+                    pl["_cached_gcode_path"] = cached_g
+                    pl["_cached_cli_res"] = cached_meta.get("cli")
+                    pl["has_gcode"] = True
+                    if pl.get("id") == active_id:
+                        self.state["has_slice"] = True
+            except Exception:
+                pass
+
     def _sync_active_world_fields(self):
         w = self.state["world"]
         pv = self.state["plate_view"]
@@ -1090,13 +1124,17 @@ class WorkspaceHub:
         bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
         print_sig = self._slice_source_sig_locked(f)
         printer_id = self.orchestrator.selected_printer_id
+        pr = self.printer_mgr.get(printer_id)
+        printer_model = str((pr or {}).get("model") or "").strip().upper()
         parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
         try:
             mapping = self._derive_canonical_mapping(pl, parts, printer_id)
             prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
         except Exception:
             prof_paths = []
-        return print_pipeline.build_slice_key(print_sig, pn, bed_type, False, skip_objs, prof_paths)
+        return print_pipeline.build_slice_key(
+            print_sig, pn, bed_type, False, skip_objs, prof_paths, printer_model=printer_model,
+        )
 
     def _ensure_plate_loaded(self, pl):
         """Lazily load and cache mesh + gcode + async lint for a plate record."""
@@ -3630,6 +3668,10 @@ class WorkspaceHub:
                     progress_cb=progress_cb,
                     cancel_event=slice_req.get("cancel_event"),
                     expected_bed_type=want_bed,
+                    printer_model=slice_req.get("printer_model"),
+                    bed_mm=slice_req.get("bed_mm"),
+                    exclude_mm=slice_req.get("exclude_mm"),
+                    prime_tower=slice_req.get("prime_tower"),
                 )
             except gui_slicer.SlicerError as exc:
                 conflict = getattr(exc, "conflict", None)
@@ -3640,15 +3682,38 @@ class WorkspaceHub:
                         pr_c = self.printer_mgr.get(self.orchestrator.selected_printer_id)
                         bed_c = tuple(pr_c.get("bed_mm") or layout.DEFAULT_BED_MM)
                         pt_c = self._prime_tower_for_plate_locked(pl_c, mesh_c, bed_mm=bed_c) if pl_c else None
-                    c_parts = (mesh_c or {}).get("parts") or []
+                    c_parts = [p for p in ((mesh_c or {}).get("parts") or []) if not p.get("hidden") and not p.get("parked")]
                     pname = str(conflict.get("part_name") or "").strip()
-                    hit = next(
-                        (p for p in c_parts if str(p.get("name") or "").strip().lower() == pname.lower()),
-                        None,
-                    ) or next(
-                        (p for p in c_parts if pname and pname.lower() in str(p.get("name") or "").lower()),
-                        None,
-                    )
+                    oname = str(conflict.get("other_name") or "").strip()
+                    exact_a = [p for p in c_parts if str(p.get("name") or "").strip().lower() == pname.lower()]
+                    if not exact_a and pname:
+                        exact_a = [p for p in c_parts if pname.lower() in str(p.get("name") or "").lower()]
+                    hit = exact_a[0] if exact_a else None
+                    # When multiple parts share the same model name (e.g. duplicated gears), pick the closest colliding pair
+                    if conflict.get("kind") == "part_collision" and len(exact_a) > 1:
+                        exact_b = [p for p in c_parts if oname and str(p.get("name") or "").strip().lower() == oname.lower()]
+                        pool_b = exact_b or exact_a
+                        best_d = 1e9
+                        for pa_cand in exact_a:
+                            ca = pa_cand.get("center") or [0.0, 0.0]
+                            for pb_cand in pool_b:
+                                if pa_cand.get("id") == pb_cand.get("id"):
+                                    continue
+                                cb = pb_cand.get("center") or [0.0, 0.0]
+                                d = ((float(ca[0]) - float(cb[0])) ** 2 + (float(ca[1]) - float(cb[1])) ** 2) ** 0.5
+                                if d < best_d:
+                                    best_d = d
+                                    hit = pa_cand
+                    elif conflict.get("kind") == "prime_tower_collision" and len(exact_a) > 1 and isinstance(pt_c, dict):
+                        pr_rect = pt_c.get("brim_rect_mm") or pt_c.get("rect_mm")
+                        if pr_rect and len(pr_rect) >= 4:
+                            tcx = (float(pr_rect[0]) + float(pr_rect[2])) * 0.5
+                            tcy = (float(pr_rect[1]) + float(pr_rect[3])) * 0.5
+                            hit = min(
+                                exact_a,
+                                key=lambda p: ((float((p.get("center") or [0.0, 0.0])[0]) - tcx) ** 2
+                                               + (float((p.get("center") or [0.0, 0.0])[1]) - tcy) ** 2),
+                            )
                     pbb = hit.get("bbox") if hit else None
                     clip_bb = pbb
                     if conflict.get("kind") == "prime_tower_collision" and isinstance(pt_c, dict) and pt_c.get("brim_rect_mm"):
@@ -3914,13 +3979,20 @@ class WorkspaceHub:
             print_sig = self._slice_source_sig_locked(f)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+            pr = self.printer_mgr.get(printer_id)
+            printer_model = str((pr or {}).get("model") or "").strip().upper()
+            bed_mm = list((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+            excl_mm = list((pr or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
             timelapse = bool(body.get("timelapse", False))
             mesh = pl.get("_loaded_mesh") or (self.print_loaded_mesh if self.state.get("active_plate_id") == pl_id else None)
             parts = (mesh or {}).get("parts") or []
+            pt_slice = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=tuple(bed_mm))
             client_mapping = body.get("mapping") or []
         mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id, mesh=mesh)
         prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
-        skey = print_pipeline.build_slice_key(print_sig, pn, bed_type, timelapse, skip_objs, prof_paths)
+        skey = print_pipeline.build_slice_key(
+            print_sig, pn, bed_type, timelapse, skip_objs, prof_paths, printer_model=printer_model,
+        )
         req = {
             "plate_id": pl_id,
             "plate_label": pl_label,
@@ -3928,6 +4000,10 @@ class WorkspaceHub:
             "print_sig": print_sig,
             "plate_num": pn,
             "bed_type": bed_type,
+            "printer_model": printer_model,
+            "bed_mm": bed_mm,
+            "exclude_mm": excl_mm,
+            "prime_tower": pt_slice,
             "timelapse": timelapse,
             "skip_objects": skip_objs,
             "resolved_filament_profiles": prof_paths,
@@ -4403,10 +4479,14 @@ class WorkspaceHub:
             parts = (mesh or {}).get("parts") or []
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
             pr = self.printer_mgr.get(printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            pt_print = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             viols = layout.detect_plate_violations(
                 parts,
-                bed_mm=tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM),
-                exclude_mm=tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM),
+                bed_mm=bed_mm,
+                exclude_mm=excl_mm,
+                prime_tower=pt_print,
             )
             cached_sum = self.slice_summaries.get((f, pn))
             known_blocking = list(viols)
@@ -4420,6 +4500,10 @@ class WorkspaceHub:
                 "plate_id": pl["id"],
                 "plate_label": f"Plate {pn}",
                 "printer_id": printer_id,
+                "printer_model": str((pr or {}).get("model") or "").strip().upper(),
+                "bed_mm": list(bed_mm),
+                "exclude_mm": list(excl_mm),
+                "prime_tower": pt_print,
                 "plate_num": pn,
                 "print_sig": print_sig,
                 "bed_type": bed_type,

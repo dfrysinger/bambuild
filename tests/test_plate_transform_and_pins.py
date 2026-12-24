@@ -1411,6 +1411,118 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertEqual([f["extruder"] for f in fils2], [1, 2])
         self.assertEqual([f["hex"] for f in fils2], ["#FFFFFF", "#000000"])
 
+    def test_autofix_full_plate_repack_15_gears_on_a1_mini(self):
+        # 15 circular 32.6mm gears in a P1S 4x4 grid switched to A1 mini (180x180) with
+        # tree supports, 5mm auto-brim, and a rib-wall prime tower must trigger full-plate
+        # clean repack with >= 5.5mm inter-part clearance instead of 0.5mm tight-fit cramming.
+        cfg = {
+            "enable_prime_tower": "1",
+            "wipe_tower_x": ["165"],
+            "wipe_tower_y": ["215"],
+            "prime_tower_width": "35",
+            "prime_tower_brim_width": "3",
+            "prime_tower_rib_wall": "1",
+            "prime_tower_rib_width": "8",
+            "prime_tower_fillet_wall": "1",
+            "filament_prime_volume": ["45", "45"],
+            "filament_is_support": ["1", "0"],
+            "layer_height": "0.12",
+            "enable_support": "1",
+            "support_type": "tree(auto)",
+            "support_interface_filament": "1",
+            "brim_type": "auto_brim",
+            "brim_width": "5",
+        }
+        self.assertGreaterEqual(layout.recommended_autofix_spacing_mm(cfg), 6.0)
+        grid = [(x, y) for y in (68.0, 108.0, 148.0, 188.0) for x in (68.0, 108.0, 148.0, 188.0)][:15]
+        parts = []
+        r = 16.3
+        for idx, (cx, cy) in enumerate(grid, 1):
+            hull = [
+                [round(cx + r * math.cos(math.radians(a)), 3), round(cy + r * math.sin(math.radians(a)), 3)]
+                for a in range(0, 360, 20)
+            ]
+            parts.append({
+                "id": "p%d_%d_1" % (idx, idx + 1),
+                "object_id": str(idx + 1),
+                "name": "Gear",
+                "hull_2d": hull,
+                "bbox": [cx - r, cy - r, 0.0, cx + r, cy + r, 21.5],
+                "center": [cx, cy, 10.75],
+                "extruder": 2,
+                "hidden": False,
+                "parked": False,
+            })
+        pt = layout.compute_prime_tower(parts, cfg=cfg, plate_num=1, bed_mm=(180.0, 180.0))
+        self.assertTrue(pt["active"])
+        # Rib-wall prime tower must include prime_tower_width (35mm) + rib overhang (~40.66mm) and stay inside 180x180
+        self.assertGreaterEqual(pt["width_mm"], 39.0)
+        self.assertLessEqual(pt["brim_rect_mm"][2], 180.0)
+        self.assertLessEqual(pt["brim_rect_mm"][3], 180.0)
+        fixes = layout.compute_autofix_transforms(
+            parts,
+            bed_mm=(180.0, 180.0),
+            exclude_mm=(0.0, 0.0, 0.0, 0.0),
+            spacing_mm=layout.recommended_autofix_spacing_mm(cfg),
+            prime_tower=pt,
+        )
+        self.assertEqual(len(fixes), 15)
+        for i in range(len(fixes)):
+            for j in range(i + 1, len(fixes)):
+                dist = math.hypot(fixes[i]["x_mm"] - fixes[j]["x_mm"], fixes[i]["y_mm"] - fixes[j]["y_mm"]) - (2.0 * r)
+                self.assertGreaterEqual(dist, 5.5, "Gears crammed too tightly: %.2fmm" % dist)
+
+    def test_cli_retarget_printer_rewrites_bed_and_slice_key_isolates_models(self):
+        from gui import slicer as gui_slicer
+        from workspace import print_pipeline
+
+        # Slice key separates different printer models
+        k_p1s = print_pipeline.build_slice_key("sig1", 1, "Textured PEI Plate", False, [], [], printer_model="P1S")
+        k_a1m = print_pipeline.build_slice_key("sig1", 1, "Textured PEI Plate", False, [], [], printer_model="A1_MINI")
+        self.assertNotEqual(k_p1s, k_a1m)
+        self.assertEqual(gui_slicer.normalize_printer_model("Bambu Lab A1 mini"), "A1_MINI")
+        self.assertEqual(gui_slicer.normalize_printer_model("N1"), "A1_MINI")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "p1s_proj.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(90.0, 90.0))
+            # Embed P1S project_settings.config
+            p1s_cfg = {
+                "printer_model": "Bambu Lab P1S",
+                "printer_settings_id": "Bambu Lab P1S 0.4 nozzle",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "bed_exclude_area": ["0x0", "18x0", "18x28", "0x28"],
+                "printable_height": "250",
+                "wipe_tower_x": ["165.0"],
+                "wipe_tower_y": ["215.0"],
+            }
+            plate_ops._atomic_rewrite_3mf(
+                src, src, {"Metadata/project_settings.config": json.dumps(p1s_cfg).encode("utf-8")}
+            )
+            pt_a1m = {
+                "active": True,
+                "rect_mm": [134.34, 131.84, 175.0, 172.5],
+                "wipe_tower_xy": [134.34, 134.34],
+                "brim_mm": 3.0,
+            }
+            out_path, settings = gui_slicer._apply_target_printer_for_cli(
+                src, 1, td,
+                printer_model="A1_MINI",
+                bed_mm=(180.0, 180.0),
+                exclude_mm=(0.0, 0.0, 0.0, 0.0),
+                prime_tower=pt_a1m,
+            )
+            self.assertNotEqual(out_path, src)
+            with zipfile.ZipFile(out_path, "r") as z:
+                rcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            self.assertEqual(rcfg["printable_area"], ["0x0", "180x0", "180x180", "0x180"])
+            self.assertEqual(rcfg["bed_exclude_area"], [])
+            self.assertAlmostEqual(float(rcfg["wipe_tower_x"][0]), 134.34, places=2)
+            self.assertAlmostEqual(float(rcfg["wipe_tower_y"][0]), 134.34, places=2)
+            if settings:
+                self.assertTrue(any("A1 mini" in os.path.basename(p) for p in settings))
+
 
 if __name__ == "__main__":
     unittest.main()

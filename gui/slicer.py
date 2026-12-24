@@ -382,8 +382,267 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     return cfg, n_slots
 
 
+_PRINTER_MODEL_ALIASES = {
+    "C12": "P1S", "C11": "P1P", "N7": "P2S", "BL-P001": "X1C", "BL-P002": "X1C", "C13": "X1E",
+    "N2S": "A1", "N1": "A1_MINI", "A1MINI": "A1_MINI", "O1S": "H2S", "O1D": "H2D", "O1E": "H2D",
+    "O1C": "H2C", "O1C2": "H2C", "N11": "P3C", "N10": "H3C",
+    "X1_CARBON": "X1C", "X1CARBON": "X1C", "X1": "X1C",
+}
+
+MODEL_TO_MACHINE_PREFIX = {
+    "A1_MINI": "Bambu Lab A1 mini",
+    "A1": "Bambu Lab A1",
+    "P1S": "Bambu Lab P1S",
+    "P1P": "Bambu Lab P1P",
+    "P2S": "Bambu Lab P2S",
+    "P3C": "Bambu Lab P3C",
+    "X1C": "Bambu Lab X1 Carbon",
+    "X1E": "Bambu Lab X1E",
+    "H2S": "Bambu Lab H2S",
+    "H2D": "Bambu Lab H2D",
+    "H2C": "Bambu Lab H2C",
+    "H3C": "Bambu Lab H3C",
+}
+
+
+def normalize_printer_model(model):
+    """Normalize a Bambu printer model string or model_id into a canonical key (e.g. 'A1_MINI', 'P1S')."""
+    if not model:
+        return ""
+    s = str(model).strip().upper()
+    s = re.sub(r"^BAMBU\s+LAB\s+", "", s)
+    s = re.sub(r"\s+\d+(?:\.\d+)?\s+NOZZLE.*$", "", s)
+    s = re.sub(r"[^A-Z0-9_-]+", "_", s).strip("_")
+    if not s:
+        return ""
+    return _PRINTER_MODEL_ALIASES.get(s) or _PRINTER_MODEL_ALIASES.get(s.replace("_", "")) or s
+
+
+def resolve_machine_preset_for_model(printer_model, nozzle_mm="0.4", sys_dir=None):
+    """Resolve `(preset_name, json_path)` in Bambu Studio's bundled system machine profiles."""
+    key = normalize_printer_model(printer_model)
+    prefix = MODEL_TO_MACHINE_PREFIX.get(key)
+    if not prefix:
+        return None, None
+    sdir = sys_dir or _bambu_system_profile_dir()
+    if not sdir:
+        return None, None
+    mdir = os.path.join(sdir, "machine")
+    noz = str(nozzle_mm or "0.4").strip()
+    cands = [noz] if noz == "0.4" else [noz, "0.4"]
+    for nz in cands:
+        name = "%s %s nozzle" % (prefix, nz)
+        path = os.path.join(mdir, "%s.json" % name)
+        if os.path.isfile(path):
+            return name, path
+    return None, None
+
+
+def _parse_printable_area_size(area):
+    """Parse BambuStudio printable_area ['0x0', '256x0', '256x256', '0x256'] into (w_mm, h_mm)."""
+    if not isinstance(area, list) or len(area) < 3:
+        return None
+    xs, ys = [], []
+    for pt in area:
+        parts = str(pt or "").lower().split("x")
+        if len(parts) != 2:
+            continue
+        try:
+            xs.append(float(parts[0]))
+            ys.append(float(parts[1]))
+        except ValueError:
+            return None
+    if not xs or not ys:
+        return None
+    return (max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _format_num_str(val):
+    v = round(float(val), 3)
+    return str(int(v)) if abs(v - round(v)) < 1e-6 else ("%g" % v)
+
+
+def _clamp_tower_coord_list(raw, plate_idx, target_val, lo, hi):
+    """Update plate_idx in a wipe_tower_x/y config field and clamp any out-of-bed entries."""
+    def _clamp_one(v):
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            fv = target_val if target_val is not None else lo
+        fv = max(lo, min(hi, fv))
+        return "%.3f" % fv
+
+    if isinstance(raw, list):
+        out = [_clamp_one(v) for v in raw]
+        if target_val is not None:
+            while len(out) <= plate_idx:
+                out.append("%.3f" % max(lo, min(hi, float(target_val))))
+            out[plate_idx] = "%.3f" % max(lo, min(hi, float(target_val)))
+        return out
+    if target_val is not None:
+        return ["%.3f" % max(lo, min(hi, float(target_val)))]
+    if raw is not None:
+        return [_clamp_one(raw)]
+    return None
+
+
+def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, bed_mm=None,
+                                  exclude_mm=None, prime_tower=None, load_settings=None):
+    """Retarget a temp copy of a .3mf to the selected printer's bed/exclusion/machine profile.
+
+    Crucial BambuStudio CLI behavior: passing `--load-settings <smaller machine>.json` against a
+    .3mf whose embedded `printable_area` is larger (e.g. P1S 256x256 -> A1 mini 180x180) causes
+    BambuStudio to translate all plate objects by -(old_w - new_w)/2 (e.g. -38mm), pushing parts
+    off the plate! Rewriting `printable_area`, `bed_exclude_area`, `printable_height`, and
+    `wipe_tower_x/y` in the temp CLI copy BEFORE loading the target machine preset keeps all
+    Model-view coordinates exact and validates against the target printer's real bed & keep-out.
+    """
+    is_3mf = str(path).lower().endswith(".3mf") and os.path.isfile(path)
+    if not is_3mf or (not printer_model and not bed_mm):
+        return path, load_settings
+
+    try:
+        with zipfile.ZipFile(path, "r") as z:
+            if "Metadata/project_settings.config" not in z.namelist():
+                return path, load_settings
+            cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+    except Exception:
+        return path, load_settings
+    if not isinstance(cfg, dict):
+        return path, load_settings
+
+    target_model = normalize_printer_model(printer_model)
+    embedded_model = normalize_printer_model(cfg.get("printer_model") or cfg.get("printer_settings_id"))
+    embedded_bed = _parse_printable_area_size(cfg.get("printable_area"))
+
+    noz = "0.4"
+    raw_noz = cfg.get("nozzle_diameter")
+    if isinstance(raw_noz, list) and raw_noz:
+        noz = str(raw_noz[0] or "0.4").strip()
+    elif isinstance(raw_noz, str) and raw_noz.strip():
+        noz = raw_noz.strip()
+
+    sys_dir = _bambu_system_profile_dir()
+    mach_name, mach_path = resolve_machine_preset_for_model(target_model, nozzle_mm=noz, sys_dir=sys_dir) if target_model else (None, None)
+    mchain = _load_bambu_preset_chain(sys_dir, "machine", mach_name) if (sys_dir and mach_name) else {}
+    preset_bed = _parse_printable_area_size(mchain.get("printable_area")) if mchain else None
+
+    target_bed = None
+    if bed_mm and len(bed_mm) >= 2:
+        target_bed = (float(bed_mm[0]), float(bed_mm[1]))
+    elif preset_bed:
+        target_bed = preset_bed
+
+    model_differs = bool(target_model and target_model != embedded_model)
+    bed_differs = bool(
+        target_bed and embedded_bed and (
+            abs(embedded_bed[0] - target_bed[0]) > 1.0 or abs(embedded_bed[1] - target_bed[1]) > 1.0
+        )
+    )
+
+    plate_idx = max(0, int(cli_plate or 1) - 1)
+    pt_active_rect = None
+    if isinstance(prime_tower, dict) and prime_tower.get("active"):
+        r = prime_tower.get("rect_mm")
+        if isinstance(r, (list, tuple)) and len(r) >= 4:
+            pt_active_rect = [float(v) for v in r[:4]]
+
+    tower_oob = False
+    if target_bed:
+        bw_chk, bh_chk = target_bed
+        for key, lim in (("wipe_tower_x", bw_chk), ("wipe_tower_y", bh_chk)):
+            rv = cfg.get(key)
+            vals = rv if isinstance(rv, list) else ([rv] if rv is not None else [])
+            for v in vals:
+                try:
+                    fv = float(v)
+                    if fv < 0.0 or fv > lim - 10.0:
+                        tower_oob = True
+                except (TypeError, ValueError):
+                    pass
+
+    if not model_differs and not bed_differs and not tower_oob:
+        return path, load_settings
+
+    new_cfg = dict(cfg)
+    bw, bh = target_bed or embedded_bed or (256.0, 256.0)
+    if mchain.get("printable_area"):
+        new_cfg["printable_area"] = list(mchain["printable_area"])
+    else:
+        sw, sh = _format_num_str(bw), _format_num_str(bh)
+        new_cfg["printable_area"] = ["0x0", "%sx0" % sw, "%sx%s" % (sw, sh), "0x%s" % sh]
+
+    if "bed_exclude_area" in mchain:
+        new_cfg["bed_exclude_area"] = list(mchain["bed_exclude_area"])
+    elif exclude_mm and len(exclude_mm) >= 4:
+        ex0, ey0, ex1, ey1 = [float(v) for v in exclude_mm[:4]]
+        if ex1 > ex0 + 0.1 and ey1 > ey0 + 0.1:
+            sx0, sy0 = _format_num_str(ex0), _format_num_str(ey0)
+            sx1, sy1 = _format_num_str(ex1), _format_num_str(ey1)
+            new_cfg["bed_exclude_area"] = ["%sx%s" % (sx0, sy0), "%sx%s" % (sx1, sy0), "%sx%s" % (sx1, sy1), "%sx%s" % (sx0, sy1)]
+        else:
+            new_cfg["bed_exclude_area"] = []
+
+    if mchain.get("printable_height"):
+        new_cfg["printable_height"] = mchain["printable_height"]
+    if mchain.get("default_wipe_tower_pos"):
+        new_cfg["default_wipe_tower_pos"] = mchain["default_wipe_tower_pos"]
+
+    pt_xy = prime_tower.get("wipe_tower_xy") if isinstance(prime_tower, dict) else None
+    if isinstance(pt_xy, (list, tuple)) and len(pt_xy) >= 2:
+        tx_val, ty_val = float(pt_xy[0]), float(pt_xy[1])
+    else:
+        tx_val = pt_active_rect[0] if pt_active_rect else None
+        ty_val = pt_active_rect[1] if pt_active_rect else None
+    pt_brim = float((prime_tower or {}).get("brim_mm") or 3.0) if isinstance(prime_tower, dict) else 3.0
+    tw_w = max(12.0, (pt_active_rect[2] - pt_active_rect[0]) if pt_active_rect else 35.0)
+    tw_d = max(12.0, (pt_active_rect[3] - pt_active_rect[1]) if pt_active_rect else 35.0)
+    tw_margin = 2.0 + pt_brim
+    new_wx = _clamp_tower_coord_list(new_cfg.get("wipe_tower_x"), plate_idx, tx_val, tw_margin, max(tw_margin, bw - tw_w - tw_margin))
+    new_wy = _clamp_tower_coord_list(new_cfg.get("wipe_tower_y"), plate_idx, ty_val, tw_margin, max(tw_margin, bh - tw_d - tw_margin))
+    if new_wx is not None:
+        new_cfg["wipe_tower_x"] = new_wx
+    if new_wy is not None:
+        new_cfg["wipe_tower_y"] = new_wy
+
+    retargeted_path = os.path.join(out_dir, "_cli_target_printer.3mf")
+    cfg_bytes = json.dumps(new_cfg, indent=2).encode("utf-8")
+    _, plate_ops = _import_workspace_modules()
+    try:
+        if plate_ops is not None and hasattr(plate_ops, "_atomic_rewrite_3mf"):
+            plate_ops._atomic_rewrite_3mf(path, retargeted_path, {"Metadata/project_settings.config": cfg_bytes})
+        else:
+            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(
+                retargeted_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+            ) as zout:
+                for info in zin.infolist():
+                    if info.filename == "Metadata/project_settings.config":
+                        zout.writestr(info.filename, cfg_bytes, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                    else:
+                        zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+    except Exception:
+        return path, load_settings
+
+    settings_out = list(load_settings or [])
+    if model_differs and mach_path and os.path.isfile(mach_path):
+        has_machine_setting = False
+        for sp in settings_out:
+            try:
+                with open(sp, "r", encoding="utf-8") as sf:
+                    sd = json.load(sf)
+                if isinstance(sd, dict) and sd.get("type") == "machine":
+                    has_machine_setting = True
+                    break
+            except Exception:
+                pass
+        if not has_machine_setting:
+            settings_out.insert(0, mach_path)
+
+    return retargeted_path, (settings_out or None)
+
+
 def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None,
-                                              default_bed_type=None):
+                                              default_bed_type=None, printer_model=None):
     """When a minimal/synthetic .3mf (or raw .stl) lacks BambuStudio machine/filament presets,
     promote it into a complete BambuStudio project .3mf (256x256 bed, full presets, Bambu headers)
     AND supply bundled system defaults so BambuStudio CLI slices with `--arrange 0` at exact
@@ -425,6 +684,10 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
         ("Bambu Lab X1 Carbon 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab X1 Carbon 0.4 nozzle.json")),
         ("Bambu Lab A1 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab A1 0.4 nozzle.json")),
     ]
+    if printer_model:
+        req_mname, req_mpath = resolve_machine_preset_for_model(printer_model, sys_dir=sys_dir)
+        if req_mname and req_mpath:
+            mach_cands.insert(0, (req_mname, req_mpath))
     proc_cands = [
         ("0.20mm Standard @BBL X1C", os.path.join(sys_dir, "process", "0.20mm Standard @BBL X1C.json")),
         ("0.20mm Standard @BBL A1", os.path.join(sys_dir, "process", "0.20mm Standard @BBL A1.json")),
@@ -564,10 +827,20 @@ def _parse_cli_conflict(p_stdout, p_stderr, res=None):
             "title": "%s · Collides with %s" % (pa, pb),
             "detail": "G-code path conflicts with %s" % pb,
         }
+    m_excl = re.search(r"got error when validate:\s*([^\r\n]+?)\s+is too close to exclusion area", combined, re.I)
+    if m_excl:
+        pname = m_excl.group(1).strip()
+        return {
+            "kind": "cutter_zone",
+            "part_name": pname,
+            "title": "%s · In exclusion zone" % pname,
+            "detail": "Too close to bed exclusion area",
+        }
     return None
 
 
-def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_settings=None, load_filaments=None):
+def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_settings=None, load_filaments=None,
+                        printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None):
     """Fail-closed gateway preparing an input .3mf/.stl for headless BambuStudio CLI slicing.
 
     1. Validates .3mf ZIP safety (zip-slip, symlinks, size bounds, 3D/3dmodel.model).
@@ -624,6 +897,17 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         load_settings=load_settings,
         load_filaments=load_filaments,
         default_bed_type=expected_bed_type,
+        printer_model=printer_model,
+    )
+    cli_input_path, eff_settings = _apply_target_printer_for_cli(
+        cli_input_path,
+        cli_plate,
+        work_dir,
+        printer_model=printer_model,
+        bed_mm=bed_mm,
+        exclude_mm=exclude_mm,
+        prime_tower=prime_tower,
+        load_settings=eff_settings,
     )
     return {
         "input_path": cli_input_path,
@@ -742,7 +1026,7 @@ def _restore_exported_filament_colours(out_abs, orig_colors):
 
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
                load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None,
-               expected_bed_type=None):
+               expected_bed_type=None, printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None):
     """Slice one plate of `path` headlessly with BambuStudio CLI.
 
     Returns dict with output `file`, `plate`, `plate_name`, `layers`, `estimated_seconds`, `estimated_time`,
@@ -820,6 +1104,10 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
                 expected_bed_type=expected_bed_type,
                 load_settings=staged_settings,
                 load_filaments=staged_filaments,
+                printer_model=printer_model,
+                bed_mm=bed_mm,
+                exclude_mm=exclude_mm,
+                prime_tower=prime_tower,
             )
             cli_input_path = prep["input_path"]
             cli_plate = prep["cli_plate"]

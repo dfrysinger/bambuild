@@ -41,15 +41,37 @@ PRIME_TOWER_CFG_KEYS = (
     "prime_tower_rib_wall",
     "prime_tower_rib_width",
     "prime_tower_extra_rib_length",
+    "prime_tower_fillet_wall",
     "prime_tower_infill_gap",
     "layer_height",
     "timelapse_type",
     "enable_wrapping_detection",
     "wipe_tower_no_sparse_layers",
     "enable_support",
+    "support_type",
     "support_filament",
     "support_interface_filament",
+    "filament_is_support",
+    "brim_type",
+    "brim_width",
 )
+
+
+def recommended_autofix_spacing_mm(cfg, default=4.0):
+    """Return safe inter-part spacing in mm, widening when supports or brims are enabled."""
+    spacing = float(default or 4.0)
+    if not isinstance(cfg, dict):
+        return spacing
+    if _parse_bool_cfg(cfg.get("enable_support"), False):
+        spacing = max(spacing, 6.0)
+    btype = str(cfg.get("brim_type") or "").strip().lower()
+    if btype and btype not in ("no_brim", "none", "0", "false"):
+        bw = _parse_float_val(cfg.get("brim_width"), 5.0)
+        if bw is not None and bw > 0.0:
+            spacing = max(spacing, min(8.0, float(bw) + 1.0))
+        else:
+            spacing = max(spacing, 6.0)
+    return spacing
 
 # Exact BambuStudio WipeTower::min_depth_per_height piecewise-linear stability table
 _MIN_DEPTH_PER_HEIGHT = (
@@ -417,14 +439,24 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     layer_h = _parse_float_val(cfg.get("layer_height"), 0.2)
     layer_h = max(0.06, min(0.6, float(layer_h or 0.2)))
 
-    # Cap pre-slice peak simultaneous swaps to <= 6 so 18-color MakerWorld palettes mapped to 4-slot AMS stay realistic
+    # Cap pre-slice peak simultaneous swaps to <= 6 so 18-color MakerWorld palettes mapped to 4-slot AMS stay realistic.
+    # When dedicated support-interface filament is active (`filament_is_support` has '1'), BambuStudio primes both
+    # the support material and model material on swap layers, doubling the minimum 2-material prime volume.
     eff_colors = min(max(1, color_count), 6)
-    fil_depth_count = 1 if (eff_colors == 1 and timelapse_smooth) else max(1, eff_colors - 1)
+    raw_fis = cfg.get("filament_is_support")
+    has_support_fil_flag = isinstance(raw_fis, list) and any(_parse_bool_cfg(v, False) for v in raw_fis)
+    if eff_colors == 1 and timelapse_smooth:
+        fil_depth_count = 1
+    elif has_support_fil_flag and eff_colors >= 2:
+        fil_depth_count = eff_colors
+    else:
+        fil_depth_count = max(1, eff_colors - 1)
     volume = wipe_vol * fil_depth_count
     min_depth = _prime_tower_limit_depth_by_height(height_mm)
 
     cfg_width = _pick_plate_float(cfg.get("prime_tower_width"), plate_num, DEFAULT_PRIME_TOWER_WIDTH_MM)
     cfg_width = max(12.0, min(bw * 0.4, float(cfg_width or DEFAULT_PRIME_TOWER_WIDTH_MM)))
+    use_fillet_wall = _parse_bool_cfg(cfg.get("prime_tower_fillet_wall"), False)
 
     if use_rib_wall:
         vol_depth = math.sqrt(max(1.0, (volume / layer_h) * extra_spacing))
@@ -434,7 +466,8 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         rib_w = _parse_float_val(cfg.get("prime_tower_rib_width"), DEFAULT_PRIME_TOWER_RIB_WIDTH_MM)
         rib_w = max(0.0, min(float(rib_w if rib_w is not None else DEFAULT_PRIME_TOWER_RIB_WIDTH_MM), d * 0.5))
         extra_rib = max(0.0, float(_parse_float_val(cfg.get("prime_tower_extra_rib_length"), 0.0) or 0.0))
-        side = (rib_w / math.sqrt(2.0)) + max(d + extra_rib, vol_depth)
+        fillet_extra = 1.5 if use_fillet_wall else 0.0
+        side = (rib_w / math.sqrt(2.0)) + max(d + extra_rib, vol_depth) + fillet_extra
         side = max(12.0, min(bw * 0.4, side))
         width = side
         depth = side
@@ -463,16 +496,18 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         def_pos = _parse_default_tower_pos(cfg.get("default_wipe_tower_pos"), bw, bh)
         wx, wy = def_pos if def_pos is not None else DEFAULT_PRIME_TOWER_XY
 
-    # Clamp inside build volume margin (matching PartPlate::estimate_wipe_tower_polygon)
-    margin = max(WIPE_TOWER_MARGIN_MM, brim)
+    # Clamp inside build volume margin WITH brim clearance so the tower brim stays >= 2mm inside the bed
+    margin = WIPE_TOWER_MARGIN_MM + brim
     wx = max(margin, min(bw - width - margin, wx))
     wy = max(margin, min(bh - depth - margin, wy))
 
     rot_deg = float(_parse_float_val(cfg.get("wipe_tower_rotation_angle"), 0.0) or 0.0)
+    # BambuStudio prime_tower_fillet_wall extends the front base skirt ~2.5mm below wipe_tower_y
+    fillet_front_pad = 2.5 if (use_rib_wall and use_fillet_wall) else 0.0
     rect_mm = [round(wx, 2), round(wy, 2), round(wx + width, 2), round(wy + depth, 2)]
     brim_rect_mm = [
         round(max(0.0, wx - brim), 2),
-        round(max(0.0, wy - brim), 2),
+        round(max(0.0, wy - brim - fillet_front_pad), 2),
         round(min(bw, wx + width + brim), 2),
         round(min(bh, wy + depth + brim), 2),
     ]
@@ -482,6 +517,7 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         "active": active,
         "rect_mm": rect_mm,
         "brim_rect_mm": brim_rect_mm,
+        "wipe_tower_xy": [round(wx, 2), round(wy, 2)],
         "height_mm": round(height_mm, 2),
         "width_mm": round(width, 2),
         "depth_mm": round(depth, 2),
@@ -744,13 +780,33 @@ def _contact_score(dil, rows, x, y):
     return score
 
 
-def _find_best_spot(occ, dil, mask, bounds, gw, gh, scan_step=4, prefer_center=False):
+def _find_best_spot(occ, dil, mask, bounds, gw, gh, scan_step=4, prefer_center=False, bottom_left=False):
     rows = mask["rows"]
     mw, mh = mask["w"], mask["h"]
     x_lo, y_lo, x_hi, y_hi = bounds
     max_x = x_hi - mw
     max_y = y_hi - mh
     if max_x < x_lo or max_y < y_lo:
+        return None
+
+    if bottom_left:
+        # Pure bottom-left scan: packs dense grids cleanly without center-pull staggered holes
+        for y in range(y_lo, max_y + 1, scan_step):
+            for x in range(x_lo, max_x + 1, scan_step):
+                if _fits_at(occ, rows, x, y):
+                    bx, by = x, y
+                    if scan_step > 1:
+                        # Refine tightly toward minimum (y, x)
+                        for ny in range(max(y_lo, by - scan_step + 1), by + 1):
+                            for nx in range(max(x_lo, bx - scan_step + 1), bx + 1):
+                                if _fits_at(occ, rows, nx, ny):
+                                    return (nx, ny, _contact_score(dil, rows, nx, ny))
+                    return (bx, by, _contact_score(dil, rows, bx, by))
+        if scan_step > 1:
+            for y in range(y_lo, max_y + 1, 2):
+                for x in range(x_lo, max_x + 1, 2):
+                    if _fits_at(occ, rows, x, y):
+                        return (x, y, _contact_score(dil, rows, x, y))
         return None
 
     cx_target = (gw - mw) * 0.5
@@ -865,7 +921,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
         sorted(parts, key=longest_key, reverse=True),
     ]
 
-    def run_order(ordered, window_mm=None, scan_step=4):
+    def run_order(ordered, window_mm=None, scan_step=4, bottom_left=False):
         plates_occ = []
         plates_dil = []
         plates_bounds = []
@@ -881,11 +937,12 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                 bnds = plates_bounds[pi]
                 best_for_plate = None
                 for m in masks:
-                    spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=scan_step)
+                    spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=scan_step, bottom_left=bottom_left)
                     if spot is not None:
                         sx, sy, contact = spot
-                        if best_for_plate is None or contact > best_for_plate[0]:
-                            best_for_plate = (contact, pi, sx, sy, m)
+                        score = (-sy, -sx, contact) if bottom_left else contact
+                        if best_for_plate is None or score > best_for_plate[0]:
+                            best_for_plate = (score, pi, sx, sy, m)
                 if best_for_plate is not None:
                     placed = best_for_plate
                     break
@@ -898,11 +955,16 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                 dil = _dilate_occ_1(occ, gw)
                 best_new = None
                 for m in masks:
-                    spot = _find_best_spot(occ, dil, m, bnds, gw, gh, scan_step=scan_step, prefer_center=(len(ordered) == 1))
+                    spot = _find_best_spot(
+                        occ, dil, m, bnds, gw, gh, scan_step=scan_step,
+                        prefer_center=(len(ordered) == 1 and not bottom_left),
+                        bottom_left=bottom_left,
+                    )
                     if spot is not None:
                         sx, sy, contact = spot
-                        if best_new is None or contact > best_new[0]:
-                            best_new = (contact, len(plates_occ), sx, sy, m)
+                        score = (-sy, -sx, contact) if bottom_left else contact
+                        if best_new is None or score > best_new[0]:
+                            best_new = (score, len(plates_occ), sx, sy, m)
                 if best_new is None:
                     return None
                 plates_occ.append(occ)
@@ -930,6 +992,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
         return plates_items
 
     best_plates = None
+    best_used_bl = False
     scan_step = 4 if len(parts) > 8 else 2
     for ord_parts in orderings:
         res = run_order(ord_parts, window_mm=None, scan_step=scan_step)
@@ -937,6 +1000,19 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
             continue
         if best_plates is None or len(res) < len(best_plates):
             best_plates = res
+            best_used_bl = False
+
+    # Dense bottom-left fallback when contact-center packing splits onto multiple plates
+    if best_plates is None or len(best_plates) > 1:
+        for ord_parts in orderings:
+            res = run_order(ord_parts, window_mm=None, scan_step=2, bottom_left=True)
+            if res is None:
+                continue
+            if best_plates is None or len(res) < len(best_plates):
+                best_plates = res
+                best_used_bl = True
+                if len(best_plates) == 1:
+                    break
 
     if best_plates is None:
         # Fallback: individual plates at bed center (oversized part)
@@ -952,7 +1028,7 @@ def _pack_group(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
         }] for p in parts]
 
     # Binary-search tightening window + group centering for single-plate results
-    if len(best_plates) == 1 and len(parts) > 1:
+    if len(best_plates) == 1 and len(parts) > 1 and not best_used_bl:
         ordered0 = orderings[0]
         lo, hi = 60.0, min(bed_mm[0], bed_mm[1])
         tight = best_plates
@@ -1502,7 +1578,14 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
     if isinstance(prime_tower, dict) and prime_tower.get("active"):
         r = prime_tower.get("brim_rect_mm") or prime_tower.get("rect_mm")
         if r and len(r) >= 4:
-            extra_excl.append(tuple(float(v) for v in r[:4]))
+            # Add extra clearance around the prime tower when part brims/supports are active
+            pt_pad = max(0.0, float(spacing_mm) - 4.0)
+            extra_excl.append((
+                max(0.0, float(r[0]) - pt_pad),
+                max(0.0, float(r[1]) - pt_pad),
+                min(float(bed_mm[0]), float(r[2]) + pt_pad),
+                min(float(bed_mm[1]), float(r[3]) + pt_pad),
+            ))
 
     stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and not _matches_target(p)]
     moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and _matches_target(p)]
@@ -1563,6 +1646,59 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
             transforms.append(placed)
         else:
             unplaced.append(mp)
+
+    # Pass 1.5: Full-plate clean repack when frozen stationary parts block a comfortable fit.
+    # Avoids cramming parts to 0.5mm tight-fit clearance (which causes tree-support / brim
+    # G-code path conflicts in BambuStudio CLI) whenever all active parts fit cleanly together!
+    if unplaced and stationary:
+        active_parts = stationary + moving
+        by_pid = {p["id"]: p for p in active_parts}
+        repack_spacings = []
+        for cand_sp in (float(spacing_mm), 5.0, 4.0):
+            if cand_sp <= float(spacing_mm) + 1e-6 and all(abs(cand_sp - x) > 0.1 for x in repack_spacings):
+                repack_spacings.append(cand_sp)
+        for rep_sp in repack_spacings:
+            repacked = pack_parts(
+                active_parts,
+                bed_mm=bed_mm,
+                exclude_mm=exclude_mm,
+                spacing_mm=rep_sp,
+                auto_rotate=True,
+                split_by_material=False,
+                split_by_color=False,
+                margin_mm=margin_mm,
+                res_mm=res_mm,
+                extra_excludes=extra_excl or None,
+            )
+            if len(repacked) != 1:
+                continue
+            items = repacked[0].get("items") or []
+            if len(items) != len(active_parts):
+                continue
+            cand_transforms = []
+            all_clear = True
+            for it in items:
+                p = by_pid.get(it["part_id"])
+                if p is None:
+                    all_clear = False
+                    break
+                nx = round(float(it["x_mm"]), 3)
+                ny = round(float(it["y_mm"]), 3)
+                ang = float(it.get("rot_z_deg") or 0.0)
+                if not _verify_autofix_candidate_clear(p, nx, ny, ang, bed_mm, exclude_mm, prime_tower):
+                    all_clear = False
+                    break
+                _, (ocx, ocy) = _part_2d_triangles(p)
+                cand_transforms.append({
+                    "part_id": p["id"],
+                    "x_mm": nx,
+                    "y_mm": ny,
+                    "rot_z_deg": ang,
+                    "dx_mm": round(nx - ocx, 3),
+                    "dy_mm": round(ny - ocy, 3),
+                })
+            if all_clear and len(cand_transforms) == len(active_parts):
+                return cand_transforms
 
     # Pass 2: Tight-fit 360° sweep (15° then 5° increments, 0.5mm margin, 1mm step) for remaining parts
     if unplaced:

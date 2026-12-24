@@ -962,8 +962,14 @@ export function createPlateCanvasTools(opts) {
     const runAutofix = async (overridePartIds = undefined) => {
       if (!activeViolations.length || autofixAbort) return;
       const pid = activePlateId();
-      // Default to fixing ALL violating parts on the plate (unless a specific single-part Fix button was clicked)
-      const targetPartIds = Array.isArray(overridePartIds) && overridePartIds.length ? overridePartIds : undefined;
+      // Default to fixing ALL violating parts on the plate (unless a specific single-part Fix button was clicked).
+      // When violations include CLI-detected slicer conflicts (e.g. tree-support/brim path overlap),
+      // forward those part_ids explicitly since geometric bounds checks alone don't list them.
+      let targetPartIds = Array.isArray(overridePartIds) && overridePartIds.length ? overridePartIds : undefined;
+      if (!targetPartIds && activeViolations.some((v) => String(v?.id || '').startsWith('viol_cli_') || v?.kind === 'part_collision')) {
+        const cliIds = [...new Set(activeViolations.map((v) => v?.part_id).filter(Boolean))];
+        if (cliIds.length) targetPartIds = cliIds;
+      }
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       autofixAbort = ac;
       violListOpen = false;
