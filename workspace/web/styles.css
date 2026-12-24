@@ -3518,11 +3518,21 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
   background: rgba(56, 189, 248, 0.2); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.4);
 }
-.db-ams-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 7px; }
+.db-ams-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
 .db-tray {
   background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 11px; padding: 8px 9px; display: flex; flex-direction: column; gap: 3px;
+  text-align: left; color: inherit; min-width: 0;
 }
+.db-tray-btn {
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+.db-tray-btn:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.db-tray-btn:active { transform: scale(0.98); }
 .db-tray.active {
   border-color: rgba(52, 211, 153, 0.65);
   background: rgba(16, 185, 129, 0.12);
@@ -3531,9 +3541,31 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .db-tray-top { display: flex; align-items: center; gap: 6px; }
 .db-swatch { width: 13px; height: 13px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, 0.3); flex-shrink: 0; }
 .db-tray-slot { font-size: 12px; font-weight: 800; color: #f1f5f9; }
+.db-tray-rfid {
+  font-size: 9px; font-weight: 700; padding: 1px 4px; border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.32);
+}
 .db-tray-live { margin-left: auto; font-size: 10px; color: #34d399; }
-.db-tray-mat { font-size: 12.5px; font-weight: 700; color: #e2e8f0; }
+.db-tray-mat { font-size: 12px; font-weight: 700; color: #e2e8f0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .db-tray-sub { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Shared AMS Slot Editor overlay inside Printer Dashboard */
+.db-subsheet-scrim {
+  position: absolute; inset: 0; z-index: 25;
+  background: rgba(5, 8, 13, 0.72); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  display: flex; align-items: flex-end; justify-content: center; padding: 12px;
+}
+.db-subsheet {
+  width: min(480px, 100%);
+  max-height: min(86vh, 680px);
+  overflow-y: auto;
+  background: rgba(18, 23, 33, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  padding: 14px 14px calc(14px + var(--safe-b));
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72);
+  display: flex; flex-direction: column; gap: 10px;
+}
 
 /* Power & Video Automation */
 .db-auto-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

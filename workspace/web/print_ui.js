@@ -12,9 +12,15 @@ import {
   renderOptionsGridHtml,
   bindOptionsGridEvents,
 } from './options_grid.js';
-
-const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
-const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
+import {
+  amsSpoolLabel,
+  loadFilamentProfiles,
+  createAmsEditState,
+  renderAmsTrayListHtml,
+  bindAmsTrayListEvents,
+  renderAmsSlotEditorHtml,
+  bindAmsSlotEditorEvents,
+} from './ams_editor.js';
 
 function fmtTime(sec) {
   return fmtDuration(sec, { empty: '—', minMinutes: true });
@@ -39,9 +45,9 @@ export function createPrintUI(ctx) {
   let subView = 'main'; // 'main' | 'ams_list' | 'ams_edit' | 'printers'
   let printersListMode = 'select'; // 'select' (from Print Dialog) | 'dashboard' (from Hamburger menu)
   let printersOverview = null; // cached /api/printers/overview list for rich live status in multi-printer list
-  let editSlot = null;
-  let editState = { material: 'ALL', profile_id: '', profile_name: '', color_hex: '#5A6578', name: '', is_rfid: false, search: '' };
+  let editState = null;
   let profilesCache = [];
+  let profilesLoading = false;
   let printCtx = null;
   const ctxCacheByPlate = new Map(); // plateId -> last PrintContext (instant 0ms open on revisit!)
   let breakdownOpen = false;
@@ -711,9 +717,13 @@ export function createPrintUI(ctx) {
   }
 
   async function loadProfiles(material = 'ALL') {
-    const res = await apiGet(`/api/filaments/profiles?material=${encodeURIComponent(material)}`);
-    profilesCache = res.profiles || [];
-    return profilesCache;
+    profilesLoading = true;
+    try {
+      profilesCache = await loadFilamentProfiles(material);
+      return profilesCache;
+    } finally {
+      profilesLoading = false;
+    }
   }
 
   // ==================== RENDER DISPATCHER ====================
@@ -1275,11 +1285,6 @@ export function createPrintUI(ctx) {
     `;
   }
 
-  function amsSpoolLabel(t, fallback = '') {
-    if (!t) return fallback;
-    return t.profile_name || t.display_profile || t.detected_profile || t.name || fallback;
-  }
-
   function renderAmsMappingCardHtml(m, amsOffline) {
     const skey = filamentSlotKey(m);
     const slot = amsOffline ? 'EXT' : (m.slot || 'EXT');
@@ -1767,48 +1772,19 @@ export function createPrintUI(ctx) {
     });
   }
 
-  // ==================== AMS TRAYS & MATERIAL-FILTERED PROFILE EDITOR ====================
+  // ==================== AMS TRAYS & MATERIAL-FILTERED PROFILE EDITOR (SHARED COMPONENT) ====================
 
   function renderAmsListView(el) {
     el._renderedView = 'ams_list';
     el._renderedHtml = null;
     const trays = printCtx?.status?.trays || [];
-    el.innerHTML = `
-      <div class="pd-head">
-        <button class="pd-back-title" id="ams-back">‹ AMS Spools</button>
-        <button class="pd-link" id="ams-sync">↻ Sync</button>
-      </div>
-      <div class="pd-tray-list">
-        ${trays.map((t) => `
-          <div class="pd-tray-card">
-            <span class="pd-slot-tag ${t.slot === 'EXT' ? 'ext' : ''}">${esc(t.slot)}</span>
-            <span class="pd-sw" style="background:${safeCssColor(t.color_hex, '#2a3140')}"></span>
-            <div class="pd-tray-info">
-              <div class="pd-tray-top"><span class="pd-spool-nm">${esc(amsSpoolLabel(t, t.slot))}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
-              <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>
-            </div>
-            <button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>
-          </div>
-        `).join('')}
-      </div>
-    `;
-    el.querySelector('#ams-back').onclick = () => { subView = 'main'; renderDrawer(); };
-    el.querySelector('#ams-sync').onclick = () => refreshContext(null, { fresh: true });
-    el.querySelectorAll('[data-edit-slot]').forEach((b) => {
-      b.onclick = async () => {
-        const slot = b.dataset.editSlot;
-        const tr = trays.find((x) => x.slot === slot) || { slot, material: 'PLA', color_hex: '#5A6578', name: slot };
-        editSlot = slot;
-        editState = {
-          material: (tr.material || 'ALL').toUpperCase(),
-          profile_id: tr.profile_id || '',
-          profile_name: tr.profile_name || '',
-          color_hex: tr.color_hex || '#5A6578',
-          name: tr.name || slot,
-          is_rfid: Boolean(tr.is_rfid),
-          search: '',
-        };
-        if (!MATERIAL_FILTERS.includes(editState.material)) editState.material = 'ALL';
+    el.innerHTML = renderAmsTrayListHtml(trays, { backLabel: '‹ AMS Spools', showSync: true });
+    bindAmsTrayListEvents(el, {
+      trays,
+      onBack: () => { subView = 'main'; renderDrawer(); },
+      onSync: () => refreshContext(null, { fresh: true }),
+      onEditSlot: async (slot, tr) => {
+        editState = createAmsEditState(tr, slot);
         subView = 'ams_edit';
         renderDrawer();
         try {
@@ -1817,135 +1793,33 @@ export function createPrintUI(ctx) {
         } catch (err) {
           toast(`Failed loading profiles: ${err.message}`, 2800);
         }
-      };
+      },
     });
   }
 
   function renderAmsEditView(el) {
     el._renderedView = 'ams_edit';
     el._renderedHtml = null;
-    const q = (editState.search || '').trim().toLowerCase();
-    const filtered = profilesCache.filter((p) => !q || p.name.toLowerCase().includes(q) || (p.vendor || '').toLowerCase().includes(q));
-    const selProf = profilesCache.find((p) => p.id === editState.profile_id) || filtered[0];
-
-    el.innerHTML = `
-      <div class="pd-head">
-        <button class="pd-back-title" id="ed-back">‹ Edit Slot ${esc(editSlot)}</button>
-        <button class="pd-x" id="ed-close">×</button>
-      </div>
-      <div class="pg-chips" id="ed-mat-chips">
-        ${MATERIAL_FILTERS.map((m) => `<button class="pg-chip ${editState.material === m ? 'on' : ''}" data-mat="${m}">${m === 'ALL' ? 'All' : m}</button>`).join('')}
-      </div>
-      <div class="pd-prof-pick">
-        <div>
-          <strong>${esc(editState.profile_name || selProf?.name || 'Select Profile')}</strong>
-          <span>${selProf ? `${selProf.nozzle_temp || '—'}°C nozzle · ${selProf.bed_temp || '—'}°C bed${selProf.max_volumetric_speed ? ` · ${selProf.max_volumetric_speed} mm³/s` : ''}` : 'Choose a filament profile below'}</span>
-        </div>
-        ${editState.is_rfid ? '<span class="pd-rfid">RFID Override</span>' : ''}
-      </div>
-      ${!editState.is_rfid ? `
-        <div class="pd-swatch-grid">
-          ${QUICK_SWATCHES.map((hx) => `<button class="pd-sw-pick ${editState.color_hex.toUpperCase() === hx ? 'on' : ''}" data-hx="${hx}" style="background:${hx}"></button>`).join('')}
-          <input type="color" id="ed-custom-color" value="${esc(editState.color_hex)}" title="Custom color" class="pd-sw-color-input" />
-        </div>
-      ` : ''}
-      <input type="search" id="ed-search" class="pd-search" placeholder="Search ${editState.material === 'ALL' ? 'all' : editState.material} profiles…" value="${esc(editState.search)}" />
-      <div class="pd-sec-row"><span class="pd-sec-title">${editState.material === 'ALL' ? 'All' : esc(editState.material)} Profiles (${filtered.length})</span></div>
-      <div class="pd-prof-list">
-        ${filtered.slice(0, 40).map((p) => `
-          <button class="pd-lib-row ${p.id === editState.profile_id ? 'on' : ''}" data-prof-id="${esc(p.id)}">
-            <div style="flex:1;min-width:0;text-align:left">
-              <strong>${esc(p.name)}</strong>
-              <small>${p.source === 'user' ? 'User' : 'System'} · ${p.nozzle_temp || '—'}° / ${p.bed_temp || '—'}°C</small>
-            </div>
-            ${p.id === editState.profile_id ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}
-          </button>
-        `).join('')}
-      </div>
-      <div class="pd-cta-row">
-        <button class="pd-btn-sec" id="ed-cancel">Cancel</button>
-        <button class="pd-btn-cta" id="ed-save">Save to ${esc(editSlot)}</button>
-      </div>
-    `;
-    el.querySelector('#ed-back').onclick = () => { subView = 'ams_list'; renderDrawer(); };
-    el.querySelector('#ed-cancel').onclick = () => { subView = 'ams_list'; renderDrawer(); };
-    el.querySelector('#ed-close').onclick = closeDrawer;
-    el.querySelectorAll('#ed-mat-chips [data-mat]').forEach((b) => {
-      b.onclick = async () => {
-        editState.material = b.dataset.mat;
-        try {
-          await loadProfiles(editState.material);
-          renderDrawer();
-        } catch (err) {
-          toast(`Failed loading profiles: ${err.message}`, 2800);
-        }
-      };
+    if (!editState) { subView = 'ams_list'; renderDrawer(); return; }
+    el.innerHTML = renderAmsSlotEditorHtml(editState, profilesCache, {
+      showClose: true,
+      loading: profilesLoading,
     });
-    el.querySelectorAll('[data-hx]').forEach((b) => {
-      b.onclick = () => { editState.color_hex = b.dataset.hx; renderDrawer(); };
-    });
-    el.querySelector('#ed-custom-color')?.addEventListener('input', (e) => {
-      editState.color_hex = e.target.value.toUpperCase();
-    });
-    el.querySelector('#ed-search').oninput = (e) => {
-      editState.search = e.target.value;
-      const qNow = (editState.search || '').trim().toLowerCase();
-      const flt = profilesCache.filter((p) => !qNow || p.name.toLowerCase().includes(qNow) || (p.vendor || '').toLowerCase().includes(qNow));
-      const cntEl = el.querySelector('.pd-sec-title');
-      if (cntEl) cntEl.textContent = `${editState.material === 'ALL' ? 'All' : editState.material} Profiles (${flt.length})`;
-      const listEl = el.querySelector('.pd-prof-list');
-      if (listEl) {
-        listEl.innerHTML = flt.slice(0, 40).map((p) => `
-          <button class="pd-lib-row ${p.id === editState.profile_id ? 'on' : ''}" data-prof-id="${esc(p.id)}">
-            <div style="flex:1;min-width:0;text-align:left">
-              <strong>${esc(p.name)}</strong>
-              <small>${p.source === 'user' ? 'User' : 'System'} · ${p.nozzle_temp || '—'}° / ${p.bed_temp || '—'}°C</small>
-            </div>
-            ${p.id === editState.profile_id ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}
-          </button>
-        `).join('');
-        listEl.querySelectorAll('[data-prof-id]').forEach((b) => {
-          b.onclick = () => {
-            const p = profilesCache.find((x) => x.id === b.dataset.profId);
-            if (p) {
-              editState.profile_id = p.id;
-              editState.profile_name = p.name;
-              if (!editState.is_rfid) editState.name = p.name;
-              renderDrawer();
-            }
-          };
-        });
-      }
-    };
-    el.querySelectorAll('[data-prof-id]').forEach((b) => {
-      b.onclick = () => {
-        const p = profilesCache.find((x) => x.id === b.dataset.profId);
-        if (p) {
-          editState.profile_id = p.id;
-          editState.profile_name = p.name;
-          if (!editState.is_rfid) editState.name = p.name;
-          renderDrawer();
-        }
-      };
-    });
-    el.querySelector('#ed-save').onclick = async () => {
-      try {
-        await apiPost(`/api/printers/${encodeURIComponent(printCtx.printer.id)}/ams/override`, {
-          slot: editSlot,
-          profile_id: editState.profile_id,
-          profile_name: editState.profile_name,
-          material: editState.material === 'ALL' ? (selProf?.material || 'PLA') : editState.material,
-          color_hex: editState.color_hex,
-          name: editState.name,
-          is_rfid: editState.is_rfid,
-          sync_printer: !editState.is_rfid,
-        });
+    bindAmsSlotEditorEvents(el, {
+      printerId: printCtx?.printer?.id,
+      editState,
+      profiles: profilesCache,
+      onProfilesLoaded: (next) => { profilesCache = next; },
+      onRender: () => renderDrawer(),
+      onBack: () => { subView = 'ams_list'; renderDrawer(); },
+      onClose: closeDrawer,
+      onSaved: async () => {
         subView = 'main';
         await refreshContext();
         triggerSpeculativeSlice({ force: true });
-        toast(`Saved profile to ${editSlot}`, 1800);
-      } catch (e) { toast(e.message, 2800); }
-    };
+      },
+      toast,
+    });
   }
 
   // ==================== MULTI-PRINTER SELECTOR & DIRECTORY ====================

@@ -14,6 +14,13 @@ import {
   renderOptionsGridHtml,
   bindOptionsGridEvents,
 } from './options_grid.js';
+import {
+  amsSpoolLabel,
+  loadFilamentProfiles,
+  createAmsEditState,
+  renderAmsSlotEditorHtml,
+  bindAmsSlotEditorEvents,
+} from './ams_editor.js';
 
 function fmtMinutes(mins) {
   const m = Math.max(0, Math.round(Number(mins) || 0));
@@ -35,7 +42,7 @@ function fmtEtaClock(remMin) {
   return eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, onStatusChange, onClose }) {
+export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
   let printerId = 'p1s-default';
   let dash = null;
@@ -72,6 +79,9 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   let autoPowerExpanded = false;
   let activeClipUrl = null;
   let activeClipTitle = null;
+  let amsEditState = null;
+  let amsProfiles = [];
+  let amsProfilesLoading = false;
 
   function root() { return $('printer-dashboard'); }
   function scrim() { return $('printer-dashboard-scrim'); }
@@ -535,7 +545,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       dash = data;
       settlePowerTransitionIfReady(data?.status);
       onStatusChange?.(data?.status);
-      render();
+      // Avoid clobbering active search/profile focus while the shared AMS slot editor subsheet is open
+      if (!amsEditState) render();
       if (heroMode !== 'camera') {
         ensureActive3DLoaded();
         if (heroMode === '3d_sliced' && loaded3dHasSlice) sync3DToLiveProgress();
@@ -582,6 +593,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
     tempEditor = null;
     activeClipUrl = null;
     activeClipTitle = null;
+    amsEditState = null;
+    amsProfilesLoading = false;
     stopCameraStream({ clearCanvas: true });
     powerTransition = null;
     stopPowerMonitor();
@@ -875,7 +888,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             </div>
           </div>
           <div class="db-head-right">
-            ${multiPrinter ? '<button class="db-head-btn" data-act="open-print-drawer" title="Open Print Drawer">Print New</button>' : ''}
             <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
           </div>
         </header>
@@ -964,7 +976,6 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
                     <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" ${busyAction ? 'disabled' : ''}>
                       ${st.chamber_light ? '💡 Light On' : '💡 Light Off'}
                     </button>
-                    <button class="db-btn db-btn-primary" data-act="open-print-drawer">Start New Print</button>
                   </div>
                 `}
               </section>
@@ -1022,6 +1033,7 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
                   ${ams0?.temp != null ? `<span>${Math.round(ams0.temp)}°C</span>` : ''}
                   ${ams0?.humidity_pct != null ? `<span>${Math.round(ams0.humidity_pct)}% RH</span>` : ''}
                   ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
+                  ${trays.length ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
                 </div>
               </div>
               <div class="db-ams-grid">
@@ -1029,16 +1041,22 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
                   const isAct = st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase();
                   const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
                   const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
+                  const spoolTitle = amsSpoolLabel(tr, tr.material || 'PLA');
+                  const subParts = [tr.material || 'Unset'];
+                  if (isExt) subParts.push('External');
+                  else if (rem != null) subParts.push(`${rem}%`);
+                  else if (tr.remain_g != null) subParts.push(`~${tr.remain_g}g`);
                   return `
-                    <div class="db-tray ${isAct ? 'active' : ''}">
+                    <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
                       <div class="db-tray-top">
                         <span class="db-swatch" style="background:${esc(tr.color_hex || '#888')}"></span>
                         <span class="db-tray-slot">${esc(tr.slot)}</span>
+                        ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
                         ${isAct ? '<span class="db-tray-live">●</span>' : ''}
                       </div>
-                      <div class="db-tray-mat">${esc(tr.material || 'PLA')}</div>
-                      <div class="db-tray-sub">${isExt ? 'External' : (rem != null ? `${rem}%` : esc((tr.name || '').slice(0, 12) || 'Loaded'))}</div>
-                    </div>
+                      <div class="db-tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
+                      <div class="db-tray-sub">${esc(subParts.join(' · '))}</div>
+                    </button>
                   `;
                 }).join('')}
                 ${!trays.length ? '<div class="db-muted">No AMS slots reported</div>' : ''}
@@ -1142,6 +1160,18 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
             </section>
           `}
         </div>
+
+        ${amsEditState ? `
+          <div class="db-subsheet-scrim" id="db-ams-scrim">
+            <div class="db-subsheet" id="db-ams-editor">
+              ${renderAmsSlotEditorHtml(amsEditState, amsProfiles, {
+                backLabel: `‹ Edit Slot ${amsEditState.slot}`,
+                showClose: true,
+                loading: amsProfilesLoading,
+              })}
+            </div>
+          </div>
+        ` : ''}
 
         ${confirmAction ? `
           <div class="db-confirm-scrim">
@@ -1331,14 +1361,57 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
       });
     });
 
+    el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const slot = btn.dataset.dbEditSlot;
+        const tr = (dash?.status?.trays || []).find((x) => String(x.slot) === String(slot))
+          || { slot, material: 'PLA', color_hex: '#5A6578', name: slot };
+        amsEditState = createAmsEditState(tr, slot);
+        amsProfilesLoading = true;
+        render();
+        try {
+          amsProfiles = await loadFilamentProfiles(amsEditState.material);
+        } catch (err) {
+          toast(`Failed loading profiles: ${err.message}`, 2800);
+        } finally {
+          amsProfilesLoading = false;
+          if (amsEditState) render();
+        }
+      });
+    });
+
+    const amsEditorEl = el.querySelector('#db-ams-editor');
+    if (amsEditorEl && amsEditState) {
+      const closeAmsEditor = () => {
+        amsEditState = null;
+        render();
+      };
+      el.querySelector('#db-ams-scrim')?.addEventListener('click', (e) => {
+        if (e.target.id === 'db-ams-scrim') closeAmsEditor();
+      });
+      bindAmsSlotEditorEvents(amsEditorEl, {
+        printerId,
+        editState: amsEditState,
+        profiles: amsProfiles,
+        onProfilesLoaded: (next) => { amsProfiles = next; },
+        onRender: () => render(),
+        onBack: closeAmsEditor,
+        onClose: closeAmsEditor,
+        onSaved: async () => {
+          amsEditState = null;
+          render();
+          await refreshDashboard({ silent: true });
+          onAmsUpdated?.(printerId);
+        },
+        toast,
+      });
+    }
+
     el.querySelectorAll('[data-act]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const a = btn.dataset.act;
         if (a === 'close') close();
-        else if (a === 'open-print-drawer') {
-          close();
-          onOpenPrintDrawer?.();
-        } else if (a === 'open-history') {
+        else if (a === 'open-history') {
           close();
           onOpenHistory?.({ printerId });
         } else if (a === 'cam-fullscreen') {
@@ -1387,7 +1460,8 @@ export function createDashboardUI({ $, toast, onOpenPrintDrawer, onOpenHistory, 
   if (sc) sc.addEventListener('click', () => close());
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isOpen) {
-      if (camFullscreen) exitCamFullscreen();
+      if (amsEditState) { amsEditState = null; render(); }
+      else if (camFullscreen) exitCamFullscreen();
       else close();
     }
   });

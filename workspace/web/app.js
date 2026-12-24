@@ -3600,9 +3600,11 @@ window.__bamHistory = historyUI;
 const dashboardUI = createDashboardUI({
   $,
   toast,
-  onOpenPrintDrawer: () => printUI?.openDrawer({ speculative: true }),
   onOpenHistory: (opts) => historyUI.open(opts),
   onStatusChange: () => { refreshSidebarPrinters(); },
+  onAmsUpdated: () => {
+    if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
+  },
   onClose: () => {
     refreshSidebarPrinters();
     if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
