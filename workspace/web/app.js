@@ -2114,8 +2114,14 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         if (mySeq !== printLoadSeq) return false;
       }
       if (pm) {
+        if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) pm.bed_mm = st.bed_mm;
+        if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) pm.exclude_mm = st.exclude_mm;
+        if (st.selected_printer_model) pm.printer_model = st.selected_printer_model;
         printMeta = pm;
         if (pm.bed_type) printView.setBedType?.(pm.bed_type);
+        if (pm.bed_mm || pm.exclude_mm || pm.printer_model) {
+          printView.setBedDimensions?.(pm.bed_mm, pm.exclude_mm, pm.printer_model);
+        }
         platesUI?.renderPlatesDrawer();
         const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
         for (const hid of hiddenFromMeta) printHiddenParts.add(hid);
@@ -2409,6 +2415,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
     // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
     if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
+      if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
+        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+      }
       if (st.bed_type) printView.setBedType?.(st.bed_type);
       const bootCam = targetWorld === 'print'
         ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
@@ -2418,8 +2427,11 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       if (targetWorld === 'print') printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
       await switchWorld(targetWorld, false, { skipLoad: true });
       dismissLaunchCurtain();
-    } else if (st.bed_type && targetWorld === 'print') {
-      printView.setBedType?.(st.bed_type);
+    } else if (targetWorld === 'print') {
+      if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
+        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+      }
+      if (st.bed_type) printView.setBedType?.(st.bed_type);
     }
 
     // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,
@@ -2587,7 +2599,25 @@ async function applyRemoteState(st) {
     const prevWorld = state.world;
     const prevPv = state.plate_view;
     const prevSliceQueue = state?.slice_queue;
+    const prevPrinterId = state?.selected_printer_id;
+    const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm]);
     state = st;
+    if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
+      printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+      if (printMeta) {
+        if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) printMeta.bed_mm = st.bed_mm;
+        if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) printMeta.exclude_mm = st.exclude_mm;
+        if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
+      }
+    }
+    const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm]);
+    if ((prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {
+      if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
+        platesUI?.evaluateLiveViolations?.();
+      }
+      refreshActivePlateViolations(state.active_plate_id);
+      refreshSidebarPrinters();
+    }
     if (st.slice_queue && printUI) {
       const accepted = printUI.onSliceQueueEvent(st.slice_queue) !== false;
       if (!accepted && prevSliceQueue) {
@@ -3473,6 +3503,11 @@ platesUI = createPlatesUI({
     await fetch(`/api/pins/${encodeURIComponent(pin.id)}`, { method: 'DELETE' });
   },
   onClickLintFinding: (f) => activateLintFindingFromSidebar(f),
+  onShowViolation3D: async (err) => {
+    if (state?.plate_view !== '3d_model') await setPlateView('3d_model', false);
+    platesUI?.showViolationOn3D(err, { focus: true });
+    if (isMobileViewport()) setMobDrawer(null);
+  },
   getActivePinId: () => pendingPin?.id || null,
   onStateUpdated: async (st, opts) => {
     if (opts?.forceReload) {
@@ -3576,29 +3611,72 @@ function sidebarPrinterStatusMeta(p) {
   return { cls: 'idle', label: 'Ready' };
 }
 
+function sidebarMultiPrinterSummary(prs) {
+  const total = prs.length;
+  let online = 0;
+  let printing = 0;
+  let paused = 0;
+  let failed = 0;
+  for (const p of prs) {
+    if (!p.connected) continue;
+    online += 1;
+    const ps = String(p.state || '').toUpperCase();
+    if (ps === 'RUNNING' || ps === 'PREPARE' || ps === 'SLICING') printing += 1;
+    else if (ps === 'PAUSE' || ps === 'PAUSED') paused += 1;
+    else if (ps === 'FAILED') failed += 1;
+  }
+  const cls = printing > 0 ? 'printing'
+    : (failed > 0 ? 'error'
+      : (paused > 0 ? 'paused'
+        : (online > 0 ? 'idle' : 'off')));
+  let label = '';
+  if (online === 0) label = 'All off';
+  else if (printing > 0) label = `${printing} printing · ${online}/${total} on`;
+  else if (failed > 0) label = `${failed} error · ${online}/${total} on`;
+  else if (paused > 0) label = `${paused} paused · ${online}/${total} on`;
+  else if (online === total) label = `All ${total} ready`;
+  else label = `${online} of ${total} on`;
+  return { cls, label, total };
+}
+
 async function refreshSidebarPrinters() {
   try {
     const data = await apiGet('/api/printers/overview');
+    if (Array.isArray(data?.printers)) {
+      printUI?.setPrintersOverview?.(data.printers);
+    }
     const listEl = $('sb-printers-list');
     if (listEl) {
       const prs = data.printers || [];
-      listEl.innerHTML = prs.map((p) => {
+      if (prs.length === 0) {
+        listEl.innerHTML = '<div class="muted" style="padding:6px 4px;font-size:12px">No printers configured</div>';
+      } else if (prs.length === 1) {
+        const p = prs[0];
         const sm = sidebarPrinterStatusMeta(p);
         const safeName = escHtml(p.name || p.id);
         const safeLbl = escHtml(sm.label);
         const safeCls = safeClassToken(sm.cls);
-        return `<button class="sb-printer-row" data-sb-printer="${encodeURIComponent(p.id)}">`
+        listEl.innerHTML = `<button class="sb-printer-row" data-sb-printer="${encodeURIComponent(p.id)}">`
           + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-name">${safeName}</span></span>`
           + `<span class="sb-pr-right"><span class="sb-pr-state ${safeCls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
           + `</button>`;
-      }).join('');
-      listEl.querySelectorAll('[data-sb-printer]').forEach((b) => {
-        b.onclick = () => {
-          const pid = decodeURIComponent(b.dataset.sbPrinter);
+        listEl.querySelector('[data-sb-printer]').onclick = () => {
           setMobDrawer(null);
-          dashboardUI.open(pid);
+          dashboardUI.open(p.id);
         };
-      });
+      } else {
+        const sum = sidebarMultiPrinterSummary(prs);
+        const safeCls = safeClassToken(sum.cls);
+        const safeLbl = escHtml(sum.label);
+        listEl.innerHTML = `<button class="sb-printer-row" id="btn-sb-printers-all">`
+          + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-name">${sum.total} Printers</span></span>`
+          + `<span class="sb-pr-right"><span class="sb-pr-state ${safeCls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
+          + `</button>`;
+        listEl.querySelector('#btn-sb-printers-all').onclick = () => {
+          setMobDrawer(null);
+          printUI?.openPrintersList?.({ mode: 'dashboard' });
+        };
+      }
     }
     const hb = $('sb-history-badge');
     if (hb) hb.textContent = String(data.history_count || 0);

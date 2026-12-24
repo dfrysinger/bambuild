@@ -1,26 +1,41 @@
-// Realistic procedural 3D 256×256 spring-steel build plates (Textured PEI, Smooth PEI,
-// Cool Plate SuperTack, Engineering Plate) matching the X1/P1 plate silhouette and ink footprint:
-// - Thin 0.55mm flexible spring-steel sheet
-// - Centered rear nozzle-wiper tab with horizontal cutout slot
-// - Iconic front-right stepped silkscreen lip (3-layer stack mark, glue icon, PLA/ABS/PETG + HOT SURFACE bar,
-//   insertion arrows, and punched-through slanted cutouts)
-// - Vertical left plate title calibrated to match the real physical silkscreen footprint
-// - Zero-lag underside dissolve (permanent transparent shader state -> zero WebGL recompile stutter)
+// Realistic procedural 3D spring-steel build plates for all 4 Bambu Lab plate families:
+//   - a1_mini  (A1 mini 180×180 — dual rear tabs, front-right lip)
+//   - p_series (A1 / P1S / P1P / X1C / X1E / P3C 256×256 — centered rear wiper tab + slot, front-right lip)
+//   - p2s      (P2S 256×256 — centered rear wiper tab + slot, wider bordered front-right lip)
+//   - h_series (H2D / H2S / H2C / H3C 350×320 / 340×320 / 330×320 — rear corner ears, twin front handle ears)
+// Supports Textured PEI, Smooth PEI, Cool Plate SuperTack, Engineering Plate,
+// with zero-lag underside dissolve (permanent transparent shader state -> zero WebGL recompile stutter).
 import * as THREE from 'three';
 
-const PLATE_HALF = 128.0;       // 256x256 printable area -> [-128, +128]
-const SHEET_HALF = 129.0;       // real Bambu sheet outer edge (~258x258mm)
-const CORNER_R = 4.5;
-const FRONT_LIP_D = 9.5;        // wide front-right silkscreen lip extension (+Z)
-const BACK_TAB_D = 8.0;         // rear nozzle-wiper tab extension (-Z)
+const CORNER_R = 4.2;
 const PLATE_TOP_Y = -0.16;      // cleanly below y=0 so first-layer beads never compete with plate depth
 const PLATE_THICK = 0.55;       // authentic thin flexible spring-steel sheet
 
-// Texture UV bounding box covering the entire plate including front lip & rear wiper tab
-const UV_X0 = -SHEET_HALF - 1.0;
-const UV_X1 = SHEET_HALF + 1.0;
-const UV_Z0 = -(SHEET_HALF + BACK_TAB_D + 1.0);
-const UV_Z1 = SHEET_HALF + FRONT_LIP_D + 1.0;
+export function normalizePlateProfile(model, bedMm = null) {
+  const raw = String(model || '').trim().toUpperCase().replace(/^BAMBU LAB\s+/, '').replace(/[\s-]+/g, '_');
+  if (raw === 'A1_MINI' || raw === 'A1MINI' || raw === 'N1') return 'a1_mini';
+  if (raw === 'P2S' || raw === 'N7') return 'p2s';
+  if (raw === 'H2D' || raw === 'H2S' || raw === 'H2C' || raw === 'H3C'
+      || raw === 'O1D' || raw === 'O1S' || raw === 'O1C' || raw === 'O1E' || raw === 'O1C2' || raw === 'N10') {
+    return 'h_series';
+  }
+  const bw = Number(bedMm?.[0]) || 0;
+  if (bw > 0 && bw <= 200) return 'a1_mini';
+  if (bw >= 300) return 'h_series';
+  return 'p_series';
+}
+
+function getProfileMetrics(profile, bedW, bedH) {
+  const hx = bedW * 0.5 + 1.0;
+  const hz = bedH * 0.5 + 1.0;
+  const frontLipD = profile === 'h_series' ? 12.0 : (profile === 'a1_mini' ? 8.6 : 9.5);
+  const backTabD = profile === 'h_series' ? 5.6 : (profile === 'a1_mini' ? 6.4 : 8.0);
+  const uvX0 = -hx - 1.5;
+  const uvX1 = hx + 1.5;
+  const uvZ0 = -(hz + backTabD + 1.5);
+  const uvZ1 = hz + frontLipD + 1.5;
+  return { bedW, bedH, halfW: bedW * 0.5, halfH: bedH * 0.5, hx, hz, frontLipD, backTabD, uvX0, uvX1, uvZ0, uvZ1 };
+}
 
 const PLATE_PRESETS = {
   'Textured PEI Plate': {
@@ -121,7 +136,8 @@ const PLATE_PRESETS = {
   },
 };
 
-const _texCache = new Map(); // bedType -> { map, normalMap }
+const _texCache = new Map();       // `${bedType}|${profile}|${bedW}x${bedH}` -> { map, normalMap }
+const _grainTileCache = new Map(); // bedType -> { grainCol, grainNorm }
 
 function normalizeBedType(bedType) {
   const s = String(bedType || '').trim();
@@ -133,97 +149,171 @@ function normalizeBedType(bedType) {
   return 'Textured PEI Plate';
 }
 
-// Build exact 2D silhouette of the real Bambu Lab X1/P1 256×256 build plate in (x, y)
-// where shape x = Three.X and shape y = -Three.Z (after rotateX(-PI/2): y=-h is +Z front, y=+h is -Z back!)
-function buildBambuPlateShape() {
+function addSlantedCutoutPair(shape, x0, x1, cutY0, cutY1, mirror = false) {
+  const w = x1 - x0;
+  const holeA = new THREE.Path();
+  const holeB = new THREE.Path();
+  if (!mirror) {
+    holeA.moveTo(x0, cutY0);
+    holeA.lineTo(x0 + w * 0.50, cutY0);
+    holeA.lineTo(x0 + w * 0.34, cutY1);
+    holeA.lineTo(x0, cutY1);
+    holeA.closePath();
+
+    holeB.moveTo(x0 + w * 0.62, cutY0);
+    holeB.lineTo(x1, cutY0);
+    holeB.lineTo(x1, cutY1);
+    holeB.lineTo(x0 + w * 0.46, cutY1);
+    holeB.closePath();
+  } else {
+    holeA.moveTo(x0, cutY0);
+    holeA.lineTo(x0 + w * 0.38, cutY0);
+    holeA.lineTo(x0 + w * 0.54, cutY1);
+    holeA.lineTo(x0, cutY1);
+    holeA.closePath();
+
+    holeB.moveTo(x0 + w * 0.50, cutY0);
+    holeB.lineTo(x1, cutY0);
+    holeB.lineTo(x1, cutY1);
+    holeB.lineTo(x0 + w * 0.66, cutY1);
+    holeB.closePath();
+  }
+  shape.holes.push(holeA, holeB);
+}
+
+// Build exact 2D silhouette of the chosen Bambu Lab plate family in (x, y)
+// where shape x = Three.X and shape y = -Three.Z (after rotateX(-PI/2): y=-hz is +Z front, y=+hz is -Z back!)
+function buildBambuPlateShape(profile, m) {
   const s = new THREE.Shape();
-  const h = SHEET_HALF;
+  const { hx, hz, frontLipD, backTabD } = m;
   const r = CORNER_R;
+  const flY = -(hz + frontLipD);
+  const btY = hz + backTabD;
 
-  // Front-right wide stepped lip (-y => +Z front edge):
-  // Left ~29% stays flush at y=-h; steps out diagonally by FRONT_LIP_D across the right ~71% to front-right corner!
-  const stepX0 = -56.0;
-  const stepX1 = -46.5;
-  const flY = -(h + FRONT_LIP_D);
+  if (profile === 'h_series') {
+    // H2D / H2S / H2C / H3C: twin symmetric front handle ears with wide flat center recess,
+    // and twin outer rear corner shoulder ears with wide flat center recess.
+    const earInnerX = hx * 0.31;
+    const earSlope = 9.0;
+    const rearInnerX = hx * 0.72;
+    const rearSlope = 6.5;
 
-  // Rear centered nozzle-wiper tab (+y => -Z back edge)
-  const btHalf = 34.0;
-  const btTipHalf = 26.5;
-  const btY = h + BACK_TAB_D;
+    // Start at front-left ear bottom edge (y = flY)
+    s.moveTo(-hx + r, flY);
+    // Left front ear -> diagonal rise into recessed center front edge -> right front ear
+    s.lineTo(-earInnerX - 2.5, flY);
+    s.quadraticCurveTo(-earInnerX, flY, -earInnerX + 2.2, flY + 2.2);
+    s.lineTo(-earInnerX + earSlope - 2.0, -hz - 2.0);
+    s.quadraticCurveTo(-earInnerX + earSlope, -hz, -earInnerX + earSlope + 2.5, -hz);
+    s.lineTo(earInnerX - earSlope - 2.5, -hz);
+    s.quadraticCurveTo(earInnerX - earSlope, -hz, earInnerX - earSlope + 2.0, -hz - 2.0);
+    s.lineTo(earInnerX - 2.2, flY + 2.2);
+    s.quadraticCurveTo(earInnerX, flY, earInnerX + 2.5, flY);
+    s.lineTo(hx - r, flY);
 
-  // Counter-clockwise starting at front-left after rounded corner
-  s.moveTo(-h + r, -h);
+    // Front-right rounded corner & right edge
+    s.quadraticCurveTo(hx, flY, hx, flY + r);
+    s.lineTo(hx, btY - r);
+    // Back-right corner shoulder ear -> diagonal drop into flat center back edge -> back-left ear
+    s.quadraticCurveTo(hx, btY, hx - r, btY);
+    s.lineTo(rearInnerX + rearSlope + 2.0, btY);
+    s.quadraticCurveTo(rearInnerX + rearSlope, btY, rearInnerX + rearSlope - 1.8, btY - 1.8);
+    s.lineTo(rearInnerX + 1.8, hz + 1.8);
+    s.quadraticCurveTo(rearInnerX, hz, rearInnerX - 2.2, hz);
+    s.lineTo(-rearInnerX + 2.2, hz);
+    s.quadraticCurveTo(-rearInnerX, hz, -rearInnerX - 1.8, hz + 1.8);
+    s.lineTo(-rearInnerX - rearSlope + 1.8, btY - 1.8);
+    s.quadraticCurveTo(-rearInnerX - rearSlope, btY, -rearInnerX - rearSlope - 2.0, btY);
+    s.lineTo(-hx + r, btY);
 
-  // Front edge: recessed left section -> diagonal step -> wide right info lip
-  s.lineTo(stepX0, -h);
-  s.quadraticCurveTo(stepX0 + 2.5, -h, stepX0 + 4.5, -h - 2.0);
+    // Back-left rounded corner & left edge -> close to front-left ear
+    s.quadraticCurveTo(-hx, btY, -hx, btY - r);
+    s.lineTo(-hx, flY + r);
+    s.quadraticCurveTo(-hx, flY, -hx + r, flY);
+
+    // Symmetric pairs of slanted alignment cutouts punched through both front ears!
+    const cutY0 = -(hz + frontLipD - 2.0);
+    const cutY1 = -(hz + 2.0);
+    addSlantedCutoutPair(s, -hx + 5.5, -hx + 44.0, cutY0, cutY1, true);
+    addSlantedCutoutPair(s, hx - 44.0, hx - 5.5, cutY0, cutY1, false);
+    return s;
+  }
+
+  // A1 mini, A1/P1/X1 (p_series), and P2S share the front-right stepped handle lip silhouette
+  const stepFrac = profile === 'p2s' ? -0.52 : (profile === 'a1_mini' ? -0.40 : -0.434);
+  const stepX0 = hx * stepFrac;
+  const stepX1 = stepX0 + (profile === 'a1_mini' ? 7.5 : 9.5);
+
+  s.moveTo(-hx + r, -hz);
+  s.lineTo(stepX0, -hz);
+  s.quadraticCurveTo(stepX0 + 2.2, -hz, stepX0 + 4.0, -hz - 2.0);
   s.lineTo(stepX1 - 2.0, flY + 2.0);
-  s.quadraticCurveTo(stepX1, flY, stepX1 + 3.0, flY);
-  s.lineTo(h - r, flY);
+  s.quadraticCurveTo(stepX1, flY, stepX1 + 2.6, flY);
+  s.lineTo(hx - r, flY);
+  s.quadraticCurveTo(hx, flY, hx, flY + r);
+  s.lineTo(hx, hz - r);
+  s.quadraticCurveTo(hx, hz, hx - r, hz);
 
-  // Front-right rounded corner (on the extended lip)
-  s.quadraticCurveTo(h, flY, h, flY + r);
+  if (profile === 'a1_mini') {
+    // A1 mini: TWO solid symmetric rear alignment tabs (no center wiper slot!)
+    const tOut = hx * 0.62;
+    const tIn = hx * 0.22;
+    const bev = 4.2;
+    // Right rear tab
+    s.lineTo(tOut + 1.8, hz);
+    s.quadraticCurveTo(tOut, hz, tOut - 1.5, hz + 1.5);
+    s.lineTo(tOut - bev + 1.4, btY - 1.4);
+    s.quadraticCurveTo(tOut - bev, btY, tOut - bev - 2.0, btY);
+    s.lineTo(tIn + bev + 2.0, btY);
+    s.quadraticCurveTo(tIn + bev, btY, tIn + bev - 1.4, btY - 1.4);
+    s.lineTo(tIn + 1.5, hz + 1.5);
+    s.quadraticCurveTo(tIn, hz, tIn - 1.8, hz);
+    // Center flat gap -> Left rear tab
+    s.lineTo(-tIn + 1.8, hz);
+    s.quadraticCurveTo(-tIn, hz, -tIn - 1.5, hz + 1.5);
+    s.lineTo(-tIn - bev + 1.4, btY - 1.4);
+    s.quadraticCurveTo(-tIn - bev, btY, -tIn - bev - 2.0, btY);
+    s.lineTo(-tOut + bev + 2.0, btY);
+    s.quadraticCurveTo(-tOut + bev, btY, -tOut + bev - 1.4, btY - 1.4);
+    s.lineTo(-tOut + 1.5, hz + 1.5);
+    s.quadraticCurveTo(-tOut, hz, -tOut - 1.8, hz);
+    s.lineTo(-hx + r, hz);
+  } else {
+    // P1 / X1 / A1 / P2S / P3C: single centered rear nozzle-wiper tab + horizontal pill cutout slot
+    const btHalf = profile === 'p2s' ? 38.0 : 34.0;
+    const btTipHalf = profile === 'p2s' ? 30.0 : 26.5;
+    s.lineTo(btHalf, hz);
+    s.quadraticCurveTo(btHalf - 2.0, hz, btHalf - 3.5, hz + 1.8);
+    s.lineTo(btTipHalf + 1.8, btY - 1.8);
+    s.quadraticCurveTo(btTipHalf, btY, btTipHalf - 2.5, btY);
+    s.lineTo(-btTipHalf + 2.5, btY);
+    s.quadraticCurveTo(-btTipHalf, btY, -btTipHalf - 1.8, btY - 1.8);
+    s.lineTo(-btHalf + 3.5, hz + 1.8);
+    s.quadraticCurveTo(-btHalf + 2.0, hz, -btHalf, hz);
+    s.lineTo(-hx + r, hz);
 
-  // Right edge
-  s.lineTo(h, h - r);
+    const slot = new THREE.Path();
+    const slW = profile === 'p2s' ? 25.0 : 22.0;
+    const slR = 0.9;
+    const slY = hz + 1.6;
+    slot.moveTo(-slW + slR, slY - slR);
+    slot.lineTo(slW - slR, slY - slR);
+    slot.absarc(slW - slR, slY, slR, -Math.PI / 2, Math.PI / 2, false);
+    slot.lineTo(-slW + slR, slY + slR);
+    slot.absarc(-slW + slR, slY, slR, Math.PI / 2, (3 * Math.PI) / 2, false);
+    s.holes.push(slot);
+  }
 
-  // Back-right rounded corner
-  s.quadraticCurveTo(h, h, h - r, h);
+  s.quadraticCurveTo(-hx, hz, -hx, hz - r);
+  s.lineTo(-hx, -hz + r);
+  s.quadraticCurveTo(-hx, -hz, -hx + r, -hz);
 
-  // Back edge with centered trapezoidal nozzle-wiper tab
-  s.lineTo(btHalf, h);
-  s.quadraticCurveTo(btHalf - 2.0, h, btHalf - 3.5, h + 1.8);
-  s.lineTo(btTipHalf + 1.8, btY - 1.8);
-  s.quadraticCurveTo(btTipHalf, btY, btTipHalf - 2.5, btY);
-  s.lineTo(-btTipHalf + 2.5, btY);
-  s.quadraticCurveTo(-btTipHalf, btY, -btTipHalf - 1.8, btY - 1.8);
-  s.lineTo(-btHalf + 3.5, h + 1.8);
-  s.quadraticCurveTo(-btHalf + 2.0, h, -btHalf, h);
-  s.lineTo(-h + r, h);
-
-  // Back-left rounded corner
-  s.quadraticCurveTo(-h, h, -h, h - r);
-
-  // Left edge + front-left rounded corner
-  s.lineTo(-h, -h + r);
-  s.quadraticCurveTo(-h, -h, -h + r, -h);
-
-  // Iconic horizontal pill cutout slot through the rear nozzle-wiper tab!
-  const slot = new THREE.Path();
-  const slW = 22.0;
-  const slR = 0.9;
-  const slY = h + 1.6;
-  slot.moveTo(-slW + slR, slY - slR);
-  slot.lineTo(slW - slR, slY - slR);
-  slot.absarc(slW - slR, slY, slR, -Math.PI / 2, Math.PI / 2, false);
-  slot.lineTo(-slW + slR, slY + slR);
-  slot.absarc(-slW + slR, slY, slR, Math.PI / 2, (3 * Math.PI) / 2, false);
-  s.holes.push(slot);
-
-  // Iconic front-right pair of slanted alignment/recognition cutout holes punched through the lip!
-  // (Shape y is -Three.Z, so front lip spans y = -(SHEET_HALF + FRONT_LIP_D) .. -SHEET_HALF)
-  const cutY0 = -(h + FRONT_LIP_D - 1.5); // front-most edge of cutout
-  const cutY1 = -(h + 1.4);               // inner edge of cutout
-  const cutX0 = 90.0;
-  const cutX1 = 119.0;
-  const cutW = cutX1 - cutX0;
-  // Left slanted hole (trapezoid wider at front-bottom, matching Bambu reference photo)
-  const holeL = new THREE.Path();
-  holeL.moveTo(cutX0, cutY0);
-  holeL.lineTo(cutX0 + cutW * 0.50, cutY0);
-  holeL.lineTo(cutX0 + cutW * 0.34, cutY1);
-  holeL.lineTo(cutX0, cutY1);
-  holeL.closePath();
-  s.holes.push(holeL);
-
-  // Right slanted hole (complementary trapezoid separated by a diagonal steel bridge)
-  const holeR = new THREE.Path();
-  holeR.moveTo(cutX0 + cutW * 0.62, cutY0);
-  holeR.lineTo(cutX1, cutY0);
-  holeR.lineTo(cutX1, cutY1);
-  holeR.lineTo(cutX0 + cutW * 0.46, cutY1);
-  holeR.closePath();
-  s.holes.push(holeR);
+  // Front-right pair of slanted alignment cutouts punched through the lip
+  const cutY0 = -(hz + frontLipD - 1.5);
+  const cutY1 = -(hz + 1.4);
+  const cutW = profile === 'a1_mini' ? 20.0 : 29.0;
+  const cutX1 = hx - (profile === 'a1_mini' ? 6.5 : 10.0);
+  addSlantedCutoutPair(s, cutX1 - cutW, cutX1, cutY0, cutY1, false);
 
   return s;
 }
@@ -394,41 +484,10 @@ function drawMiniPlateOrientationIcon(ctx, cx, cy, h, color) {
   ctx.restore();
 }
 
-function getPlateTextures(bedType) {
-  const key = normalizeBedType(bedType);
-  const cached = _texCache.get(key);
-  if (cached) return cached;
+function getGrainTiles(key, preset) {
+  const hit = _grainTileCache.get(key);
+  if (hit) return hit;
 
-  const preset = PLATE_PRESETS[key];
-  const size = 2048;
-  const colCanvas = document.createElement('canvas');
-  colCanvas.width = size;
-  colCanvas.height = size;
-  const ctx = colCanvas.getContext('2d');
-
-  const normCanvas = document.createElement('canvas');
-  normCanvas.width = size;
-  normCanvas.height = size;
-  const nctx = normCanvas.getContext('2d');
-
-  const worldToPxX = (wx) => ((wx - UV_X0) / (UV_X1 - UV_X0)) * size;
-  const worldToPxY = (wz) => ((wz - UV_Z0) / (UV_Z1 - UV_Z0)) * size;
-  const pxPerMm = size / (UV_X1 - UV_X0);
-
-  // 1. Base coat with gentle studio gradient
-  const grad = ctx.createRadialGradient(
-    size * 0.46, size * 0.42, size * 0.05,
-    size * 0.50, size * 0.50, size * 0.76
-  );
-  grad.addColorStop(0, preset.baseColor);
-  grad.addColorStop(1, preset.edgeTint);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-
-  nctx.fillStyle = 'rgb(128, 128, 255)';
-  nctx.fillRect(0, 0, size, size);
-
-  // 2. High-frequency physical micro-texture (512x512 seamless tile repeated 4x4 onto 2048x2048)
   const tileSz = 512;
   const grainCol = document.createElement('canvas');
   grainCol.width = tileSz;
@@ -448,15 +507,12 @@ function getPlateTextures(bedType) {
   let slopeGain = 2.6;
 
   if (preset.textureKind === 'pei_pebble') {
-    // Smooth, large-grained powder-coated PEI domes (~0.40mm rounded pebbles, zero sandpaper grit & zero speckles):
-    // Uniform bronze-gold albedo; texture is revealed organically through smooth tangent-space light reflection!
-    const gA = 160; // ~3.2px smooth primary pebble domes (~0.41mm physical grain)
-    const gB = 224; // ~2.3px gentle organic secondary undulation (breaks grid regularity without grit)
+    const gA = 160;
+    const gB = 224;
     const fldA = new Float32Array(gA * gA);
     const fldB = new Float32Array(gB * gB);
     for (let i = 0; i < gA * gA; i++) fldA[i] = rand();
     for (let i = 0; i < gB * gB; i++) fldB[i] = rand();
-    // Quintic C2 Hermite smoothstep -> buttery smooth rounded domes with zero grid creases
     const sampleQuintic = (fld, g, x, y) => {
       const gx = (x * g) / tileSz;
       const gy = (y * g) / tileSz;
@@ -478,10 +534,8 @@ function getPlateTextures(bedType) {
         const pA = sampleQuintic(fldA, gA, x, y);
         const pB = sampleQuintic(fldB, gB, x, y);
         const raw = pA * 0.78 + pB * 0.22;
-        // Gently round dome peaks like melted/baked PEI powder coat
         const dome = raw + 0.10 * Math.sin(raw * Math.PI);
         heightField[y * tileSz + x] = dome;
-        // Pure uniform bronze-gold albedo (no speckles, no noisy grit — soft light reflection shows the grain!)
         const delta = Math.round((raw - 0.5) * 8);
         const i = (y * tileSz + x) * 4;
         gd[i]     = Math.max(0, Math.min(255, 183 + delta));
@@ -520,7 +574,6 @@ function getPlateTextures(bedType) {
     }
   }
 
-  // Convert floating-point heightfield directly into a smooth tangent-space normal map (zero 8-bit bump stair-stepping!)
   const mask = tileSz - 1;
   for (let y = 0; y < tileSz; y++) {
     const ym = ((y - 1) & mask) * tileSz;
@@ -529,7 +582,6 @@ function getPlateTextures(bedType) {
     for (let x = 0; x < tileSz; x++) {
       const xm = (x - 1) & mask;
       const xp = (x + 1) & mask;
-      // 3x3 Sobel gradient for ultra-smooth isotropic pebble normals
       const dx = (
         (heightField[ym + xp] + 2 * heightField[y0 + xp] + heightField[yp + xp]) -
         (heightField[ym + xm] + 2 * heightField[y0 + xm] + heightField[yp + xm])
@@ -539,7 +591,7 @@ function getPlateTextures(bedType) {
         (heightField[ym + xm] + 2 * heightField[ym + x] + heightField[ym + xp])
       ) * 0.25;
       let nx = -dx * slopeGain;
-      let ny =  dy * slopeGain; // +V in UV corresponds to -y in canvas coordinates
+      let ny =  dy * slopeGain;
       let nz = 1.0;
       const invLen = 1.0 / Math.hypot(nx, ny, nz);
       nx *= invLen;
@@ -555,7 +607,50 @@ function getPlateTextures(bedType) {
 
   gctx.putImageData(gImg, 0, 0);
   gnctx.putImageData(nImg, 0, 0);
+  const out = { grainCol, grainNorm };
+  _grainTileCache.set(key, out);
+  return out;
+}
 
+function getPlateTextures(bedType, profile, m) {
+  const key = normalizeBedType(bedType);
+  const cacheKey = `${key}|${profile}|${Math.round(m.bedW)}x${Math.round(m.bedH)}`;
+  const cached = _texCache.get(cacheKey);
+  if (cached) return cached;
+
+  const preset = PLATE_PRESETS[key];
+  const size = 2048;
+  const colCanvas = document.createElement('canvas');
+  colCanvas.width = size;
+  colCanvas.height = size;
+  const ctx = colCanvas.getContext('2d');
+
+  const normCanvas = document.createElement('canvas');
+  normCanvas.width = size;
+  normCanvas.height = size;
+  const nctx = normCanvas.getContext('2d');
+
+  const worldToPxX = (wx) => ((wx - m.uvX0) / (m.uvX1 - m.uvX0)) * size;
+  const worldToPxY = (wz) => ((wz - m.uvZ0) / (m.uvZ1 - m.uvZ0)) * size;
+  const pxPerMmX = size / (m.uvX1 - m.uvX0);
+  const pxPerMmY = size / (m.uvZ1 - m.uvZ0);
+  const pxPerMm = Math.min(pxPerMmX, pxPerMmY);
+
+  // 1. Base coat with gentle studio gradient
+  const grad = ctx.createRadialGradient(
+    size * 0.46, size * 0.42, size * 0.05,
+    size * 0.50, size * 0.50, size * 0.76
+  );
+  grad.addColorStop(0, preset.baseColor);
+  grad.addColorStop(1, preset.edgeTint);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  nctx.fillStyle = 'rgb(128, 128, 255)';
+  nctx.fillRect(0, 0, size, size);
+
+  // 2. High-frequency physical micro-texture (cached 512x512 seamless tile repeated onto 2048x2048)
+  const { grainCol, grainNorm } = getGrainTiles(key, preset);
   const colPat = ctx.createPattern(grainCol, 'repeat');
   if (colPat) {
     ctx.fillStyle = colPat;
@@ -567,28 +662,36 @@ function getPlateTextures(bedType) {
     nctx.fillRect(0, 0, size, size);
   }
 
-  // 3. Ultra-subtle 256×256 coordinate grid & optional accent perimeter (clean surface, no center logo)
-  const px0 = worldToPxX(-PLATE_HALF);
-  const px1 = worldToPxX(PLATE_HALF);
-  const pz0 = worldToPxY(-PLATE_HALF);
-  const pz1 = worldToPxY(PLATE_HALF);
+  // 3. Ultra-subtle coordinate grid & optional accent perimeter (clean surface, no center logo)
+  const px0 = worldToPxX(-m.halfW);
+  const px1 = worldToPxX(m.halfW);
+  const pz0 = worldToPxY(-m.halfH);
+  const pz1 = worldToPxY(m.halfH);
   const pW = px1 - px0;
   const pH = pz1 - pz0;
+  const gridDivsX = Math.max(8, Math.round(m.bedW / 16));
+  const gridDivsY = Math.max(8, Math.round(m.bedH / 16));
 
   ctx.save();
-  for (let i = 1; i < 16; i++) {
+  for (let i = 1; i < gridDivsX; i++) {
     const isMajor = (i % 4 === 0);
-    const gx = px0 + (pW * i) / 16;
-    const gz = pz0 + (pH * i) / 16;
+    const gx = px0 + (pW * i) / gridDivsX;
     ctx.strokeStyle = isMajor ? preset.majorGridColor : preset.gridColor;
     ctx.lineWidth = isMajor ? 1.8 : 1.1;
     ctx.beginPath();
     ctx.moveTo(gx, pz0); ctx.lineTo(gx, pz1);
+    ctx.stroke();
+  }
+  for (let i = 1; i < gridDivsY; i++) {
+    const isMajor = (i % 4 === 0);
+    const gz = pz0 + (pH * i) / gridDivsY;
+    ctx.strokeStyle = isMajor ? preset.majorGridColor : preset.gridColor;
+    ctx.lineWidth = isMajor ? 1.8 : 1.1;
+    ctx.beginPath();
     ctx.moveTo(px0, gz); ctx.lineTo(px1, gz);
     ctx.stroke();
   }
 
-  // Only draw printable perimeter border on plates that actually have one (e.g. SuperTack teal border)
   if (preset.borderColor) {
     ctx.strokeStyle = preset.borderColor;
     ctx.lineWidth = preset.accentBorder ? 6.0 : 2.6;
@@ -597,12 +700,14 @@ function getPlateTextures(bedType) {
     ctx.stroke();
   }
 
-  // 4. Left-edge vertical silkscreen title calibrated to the exact millimeter span of the physical plate lettering
+  // 4. Left-edge vertical silkscreen title calibrated to the physical plate lettering span
+  const titleScale = profile === 'a1_mini' ? 0.78 : (profile === 'h_series' ? 1.12 : 1.0);
+  const titleYStart = profile === 'h_series' ? -m.halfH * 0.42 : (-m.halfH + 14.0 * titleScale);
   ctx.save();
-  ctx.translate(worldToPxX(-PLATE_HALF + 7.4), worldToPxY(-PLATE_HALF + 14.0));
+  ctx.translate(worldToPxX(-m.halfW + 7.2 * titleScale), worldToPxY(titleYStart));
   ctx.rotate(Math.PI / 2);
   ctx.fillStyle = preset.inkColor;
-  ctx.font = `700 ${Math.round(5.4 * pxPerMm)}px "Eurostile", "Microgramma", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.font = `700 ${Math.round(5.4 * titleScale * pxPerMm)}px "Eurostile", "Microgramma", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   const curTextW = Math.max(1, ctx.measureText(preset.label).width);
   const refTextW = preset.refLabel ? ctx.measureText(preset.refLabel).width : curTextW;
   const spanRatio = Math.max(0.95, Math.min(1.16, refTextW / curTextW));
@@ -612,67 +717,137 @@ function getPlateTextures(bedType) {
   ctx.fillText(preset.label, 0, 0);
   ctx.restore();
 
-  // 5. Front-right stepped lip silkscreen strip (left-to-right):
-  //    [3-layer stack mark] [glue-prep icon] [ PLA/ABS/PETG    (waves|△) HOT / SURFACE ] [ ↑ □ ↑ ] [cutouts]
-  const lipY0 = worldToPxY(SHEET_HALF + 1.5);
-  const lipY1 = worldToPxY(SHEET_HALF + FRONT_LIP_D - 1.6);
-  const lipH = Math.max(24, lipY1 - lipY0);
+  // 5. Front lip silkscreen strip (tailored to each plate silhouette!)
+  const lipY0 = worldToPxY(m.hz + 1.8);
+  const lipY1 = worldToPxY(m.hz + m.frontLipD - 1.8);
+  const lipH = Math.max(20, lipY1 - lipY0);
   const lipMidY = (lipY0 + lipY1) * 0.5;
 
-  // 5a. Mini 3-layer stack mark
-  const markX = worldToPxX(-44.0);
-  const markW = 5.4 * pxPerMm;
-  drawMiniLayerStackMark(ctx, markX, lipY0 + lipH * 0.06, markW, lipH * 0.88, preset.inkColor);
+  if (profile === 'h_series') {
+    // H2D / H2S / H2C / H3C (matched to hi-res H2D reference):
+    // Left front ear: [cutout pair] [bar: 3-layer mark + PLA/ABS/PETG] [glue icon]
+    // Right front ear: [bar: ↑ □ ↑ + waves/triangle + HOT SURFACE] [cutout pair]
+    const lBarX0 = worldToPxX(-m.hx + 46.5);
+    const lBarX1 = worldToPxX(-m.hx * 0.31 - 15.5);
+    if (lBarX1 > lBarX0 + 40) {
+      ctx.fillStyle = preset.lipBarBg;
+      ctx.beginPath();
+      ctx.roundRect(lBarX0, lipY0, lBarX1 - lBarX0, lipH, 5);
+      ctx.fill();
+      drawMiniLayerStackMark(ctx, lBarX0 + 2.4 * pxPerMm, lipY0 + lipH * 0.14, 4.6 * pxPerMm, lipH * 0.72, preset.lipBarInk);
+      ctx.save();
+      ctx.translate(lBarX0 + 8.6 * pxPerMm, lipMidY + 0.5);
+      ctx.scale(1.06, 0.92);
+      ctx.fillStyle = preset.lipBarInk;
+      ctx.font = `700 ${Math.round(3.8 * pxPerMm)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText(preset.matsLabel, 0, 0);
+      ctx.restore();
+    }
+    const glueSz = lipH * 0.94;
+    drawGluePrepIcon(ctx, worldToPxX(-m.hx * 0.31 - 12.5), lipMidY - glueSz * 0.5, glueSz, preset.inkColor, preset.lipBarInk, preset.noGlue);
 
-  // 5b. Square glue-prep icon (with diagonal slash on no-glue plates)
-  const glueX = worldToPxX(-36.4);
-  const glueSz = lipH * 0.94;
-  drawGluePrepIcon(ctx, glueX, lipMidY - glueSz * 0.5, glueSz, preset.inkColor, preset.lipBarInk, preset.noGlue);
+    // Right front ear: unified chamfered info bar containing [↑ □ ↑] + [heat icon + HOT SURFACE]
+    const rBarX0 = worldToPxX(m.hx * 0.31 + 8.5);
+    const rBarX1 = worldToPxX(m.hx - 46.5);
+    if (rBarX1 > rBarX0 + 40) {
+      ctx.fillStyle = preset.lipBarBg;
+      ctx.beginPath();
+      ctx.roundRect(rBarX0, lipY0, rBarX1 - rBarX0, lipH, 5);
+      ctx.fill();
 
-  // 5c. Main horizontal info bar pill
-  const barX0 = worldToPxX(-27.6);
-  const barX1 = worldToPxX(68.2);
-  const barW = barX1 - barX0;
-  ctx.fillStyle = preset.lipBarBg;
-  ctx.beginPath();
-  ctx.roundRect(barX0, lipY0, barW, lipH, 6);
-  ctx.fill();
+      const alignH = lipH * 0.72;
+      const a0 = rBarX0 + 5.0 * pxPerMm;
+      drawUpArrowIcon(ctx, a0, lipMidY, alignH, preset.lipBarInk);
+      drawMiniPlateOrientationIcon(ctx, a0 + 6.2 * pxPerMm, lipMidY, alignH, preset.lipBarInk);
+      drawUpArrowIcon(ctx, a0 + 12.4 * pxPerMm, lipMidY, alignH, preset.lipBarInk);
 
-  // Filament list on left of bar (wide industrial uppercase matching Bambu silkscreen)
-  ctx.save();
-  ctx.translate(barX0 + 3.2 * pxPerMm, lipMidY + 0.5);
-  ctx.scale(1.08, 0.92);
-  ctx.fillStyle = preset.lipBarInk;
-  ctx.font = `700 ${Math.round(3.6 * pxPerMm)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-  ctx.fillText(preset.matsLabel, 0, 0);
-  ctx.restore();
-
-  // Stacked two-line HOT / SURFACE + heat icon on right of bar
-  const hotTextX = barX1 - 21.5 * pxPerMm;
-  const heatIconCx = hotTextX - 4.2 * pxPerMm;
-  if (preset.heatIcon === 'waves') {
-    drawHeatWavesIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+      const hotTextX = rBarX1 - 24.0 * pxPerMm;
+      const heatIconCx = hotTextX - 5.2 * pxPerMm;
+      if (preset.heatIcon === 'waves') {
+        drawHeatWavesIcon(ctx, heatIconCx, lipMidY, lipH * 0.74, preset.lipBarInk);
+      } else {
+        drawHotTriangleIcon(ctx, heatIconCx, lipMidY, lipH * 0.74, preset.lipBarInk);
+      }
+      ctx.save();
+      ctx.fillStyle = preset.lipBarInk;
+      const hotFontPx = Math.round(2.55 * pxPerMm);
+      ctx.font = `700 ${hotFontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText('HOT', hotTextX, lipMidY - lipH * 0.19);
+      ctx.fillText('SURFACE', hotTextX, lipMidY + lipH * 0.21);
+      ctx.restore();
+    }
   } else {
-    drawHotTriangleIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+    // A1 mini, P1/X1/A1 (p_series), and P2S: single front-right stepped handle lip
+    const s = m.bedW / 256.0;
+    const stepFrac = profile === 'p2s' ? -0.52 : (profile === 'a1_mini' ? -0.40 : -0.434);
+    const lipStartX = m.hx * stepFrac + (profile === 'a1_mini' ? 9.5 : 12.0);
+    const cutW = profile === 'a1_mini' ? 20.0 : 29.0;
+    const cutX0 = m.hx - (profile === 'a1_mini' ? 6.5 : 10.0) - cutW;
+
+    const markX = worldToPxX(lipStartX);
+    drawMiniLayerStackMark(ctx, markX, lipY0 + lipH * 0.06, 5.2 * s * pxPerMm, lipH * 0.88, preset.inkColor);
+
+    const glueX = worldToPxX(lipStartX + 7.4 * s);
+    const glueSz = lipH * 0.94;
+    drawGluePrepIcon(ctx, glueX, lipMidY - glueSz * 0.5, glueSz, preset.inkColor, preset.lipBarInk, preset.noGlue);
+
+    const alignStartMm = cutX0 - 17.0 * s;
+    const barX0 = worldToPxX(lipStartX + 16.0 * s);
+    const barX1 = worldToPxX(alignStartMm - 4.5 * s);
+    const barW = Math.max(30, barX1 - barX0);
+
+    if (profile === 'p2s') {
+      // P2S crisp silkscreen perimeter accent around the front lip strip
+      ctx.strokeStyle = preset.inkColor;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.roundRect(barX0 - 4, lipY0 - 2, (worldToPxX(cutX0 - 1.5) - barX0) + 6, lipH + 4, 7);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = preset.lipBarBg;
+    ctx.beginPath();
+    ctx.roundRect(barX0, lipY0, barW, lipH, 6);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(barX0 + 3.0 * s * pxPerMm, lipMidY + 0.5);
+    ctx.scale(1.06, 0.92);
+    ctx.fillStyle = preset.lipBarInk;
+    ctx.font = `700 ${Math.round(3.5 * s * pxPerMm)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(preset.matsLabel, 0, 0);
+    ctx.restore();
+
+    if (profile !== 'a1_mini') {
+      const hotTextX = barX1 - 21.5 * s * pxPerMm;
+      const heatIconCx = hotTextX - 4.2 * s * pxPerMm;
+      if (preset.heatIcon === 'waves') {
+        drawHeatWavesIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+      } else {
+        drawHotTriangleIcon(ctx, heatIconCx, lipMidY, lipH * 0.78, preset.lipBarInk);
+      }
+      ctx.save();
+      ctx.fillStyle = preset.lipBarInk;
+      const hotFontPx = Math.round(2.35 * s * pxPerMm);
+      ctx.font = `700 ${hotFontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText('HOT', hotTextX, lipMidY - lipH * 0.19);
+      ctx.fillText('SURFACE', hotTextX, lipMidY + lipH * 0.21);
+      ctx.restore();
+    }
+
+    const alignH = lipH * 0.86;
+    drawUpArrowIcon(ctx, worldToPxX(alignStartMm + 1.5 * s), lipMidY, alignH, preset.inkColor);
+    drawMiniPlateOrientationIcon(ctx, worldToPxX(alignStartMm + 7.2 * s), lipMidY, alignH, preset.inkColor);
+    drawUpArrowIcon(ctx, worldToPxX(alignStartMm + 12.8 * s), lipMidY, alignH, preset.inkColor);
   }
-
-  ctx.save();
-  ctx.fillStyle = preset.lipBarInk;
-  const hotFontPx = Math.round(2.35 * pxPerMm);
-  ctx.font = `700 ${hotFontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
-  ctx.fillText('HOT', hotTextX, lipMidY - lipH * 0.19);
-  ctx.fillText('SURFACE', hotTextX, lipMidY + lipH * 0.21);
-  ctx.restore();
-
-  // 5d. Three alignment / insertion symbols (↑ [plate] ↑) between info bar and slanted cutouts
-  const alignH = lipH * 0.86;
-  drawUpArrowIcon(ctx, worldToPxX(73.4), lipMidY, alignH, preset.inkColor);
-  drawMiniPlateOrientationIcon(ctx, worldToPxX(79.0), lipMidY, alignH, preset.inkColor);
-  drawUpArrowIcon(ctx, worldToPxX(84.6), lipMidY, alignH, preset.inkColor);
 
   ctx.restore();
 
@@ -691,19 +866,13 @@ function getPlateTextures(bedType) {
   normalMap.needsUpdate = true;
 
   const entry = { map, normalMap };
-  _texCache.set(key, entry);
+  _texCache.set(cacheKey, entry);
   return entry;
 }
 
-export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
-  const group = new THREE.Group();
-  group.name = 'BambuBuildPlate';
+function buildPlateGeometries(profile, m) {
+  const shape = buildBambuPlateShape(profile, m);
 
-  const shape = buildBambuPlateShape();
-
-  // 1. Planar top PEI/steel surface with exact mm-to-UV mapping & crisp shadow reception.
-  // Keep `transparent: true` permanently (toggling only `opacity` & `depthWrite`) so orbiting
-  // underneath NEVER triggers a mid-frame WebGL PBR shader recompilation stutter!
   const topGeo = new THREE.ShapeGeometry(shape, 14);
   topGeo.rotateX(-Math.PI / 2);
   const posAttr = topGeo.attributes.position;
@@ -711,10 +880,56 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   for (let i = 0; i < posAttr.count; i++) {
     const wx = posAttr.getX(i);
     const wz = posAttr.getZ(i);
-    uvs[i * 2] = (wx - UV_X0) / (UV_X1 - UV_X0);
-    uvs[i * 2 + 1] = 1.0 - (wz - UV_Z0) / (UV_Z1 - UV_Z0);
+    uvs[i * 2] = (wx - m.uvX0) / (m.uvX1 - m.uvX0);
+    uvs[i * 2 + 1] = 1.0 - (wz - m.uvZ0) / (m.uvZ1 - m.uvZ0);
   }
   topGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+
+  const bodyGeo = new THREE.ExtrudeGeometry(shape, {
+    depth: PLATE_THICK,
+    bevelEnabled: true,
+    bevelThickness: 0.08,
+    bevelSize: 0.08,
+    bevelSegments: 2,
+    curveSegments: 14,
+  });
+  bodyGeo.rotateX(-Math.PI / 2);
+  bodyGeo.translate(0, -PLATE_THICK, 0);
+
+  const pts2d = shape.getSpacedPoints(160);
+  const ghostVerts = new Float32Array((pts2d.length + 1) * 3);
+  for (let i = 0; i <= pts2d.length; i++) {
+    const pt = pts2d[i % pts2d.length];
+    ghostVerts[i * 3] = pt.x;
+    ghostVerts[i * 3 + 1] = PLATE_TOP_Y;
+    ghostVerts[i * 3 + 2] = -pt.y;
+  }
+  const ghostGeo = new THREE.BufferGeometry();
+  ghostGeo.setAttribute('position', new THREE.BufferAttribute(ghostVerts, 3));
+
+  const hw = m.halfW;
+  const hh = m.halfH;
+  const innerVerts = new Float32Array([
+    -hw, PLATE_TOP_Y, -hh,  hw, PLATE_TOP_Y, -hh,
+     hw, PLATE_TOP_Y, -hh,  hw, PLATE_TOP_Y,  hh,
+     hw, PLATE_TOP_Y,  hh, -hw, PLATE_TOP_Y,  hh,
+    -hw, PLATE_TOP_Y,  hh, -hw, PLATE_TOP_Y, -hh,
+  ]);
+  const innerGeo = new THREE.BufferGeometry();
+  innerGeo.setAttribute('position', new THREE.BufferAttribute(innerVerts, 3));
+
+  return { topGeo, bodyGeo, ghostGeo, innerGeo };
+}
+
+export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', initialBedMm = [256, 256], initialModel = 'P1S') {
+  const group = new THREE.Group();
+  group.name = 'BambuBuildPlate';
+
+  let currentBedType = normalizeBedType(initialBedType);
+  let currentBedMm = [Math.max(60, Number(initialBedMm?.[0]) || 256), Math.max(60, Number(initialBedMm?.[1]) || 256)];
+  let currentProfile = normalizePlateProfile(initialModel, currentBedMm);
+  let currentMetrics = getProfileMetrics(currentProfile, currentBedMm[0], currentBedMm[1]);
+  let geos = buildPlateGeometries(currentProfile, currentMetrics);
 
   const topMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -727,28 +942,15 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     opacity: 1.0,
     depthWrite: true,
     polygonOffset: true,
-    // POSITIVE polygonOffset pushes the build plate AWAY from the camera in depth so Layer 1/2 beads
-    // at y >= 0 ALWAYS win depth tests even at grazing angles & 1.0x mobile drag DPR!
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
-  const topMesh = new THREE.Mesh(topGeo, topMat);
+  const topMesh = new THREE.Mesh(geos.topGeo, topMat);
   topMesh.position.y = PLATE_TOP_Y;
   topMesh.receiveShadow = true;
   topMesh.castShadow = false;
   topMesh.renderOrder = -1;
 
-  // 2. Thin 0.55mm spring-steel sheet body (delicate 0.08mm micro-bevel + steel underside)
-  const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-    depth: PLATE_THICK,
-    bevelEnabled: true,
-    bevelThickness: 0.08,
-    bevelSize: 0.08,
-    bevelSegments: 2,
-    curveSegments: 14,
-  });
-  bodyGeo.rotateX(-Math.PI / 2);
-  bodyGeo.translate(0, -PLATE_THICK, 0);
   const underMat = new THREE.MeshStandardMaterial({
     color: 0x5c523e,
     roughness: 0.62,
@@ -773,62 +975,41 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     polygonOffsetFactor: 3,
     polygonOffsetUnits: 3,
   });
-  const bodyMesh = new THREE.Mesh(bodyGeo, [underMat, rimMat]);
+  const bodyMesh = new THREE.Mesh(geos.bodyGeo, [underMat, rimMat]);
   bodyMesh.position.y = PLATE_TOP_Y - 0.18;
   bodyMesh.receiveShadow = false;
   bodyMesh.castShadow = false;
   bodyMesh.renderOrder = -2;
 
-  // 3. Feather-light ghost perimeter silhouette shown ONLY when orbiting underneath (y < 0)
-  const pts2d = shape.getSpacedPoints(140);
-  const ghostVerts = new Float32Array((pts2d.length + 1) * 3);
-  for (let i = 0; i <= pts2d.length; i++) {
-    const pt = pts2d[i % pts2d.length];
-    ghostVerts[i * 3] = pt.x;
-    ghostVerts[i * 3 + 1] = PLATE_TOP_Y;
-    ghostVerts[i * 3 + 2] = -pt.y;
-  }
-  const ghostGeo = new THREE.BufferGeometry();
-  ghostGeo.setAttribute('position', new THREE.BufferAttribute(ghostVerts, 3));
   const ghostMat = new THREE.LineBasicMaterial({
     color: 0xd9be82,
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
   });
-  const ghostOutline = new THREE.Line(ghostGeo, ghostMat);
+  const ghostOutline = new THREE.Line(geos.ghostGeo, ghostMat);
   ghostOutline.visible = false;
   ghostOutline.renderOrder = 5;
 
-  const innerVerts = new Float32Array([
-    -PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,  PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,
-     PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,  PLATE_HALF, PLATE_TOP_Y,  PLATE_HALF,
-     PLATE_HALF, PLATE_TOP_Y,  PLATE_HALF, -PLATE_HALF, PLATE_TOP_Y,  PLATE_HALF,
-    -PLATE_HALF, PLATE_TOP_Y,  PLATE_HALF, -PLATE_HALF, PLATE_TOP_Y, -PLATE_HALF,
-  ]);
-  const innerGeo = new THREE.BufferGeometry();
-  innerGeo.setAttribute('position', new THREE.BufferAttribute(innerVerts, 3));
   const innerMat = new THREE.LineBasicMaterial({
     color: 0x8ea0ba,
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
   });
-  const innerOutline = new THREE.LineSegments(innerGeo, innerMat);
+  const innerOutline = new THREE.LineSegments(geos.innerGeo, innerMat);
   innerOutline.visible = false;
   innerOutline.renderOrder = 5;
 
   group.add(bodyMesh, topMesh, ghostOutline, innerOutline);
 
-  let currentBedType = null;
+  let appliedKey = '';
   let lastSolidOp = 1.0;
 
-  function setBedType(bedType) {
-    const key = normalizeBedType(bedType);
-    if (key === currentBedType) return;
-    currentBedType = key;
+  function applyMaterialForCurrent() {
+    const key = currentBedType;
     const preset = PLATE_PRESETS[key];
-    const tex = getPlateTextures(key);
+    const tex = getPlateTextures(key, currentProfile, currentMetrics);
     topMat.map = tex.map;
     topMat.normalMap = tex.normalMap;
     topMat.normalScale.set(preset.normalScale ?? 0.35, preset.normalScale ?? 0.35);
@@ -839,6 +1020,41 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     rimMat.color.setHex(preset.rimColor);
     underMat.color.setHex(preset.underColor);
     ghostMat.color.setHex(preset.ghostColor);
+    appliedKey = `${key}|${currentProfile}|${Math.round(currentBedMm[0])}x${Math.round(currentBedMm[1])}`;
+  }
+
+  function setBedSize(bedMm, printerModel = null) {
+    const bw = Math.max(60, Number(bedMm?.[0]) || currentBedMm[0] || 256.0);
+    const bh = Math.max(60, Number(bedMm?.[1]) || currentBedMm[1] || 256.0);
+    const nextProfile = normalizePlateProfile(printerModel, [bw, bh]);
+    const sizeChanged = Math.abs(bw - currentBedMm[0]) > 0.01 || Math.abs(bh - currentBedMm[1]) > 0.01;
+    const profChanged = nextProfile !== currentProfile;
+    if (!sizeChanged && !profChanged) {
+      return { bedW: bw, bedH: bh, profile: currentProfile };
+    }
+    currentBedMm = [bw, bh];
+    currentProfile = nextProfile;
+    currentMetrics = getProfileMetrics(currentProfile, bw, bh);
+    const nextGeos = buildPlateGeometries(currentProfile, currentMetrics);
+    topMesh.geometry = nextGeos.topGeo;
+    bodyMesh.geometry = nextGeos.bodyGeo;
+    ghostOutline.geometry = nextGeos.ghostGeo;
+    innerOutline.geometry = nextGeos.innerGeo;
+    geos.topGeo.dispose();
+    geos.bodyGeo.dispose();
+    geos.ghostGeo.dispose();
+    geos.innerGeo.dispose();
+    geos = nextGeos;
+    applyMaterialForCurrent();
+    return { bedW: bw, bedH: bh, profile: currentProfile };
+  }
+
+  function setBedType(bedType) {
+    const key = normalizeBedType(bedType);
+    const fullKey = `${key}|${currentProfile}|${Math.round(currentBedMm[0])}x${Math.round(currentBedMm[1])}`;
+    if (key === currentBedType && appliedKey === fullKey) return;
+    currentBedType = key;
+    applyMaterialForCurrent();
   }
 
   function updateForCamera(camY, backdropName = 'studio') {
@@ -883,10 +1099,10 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
   }
 
   function dispose() {
-    topGeo.dispose();
-    bodyGeo.dispose();
-    ghostGeo.dispose();
-    innerGeo.dispose();
+    geos.topGeo.dispose();
+    geos.bodyGeo.dispose();
+    geos.ghostGeo.dispose();
+    geos.innerGeo.dispose();
     topMat.dispose();
     underMat.dispose();
     rimMat.dispose();
@@ -894,12 +1110,15 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate') {
     innerMat.dispose();
   }
 
-  setBedType(initialBedType);
+  applyMaterialForCurrent();
 
   return {
     group,
     topMesh,
     setBedType,
+    setBedSize,
+    getBedSize: () => [...currentBedMm],
+    getProfile: () => currentProfile,
     getBedType: () => currentBedType,
     getSolidOpacity: () => lastSolidOp,
     updateForCamera,

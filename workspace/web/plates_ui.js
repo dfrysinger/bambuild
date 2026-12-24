@@ -10,7 +10,7 @@ export function createPlatesUI(ctx) {
     $, getState, getPrintMeta, printView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
-    onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, getActivePinId,
+    onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, getActivePinId,
     onTransformsIdle,
   } = ctx;
 
@@ -36,10 +36,9 @@ export function createPlatesUI(ctx) {
   const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
   const projectGroupCache = new Map(); // projectId -> reconciled project folder container
   const collapsedProjectIds = new Set(); // projectId -> collapsed state
-  const expandedProjectPins = new Set(); // projectId -> pins subsection expanded
-  const expandedProjectLint = new Set(); // projectId -> lint subsection expanded
   let openProjectMenuId = null;
   const platePartsCache = new Map(); // plateId -> { sig, objs } (instant revisit preview while server switches active plate)
+  const liveViolationsByPlate = new Map(); // plateId -> { sig, list } (0ms live client-checked blocking violations)
   const SKEL_WIDTHS = [62, 48, 74, 54, 68, 44, 58, 70];
   let dragPayload = null;
   let plateOpBusy = false;
@@ -62,18 +61,40 @@ export function createPlatesUI(ctx) {
     }
   }
 
+  function violationListSig(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    return list.map((v) => `${v.kind || ''}:${v.part_id || ''}:${v.object_id ?? ''}:${v.detail || ''}`).join('|');
+  }
+
+  function recordLiveViolations(blocking) {
+    const pid = activePlateId();
+    if (!pid) return;
+    const nextSig = violationListSig(blocking);
+    const prev = liveViolationsByPlate.get(pid);
+    if (!prev || prev.sig !== nextSig) {
+      liveViolationsByPlate.set(pid, { sig: nextSig, list: blocking });
+      renderPlatesDrawer();
+    }
+  }
+
+  function syncPlateViolations(violations, opts = { focus: false }) {
+    const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+    canvasTools?.syncViolations(blocking, opts);
+    recordLiveViolations(blocking);
+    return blocking;
+  }
+
   function evaluateLiveViolations() {
     const st = getState();
     if (!st || st.world !== 'print' || st.plate_view !== '3d_model') return [];
     const meta = getPrintMeta();
     const liveParts = printView.getLivePartsForViolationCheck?.() || [];
     const viols = detectPlateViolationsClient(liveParts, {
-      bedMm: meta?.bed_mm || [256, 256],
-      excludeMm: meta?.exclude_mm || [0, 0, 18, 28],
+      bedMm: st.bed_mm || meta?.bed_mm || [256, 256],
+      excludeMm: st.exclude_mm || meta?.exclude_mm || [0, 0, 18, 28],
       primeTower: meta?.prime_tower || null,
     });
-    canvasTools?.syncViolations(viols, { focus: false });
-    return viols;
+    return syncPlateViolations(viols, { focus: false });
   }
 
   function enqueuePlateTransform(transforms, { rollbackFn = null, errPrefix = 'Move failed', successToast = null } = {}) {
@@ -114,7 +135,7 @@ export function createPlatesUI(ctx) {
         }
       }
       if (isLatest && !printView.isInteractingWithParts?.()) {
-        canvasTools?.syncViolations(res.violations, { focus: false });
+        syncPlateViolations(res.violations, { focus: false });
       }
       if (successToast && isLatest) {
         toast(successToast, 2000);
@@ -156,7 +177,7 @@ export function createPlatesUI(ctx) {
         plate_id: plateId || activePlateId(),
       });
       if (res.state) await onStateUpdated(res.state, { silent: true });
-      if (Array.isArray(res.violations)) canvasTools?.syncViolations(res.violations);
+      if (Array.isArray(res.violations)) syncPlateViolations(res.violations);
     } catch (e) {
       toast(`${isUndo ? 'Undo' : 'Redo'} failed: ${e.message}`, 2400);
     } finally {
@@ -612,14 +633,231 @@ export function createPlatesUI(ctx) {
       platePartsCache.set(activePl.id, { sig: activePl.thumb_sig || '', objs: activeObjs });
     }
 
+    const allPins = (st.pins || []).filter((p) => p.mode === 'print' || p.mode === 'slice');
+    const activePinId = getActivePinId ? getActivePinId() : null;
+    const pinsByPlateId = new Map();
+    for (const pin of allPins) {
+      let targetPid = pin.plate_id || null;
+      if (!targetPid && pin.project_id) {
+        const ownerProj = projects.find((pr) => pr.id === pin.project_id);
+        targetPid = ownerProj?.plate_ids?.[0] || null;
+      }
+      if (!targetPid) targetPid = plates[0]?.id || null;
+      if (!targetPid) continue;
+      if (!pinsByPlateId.has(targetPid)) pinsByPlateId.set(targetPid, []);
+      pinsByPlateId.get(targetPid).push(pin);
+    }
+    const findingsByPlateId = new Map();
+    for (const pl of plates) {
+      if (Array.isArray(pl.lint_findings) && pl.lint_findings.length) {
+        findingsByPlateId.set(pl.id, pl.lint_findings);
+      }
+    }
+    for (const proj of projects) {
+      for (const f of (proj.lint_findings || [])) {
+        const pid = f.plate_id || proj.plate_ids?.[0];
+        if (!pid) continue;
+        if (!findingsByPlateId.has(pid)) findingsByPlateId.set(pid, []);
+        const arr = findingsByPlateId.get(pid);
+        if (!arr.some((x) => x.id && x.id === f.id)) arr.push(f);
+      }
+    }
+    const violationsForPlate = (pl) => {
+      if (pl.id === effectiveActiveId && liveViolationsByPlate.has(pl.id)) {
+        return liveViolationsByPlate.get(pl.id).list || [];
+      }
+      return Array.isArray(pl.violations) ? pl.violations.filter((v) => v && v.blocking !== false) : [];
+    };
+
+    const normPartName = (s) => String(s || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\.(stl|3mf|obj|step|stp)$/i, '')
+      .replace(/_id_\d+.*$/i, '')
+      .replace(/\s+/g, ' ');
+
+    const matchViolationToObj = (v, objs) => {
+      if (!v || !objs.length) return null;
+      if (v.part_id) {
+        const hit = objs.find((o) => o.part_ids.includes(v.part_id));
+        if (hit) return hit;
+      }
+      if (v.object_id != null && String(v.object_id) !== '') {
+        const oid = String(v.object_id);
+        const hit = objs.find((o) => o.object_id === oid);
+        if (hit) return hit;
+      }
+      if (v.part_name) {
+        const vn = normPartName(v.part_name);
+        const hit = objs.find((o) => normPartName(o.name) === vn);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const matchPinToObj = (pin, objs) => {
+      if (!pin || !objs.length) return null;
+      if (pin.part_id) {
+        const hit = objs.find((o) => o.part_ids.includes(pin.part_id));
+        if (hit) return hit;
+      }
+      if (pin.object_id != null && String(pin.object_id) !== '') {
+        const oid = String(pin.object_id);
+        const hit = objs.find((o) => o.object_id === oid);
+        if (hit) return hit;
+      }
+      if (pin.part_name) {
+        const pn = normPartName(pin.part_name);
+        const hit = objs.find((o) => normPartName(o.name) === pn);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const matchFindingToObj = (f, objs) => {
+      if (!f || !f.object || !objs.length) return null;
+      const fn = normPartName(f.object);
+      if (!fn) return null;
+      const exact = objs.find((o) => normPartName(o.name) === fn);
+      if (exact) return exact;
+      const partial = objs.filter((o) => {
+        const on = normPartName(o.name);
+        return on && (fn.includes(on) || on.includes(fn));
+      });
+      return partial.length === 1 ? partial[0] : null;
+    };
+
+    const createViolationEl = (v, { compact = false } = {}) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'pl-nested-item viol' + (compact ? ' compact' : '');
+      const kindLbl = v.kind === 'prime_tower_collision' ? 'Prime tower'
+        : (v.kind === 'cutter_zone' ? 'Cutter zone' : 'Off plate');
+      const title = compact ? kindLbl : `${v.part_name || 'Part'} · ${kindLbl}`;
+      el.innerHTML = `
+        <span class="pl-ni-ico err" aria-hidden="true">!</span>
+        <span class="pl-ni-body">
+          <span class="pl-ni-title">${escapeHtml(title)}</span>
+          <span class="pl-ni-sub">${escapeHtml(v.detail || 'Outside build plate')}</span>
+        </span>
+      `;
+      el.onclick = (e) => {
+        e.stopPropagation();
+        if (onShowViolation3D) onShowViolation3D(v);
+        else {
+          canvasTools?.showViolationOn3D(v, { focus: true });
+          onCloseDrawer?.();
+        }
+      };
+      return el;
+    };
+
+    const createPinEl = (pin, { compact = false } = {}) => {
+      const el = document.createElement('div');
+      el.className = `pl-nested-item pin ${pin.author || 'human'}` + (compact ? ' compact' : '');
+      if (activePinId && activePinId === pin.id) el.classList.add('active-pin');
+      const targetPv = (pin.plate_view === '3d_sliced' || pin.mode === 'slice' || pin.layer != null) ? '3d_sliced' : '3d_model';
+      const viewTag = targetPv === '3d_sliced' ? (pin.layer != null ? `L${pin.layer}` : 'Sliced') : 'Model';
+      const loc = `${viewTag} (${pin.x}, ${pin.y}${targetPv === '3d_sliced' ? '' : `, ${pin.z}`})`;
+      const heading = pin.note || pin.title || (!compact ? (pin.part_name || pin.part_id) : '') || loc;
+      const subText = pin.note && pin.title && pin.title !== pin.note ? `${pin.title} · ${loc}` : loc;
+      el.innerHTML = `
+        <span class="pl-ni-ico pin" aria-hidden="true">📍</span>
+        <span class="pl-ni-body">
+          <span class="pl-ni-title" title="${escapeHtml(heading)}">${escapeHtml(heading)}</span>
+          <span class="pl-ni-sub">${escapeHtml(subText)}</span>
+        </span>
+        <button class="pin-del" title="Remove pin" type="button">×</button>
+      `;
+      el.onclick = (e) => {
+        if (e.target.closest('.pin-del')) return;
+        e.stopPropagation();
+        if (onClickPin) onClickPin(pin);
+      };
+      el.ondblclick = (e) => {
+        if (e.target.closest('.pin-del')) return;
+        e.stopPropagation();
+        if (onDblClickPin) onDblClickPin(pin);
+      };
+      el.querySelector('.pin-del').onclick = (e) => {
+        e.stopPropagation();
+        if (onDeletePin) onDeletePin(pin);
+      };
+      return el;
+    };
+
+    const createFindingEl = (f, { compact = false } = {}) => {
+      const sev = String(f.severity || 'info').toLowerCase() === 'warning' ? 'warn' : String(f.severity || 'info').toLowerCase();
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = `pl-nested-item lint ${sev}` + (compact ? ' compact' : '');
+      if (st?.selection?.finding_id === f.id) el.classList.add('selected');
+      const heading = f.title || String(f.category || 'Lint').replace(/_/g, ' ');
+      const objPrefix = (!compact && f.object) ? `${f.object} · ` : '';
+      const layMeta = f.layer != null ? `L${f.layer}${f.z != null ? ` (${f.z}mm)` : ''}` : '';
+      el.innerHTML = `
+        <span class="pl-ni-ico ${sev}" aria-hidden="true">${sev === 'error' ? '!' : '⚠'}</span>
+        <span class="pl-ni-body">
+          <span class="pl-ni-title">${escapeHtml(objPrefix + heading)}${layMeta ? ` <span class="pl-ni-meta">${escapeHtml(layMeta)}</span>` : ''}</span>
+          <span class="pl-ni-sub">${escapeHtml(f.summary || f.hint || '')}</span>
+        </span>
+      `;
+      el.onclick = (e) => {
+        e.stopPropagation();
+        if (onClickLintFinding) onClickLintFinding(f);
+      };
+      return el;
+    };
+
+    const appendPlateLevelAnnotations = (plist, pl, { viols = [], pins = [], findings = [] } = {}) => {
+      const hasProcessingLint = pl.lint_status === 'processing' && findings.length === 0;
+      if (!viols.length && !pins.length && !findings.length && !hasProcessingLint) return;
+      const box = document.createElement('div');
+      box.className = 'pl-plate-notes';
+      if (viols.length) {
+        const hdr = document.createElement('div');
+        hdr.className = 'pl-notes-hdr err';
+        hdr.textContent = `Plate Errors (${viols.length})`;
+        box.appendChild(hdr);
+        for (const v of viols) box.appendChild(createViolationEl(v));
+      }
+      if (pins.length) {
+        const hdr = document.createElement('div');
+        hdr.className = 'pl-notes-hdr pin';
+        hdr.textContent = `Plate Pins (${pins.length})`;
+        box.appendChild(hdr);
+        for (const pin of pins) box.appendChild(createPinEl(pin));
+      }
+      if (findings.length || hasProcessingLint) {
+        const hdr = document.createElement('div');
+        hdr.className = 'pl-notes-hdr lint';
+        hdr.textContent = hasProcessingLint ? 'Lint Checks' : `Plate Lint (${findings.length})`;
+        box.appendChild(hdr);
+        if (hasProcessingLint) {
+          const sp = document.createElement('div');
+          sp.className = 'pl-notes-spin';
+          sp.innerHTML = '<span class="pd-mini-spin"></span><span>Analyzing slice…</span>';
+          box.appendChild(sp);
+        } else {
+          for (const f of findings) box.appendChild(createFindingEl(f));
+        }
+      }
+      plist.appendChild(box);
+    };
+
     const activeThumbUrls = new Set();
     const buildPartsContent = (plist, pl, mode, { animateReveal = false, cachedObjs = null } = {}) => {
       plist.innerHTML = '';
+      const plViols = violationsForPlate(pl);
+      const plPins = pinsByPlateId.get(pl.id) || [];
+      const plFindings = findingsByPlateId.get(pl.id) || [];
+
       if (mode === 'empty') {
         const bar = document.createElement('div');
         bar.className = 'pl-parts-bar';
         bar.innerHTML = '<span>0 parts</span>';
         plist.appendChild(bar);
+        appendPlateLevelAnnotations(plist, pl, { viols: plViols, pins: plPins, findings: plFindings });
         return;
       }
 
@@ -649,15 +887,50 @@ export function createPlatesUI(ctx) {
           more.textContent = `+${expected - visibleSkels} more…`;
           plist.appendChild(more);
         }
+        appendPlateLevelAnnotations(plist, pl, { viols: plViols, pins: plPins, findings: plFindings });
         return;
       }
 
+      const partitionItems = (objs) => {
+        const byPart = new Map(objs.map((o) => [o.key, { viols: [], pins: [], findings: [] }]));
+        const plateOnly = { viols: [], pins: [], findings: [] };
+        for (const v of plViols) {
+          const hit = matchViolationToObj(v, objs);
+          if (hit) byPart.get(hit.key).viols.push(v);
+          else plateOnly.viols.push(v);
+        }
+        for (const pin of plPins) {
+          const hit = matchPinToObj(pin, objs);
+          if (hit) byPart.get(hit.key).pins.push(pin);
+          else plateOnly.pins.push(pin);
+        }
+        for (const f of plFindings) {
+          const hit = matchFindingToObj(f, objs);
+          if (hit) byPart.get(hit.key).findings.push(f);
+          else plateOnly.findings.push(f);
+        }
+        return { byPart, plateOnly };
+      };
+
+      const renderPartChildren = (parentEl, bucket) => {
+        if (!bucket || (!bucket.viols.length && !bucket.pins.length && !bucket.findings.length)) return;
+        const sub = document.createElement('div');
+        sub.className = 'pl-part-children';
+        for (const v of bucket.viols) sub.appendChild(createViolationEl(v, { compact: true }));
+        for (const pin of bucket.pins) sub.appendChild(createPinEl(pin, { compact: true }));
+        for (const f of bucket.findings) sub.appendChild(createFindingEl(f, { compact: true }));
+        parentEl.appendChild(sub);
+      };
+
       if (mode === 'cached' && cachedObjs) {
+        const { byPart, plateOnly } = partitionItems(cachedObjs);
         const bar = document.createElement('div');
         bar.className = 'pl-parts-bar';
         bar.innerHTML = `<span>${cachedObjs.length} part${cachedObjs.length === 1 ? '' : 's'}</span><span class="pl-skel-pill" aria-hidden="true"></span>`;
         plist.appendChild(bar);
         for (const obj of cachedObjs) {
+          const block = document.createElement('div');
+          block.className = 'pl-part-block';
           const row = document.createElement('div');
           row.className = 'pl-preview-row' + (obj.hidden ? ' is-hidden' : '');
           row.innerHTML = `
@@ -666,11 +939,15 @@ export function createPlatesUI(ctx) {
             <span class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" aria-hidden="true">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</span>
             <span class="pl-grip" aria-hidden="true">${SVG_GRIP}</span>
           `;
-          plist.appendChild(row);
+          block.appendChild(row);
+          renderPartChildren(block, byPart.get(obj.key));
+          plist.appendChild(block);
         }
+        appendPlateLevelAnnotations(plist, pl, plateOnly);
         return;
       }
 
+      const { byPart, plateOnly } = partitionItems(activeObjs);
       const bar = document.createElement('div');
       bar.className = 'pl-parts-bar';
       const isObjSel = (o) => o.part_ids.some((id) => printView.selectedIds.has(id));
@@ -716,10 +993,15 @@ export function createPlatesUI(ctx) {
 
       activeObjs.forEach((obj, objIdx) => {
         const isSel = isObjSel(obj);
+        const bucket = byPart.get(obj.key);
+        const hasErr = Boolean(bucket?.viols?.length);
+        const block = document.createElement('div');
+        block.className = 'pl-part-block' + (hasErr ? ' has-err' : '');
         const row = document.createElement('div');
         row.className = 'pl-part-row'
           + (isSel ? ' checked' : '')
           + (obj.hidden ? ' is-hidden' : '')
+          + (hasErr ? ' has-err' : '')
           + (animateReveal ? ' ui-reveal' : '');
         if (animateReveal) row.style.setProperty('--reveal-i', String(Math.min(objIdx, 6)));
 
@@ -779,8 +1061,12 @@ export function createPlatesUI(ctx) {
             toast(err.message, 2500);
           }
         };
-        plist.appendChild(row);
+        block.appendChild(row);
+        renderPartChildren(block, bucket);
+        plist.appendChild(block);
       });
+
+      appendPlateLevelAnnotations(plist, pl, plateOnly);
     };
 
     const getOrCreateCard = (pl) => {
@@ -918,16 +1204,46 @@ export function createPlatesUI(ctx) {
       if (entry.titleEl.textContent !== fullTitle) entry.titleEl.textContent = fullTitle;
 
       const sqJob = st.slice_queue?.by_plate?.[pl.id] || null;
-      const nextMetaHtml = isBusy
+      const plViols = violationsForPlate(pl);
+      const plPins = pinsByPlateId.get(pl.id) || [];
+      const plFindings = findingsByPlateId.get(pl.id) || [];
+      const plBadges = [];
+      if (plViols.length > 0) {
+        plBadges.push(`<span class="pl-mini-pill err" data-pl-badge="err" title="${plViols.length} layout error${plViols.length === 1 ? '' : 's'}">!${plViols.length}</span>`);
+      }
+      if (plPins.length > 0) {
+        plBadges.push(`<span class="pl-mini-pill pin" data-pl-badge="pin" title="${plPins.length} pin${plPins.length === 1 ? '' : 's'}">📍${plPins.length}</span>`);
+      }
+      if (pl.lint_status === 'processing') {
+        plBadges.push(`<span class="pl-mini-pill proc" title="Checking slice…"><span class="pd-mini-spin"></span></span>`);
+      } else if (plFindings.length > 0) {
+        const pSev = pl.lint_severity === 'error' ? 'err' : (pl.lint_severity === 'warn' ? 'warn' : 'info');
+        plBadges.push(`<span class="pl-mini-pill lint ${pSev}" data-pl-badge="lint" title="${plFindings.length} lint finding${plFindings.length === 1 ? '' : 's'}">⚠${plFindings.length}</span>`);
+      }
+      const plBadgeHtml = plBadges.length ? `<span class="pl-card-pills">${plBadges.join('')}</span>` : '';
+      const nextMetaHtml = (isBusy
         ? `<span class="pd-mini-spin"></span><span>Consolidating…</span>`
         : (sqJob?.state === 'running'
           ? `<span class="pd-mini-spin"></span><span>Slicing…</span>`
           : (sqJob?.state === 'queued'
             ? `<span class="pl-dot warn"></span><span>Queued (#${sqJob.position || 1})</span>`
-            : `<span class="pl-dot ${pl.has_gcode ? 'ok' : 'warn'}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`));
+            : `<span class="pl-dot ${plViols.length > 0 ? 'err' : (pl.has_gcode ? 'ok' : 'warn')}"></span><span>${partCount} part${partCount === 1 ? '' : 's'}${weightLabel}</span>`)))
+        + plBadgeHtml;
       if (entry.metaHtml !== nextMetaHtml) {
         entry.metaEl.innerHTML = nextMetaHtml;
         entry.metaHtml = nextMetaHtml;
+        entry.metaEl.querySelectorAll('[data-pl-badge]').forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            if (plateSelectMode) return;
+            if (!entry.isAct) {
+              requestPlateSwitch(entry.id, { expand: true });
+            } else {
+              expandedPlateIds.add(entry.id);
+              renderPlatesDrawer();
+            }
+          };
+        });
       }
 
       entry.expBtn.classList.toggle('hidden', plateSelectMode);
@@ -1008,15 +1324,18 @@ export function createPlatesUI(ctx) {
           openAccordion(wrap);
         } else {
           openAccordion(entry.partsWrap);
+          const annotSig = `${violationListSig(plViols)}|${plPins.map((x) => `${x.id}:${x.note || ''}:${activePinId === x.id}`).join(',')}|${plFindings.length}:${pl.lint_status || ''}:${st?.selection?.finding_id || ''}`;
           const stayOnSameSkeleton = (
             nextMode === 'skeleton'
             && entry.partsMode === 'skeleton'
             && entry.skelCount === expectedCount
+            && entry.annotSig === annotSig
           );
           if (!stayOnSameSkeleton) {
             const animateReveal = (entry.partsMode === 'skeleton' && nextMode === 'real');
             entry.partsMode = nextMode;
             entry.skelCount = expectedCount;
+            entry.annotSig = annotSig;
             buildPartsContent(entry.partsList, pl, nextMode, {
               animateReveal,
               cachedObjs: hasValidCache ? cached.objs : null,
@@ -1053,8 +1372,6 @@ export function createPlatesUI(ctx) {
       }
     }
 
-    const allPins = (st.pins || []).filter((p) => p.mode === 'print' || p.mode === 'slice');
-    const activePinId = getActivePinId ? getActivePinId() : null;
     const plateById = new Map(plates.map((p) => [p.id, p]));
 
     const getOrCreateProjectGroup = (proj) => {
@@ -1075,8 +1392,6 @@ export function createPlatesUI(ctx) {
         </div>
         <div class="proj-body">
           <div class="proj-plates"></div>
-          <div class="proj-sub pins hidden"></div>
-          <div class="proj-sub lint hidden"></div>
         </div>
       `;
       const newCard = document.createElement('div');
@@ -1106,8 +1421,6 @@ export function createPlatesUI(ctx) {
         menuEl: root.querySelector('.proj-menu'),
         bodyEl: root.querySelector('.proj-body'),
         platesBox: root.querySelector('.proj-plates'),
-        pinsBox: root.querySelector('.proj-sub.pins'),
-        lintBox: root.querySelector('.proj-sub.lint'),
         newCard,
       };
       g.toggleBtn.onclick = () => {
@@ -1156,8 +1469,10 @@ export function createPlatesUI(ctx) {
         g.titleEl.title = proj.source_file || proj.name;
         g.chevEl.classList.toggle('open', !isCollapsed);
 
-        // Project header status badges: plate count, pin count, lint status/count
-        const projPins = allPins.filter((pin) => pin.project_id === proj.id || (pin.plate_id && projPlateIdSet.has(pin.plate_id)));
+        // Project header summary badges (errors, pins, lint live inside each plate & part below!)
+        const projPlates = projPlateIds.map((pid) => plateById.get(pid)).filter(Boolean);
+        const projViolCount = projPlates.reduce((acc, pl) => acc + violationsForPlate(pl).length, 0);
+        const projPinCount = projPlates.reduce((acc, pl) => acc + (pinsByPlateId.get(pl.id)?.length || 0), 0);
         const projFindings = proj.lint_findings || [];
         const lintStatus = proj.lint_status || 'unsliced';
         const lintCount = proj.lint_count ?? projFindings.length;
@@ -1165,8 +1480,11 @@ export function createPlatesUI(ctx) {
 
         const badgeParts = [];
         badgeParts.push(`<span class="proj-pill pl" title="${projPlateIds.length} plate${projPlateIds.length === 1 ? '' : 's'}">${projPlateIds.length}p</span>`);
-        if (projPins.length > 0) {
-          badgeParts.push(`<button class="proj-pill pin" data-proj-jump="pins" type="button" title="${projPins.length} pin${projPins.length === 1 ? '' : 's'}">📍${projPins.length}</button>`);
+        if (projViolCount > 0) {
+          badgeParts.push(`<button class="proj-pill lint err" data-proj-jump="err" type="button" title="${projViolCount} layout error${projViolCount === 1 ? '' : 's'}">!${projViolCount}</button>`);
+        }
+        if (projPinCount > 0) {
+          badgeParts.push(`<button class="proj-pill pin" data-proj-jump="pins" type="button" title="${projPinCount} pin${projPinCount === 1 ? '' : 's'}">📍${projPinCount}</button>`);
         }
         if (lintStatus === 'processing') {
           badgeParts.push(`<span class="proj-pill lint proc" title="Running lint checks…"><span class="pd-mini-spin"></span></span>`);
@@ -1177,19 +1495,28 @@ export function createPlatesUI(ctx) {
           badgeParts.push(`<span class="proj-pill lint ok" title="Clean slice — no lint findings">✓</span>`);
         }
         g.badgesEl.innerHTML = badgeParts.join('');
+        const jumpToPlateWith = (predicate) => {
+          collapsedProjectIds.delete(proj.id);
+          const target = projPlates.find(predicate) || projPlates[0];
+          if (!target) { renderPlatesDrawer(); return; }
+          if (target.id !== effectiveActiveId) {
+            requestPlateSwitch(target.id, { expand: true });
+          } else {
+            expandedPlateIds.add(target.id);
+            renderPlatesDrawer();
+          }
+        };
+        g.badgesEl.querySelector('[data-proj-jump="err"]')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          jumpToPlateWith((pl) => violationsForPlate(pl).length > 0);
+        });
         g.badgesEl.querySelector('[data-proj-jump="pins"]')?.addEventListener('click', (e) => {
           e.stopPropagation();
-          collapsedProjectIds.delete(proj.id);
-          if (expandedProjectPins.has(proj.id)) expandedProjectPins.delete(proj.id);
-          else expandedProjectPins.add(proj.id);
-          renderPlatesDrawer();
+          jumpToPlateWith((pl) => (pinsByPlateId.get(pl.id)?.length || 0) > 0);
         });
         g.badgesEl.querySelector('[data-proj-jump="lint"]')?.addEventListener('click', (e) => {
           e.stopPropagation();
-          collapsedProjectIds.delete(proj.id);
-          if (expandedProjectLint.has(proj.id)) expandedProjectLint.delete(proj.id);
-          else expandedProjectLint.add(proj.id);
-          renderPlatesDrawer();
+          jumpToPlateWith((pl) => (findingsByPlateId.get(pl.id)?.length || 0) > 0);
         });
 
         // Project ⋯ dropdown menu
@@ -1232,109 +1559,6 @@ export function createPlatesUI(ctx) {
             const cur = g.platesBox.children[i];
             if (cur !== node) g.platesBox.insertBefore(node, cur || null);
           });
-
-          // Scoped Pins subsection inside this project
-          if (projPins.length > 0 && !plateSelectMode) {
-            g.pinsBox.classList.remove('hidden');
-            const pinsOpen = expandedProjectPins.has(proj.id);
-            g.pinsBox.innerHTML = `
-              <button class="proj-sub-head" type="button">
-                <span class="proj-sub-chev ${pinsOpen ? 'open' : ''}">${SVG_CHEVRON}</span>
-                <span>Pins</span>
-                <span class="badge">${projPins.length}</span>
-              </button>
-              <div class="proj-sub-list ${pinsOpen ? '' : 'hidden'}"></div>
-            `;
-            g.pinsBox.querySelector('.proj-sub-head').onclick = () => {
-              if (expandedProjectPins.has(proj.id)) expandedProjectPins.delete(proj.id);
-              else expandedProjectPins.add(proj.id);
-              renderPlatesDrawer();
-            };
-            if (pinsOpen) {
-              const pList = g.pinsBox.querySelector('.proj-sub-list');
-              for (const pin of projPins) {
-                const el = document.createElement('div');
-                el.className = `pin-row ${pin.author || 'human'}`;
-                if (activePinId && activePinId === pin.id) el.classList.add('active-pin');
-                const pinPlate = pin.plate_id ? plateById.get(pin.plate_id) : null;
-                const plLabel = pinPlate
-                  ? (pinPlate.name && !pinPlate.name.toLowerCase().startsWith('plate ') ? pinPlate.name : `P${pinPlate.plate_num}`)
-                  : (pin.plate_name || '');
-                const plateTag = plLabel ? `${plLabel} · ` : '';
-                const targetPv = (pin.plate_view === '3d_sliced' || pin.mode === 'slice' || pin.layer != null) ? '3d_sliced' : '3d_model';
-                const viewTag = targetPv === '3d_sliced' ? (pin.layer != null ? `L${pin.layer} ` : 'Sliced ') : 'Model ';
-                const loc = `${viewTag}(${pin.x}, ${pin.y}${targetPv === '3d_sliced' ? '' : `, ${pin.z}`})`;
-                const heading = pin.title || pin.part_name || pin.part_id || loc;
-                el.innerHTML = `
-                  <div class="pin-body">
-                    <div class="pin-title" title="${escapeHtml(heading)}">${escapeHtml(heading)}</div>
-                    ${pin.note ? `<div class="pin-note">${escapeHtml(pin.note)}</div>` : ''}
-                    <div class="pin-meta">${escapeHtml(pin.id)} · ${escapeHtml(plateTag + loc)}</div>
-                  </div>
-                  <button class="pin-del" title="Remove" type="button">×</button>
-                `;
-                el.onclick = (e) => {
-                  if (e.target.closest('.pin-del')) return;
-                  if (onClickPin) onClickPin(pin);
-                };
-                el.ondblclick = (e) => {
-                  if (e.target.closest('.pin-del')) return;
-                  if (onDblClickPin) onDblClickPin(pin);
-                };
-                el.querySelector('.pin-del').onclick = (e) => {
-                  e.stopPropagation();
-                  if (onDeletePin) onDeletePin(pin);
-                };
-                pList.appendChild(el);
-              }
-            }
-          } else {
-            g.pinsBox.classList.add('hidden');
-            g.pinsBox.innerHTML = '';
-          }
-
-          // Scoped Lint Findings subsection inside this project
-          if ((lintStatus === 'processing' || projFindings.length > 0) && !plateSelectMode) {
-            g.lintBox.classList.remove('hidden');
-            const lintOpen = expandedProjectLint.has(proj.id);
-            g.lintBox.innerHTML = `
-              <button class="proj-sub-head" type="button">
-                <span class="proj-sub-chev ${lintOpen ? 'open' : ''}">${SVG_CHEVRON}</span>
-                <span>Lint Findings</span>
-                <span class="badge">${lintStatus === 'processing' ? '…' : projFindings.length}</span>
-              </button>
-              <div class="proj-sub-list ${lintOpen ? '' : 'hidden'}"></div>
-            `;
-            g.lintBox.querySelector('.proj-sub-head').onclick = () => {
-              if (expandedProjectLint.has(proj.id)) expandedProjectLint.delete(proj.id);
-              else expandedProjectLint.add(proj.id);
-              renderPlatesDrawer();
-            };
-            if (lintOpen) {
-              const lList = g.lintBox.querySelector('.proj-sub-list');
-              if (lintStatus === 'processing' && !projFindings.length) {
-                lList.innerHTML = '<div class="muted" style="padding:6px;display:flex;align-items:center;gap:6px"><span class="pd-mini-spin"></span><span>Analyzing slice…</span></div>';
-              } else {
-                for (const f of projFindings) {
-                  const el = document.createElement('div');
-                  el.className = `finding-card ${f.severity || 'info'}`;
-                  if (st?.selection?.finding_id === f.id) el.classList.add('selected');
-                  const heading = f.title || String(f.category || 'Lint').replace(/_/g, ' ');
-                  const plTag = projPlateIds.length > 1 ? `P${f.plate_num || 1} · ` : '';
-                  const objTag = f.object ? `${f.object} · ` : '';
-                  const hintHtml = f.hint ? `<div class="finding-hint">${escapeHtml(f.hint)}</div>` : '';
-                  el.innerHTML = `<div class="finding-meta">${escapeHtml(plTag + objTag + heading)} · L${f.layer} (z=${f.z}mm)</div><div>${escapeHtml(f.summary)}</div>${hintHtml}`;
-                  el.onclick = () => {
-                    if (onClickLintFinding) onClickLintFinding(f);
-                  };
-                  lList.appendChild(el);
-                }
-              }
-            }
-          } else {
-            g.lintBox.classList.add('hidden');
-            g.lintBox.innerHTML = '';
-          }
         }
         desiredNodes.push(g.root);
       }
@@ -1614,6 +1838,7 @@ export function createPlatesUI(ctx) {
     setSelectMode: (val) => { selectMode = Boolean(val); },
     enqueuePlateTransform,
     evaluateLiveViolations,
+    onViolationsSynced: recordLiveViolations,
   });
 
   initPlatesToolbar();
@@ -1635,7 +1860,7 @@ export function createPlatesUI(ctx) {
     runConsolidate,
     showViolationOn3D: canvasTools.showViolationOn3D,
     clearViolation: canvasTools.clearViolation,
-    syncViolations: canvasTools.syncViolations,
+    syncViolations: syncPlateViolations,
     evaluateLiveViolations,
     hasPendingTransforms: () => pendingTransformCount > 0,
     doPlateUndo,

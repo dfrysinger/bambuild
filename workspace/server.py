@@ -526,6 +526,7 @@ class WorkspaceHub:
             st["can_redo"] = bool(sess and sess.redo_stack)
             if act_pl is not None:
                 st["bed_type"] = self._bed_type_for_plate_locked(act_pl)
+            st["plates"] = self._public_plates()
             # Surface any failed background save across ALL sessions (never silently hide an error on another plate!)
             err_status = None
             for s_item in self.plate_sessions.values():
@@ -543,7 +544,13 @@ class WorkspaceHub:
             else:
                 st["save_status"] = {"state": "saved", "error": None, "dirty": False, "retry_count": 0}
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
-        st["selected_printer_id"] = self.orchestrator.selected_printer_id
+        pr_id = self.orchestrator.selected_printer_id
+        st["selected_printer_id"] = pr_id
+        pr_sel = self.printer_mgr.get(pr_id) if hasattr(self, "printer_mgr") else None
+        st["bed_mm"] = [float(x) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)]
+        st["exclude_mm"] = [float(x) for x in ((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)]
+        st["selected_printer_model"] = (pr_sel or {}).get("model") or ""
+        st["selected_printer_name"] = (pr_sel or {}).get("name") or ""
         return st
 
     def get_pre_gzip(self, buf):
@@ -798,19 +805,70 @@ class WorkspaceHub:
         pl["_bed_type"] = bt
         return bt
 
+    def _plate_violations_cached_locked(self, pl, bed_mm, excl_mm):
+        """Return blocking layout violations for a plate using cached loaded mesh metadata (<0.2ms)."""
+        mesh = pl.get("_loaded_mesh")
+        if not isinstance(mesh, dict) and pl.get("id") == self.state.get("active_plate_id"):
+            mesh = self.print_loaded_mesh
+        if not isinstance(mesh, dict):
+            return []
+        parts = mesh.get("parts") or []
+        if not parts:
+            return []
+        pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
+        pt_key = (
+            bool(pt_info.get("active")),
+            bool(pt_info.get("enabled")),
+            tuple(pt_info.get("rect_mm") or ()),
+            tuple(pt_info.get("brim_rect_mm") or ()),
+        ) if isinstance(pt_info, dict) else None
+        cache_key = (id(mesh), pl.get("layout_rev"), tuple(bed_mm), tuple(excl_mm), pt_key)
+        cached = pl.get("_viol_cache")
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            return cached[1]
+        try:
+            viols = layout.detect_plate_violations(
+                parts, bed_mm=tuple(bed_mm), exclude_mm=tuple(excl_mm), prime_tower=pt_info,
+            )
+            blocking = [v for v in (viols or []) if v.get("blocking", True)]
+        except Exception:
+            blocking = []
+        pl["_viol_cache"] = (cache_key, blocking)
+        return blocking
+
     def _public_plates(self):
         pins = self.state.get("pins") or []
         pin_counts = {}
         for pin in pins:
             if pin.get("mode") in ("print", "slice") and pin.get("plate_id"):
                 pin_counts[pin["plate_id"]] = pin_counts.get(pin["plate_id"], 0) + 1
+        pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
+        bed_mm = tuple((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+        excl_mm = tuple((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+        sev_rank = {"error": 3, "warn": 2, "warning": 2, "info": 1, "clean": 0}
         out = []
         for pl in self.plates:
             proj_id = self._plate_project_id_locked(pl)
             src_file = self._plate_source_file_locked(pl)
             rep = pl.get("_lint_report") if isinstance(pl.get("_lint_report"), dict) else None
             lint_status = rep.get("status", "ready") if rep else ("ready" if pl.get("has_gcode") else "unsliced")
-            lint_count = len(rep.get("findings") or []) if rep else 0
+            pl_findings = []
+            worst_sev = "clean"
+            if rep:
+                for f in (rep.get("findings") or []):
+                    fcopy = dict(f)
+                    fcopy["plate_id"] = pl["id"]
+                    fcopy["plate_num"] = pl.get("plate_num", 1)
+                    fcopy["plate_name"] = pl.get("name") or f"Plate {pl.get('plate_num', 1)}"
+                    pl_findings.append(fcopy)
+                    fsev = str(f.get("severity") or "info").lower()
+                    if fsev == "warning":
+                        fsev = "warn"
+                    if sev_rank.get(fsev, 1) > sev_rank.get(worst_sev, 0):
+                        worst_sev = fsev
+            lint_count = len(pl_findings)
+            lint_sev = worst_sev if pl_findings else ("clean" if pl.get("has_gcode") else "unsliced")
+            pl_viols = self._plate_violations_cached_locked(pl, bed_mm, excl_mm)
             out.append({
                 "id": pl["id"],
                 "project_id": proj_id,
@@ -829,6 +887,10 @@ class WorkspaceHub:
                 "pin_count": pin_counts.get(pl["id"], 0),
                 "lint_count": lint_count,
                 "lint_status": lint_status,
+                "lint_severity": lint_sev,
+                "lint_findings": pl_findings[:80],
+                "violation_count": len(pl_viols),
+                "violations": pl_viols[:40],
                 "camera_print": (pl.get("view_state") or {}).get("camera_print"),
                 "bed_type": self._bed_type_for_plate_locked(pl),
                 "plate_view": (pl.get("view_state") or {}).get("plate_view"),
@@ -2357,7 +2419,13 @@ class WorkspaceHub:
                 a = self.print_loaded_mesh
                 pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else {}
-            pt_info = self._prime_tower_for_plate_locked(pl, a)
+            pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
+            bed_mm = [float(x) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)]
+            excl_mm = [float(x) for x in ((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)]
+            extra["bed_mm"] = bed_mm
+            extra["exclude_mm"] = excl_mm
+            extra["printer_model"] = (pr_sel or {}).get("model") or ""
+            pt_info = self._prime_tower_for_plate_locked(pl, a, bed_mm=tuple(bed_mm))
             if pt_info is not None:
                 extra["prime_tower"] = pt_info
             f_pl = (pl or {}).get("file") or (a or {}).get("file")

@@ -208,50 +208,27 @@ export class AssemblyView {
     this.scene.add(this.grid);
 
     if (this.buildPlateMode) {
-      // Realistic procedural Bambu Lab 256×256 spring-steel plate (matches active bed_type & fades cleanly underneath)
+      this._bedMm = [256.0, 256.0];
+      this._excludeMm = [0.0, 0.0, 18.0, 28.0];
+      this._printerModel = 'P1S';
+      this._hasCutterZone = true;
+      this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
+
+      // Realistic procedural Bambu Lab spring-steel plate (matches active bed_type & printer bed_mm, fades cleanly underneath)
       this.bambuPlate = createBambuBuildPlate('Textured PEI Plate');
       this.scene.add(this.bambuPlate.group);
       this.grid.visible = false; // silkscreen grid lives on the physical plate above; reference grid fades in underneath
 
-      // P1S front-left 18x28 mm filament-cutter exclusion zone (CAD x:[0,18], y:[0,28] -> Three X:[-128,-110], Z:[100,128])
+      // Printer-specific filament-cutter exclusion zone (e.g. P1S/X1C 18x28mm; hidden on A1/A1 mini/H2D)
       // Styled identically to the 2D Prime Tower keep-out footprint (translucent pad + crisp border + 45° diagonal hatch)
       this.cutterZoneGroup = new THREE.Group();
       this._cutterAlert = false;
-      const czFill = new THREE.Mesh(
-        new THREE.PlaneGeometry(18, 28),
-        new THREE.MeshBasicMaterial({ color: 0x6ea8f0, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
-      );
-      czFill.rotation.x = -Math.PI / 2;
-      czFill.position.set(-119, 0.02, 114);
-      czFill.renderOrder = 212;
-      const czEdgeVerts = new Float32Array([
-        -128, 0.05, 100, -110, 0.05, 100,
-        -110, 0.05, 100, -110, 0.05, 128,
-        -110, 0.05, 128, -128, 0.05, 128,
-        -128, 0.05, 128, -128, 0.05, 100,
-      ]);
-      const czEdgeGeo = new THREE.BufferGeometry();
-      czEdgeGeo.setAttribute('position', new THREE.BufferAttribute(czEdgeVerts, 3));
-      const czEdge = new THREE.LineSegments(czEdgeGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.88 }));
-      czEdge.renderOrder = 214;
-      const czHatchVerts = [];
-      const czHw = 9.0, czHd = 14.0, czStep = 4.6;
-      for (let c = -(czHw + czHd) + czStep; c < (czHw + czHd); c += czStep) {
-        const xMin = Math.max(-czHw, c - czHd);
-        const xMax = Math.min(czHw, c + czHd);
-        if (xMax - xMin > 0.6) {
-          czHatchVerts.push(-119 + xMin, 0.045, 114 + (xMin - c), -119 + xMax, 0.045, 114 + (xMax - c));
-        }
-      }
-      const czHatchGeo = new THREE.BufferGeometry();
-      czHatchGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(czHatchVerts), 3));
-      const czHatch = new THREE.LineSegments(czHatchGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.30 }));
-      czHatch.renderOrder = 213;
-      this._cutterFillMat = czFill.material;
-      this._cutterEdgeMat = czEdge.material;
-      this._cutterHatchMat = czHatch.material;
-      this.cutterZoneGroup.add(czFill, czHatch, czEdge);
+      this._cutterFillMat = null;
+      this._cutterEdgeMat = null;
+      this._cutterHatchMat = null;
       this.scene.add(this.cutterZoneGroup);
+      this._syncBedTransform();
+      this._rebuildCutterZone();
 
       // 3D Prime Tower preview group (shown in Model view on multi-color plates when enabled)
       this.primeTowerGroup = new THREE.Group();
@@ -1115,7 +1092,7 @@ export class AssemblyView {
           this.grid.material.opacity = gOp;
         }
       }
-      if (this.cutterZoneGroup && !this._cutterAlert) {
+      if (this.cutterZoneGroup && this._hasCutterZone && !this._cutterAlert) {
         const czScale = Math.max(0.18, solidOp);
         if (this._cutterFillMat) this._cutterFillMat.opacity = 0.18 * solidOp;
         if (this._cutterEdgeMat) this._cutterEdgeMat.opacity = 0.88 * czScale;
@@ -1566,6 +1543,123 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  _syncBedTransform() {
+    if (!this.buildPlateMode) return;
+    const bedW = Number(this._bedMm?.[0]) || 256.0;
+    const bedH = Number(this._bedMm?.[1]) || 256.0;
+    const { cx, cy } = this.originOffset;
+    const px = bedW * 0.5 - cx;
+    const pz = -(bedH * 0.5 - cy);
+    if (this.bambuPlate) {
+      this.bambuPlate.setBedSize([bedW, bedH], this._printerModel);
+      this.bambuPlate.group.position.set(px, 0, pz);
+    }
+    if (this.grid) {
+      this.grid.scale.set(bedW / 256.0, 1.0, bedH / 256.0);
+      this.grid.position.set(px, 0, pz);
+    }
+  }
+
+  _rebuildCutterZone() {
+    if (!this.cutterZoneGroup) return;
+    while (this.cutterZoneGroup.children.length) {
+      const ch = this.cutterZoneGroup.children.pop();
+      this._disposeObject3D(ch, { disposeGeos: true });
+    }
+    this._cutterFillMat = null;
+    this._cutterEdgeMat = null;
+    this._cutterHatchMat = null;
+
+    const ex = this._excludeMm || [0, 0, 0, 0];
+    const x0 = Number(ex[0]) || 0;
+    const y0 = Number(ex[1]) || 0;
+    const x1 = Number(ex[2]) || 0;
+    const y1 = Number(ex[3]) || 0;
+    const w = x1 - x0;
+    const d = y1 - y0;
+    if (w <= 0.1 || d <= 0.1) {
+      this._hasCutterZone = false;
+      this.cutterZoneGroup.visible = false;
+      return;
+    }
+
+    this._hasCutterZone = true;
+    const { cx, cy } = this.originOffset;
+    const tx0 = x0 - cx;
+    const tx1 = x1 - cx;
+    const tz0 = -(y1 - cy);
+    const tz1 = -(y0 - cy);
+    const tcx = (tx0 + tx1) * 0.5;
+    const tcz = (tz0 + tz1) * 0.5;
+
+    const czFill = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, d),
+      new THREE.MeshBasicMaterial({ color: 0x6ea8f0, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
+    );
+    czFill.rotation.x = -Math.PI / 2;
+    czFill.position.set(tcx, 0.02, tcz);
+    czFill.renderOrder = 212;
+
+    const czEdgeVerts = new Float32Array([
+      tx0, 0.05, tz0, tx1, 0.05, tz0,
+      tx1, 0.05, tz0, tx1, 0.05, tz1,
+      tx1, 0.05, tz1, tx0, 0.05, tz1,
+      tx0, 0.05, tz1, tx0, 0.05, tz0,
+    ]);
+    const czEdgeGeo = new THREE.BufferGeometry();
+    czEdgeGeo.setAttribute('position', new THREE.BufferAttribute(czEdgeVerts, 3));
+    const czEdge = new THREE.LineSegments(czEdgeGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.88 }));
+    czEdge.renderOrder = 214;
+
+    const czHatchVerts = [];
+    const czHw = w * 0.5, czHd = d * 0.5, czStep = 4.6;
+    for (let c = -(czHw + czHd) + czStep; c < (czHw + czHd); c += czStep) {
+      const xMin = Math.max(-czHw, c - czHd);
+      const xMax = Math.min(czHw, c + czHd);
+      if (xMax - xMin > 0.6) {
+        czHatchVerts.push(tcx + xMin, 0.045, tcz + (xMin - c), tcx + xMax, 0.045, tcz + (xMax - c));
+      }
+    }
+    const czHatchGeo = new THREE.BufferGeometry();
+    czHatchGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(czHatchVerts), 3));
+    const czHatch = new THREE.LineSegments(czHatchGeo, new THREE.LineBasicMaterial({ color: 0xb8d7ff, transparent: true, opacity: 0.30 }));
+    czHatch.renderOrder = 213;
+
+    this._cutterFillMat = czFill.material;
+    this._cutterEdgeMat = czEdge.material;
+    this._cutterHatchMat = czHatch.material;
+    this.cutterZoneGroup.add(czFill, czHatch, czEdge);
+    this.cutterZoneGroup.visible = true;
+    this.setCutterZoneAlert(this._cutterAlert);
+  }
+
+  setBedDimensions(bedMm, excludeMm, printerModel = null) {
+    if (!this.buildPlateMode) return;
+    const nextBed = (Array.isArray(bedMm) && bedMm.length >= 2)
+      ? [Math.max(60, Number(bedMm[0]) || 256), Math.max(60, Number(bedMm[1]) || 256)]
+      : this._bedMm;
+    const nextEx = (Array.isArray(excludeMm) && excludeMm.length >= 4)
+      ? [Number(excludeMm[0]) || 0, Number(excludeMm[1]) || 0, Number(excludeMm[2]) || 0, Number(excludeMm[3]) || 0]
+      : this._excludeMm;
+    const nextModel = printerModel ? String(printerModel) : this._printerModel;
+    const bedChanged = Math.abs(nextBed[0] - this._bedMm[0]) > 0.01 || Math.abs(nextBed[1] - this._bedMm[1]) > 0.01;
+    const exChanged = nextEx.some((v, i) => Math.abs(v - (this._excludeMm[i] ?? 0)) > 0.01);
+    const modelChanged = nextModel !== this._printerModel;
+    if (!bedChanged && !exChanged && !modelChanged) return;
+    this._bedMm = nextBed;
+    this._excludeMm = nextEx;
+    this._printerModel = nextModel;
+    if (this.partMeshes.size === 0 && !this.slice3d) {
+      this.originOffset = { cx: nextBed[0] * 0.5, cy: nextBed[1] * 0.5, cz: 0.0 };
+    }
+    this._syncBedTransform();
+    this._rebuildCutterZone();
+    if (this._violSurfaceMat?.uniforms?.uBed) {
+      this._violSurfaceMat.uniforms.uBed.value.set(nextBed[0], nextBed[1]);
+    }
+    this.markDirty(2);
+  }
+
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
     this.clearViolationHighlight();
@@ -1621,12 +1715,27 @@ export class AssemblyView {
       return;
     }
 
-    // Center X/Y around origin (or true 256x256 build plate center in Print Plate mode) and rest bottom on y=0
+    // Center X/Y around origin (or active printer's build plate center in Print Plate mode) and rest bottom on y=0
+    if (this.buildPlateMode) {
+      if (Array.isArray(meta?.bed_mm) && meta.bed_mm.length >= 2) {
+        this._bedMm = [Math.max(60, Number(meta.bed_mm[0]) || 256), Math.max(60, Number(meta.bed_mm[1]) || 256)];
+      }
+      if (Array.isArray(meta?.exclude_mm) && meta.exclude_mm.length >= 4) {
+        this._excludeMm = meta.exclude_mm.slice(0, 4).map((v) => Number(v) || 0);
+      }
+      if (meta?.printer_model) {
+        this._printerModel = String(meta.printer_model);
+      }
+    }
     const [minx, miny, minz, maxx, maxy, maxz] = meta.bbox;
-    const cx = this.buildPlateMode ? 128.0 : (minx + maxx) / 2;
-    const cy = this.buildPlateMode ? 128.0 : (miny + maxy) / 2;
+    const cx = this.buildPlateMode ? (this._bedMm[0] * 0.5) : (minx + maxx) / 2;
+    const cy = this.buildPlateMode ? (this._bedMm[1] * 0.5) : (miny + maxy) / 2;
     const cz = this.buildPlateMode ? 0.0 : minz;
     this.originOffset = { cx, cy, cz };
+    if (this.buildPlateMode) {
+      this._syncBedTransform();
+      this._rebuildCutterZone();
+    }
     const asmCenterYUp = new THREE.Vector3(0, (maxz - cz) / 2, 0);
     const totalParts = Math.max(1, meta.parts.length);
     let doneParts = 0;
@@ -2723,13 +2832,13 @@ export class AssemblyView {
 
     // Update surface highlight shader uniforms (exact per-pixel highlight on ONLY the offending part of the print!)
     const { cx, cy, cz } = this.originOffset;
-    const bedW = Number(this.meta?.bed_mm?.[0] ?? 256.0);
-    const bedH = Number(this.meta?.bed_mm?.[1] ?? 256.0);
+    const bedW = Number(this._bedMm?.[0] ?? this.meta?.bed_mm?.[0] ?? 256.0);
+    const bedH = Number(this._bedMm?.[1] ?? this.meta?.bed_mm?.[1] ?? 256.0);
     const mat = this._ensureViolSurfaceMat();
     mat.uniforms.uOrigin.value.set(cx, cy, cz);
     mat.uniforms.uBed.value.set(bedW, bedH);
     if (isCutter) {
-      const ex = this.meta?.exclude_mm || [0, 0, 18, 28];
+      const ex = this._excludeMm || this.meta?.exclude_mm || [0, 0, 18, 28];
       mat.uniforms.uKind.value = 1;
       mat.uniforms.uZone.value.set(Number(ex[0]), Number(ex[1]), Number(ex[2]), Number(ex[3]));
       mat.uniforms.uMaxZ.value = 1e5;
@@ -2784,10 +2893,12 @@ export class AssemblyView {
         edgeGrp.add(m);
       };
       const stripW = 2.6;
-      if (bx0 < -0.05) addEdgeStrip(-cx, 0, stripW, bedH);
-      if (bx1 > bedW + 0.05) addEdgeStrip(bedW - cx, 0, stripW, bedH);
-      if (by0 < -0.05) addEdgeStrip(0, cy, bedW, stripW);
-      if (by1 > bedH + 0.05) addEdgeStrip(0, -(bedH - cy), bedW, stripW);
+      const midX = bedW * 0.5 - cx;
+      const midZ = -(bedH * 0.5 - cy);
+      if (bx0 < -0.05) addEdgeStrip(-cx, midZ, stripW, bedH);
+      if (bx1 > bedW + 0.05) addEdgeStrip(bedW - cx, midZ, stripW, bedH);
+      if (by0 < -0.05) addEdgeStrip(midX, cy, bedW, stripW);
+      if (by1 > bedH + 0.05) addEdgeStrip(midX, -(bedH - cy), bedW, stripW);
       if (edgeGrp.children.length > 0) {
         this.violationGroup.add(edgeGrp);
         this._violEdgeGroup = edgeGrp;

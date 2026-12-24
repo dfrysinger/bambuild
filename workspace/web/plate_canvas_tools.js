@@ -11,7 +11,7 @@ export function createPlateCanvasTools(opts) {
     onDropPinFromMenu, onBeforePlateEdit, renderContextChip,
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
-    setSelectMode, enqueuePlateTransform, evaluateLiveViolations,
+    setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
   } = opts;
 
   let dupBarOpen = false;
@@ -944,6 +944,7 @@ export function createPlateCanvasTools(opts) {
 
   function syncViolations(violations, { focus = false } = {}) {
     const blocking = (Array.isArray(violations) ? violations : []).filter((v) => v && v.blocking !== false);
+    onViolationsSynced?.(blocking);
     if (blocking.length > 0) {
       showViolationOn3D(blocking[0], { focus });
     } else if (activeViolation) {

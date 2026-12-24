@@ -37,6 +37,8 @@ export function createPrintUI(ctx) {
 
   let drawerOpen = false;
   let subView = 'main'; // 'main' | 'ams_list' | 'ams_edit' | 'printers'
+  let printersListMode = 'select'; // 'select' (from Print Dialog) | 'dashboard' (from Hamburger menu)
+  let printersOverview = null; // cached /api/printers/overview list for rich live status in multi-printer list
   let editSlot = null;
   let editState = { material: 'ALL', profile_id: '', profile_name: '', color_hex: '#5A6578', name: '', is_rfid: false, search: '' };
   let profilesCache = [];
@@ -486,6 +488,31 @@ export function createPrintUI(ctx) {
     startPolling();
   }
 
+  async function refreshPrintersOverview() {
+    try {
+      const data = await apiGet('/api/printers/overview');
+      if (Array.isArray(data?.printers)) {
+        printersOverview = data.printers;
+        if (drawerOpen && subView === 'printers') renderDrawer();
+      }
+      return printersOverview;
+    } catch (_) {
+      return printersOverview;
+    }
+  }
+
+  async function openPrintersList({ mode = 'dashboard' } = {}) {
+    drawerOpen = true;
+    printersListMode = mode === 'select' ? 'select' : 'dashboard';
+    subView = 'printers';
+    openAmsDropdownKey = null;
+    openOptPop = null;
+    renderDrawer();
+    openSheet($('print-drawer'), $('print-drawer-scrim'));
+    await refreshPrintersOverview();
+    startPolling();
+  }
+
   function closeDrawer() {
     drawerOpen = false;
     subView = 'main';
@@ -748,6 +775,7 @@ export function createPrintUI(ctx) {
   function renderDrawer() {
     const el = $('print-drawer');
     if (!el) return;
+    if (subView === 'printers') { renderPrintersView(el); return; }
     if (!printCtx) {
       if (commitDrawerHtml(el, 'skeleton', renderDrawerSkeletonHtml())) {
         el.querySelector('#pd-close').onclick = closeDrawer;
@@ -762,7 +790,6 @@ export function createPrintUI(ctx) {
     }
     if (subView === 'ams_list') { renderAmsListView(el); return; }
     if (subView === 'ams_edit') { renderAmsEditView(el); return; }
-    if (subView === 'printers') { renderPrintersView(el); return; }
     renderMainPrintView(el);
   }
 
@@ -1534,8 +1561,10 @@ export function createPrintUI(ctx) {
     }
     el.querySelector('#pd-printer-card').onclick = () => {
       if (multiPrinter) {
+        printersListMode = 'select';
         subView = 'printers';
         renderDrawer();
+        refreshPrintersOverview();
       } else {
         const pid = resolvePrinterId() || 'p1s-default';
         onOpenDashboard?.(pid);
@@ -1919,46 +1948,113 @@ export function createPrintUI(ctx) {
     };
   }
 
-  // ==================== MULTI-PRINTER SELECTOR ====================
+  // ==================== MULTI-PRINTER SELECTOR & DIRECTORY ====================
+
+  function printerRowStatusMeta(p) {
+    if (!p || p.connected == null) return null;
+    if (!p.connected) return { cls: 'off', label: p.plug_state === 'OFF' ? 'Off' : 'Offline' };
+    const ps = String(p.state || '').toUpperCase();
+    if (ps === 'RUNNING') return { cls: 'printing', label: `Printing${p.progress != null ? ` ${Math.round(p.progress)}%` : ''}` };
+    if (ps === 'PREPARE' || ps === 'SLICING') return { cls: 'printing', label: p.stage_label || 'Preparing' };
+    if (ps === 'PAUSE' || ps === 'PAUSED') return { cls: 'paused', label: 'Paused' };
+    if (ps === 'FAILED') return { cls: 'error', label: 'Failed' };
+    if (ps === 'FINISH') return { cls: 'done', label: 'Finished' };
+    if (p.drying) return { cls: 'drying', label: 'AMS Drying' };
+    return { cls: 'idle', label: 'Ready' };
+  }
 
   function renderPrintersView(el) {
-    const list = printCtx?.printers || [];
-    const curId = printCtx?.printer?.id;
+    const isDashMode = printersListMode === 'dashboard';
+    const ctxPrinters = printCtx?.printers || [];
+    const ovById = new Map((printersOverview || []).map((x) => [x.id, x]));
+    const baseList = (printersOverview && printersOverview.length)
+      ? printersOverview
+      : ctxPrinters;
+    const list = baseList.map((p) => {
+      const ctxMatch = ctxPrinters.find((x) => x.id === p.id) || {};
+      const ovMatch = ovById.get(p.id) || {};
+      return { ...ctxMatch, ...ovMatch, ...p };
+    });
+    const curId = printCtx?.printer?.id || getState()?.selected_printer_id || null;
+    const headLeft = isDashMode
+      ? '<h3>Printers</h3>'
+      : '<button class="pd-back-title" id="pr-back">‹ Select Printer</button>';
+
     const html = `
       <div class="pd-head">
-        <button class="pd-back-title" id="pr-back">‹ Select Printer</button>
+        ${headLeft}
         <button class="pd-x" id="pr-close">×</button>
       </div>
       <div class="pd-tray-list">
-        ${list.map((p) => `
-          <div class="pd-tray-card ${p.id === curId ? 'editing' : ''}">
-            <img class="pd-hw-img" src="/assets/${esc(p.asset || 'printer-p1s.png')}" alt="" />
-            <div class="pd-tray-info">
-              <strong>${esc(p.name)}</strong>
-              <div class="pd-tray-sub">${esc(p.model)}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
-            </div>
-            <div class="pd-pr-acts">
-              ${p.id === curId ? '<span class="pd-rfid">Selected</span>' : `<button class="pd-edit-btn" data-sel-pr="${esc(p.id)}">Use</button>`}
-              <button class="pd-edit-btn pd-dash-btn" data-open-dash="${esc(p.id)}" title="Open ${esc(p.name)} Dashboard">Details ›</button>
-            </div>
-          </div>
-        `).join('')}
+        ${list.length === 0
+          ? '<div class="muted" style="padding:18px;text-align:center">Loading printers…</div>'
+          : list.map((p) => {
+              const sm = printerRowStatusMeta(p);
+              const isSelected = !isDashMode && p.id === curId;
+              const bedLabel = (Array.isArray(p.bed_mm) && p.bed_mm.length >= 2)
+                ? ` · ${Math.round(Number(p.bed_mm[0]))}×${Math.round(Number(p.bed_mm[1]))}mm`
+                : '';
+              const statusHtml = sm
+                ? `<span class="pd-pr-status ${sm.cls}"><span class="db-status-dot ${sm.cls}"></span>${esc(sm.label)}</span>`
+                : '';
+              return `
+                <div class="pd-tray-card pd-pr-card ${isSelected ? 'editing' : ''}" data-pr-card="${esc(p.id)}" role="button" tabindex="0">
+                  <img class="pd-hw-img" src="/assets/${esc(p.asset || 'printer-p1s.png')}" alt="" />
+                  <div class="pd-tray-info">
+                    <div class="pd-pr-name-row">
+                      <strong>${esc(p.name)}</strong>
+                      ${statusHtml}
+                    </div>
+                    <div class="pd-tray-sub">${esc(p.model || '')}${bedLabel}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
+                  </div>
+                  <div class="pd-pr-acts">
+                    ${isDashMode
+                      ? '<span class="pd-card-chev">›</span>'
+                      : (isSelected ? '<span class="pd-rfid">Selected</span>' : '')}
+                  </div>
+                </div>
+              `;
+            }).join('')}
       </div>
     `;
-    if (!commitDrawerHtml(el, 'printers', html)) return;
-    el.querySelector('#pr-back').onclick = () => { subView = 'main'; renderDrawer(); };
+    if (!commitDrawerHtml(el, `printers:${printersListMode}`, html)) return;
+    el.querySelector('#pr-back')?.addEventListener('click', () => { subView = 'main'; renderDrawer(); });
     el.querySelector('#pr-close').onclick = closeDrawer;
-    el.querySelectorAll('[data-sel-pr]').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await apiPost(`/api/printers/${encodeURIComponent(b.dataset.selPr)}/select`, { wake: true });
-          subView = 'main';
-          await refreshContext(b.dataset.selPr);
-        } catch (e) { toast(e.message, 2800); }
+
+    const handleCardActivate = async (pid) => {
+      if (!pid) return;
+      if (isDashMode) {
+        closeDrawer();
+        onOpenDashboard?.(pid);
+        return;
+      }
+      try {
+        const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/select`, { wake: true });
+        subView = 'main';
+        if (res?.state && onStateUpdated) {
+          await onStateUpdated(res.state, { silent: true });
+        }
+        await refreshContext(pid);
+      } catch (e) {
+        toast(e.message, 2800);
+      }
+    };
+
+    el.querySelectorAll('[data-pr-card]').forEach((card) => {
+      card.onclick = (e) => {
+        if (e.target.closest('[data-open-dash]')) return;
+        handleCardActivate(card.dataset.prCard);
+      };
+      card.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleCardActivate(card.dataset.prCard);
+        }
       };
     });
     el.querySelectorAll('[data-open-dash]').forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e.stopPropagation();
         const pid = b.dataset.openDash;
         onOpenDashboard?.(pid);
       };
@@ -2050,6 +2146,13 @@ export function createPrintUI(ctx) {
 
   return {
     openDrawer,
+    openPrintersList,
+    setPrintersOverview(list) {
+      if (Array.isArray(list)) {
+        printersOverview = list;
+        if (drawerOpen && subView === 'printers') renderDrawer();
+      }
+    },
     closeDrawer,
     refreshContext,
     isDrawerOpen: () => drawerOpen,

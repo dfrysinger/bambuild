@@ -633,6 +633,8 @@ class Handler(BaseHTTPRequestHandler):
                     "name": pr["name"],
                     "model": pr.get("model") or "P1S",
                     "asset": pr.get("asset") or "printer-p1s.png",
+                    "bed_mm": [float(x) for x in (pr.get("bed_mm") or [256.0, 256.0])],
+                    "has_smart_plug": bool(pr.get("smart_plug")),
                     "connected": bool(st.get("connected")),
                     "state": st.get("state") or "UNKNOWN",
                     "stage_label": st.get("stage_label") or "",
@@ -866,7 +868,16 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/printers/") and p.endswith("/select"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/select")])
                 body = self._read_json()
-                self._send_json(200, hub.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True))))
+                res = hub.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True)))
+                with hub.lock:
+                    hub._sync_active_world_fields()
+                    hub.state_rev += 1
+                snap = hub.snapshot_state()
+                hub.broadcast("state", snap)
+                if isinstance(res, dict):
+                    res = dict(res)
+                    res["state"] = snap
+                self._send_json(200, res)
                 return
             if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):
                 self._read_json()
