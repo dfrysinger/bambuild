@@ -1959,6 +1959,71 @@ class PlateTransformAndPinTests(unittest.TestCase):
             hub.plate_edit("undo", {"plate_id": st0["active_plate_id"]})
             self.assertEqual(hub.print_meta(st0["active_plate_id"])["parts"][0]["color_hex"], orig_hex)
 
+    def test_assemble_quat_snap_reset_and_bambu_steps_json(self):
+        from workspace import threemf
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "steps_and_snap.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            # Embed a real BambuStudio Metadata/assembly_step.json (AssemblyTreeJson v1 schema)
+            bs_steps = {
+                "version": 1,
+                "roots": [0, 1],
+                "checked_node_indices": [0, 1, 2, 3],
+                "nodes": [
+                    {"id": 0, "parent_id": -1, "object_idx": -1, "volume_idx": -1, "selectable": True, "uid": "s1", "label": "Install Base", "children": [2]},
+                    {"id": 1, "parent_id": -1, "object_idx": -1, "volume_idx": -1, "selectable": True, "uid": "s2", "label": "Attach Cap", "children": [3]},
+                    {"id": 2, "parent_id": 0, "object_idx": 0, "volume_idx": 0, "selectable": True, "uid": "p0", "label": "Base", "children": []},
+                    {"id": 3, "parent_id": 1, "object_idx": 0, "volume_idx": 1, "selectable": True, "uid": "p1", "label": "Cap", "children": []},
+                ],
+            }
+            plate_ops._atomic_rewrite_3mf(
+                src, src, {"Metadata/assembly_step.json": json.dumps(bs_steps).encode("utf-8")}
+            )
+
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            st0 = hub.open_file(src, world="print")
+            meta0 = hub.assembly_meta()
+            self.assertTrue(meta0.get("has_bambu_steps"))
+            steps = meta0.get("assembly_steps") or []
+            self.assertEqual([s["label"] for s in steps], ["Install Base", "Attach Cap"])
+            self.assertEqual(len(steps[0]["part_ids"]), 1)
+            self.assertEqual(len(steps[1]["part_ids"]), 1)
+            self.assertNotEqual(steps[0]["part_ids"][0], steps[1]["part_ids"][0])
+
+            # Apply a 90-deg Z quaternion snap + Z lift (+20mm) around pivot, verify exact pose & reset_all
+            s45 = math.sin(math.pi / 4.0)
+            c45 = math.cos(math.pi / 4.0)
+            orig_cz = meta0["parts"][0]["center"][2]
+            res = hub.assembly_edit("transform", {
+                "transforms": [{
+                    "object_id": "5",
+                    "instance_id": 0,
+                    "quat": [0.0, 0.0, s45, c45],
+                    "pivot": meta0["parts"][0]["center"],
+                    "dx_mm": 0.0,
+                    "dy_mm": 0.0,
+                    "dz_mm": 20.0,
+                }],
+            })
+            self.assertTrue(res["ok"])
+            meta1 = hub.assembly_meta()
+            self.assertAlmostEqual(meta1["parts"][0]["center"][2], orig_cz + 20.0, places=1)
+
+            # Verify mat_from_quat matches mat_rot_z(90)
+            mq = threemf.mat_from_quat(0.0, 0.0, s45, c45)
+            mz = threemf.mat_rot_z(90.0)
+            for a, b in zip(mq, mz):
+                self.assertAlmostEqual(a, b, places=5)
+
+            # reset_all restores original pose cleanly
+            res_rst = hub.assembly_edit("transform", {"reset_all": True})
+            self.assertTrue(res_rst["ok"])
+            meta2 = hub.assembly_meta()
+            self.assertAlmostEqual(meta2["parts"][0]["center"][2], orig_cz, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

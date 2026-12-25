@@ -2949,7 +2949,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
     width: auto;
     border-radius: 16px;
   }
-  .dup-dock, .violation-bar, .viol-revisit-pill, .print-bulk-chip {
+  .dup-dock, .violation-bar, .viol-revisit-pill, .print-bulk-chip, .measure-bar {
     bottom: calc(var(--mob-bottom-hud-h) + 4px);
   }
   #stage.slicer-rails-active .violation-bar {
@@ -2961,6 +2961,52 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 
 
 
+
+/* ==================== ASSEMBLY 3D POSE, SNAP, MEASURE & STEPS (TIERS 1-3) ==================== */
+.canvas-tools-pill .tb-icon-btn.active {
+  background: rgba(61, 165, 255, 0.24);
+  color: #79c4ff;
+}
+.ap-grid { display: flex; flex-direction: column; gap: 7px; margin: 4px 0 8px; }
+.ap-row { display: flex; align-items: center; gap: 6px; }
+.ap-lbl { font-size: 11px; font-weight: 700; color: var(--muted); width: 42px; flex: none; }
+.ap-field {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px; padding: 3px 6px;
+}
+.ap-field i { font-style: normal; font-size: 10.5px; font-weight: 700; color: var(--muted); }
+.ap-field input {
+  width: 100%; min-width: 0; border: none; background: transparent; color: var(--text);
+  font-size: 12px; font-family: var(--mono, monospace); outline: none; text-align: right;
+}
+.ap-z-bar { display: flex; align-items: center; gap: 8px; }
+.ap-z-bar input[type="range"] { flex: 1; accent-color: var(--accent); }
+.ap-z-val { font-size: 11px; min-width: 54px; text-align: right; color: var(--text); }
+.ap-qchips { display: flex; gap: 5px; flex-wrap: wrap; padding-left: 48px; }
+.ap-foot-acts { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.snap-ctrl-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.measure-bar {
+  position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+  z-index: var(--z-canvas-dock);
+  width: min(460px, calc(100% - 24px));
+  padding: 8px 12px; border-radius: 13px;
+  background: rgba(18, 22, 30, 0.92); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.54);
+}
+.meas-main, .steps-main { display: flex; align-items: center; gap: 8px; }
+.meas-tag {
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+  color: #79c4ff; background: rgba(61, 165, 255, 0.16);
+  border: 1px solid rgba(61, 165, 255, 0.3); border-radius: 6px; padding: 2px 6px; flex: none;
+}
+.meas-readout, .steps-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.meas-dist { font-size: 13.5px; color: var(--text); }
+.meas-deltas { font-size: 10.5px; }
+.meas-acts { display: flex; align-items: center; gap: 5px; flex: none; }
+.steps-copy strong { font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steps-copy span { font-size: 11px; }
 
 /* ==================== PROJECTS HIERARCHY & OPEN PROJECT MODAL ==================== */
 .proj-group {

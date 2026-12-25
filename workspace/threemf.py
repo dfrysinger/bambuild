@@ -181,6 +181,24 @@ def mat_scale(sx, sy, sz):
     ]
 
 
+def mat_from_quat(qx, qy, qz, qw):
+    """Return 4x4 rotation matrix from unit quaternion (x, y, z, w)."""
+    x, y, z, w = float(qx), float(qy), float(qz), float(qw)
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n < 1e-12:
+        return mat_identity()
+    x, y, z, w = x / n, y / n, z / n, w / n
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return [
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),       0.0,
+        2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),       0.0,
+        2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy), 0.0,
+        0.0,                   0.0,                   0.0,                   1.0,
+    ]
+
+
 def set_meta(elem, key, value):
     """Set or insert a `<metadata key="..." value="..."/>` child on `elem`."""
     for m in elem.findall("metadata"):

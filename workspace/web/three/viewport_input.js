@@ -114,6 +114,7 @@ export function bindViewportInput() {
   };
 
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
+    if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) return;
     const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
     if (pinHit && this.cb.onSelectPin) {
       if (isTouch) {
@@ -270,8 +271,9 @@ export function bindViewportInput() {
         return;
       }
 
-      // Direct XY drag on already-selected part in Print Model or Project Assembly view
-      const hitSelTouch = ((this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0)
+      // Direct XY drag on already-selected part in Print Model or Project Assembly view (disabled during Snap/Measure pick mode)
+      const pickActive = Boolean(this.cb.isPickModeActive?.());
+      const hitSelTouch = (!pickActive && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0)
         ? pickAssemblyPartAt(e.clientX, e.clientY)
         : null;
       if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
@@ -383,7 +385,8 @@ export function bindViewportInput() {
     }
 
     // Desktop mouse: Direct XY drag on already-selected part in Print Model or Project Assembly view (plain Left drag)
-    if (e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
+    const pickActiveMouse = Boolean(this.cb.isPickModeActive?.());
+    if (!pickActiveMouse && e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
         const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);

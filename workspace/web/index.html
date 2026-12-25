@@ -179,6 +179,18 @@
             </svg>
           </button>
           <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
+          <button id="btn-hud-measure" class="tb-icon-btn hidden" title="Measure distance & angle (M)" aria-label="Measure">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/>
+              <path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/>
+            </svg>
+          </button>
+          <button id="btn-hud-steps" class="tb-icon-btn hidden" title="Step-by-step Assembly Guide" aria-label="Assembly steps">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+              <circle cx="3.5" cy="6" r="1" fill="currentColor"/><circle cx="3.5" cy="12" r="1" fill="currentColor"/><circle cx="3.5" cy="18" r="1" fill="currentColor"/>
+            </svg>
+          </button>
         </div>
 
         <!-- Floating Undo / Redo Pill anchored cleanly at top-right of canvas (Model & Assembly views) -->
@@ -339,8 +351,13 @@
         </div>
         <div id="z-rot-hud" class="z-rot-hud hidden">Z: 0° · 45° snap</div>
         <div id="part-ctx-menu" class="part-ctx-menu hidden"></div>
+        <div id="asm-ctx-menu" class="part-ctx-menu hidden"></div>
         <div id="dup-dock" class="dup-dock hidden"></div>
         <div id="scale-dock" class="dup-dock hidden"></div>
+        <div id="asm-pose-dock" class="dup-dock hidden"></div>
+        <div id="asm-snap-bar" class="dup-dock hidden"></div>
+        <div id="measure-bar" class="measure-bar hidden"></div>
+        <div id="asm-steps-bar" class="measure-bar hidden"></div>
         <div id="print-bulk-chip" class="print-bulk-chip hidden">
           <strong id="pbc-title">2 parts selected</strong>
           <div class="pbc-acts">

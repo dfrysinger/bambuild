@@ -2361,13 +2361,13 @@ class PlateWorkingSession:
         with self._io_lock:
             return dict(self._dirty_overrides)
 
-    def transform_assemble(self, transforms, known_parts=None, defer_disk=True):
+    def transform_assemble(self, transforms, known_parts=None, defer_disk=True, reset_all=False):
         """Update Bambu Studio `<assemble><assemble_item .../></assemble>` poses in model_settings.config.
 
         Never modifies `3D/3dmodel.model` build items or invalidates print plates/G-code, keeping
         Assembly View edits 100% non-destructive and bidirectionally compatible with Bambu Studio.
         """
-        if not transforms:
+        if not transforms and not reset_all:
             return {"ok": True, "updated": 0, "revision": self.revision}
         _, _, build_el, ms_root, _ = self._read_xml_state()
         build_items = list(build_el) if build_el is not None else []
@@ -2432,13 +2432,18 @@ class PlateWorkingSession:
                 obj_centers.setdefault((oid, iid), [float(ctr[0]), float(ctr[1]), float(ctr[2])])
 
         updated = 0
+        if reset_all:
+            for key, ai in asm_inst_els.items():
+                ai.set("transform", build_inst_tf.get(key, _format_3mf_transform(threemf.mat_identity())))
+                ai.set("offset", "0 0 0")
+                updated += 1
         seen_keys = set()
-        for tr in transforms:
+        for tr in (transforms or ()):
             if not isinstance(tr, dict):
                 continue
             oid = str(tr.get("object_id") or "").strip()
             iid = int(tr.get("instance_id") or 0) if tr.get("instance_id") is not None else 0
-            ctr = tr.get("center")
+            ctr = tr.get("pivot") if tr.get("pivot") is not None else tr.get("center")
             if not oid and tr.get("part_id"):
                 hit = part_lookup.get(str(tr["part_id"]))
                 if hit:
@@ -2470,9 +2475,15 @@ class PlateWorkingSession:
             rx = float(tr.get("rot_x_deg") or 0.0)
             ry = float(tr.get("rot_y_deg") or 0.0)
             rz = float(tr.get("rot_z_deg") or 0.0)
+            quat = tr.get("quat")
 
             m = cur_m
-            if abs(rx) > 1e-6 or abs(ry) > 1e-6 or abs(rz) > 1e-6:
+            if isinstance(quat, (list, tuple)) and len(quat) >= 4:
+                qmat = threemf.mat_from_quat(quat[0], quat[1], quat[2], quat[3])
+                m = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
+                m = threemf.mat_mul(qmat, m)
+                m = threemf.mat_mul(_mat_translate(cx, cy, cz), m)
+            elif abs(rx) > 1e-6 or abs(ry) > 1e-6 or abs(rz) > 1e-6:
                 m = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
                 if abs(rx) > 1e-6:
                     m = threemf.mat_mul(threemf.mat_rot_x(rx), m)

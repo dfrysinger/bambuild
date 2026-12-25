@@ -24,6 +24,7 @@ import {
   saveCachedThumb,
 } from './blob_cache.js';
 import { createFilamentStudio } from './filament_studio.js';
+import { createAssemblyTools } from './assembly_tools.js';
 import { createGcodeInspector } from './gcode_inspector.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
@@ -102,6 +103,7 @@ function toggleHud() {
     filamentStudio.closePopover();
     return;
   }
+  if (asmTools?.isPickModeActive?.()) return;
   const cmPop = $('color-menu-pop');
   if (cmPop && !cmPop.classList.contains('hidden')) {
     closeColorMenu();
@@ -470,10 +472,13 @@ const asmView = new AssemblyView($('assembly-host'), {
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('assembly'),
+  isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
 let platesUI = null;
 let printUI = null;
+let asmTools = null;
 
 const printView = new AssemblyView($('print-host'), {
   onRender: () => platesUI?.updateZHandlePosition?.(),
@@ -525,6 +530,8 @@ const printView = new AssemblyView($('print-host'), {
   onToggleHud: () => toggleHud(),
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('print'),
+  isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
   canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== scrubbers.getActiveLayerIdx()) {
@@ -698,6 +705,10 @@ function enterPlateTransition(targetPv, {
     printView.resize();
   }
   updatePlateViewControls();
+  if (state?.plate_view !== '3d_model' && asmTools?.isMeasureOpen?.()) {
+    asmTools.closeMeasureMode();
+  }
+  asmTools?.syncHudToolButtons?.();
   if (!clearPlateContext && !plateLoading) {
     renderPins();
   }
@@ -1232,8 +1243,12 @@ function renderContextChip() {
     }
   };
 
-  // 1. Assembly View: [Swatch (pick color)] [Part Name (tap to Frame!)] | Hide / Show | ×
+  // 1. Assembly View: [Swatch (pick color)] [Part Name (tap to Frame!)] | ⋯ | Hide / Show | ×
   if (state.world === 'assembly') {
+    if (asmTools?.isPoseDockOpen?.() || asmTools?.isSnapModeOpen?.() || asmTools?.isStepsOpen?.()) {
+      chip.classList.add('hidden');
+      return;
+    }
     const ids = [...asmView.selectedIds];
     if (ids.length > 0) {
       const first = filamentStudio.describePartFilament(ids[0]);
@@ -1255,6 +1270,7 @@ function renderContextChip() {
         label: titleText,
         onFocus: allHidden ? null : () => asmView.frameSelection(true),
         focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
+        onMore: () => asmTools?.openContextMenu?.(ids[0]),
         act: {
           label: allHidden ? 'Show' : 'Hide',
           title: allHidden ? 'Show hidden part (H)' : 'Hide selected part (H)',
@@ -2029,7 +2045,10 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   closePinPopover();
   closeColorMenu();
   const worldChanged = state.world !== world;
-  if (worldChanged) setMobDrawer(null);
+  if (worldChanged) {
+    asmTools?.closeAllModes?.();
+    setMobDrawer(null);
+  }
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
@@ -2093,6 +2112,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   printUI?.updateTopbarPrintBtn();
   updateUndoRedoBtns();
   platesUI?.renderSelectionUI();
+  asmTools?.syncHudToolButtons?.();
   if (sync) pushState({ world, plate_view: state.plate_view });
 
   if (!skipLoad) {
@@ -2158,6 +2178,7 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
   filamentStudio.renderColorGroups();
   filamentStudio.renderPartList();
   filamentStudio.renderSelectedPartControls();
+  asmTools?.syncHudToolButtons?.();
 }
 
 let printLoadSeq = 0;
@@ -3518,6 +3539,62 @@ $('btn-hud-backdrop').onclick = () => {
 };
 
 filamentStudio.bindEvents();
+asmTools = createAssemblyTools({
+  $,
+  getState: () => state,
+  getAsmMeta: () => asmMeta,
+  asmView,
+  printView,
+  toast,
+  onStateUpdated: (nextSt) => handleLoaded(nextSt, { silent: true }),
+  onReloadAssembly: async (nextSt) => {
+    state = { ...(state || {}), ...nextSt };
+    advanceContiguousStateRev(nextSt);
+    await loadAssemblyWorld(state, { showUi: false });
+    updateUndoRedoBtns();
+    renderSaveStatusBar();
+    updateWorldPip();
+  },
+  onOpenColorPicker: (ids, anchorEl) => {
+    const first = filamentStudio.describePartFilament(ids[0], 'assembly');
+    const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);
+    const p0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
+    filamentStudio.openPopover(anchorEl || $('btn-chip-swatch'), {
+      world: 'assembly',
+      anchorKey: 'selection',
+      targetIds: ids,
+      title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${p0?.name || ids[0]}`,
+      excludeKey: allSame ? first.key : null,
+    });
+  },
+  onJumpToPlate: async (plateNum, objectId) => {
+    const curFile = state?.assembly_file;
+    const match = (state?.plates || []).find((pl) => pl.plate_num === plateNum && (!curFile || pl.file === curFile))
+      || (state?.plates || []).find((pl) => pl.plate_num === plateNum);
+    if (!match) return;
+    await switchWorld('print', true);
+    if (match.id !== state?.active_plate_id) {
+      platesUI?.selectPlateById?.(match.id);
+    }
+    if (objectId != null) {
+      setTimeout(() => {
+        const pHit = (printMeta?.parts || []).find((p) => String(p.object_id) === String(objectId));
+        if (pHit) {
+          printView.selectParts([pHit.id]);
+          printView.frameSelection(true);
+          renderContextChip();
+        }
+      }, 350);
+    }
+  },
+  renderContextChip,
+  onRenderAssemblyPanels: () => {
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderPartList();
+    filamentStudio.renderSelectedPartControls();
+  },
+});
+asmTools.bindEvents();
 
 // Capture-phase outside-tap dismissal for popovers (works identically on iOS touch & desktop mouse,
 // and swallows the dismiss tap on the 3D canvas so tapping outside a dropdown never toggles the HUD!)
@@ -3541,7 +3618,8 @@ document.addEventListener('pointerdown', (e) => {
       && !e.target.closest('#btn-chip-swatch')
       && !e.target.closest('#btn-chip-filament')
       && !e.target.closest('#pbc-color')
-      && !e.target.closest('#part-ctx-menu')) {
+      && !e.target.closest('#part-ctx-menu')
+      && !e.target.closest('#asm-ctx-menu')) {
     filamentStudio.closePopover();
     if (onCanvas) {
       e.stopPropagation();
@@ -3564,6 +3642,11 @@ window.addEventListener('keydown', async (e) => {
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
     if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
+    if (asmTools?.isPoseDockOpen?.()) { asmTools.closePoseDock({ revert: true }); return; }
+    if (asmTools?.isSnapModeOpen?.()) { asmTools.closeSnapMode({ revert: true }); return; }
+    if (asmTools?.isMeasureOpen?.()) { asmTools.closeMeasureMode(); return; }
+    if (asmTools?.isStepsOpen?.()) { asmTools.closeStepsMode(); return; }
+    asmTools?.closeContextMenu?.();
     platesUI?.closeContextMenu();
     if (pendingPin) { closePinPopover(); return; }
     if (filamentStudio.isPopoverOpen()) { filamentStudio.closePopover(); return; }
@@ -3600,6 +3683,13 @@ window.addEventListener('keydown', async (e) => {
       if (e.shiftKey) doRedo(); else doUndo();
     }
     return;
+  }
+  if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (state?.world === 'assembly' || (state?.world === 'print' && state?.plate_view === '3d_model')) {
+      e.preventDefault();
+      asmTools?.toggleMeasureMode?.();
+      return;
+    }
   }
   if (state?.mode === 'assembly' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
     e.preventDefault();

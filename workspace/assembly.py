@@ -290,6 +290,109 @@ def _parse_model_settings_parts(xml_bytes):
     return obj_meta
 
 
+def _parse_assembly_steps_json(raw_bytes, ordered_oids, parts):
+    """Parse Bambu Studio `Metadata/assembly_step.json` (AssemblyTreeJson.cpp v1 schema).
+
+    Maps each step node's descendant `(object_idx, volume_idx)` leaves back to loaded `part_ids`.
+    Returns a normalized list of step dicts `[{id, label, part_ids, object_ids, source}]`.
+    """
+    if not raw_bytes:
+        return []
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_nodes = data.get("nodes")
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        return []
+
+    by_id = {}
+    for idx, nd in enumerate(raw_nodes):
+        if not isinstance(nd, dict):
+            continue
+        nid = nd.get("id")
+        if nid is None or int(nid) < 0:
+            nid = idx
+        by_id[int(nid)] = nd
+
+    roots = data.get("roots")
+    if not isinstance(roots, list) or not roots:
+        roots = [nid for nid, nd in by_id.items() if int(nd.get("parent_id", -1)) < 0]
+
+    # Map (oid, vol_idx) and oid -> part_ids
+    parts_by_oid = {}
+    parts_by_oid_vol = {}
+    for p in (parts or ()):
+        oid = str(p.get("object_id") or "")
+        pid = str(p.get("id") or "")
+        vid = int(p.get("volume_id") or 0)
+        if oid and pid:
+            parts_by_oid.setdefault(oid, []).append(pid)
+            parts_by_oid_vol.setdefault((oid, vid), []).append(pid)
+
+    def collect_leaves(nid, seen=None):
+        if seen is None:
+            seen = set()
+        if nid in seen or nid not in by_id:
+            return []
+        seen.add(nid)
+        nd = by_id[nid]
+        out = []
+        oidx = int(nd.get("object_idx", -1))
+        vidx = int(nd.get("volume_idx", -1))
+        if 0 <= oidx < len(ordered_oids):
+            oid = str(ordered_oids[oidx])
+            if vidx >= 0 and (oid, vidx) in parts_by_oid_vol:
+                for pid in parts_by_oid_vol[(oid, vidx)]:
+                    out.append((oid, pid))
+            else:
+                for pid in parts_by_oid.get(oid, ()):
+                    out.append((oid, pid))
+        for cid in (nd.get("children") or ()):
+            try:
+                out.extend(collect_leaves(int(cid), seen))
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    # Step containers are root nodes (or children of a single wrapper root if only 1 root holds step children)
+    step_root_ids = [int(r) for r in roots if int(r) in by_id]
+    if len(step_root_ids) == 1:
+        r0 = by_id[step_root_ids[0]]
+        ch0 = [int(c) for c in (r0.get("children") or ()) if int(c) in by_id]
+        if ch0 and all(int(by_id[c].get("object_idx", -1)) < 0 for c in ch0):
+            step_root_ids = ch0
+
+    steps = []
+    for idx, sid in enumerate(step_root_ids, 1):
+        nd = by_id[sid]
+        pairs = collect_leaves(sid)
+        pids = []
+        oids = []
+        seen_p = set()
+        seen_o = set()
+        for oid, pid in pairs:
+            if pid not in seen_p:
+                seen_p.add(pid)
+                pids.append(pid)
+            if oid not in seen_o:
+                seen_o.add(oid)
+                oids.append(oid)
+        if not pids:
+            continue
+        lbl = str(nd.get("label") or "").strip() or ("Step %d" % idx)
+        steps.append({
+            "id": str(nd.get("uid") or ("step_%d" % idx)),
+            "label": lbl,
+            "part_ids": pids,
+            "object_ids": oids,
+            "source": "bambu",
+        })
+    return steps
+
+
 def _parse_model_settings_assemble(xml_bytes):
     """Parse Bambu Studio `<assemble><assemble_item .../></assemble>` from Metadata/model_settings.config.
 
@@ -622,6 +725,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
         fil_ids = cfg.get("filament_settings_id") or []
 
         ms_bytes = read_entry("Metadata/model_settings.config")
+        asm_steps_bytes = read_entry("Metadata/assembly_step.json") if use_assemble else None
         ms_meta = _parse_model_settings_parts(ms_bytes)
         ms_plates = _parse_model_settings_plates(ms_bytes) if (plate_num is not None or use_assemble) else []
         asm_inst_map, asm_vol_map = _parse_model_settings_assemble(ms_bytes) if use_assemble else ({}, {})
@@ -887,6 +991,16 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
     }
     if use_assemble:
         extra_meta["has_bambu_assemble"] = bool(asm_inst_map or asm_vol_map)
+        ordered_oids = []
+        for it in build_items:
+            oid_s = str(it["objectid"])
+            if oid_s not in ordered_oids:
+                ordered_oids.append(oid_s)
+        bambu_steps = _parse_assembly_steps_json(
+            asm_steps_bytes, ordered_oids, parts
+        )
+        extra_meta["assembly_steps"] = bambu_steps
+        extra_meta["has_bambu_steps"] = bool(bambu_steps)
     return _finalize_assembly(path, "3mf", parts, buffers, extra=extra_meta)
 
 

@@ -97,6 +97,10 @@ export class AssemblyView {
     this.highlightedFinding = null;
     this.findingHighlightGroup = new THREE.Group();
     this.findingHighlightGroup.visible = false;
+    this.toolOverlayGroup = new THREE.Group();
+    this.toolOverlayGroup.renderOrder = 320;
+    this._asmPreviewOrigin = null;
+    this._stepOrigState = null;
     this._ghostMat = new THREE.MeshPhysicalMaterial({
       color: 0xb8d4ff, roughness: 0.42, metalness: 0.0,
       transparent: true, opacity: 0.22, depthWrite: false, side: THREE.FrontSide,
@@ -206,6 +210,7 @@ export class AssemblyView {
       this.grid.material.opacity = 1.0;
     }
     this.scene.add(this.grid);
+    this.scene.add(this.toolOverlayGroup);
 
     if (this.buildPlateMode) {
       this._bedMm = [256.0, 256.0];
@@ -2111,6 +2116,7 @@ export class AssemblyView {
       this.bambuPlate.setBackdrop(this._backdropName);
     }
     this.scene.add(this.grid);
+    this.scene.add(this.toolOverlayGroup);
     if (this.buildPlateMode) this._syncBedTransform();
   }
 
@@ -3598,6 +3604,229 @@ export class AssemblyView {
     return { top: proj(topCenter), center: proj(center) };
   }
 
+  pickSurfaceAt(clientX, clientY) {
+    const ndc = this._ndcFromEvent({ clientX, clientY });
+    this._raycaster.setFromCamera(ndc, this.camera);
+    const hits = this._raycastPartsFast();
+    if (!hits || !hits.length) return null;
+    const h = hits[0];
+    const partId = h.object?.userData?.partId || null;
+    const rec = partId ? this.partMeshes.get(partId) : null;
+    const ptW = h.point.clone();
+    let nW = new THREE.Vector3(0, 1, 0);
+    if (h.face?.normal) {
+      const nMat = new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld);
+      nW = h.face.normal.clone().applyMatrix3(nMat).normalize();
+    }
+    const { cx, cy, cz } = this.originOffset;
+    const pointCad = [
+      +(ptW.x + cx).toFixed(3),
+      +(-ptW.z + cy).toFixed(3),
+      +(ptW.y + cz).toFixed(3),
+    ];
+    const normalCad = [
+      +nW.x.toFixed(5),
+      +(-nW.z).toFixed(5),
+      +nW.y.toFixed(5),
+    ];
+    return {
+      partId,
+      objectId: rec?.meta?.object_id != null ? String(rec.meta.object_id) : null,
+      instanceId: rec?.meta?.instance_id ?? 0,
+      partName: rec?.meta?.name || partId || 'Part',
+      pointWorld: ptW,
+      normalWorld: nW,
+      pointCad,
+      normalCad,
+    };
+  }
+
+  clearToolOverlay() {
+    if (!this.toolOverlayGroup) return;
+    while (this.toolOverlayGroup.children.length) {
+      const ch = this.toolOverlayGroup.children.pop();
+      this._disposeObject3D(ch, { disposeGeos: true });
+    }
+    this.markDirty(2);
+  }
+
+  setToolOverlay({ points = [], faces = [], line = null } = {}) {
+    this.clearToolOverlay();
+    if (!this.toolOverlayGroup) return;
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    const r = Math.max(0.9, Math.min(4.2, camDist * 0.011));
+    for (const pt of points) {
+      if (!pt?.world) continue;
+      const col = pt.color ?? 0x38bdf8;
+      const sph = new THREE.Mesh(
+        new THREE.SphereGeometry(r, 16, 12),
+        new THREE.MeshBasicMaterial({ color: col, depthTest: false, transparent: true, opacity: 0.95 })
+      );
+      sph.position.copy(pt.world);
+      sph.renderOrder = 330;
+      this.toolOverlayGroup.add(sph);
+    }
+    for (const fc of faces) {
+      if (!fc?.world || !fc?.normal) continue;
+      const col = fc.color ?? 0x38bdf8;
+      const dir = fc.normal.clone().normalize();
+      const disc = new THREE.Mesh(
+        new THREE.CircleGeometry(r * 2.2, 24),
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.42, depthTest: false })
+      );
+      disc.position.copy(fc.world).addScaledVector(dir, 0.15);
+      disc.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+      disc.renderOrder = 325;
+      this.toolOverlayGroup.add(disc);
+      const arrow = new THREE.ArrowHelper(dir, fc.world, r * 6.5, col, r * 1.9, r * 1.1);
+      arrow.renderOrder = 328;
+      this.toolOverlayGroup.add(arrow);
+    }
+    if (line && line.a && line.b) {
+      const geo = new THREE.BufferGeometry().setFromPoints([line.a, line.b]);
+      const mat = new THREE.LineBasicMaterial({ color: line.color ?? 0xfbbf24, depthTest: false, transparent: true, opacity: 0.95 });
+      const seg = new THREE.Line(geo, mat);
+      seg.renderOrder = 326;
+      this.toolOverlayGroup.add(seg);
+    }
+    this.markDirty(3);
+  }
+
+  previewAssembleTransform(partIds, {
+    dx = 0, dy = 0, dz = 0,
+    rxDeg = 0, ryDeg = 0, rzDeg = 0,
+    quatCad = null,
+    pivotCad = null,
+  } = {}) {
+    const idSet = new Set(partIds || []);
+    if (!idSet.size) return;
+    if (!this._asmPreviewOrigin) {
+      const entries = new Map();
+      const box = new THREE.Box3();
+      for (const sid of idSet) {
+        const rec = this.partMeshes.get(sid);
+        if (!rec) continue;
+        entries.set(sid, {
+          pos: rec.mesh.position.clone(),
+          quat: rec.mesh.quaternion.clone(),
+          basePos: rec.basePos.clone(),
+        });
+        box.expandByObject(rec.mesh);
+      }
+      const centerW = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+      this._asmPreviewOrigin = { entries, centerW };
+    }
+    const { cx, cy, cz } = this.originOffset;
+    const pivotW = Array.isArray(pivotCad) && pivotCad.length >= 3
+      ? new THREE.Vector3(pivotCad[0] - cx, pivotCad[2] - cz, -(pivotCad[1] - cy))
+      : this._asmPreviewOrigin.centerW.clone();
+    let qThree = new THREE.Quaternion();
+    if (Array.isArray(quatCad) && quatCad.length >= 4) {
+      // CAD Z-up -> Three.js Y-up quaternion map: (cx, cy, cz, cw) -> (cx, cz, -cy, cw)
+      qThree.set(quatCad[0], quatCad[2], -quatCad[1], quatCad[3]).normalize();
+    } else if (Math.abs(rxDeg) > 1e-6 || Math.abs(ryDeg) > 1e-6 || Math.abs(rzDeg) > 1e-6) {
+      // Match server order: Rz * Ry * Rx in CAD Z-up
+      const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(rxDeg));
+      const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, -1), THREE.MathUtils.degToRad(ryDeg));
+      const qz = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(rzDeg));
+      qThree.copy(qz).multiply(qy).multiply(qx);
+    }
+    // CAD delta (dx, dy, dz) -> Three.js (dx, dz, -dy)
+    const dW = new THREE.Vector3(Number(dx) || 0, Number(dz) || 0, -(Number(dy) || 0));
+    for (const [sid, orig] of this._asmPreviewOrigin.entries) {
+      const rec = this.partMeshes.get(sid);
+      if (!rec) continue;
+      const offset = orig.pos.clone().sub(pivotW).applyQuaternion(qThree);
+      rec.mesh.position.copy(pivotW).add(offset).add(dW);
+      rec.mesh.quaternion.copy(qThree).multiply(orig.quat);
+    }
+    this._refreshSelectionBoxes();
+    this.markDirty(3);
+  }
+
+  revertAssemblePreview() {
+    if (!this._asmPreviewOrigin) return;
+    for (const [sid, orig] of this._asmPreviewOrigin.entries) {
+      const rec = this.partMeshes.get(sid);
+      if (!rec) continue;
+      rec.mesh.position.copy(orig.pos);
+      rec.mesh.quaternion.copy(orig.quat);
+      rec.basePos.copy(orig.basePos);
+    }
+    this._asmPreviewOrigin = null;
+    this._refreshSelectionBoxes();
+    this.markDirty(3);
+  }
+
+  commitAssemblePreview() {
+    if (!this._asmPreviewOrigin) return;
+    for (const sid of this._asmPreviewOrigin.entries.keys()) {
+      const rec = this.partMeshes.get(sid);
+      if (rec) rec.basePos.copy(rec.mesh.position);
+    }
+    this._asmPreviewOrigin = null;
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    this.markDirty(3);
+  }
+
+  setStepVisibility(visibleIds, currentStepIds = []) {
+    const visSet = new Set(visibleIds || []);
+    const curSet = new Set(currentStepIds || []);
+    if (!this._stepOrigState) {
+      this._stepOrigState = new Map();
+      for (const [sid, rec] of this.partMeshes) {
+        const mat = rec.origMat || rec.mesh.material;
+        this._stepOrigState.set(sid, {
+          visible: rec.mesh.visible,
+          opacity: mat?.opacity ?? 1.0,
+          transparent: Boolean(mat?.transparent),
+        });
+      }
+    }
+    const focusBox = new THREE.Box3();
+    for (const [sid, rec] of this.partMeshes) {
+      const show = visSet.has(sid);
+      rec.mesh.visible = show;
+      const mat = rec.origMat || rec.mesh.material;
+      if (mat && show) {
+        const isCurrent = curSet.has(sid);
+        mat.opacity = isCurrent ? 1.0 : 0.48;
+        mat.transparent = !isCurrent;
+        mat.needsUpdate = true;
+      }
+      if (show && curSet.has(sid)) {
+        focusBox.expandByObject(rec.mesh);
+      }
+    }
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    if (!focusBox.isEmpty()) {
+      const size = focusBox.getSize(new THREE.Vector3());
+      const center = focusBox.getCenter(new THREE.Vector3());
+      this.framePoint(center, { spanMm: Math.max(24, size.length() * 1.45), dur: 280, animate: true });
+    }
+    this.markDirty(3);
+  }
+
+  clearStepVisibility(restoreHiddenList = null) {
+    const hidSet = Array.isArray(restoreHiddenList) ? new Set(restoreHiddenList) : null;
+    for (const [sid, rec] of this.partMeshes) {
+      const orig = this._stepOrigState?.get(sid);
+      rec.mesh.visible = hidSet ? !hidSet.has(sid) : (orig ? orig.visible : true);
+      const mat = rec.origMat || rec.mesh.material;
+      if (mat && orig) {
+        mat.opacity = orig.opacity;
+        mat.transparent = orig.transparent;
+        mat.needsUpdate = true;
+      }
+    }
+    this._stepOrigState = null;
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    this.markDirty(3);
+  }
+
   dispose() {
     this._disposed = true;
     this._loadGen = (this._loadGen || 0) + 1;
@@ -3652,6 +3881,7 @@ export class AssemblyView {
         this.selectionHelpers,
         this.cutterZoneGroup,
         this.primeTowerGroup,
+        this.toolOverlayGroup,
       ]) {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }

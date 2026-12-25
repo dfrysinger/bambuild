@@ -2772,6 +2772,8 @@ class WorkspaceHub:
                 extra["project_id"] = self.state.get("assembly_project_id")
                 extra["project_name"] = self.state.get("assembly_project_name")
                 extra["has_bambu_assemble"] = bool(a.get("has_bambu_assemble"))
+                extra["has_bambu_steps"] = bool(a.get("has_bambu_steps"))
+                extra["assembly_steps"] = a.get("assembly_steps") or []
             return self._format_mesh_meta(a, extra=extra or None)
 
     def assembly_buffer(self, part_id):
@@ -2786,11 +2788,14 @@ class WorkspaceHub:
             raise ValueError("unknown assembly op: %s" % op)
         body = body if isinstance(body, dict) else {}
         transforms = body.get("transforms") or []
+        reset_all = bool(body.get("reset_all"))
         asm_cur = self._ensure_project_assembly()
         known_parts = list((asm_cur or {}).get("parts") or [])
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            res = sess.transform_assemble(transforms, known_parts=known_parts, defer_disk=True)
+            res = sess.transform_assemble(
+                transforms, known_parts=known_parts, defer_disk=True, reset_all=reset_all,
+            )
             self._project_assembly_cache = None
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
