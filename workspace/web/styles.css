@@ -759,7 +759,12 @@ body.hud-hidden .canvas-hud {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(61, 165, 255, 0.35);
 }
 .pip-square img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.pip-placeholder { font-size: 11px; font-weight: 700; color: var(--muted); letter-spacing: 0.02em; text-align: center; padding: 4px; }
+.pip-square img.pip-img-iso { object-fit: contain; padding: 5px 5px 22px 5px; box-sizing: border-box; }
+.pip-placeholder {
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%; padding-bottom: 16px; box-sizing: border-box;
+  color: rgba(185, 200, 224, 0.45);
+}
 .pip-drawer {
   margin-top: 6px; min-width: 156px; max-width: 220px;
   background: rgba(20, 24, 32, 0.94); backdrop-filter: blur(12px);
@@ -1556,7 +1561,15 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
 
   /* Top-Left World Portal & Floating Canvas Tools (Pin + Backdrop) */
   .world-pip { top: calc(var(--hud-top) + 8px); left: calc(10px + var(--safe-l)); right: auto; }
-  .pip-square { width: 58px; height: 58px; border-radius: 12px; }
+  .pip-square { width: 66px; height: 66px; border-radius: 12px; }
+  .pip-square img.pip-img-iso { padding: 3px 3px 18px 3px; }
+  .pip-placeholder { padding-bottom: 14px; }
+  .pip-placeholder svg { width: 22px; height: 22px; }
+  .pip-pill {
+    left: 3px; right: 3px; bottom: 3px;
+    padding: 1.5px 3px; border-radius: 5px;
+    font-size: 9px; font-weight: 600; letter-spacing: 0;
+  }
   .pip-drawer { display: none; }
   .canvas-tools-pill {
     top: calc(var(--hud-top) + 8px);
@@ -1565,7 +1578,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     border-radius: 12px;
   }
   #world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) {
-    top: calc(var(--hud-top) + 74px);
+    top: calc(var(--hud-top) + 82px);
     left: calc(10px + var(--safe-l));
   }
   .canvas-tools-right {
@@ -1758,8 +1771,9 @@ html.pwa-standalone body {
   min-height: var(--app-h);
 }
 @media (max-height: 680px) and (max-width: 900px) {
-  .pip-square { width: 50px; height: 50px; border-radius: 10px; }
-  #world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) { top: calc(var(--hud-top) + 64px); }
+  .pip-square { width: 60px; height: 60px; border-radius: 10px; }
+  .pip-pill { left: 2px; right: 2px; bottom: 2px; padding: 1px 2px; font-size: 8.5px; }
+  #world-pip:not(.hidden) ~ .canvas-tools-pill:not(.canvas-tools-right) { top: calc(var(--hud-top) + 74px); }
 }
 
 @media (max-width: 440px) {

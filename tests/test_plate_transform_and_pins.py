@@ -2030,6 +2030,34 @@ class PlateTransformAndPinTests(unittest.TestCase):
             meta2 = hub.assembly_meta()
             self.assertAlmostEqual(meta2["parts"][0]["center"][2], orig_cz, places=1)
 
+    def test_assembly_thumb_renders_before_visit_and_updates_on_transform(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "asm_thumb.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            hub.open_file(src, world="print")
+
+            # Requesting assembly_thumb BEFORE ever opening Assembly View returns a valid RGBA PNG
+            png0 = hub.assembly_thumb()
+            self.assertIsNotNone(png0)
+            self.assertTrue(png0.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(png0), 300)
+            # Second call hits assembly_sig cache
+            self.assertIs(hub.assembly_thumb(), png0)
+
+            # Moving an assembly part updates assembly_sig and re-renders with the live asm_mat delta
+            res = hub.assembly_edit("transform", {
+                "transforms": [{"object_id": "5", "instance_id": 0, "rot_z_deg": 45.0, "dz_mm": 15.0}],
+            })
+            self.assertTrue(res["ok"])
+            png1 = hub.assembly_thumb()
+            self.assertIsNotNone(png1)
+            self.assertTrue(png1.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertNotEqual(png1, png0)
+
 
 if __name__ == "__main__":
     unittest.main()

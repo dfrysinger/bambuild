@@ -5,7 +5,7 @@ import math
 import os
 import struct
 
-from workspace import assembly, layout
+from workspace import assembly, layout, threemf
 
 
 def _hex_to_rgb(hex_s, default=(120, 136, 162)):
@@ -99,7 +99,7 @@ def render_empty_plate_thumb_png(size=160):
     return png
 
 
-def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
+def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_deg=46.0, z_bias=6.0):
     """Render a zoomed-in isometric 3D shaded PNG thumbnail matching Bambu Studio's 3D style.
 
     Renders a clean isometric empty build plate when no visible objects exist.
@@ -128,7 +128,9 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
             t3 = sp.get("triangles_3d")
             if t3:
                 for tri in t3:
-                    if len(tri) == 3:
+                    if len(tri) == 4:
+                        raw_tris.append((tri[0], tri[1], tri[2], tri[3]))
+                    elif len(tri) == 3:
                         raw_tris.append((tri[0], tri[1], tri[2], col))
             else:
                 for tri in (sp.get("triangles_2d") or ()):
@@ -149,9 +151,9 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
     if not raw_tris:
         return render_empty_plate_thumb_png(size=size)
 
-    # Isometric 3/4 view matching Bambu Studio's plate thumbnails (azimuth -38 deg, elevation 46 deg)
+    # Isometric 3/4 view matching Bambu Studio's plate thumbnails (azimuth -38 deg)
     az = math.radians(-38.0)
-    el = math.radians(46.0)
+    el = math.radians(float(elev_deg))
     ca, sa = math.cos(az), math.sin(az)
     ce, se = math.cos(el), math.sin(el)
     # Camera basis: R (screen right), U (screen up), V (toward camera)
@@ -228,7 +230,7 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
         # Depth along camera view vector (uniform gentle Z lift keeps top layers above buried sub-meshes
         # while preserving vertical walls/pegs rising above flat decks!)
         avg_z = (z0 + z1 + z2) * 0.3333333
-        depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333 + avg_z * 6.0
+        depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333 + avg_z * float(z_bias)
         projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c)))
 
     if not projected or max_u <= min_u or max_v <= min_v:
@@ -264,6 +266,140 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160):
 
 
 _render_plate_thumb_png = render_plate_thumb_png
+
+
+def render_assembly_thumb_png(asm_data, size=180):
+    """Render an isometric 3D shaded PNG thumbnail directly from a loaded assembly dict.
+
+    Applies any live `asm_mat` delta relative to `buf_mat` and respects per-triangle `PCOL`
+    paint colors so the thumbnail reflects live assembly poses and filament colors.
+    """
+    if not asm_data:
+        return None
+    parts = asm_data.get("parts") or []
+    buffers = asm_data.get("buffers") or {}
+    visible_parts = [p for p in parts if not p.get("hidden") and buffers.get(p.get("id"))]
+    if not visible_parts:
+        return render_empty_plate_thumb_png(size=size)
+
+    small_cap = max(1800, min(6000, 20000 // max(1, len(visible_parts))))
+    large_cap = max(4000, min(18000, 36000 // max(1, len(visible_parts))))
+    objs = []
+    for p in visible_parts:
+        buf = buffers.get(p["id"])
+        if not buf or len(buf) < 8:
+            continue
+        nv, ni = struct.unpack_from("<II", buf, 0)
+        v_end = 8 + nv * 12
+        if len(buf) < v_end:
+            continue
+
+        rel = None
+        cur_m = p.get("asm_mat")
+        buf_m = p.get("buf_mat")
+        if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
+            if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
+                inv_b = threemf.mat_inv(buf_m)
+                if inv_b is not None:
+                    rel = threemf.mat_mul(cur_m, inv_b)
+
+        verts = array.array("f")
+        verts.frombytes(buf[8:v_end])
+        if rel is not None:
+            m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+            m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+            m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+            def _vtx(idx):
+                b = idx * 3
+                x, y, z = verts[b], verts[b + 1], verts[b + 2]
+                return (
+                    m0 * x + m1 * y + m2 * z + m3,
+                    m4 * x + m5 * y + m6 * z + m7,
+                    m8 * x + m9 * y + m10 * z + m11,
+                )
+        else:
+            def _vtx(idx):
+                b = idx * 3
+                return (verts[b], verts[b + 1], verts[b + 2])
+
+        i_end = v_end + (ni * 4 if ni > 0 else 0)
+        pcol_off = None
+        pcol_n = 0
+        if len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
+            pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
+            if len(buf) >= i_end + 8 + pcol_n * 3:
+                pcol_off = i_end + 8
+
+        large_3d = []
+        small_3d = []
+        if ni > 0 and len(buf) >= i_end:
+            idxs = array.array("I")
+            idxs.frombytes(buf[v_end:i_end])
+            n_tris = ni // 3
+            for t_idx in range(n_tris):
+                ti = t_idx * 3
+                i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
+                if i0 >= nv or i1 >= nv or i2 >= nv:
+                    continue
+                p0 = _vtx(i0)
+                p1 = _vtx(i1)
+                p2 = _vtx(i2)
+                ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                cx = ay * bz - az_ * by
+                cy = az_ * bx - ax * bz
+                cz = ax * by - ay * bx
+                a3_sq = cx * cx + cy * cy + cz * cz
+                if a3_sq < 0.0004:
+                    continue
+                if pcol_off is not None and t_idx < pcol_n:
+                    co = pcol_off + t_idx * 3
+                    tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
+                else:
+                    tri = (p0, p1, p2)
+                if a3_sq >= 0.25:
+                    large_3d.append(tri)
+                else:
+                    small_3d.append(tri)
+        else:
+            n_tris = nv // 3
+            for t_idx in range(n_tris):
+                v0 = t_idx * 3
+                p0 = _vtx(v0)
+                p1 = _vtx(v0 + 1)
+                p2 = _vtx(v0 + 2)
+                ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+                bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+                cx = ay * bz - az_ * by
+                cy = az_ * bx - ax * bz
+                cz = ax * by - ay * bx
+                a3_sq = cx * cx + cy * cy + cz * cz
+                if a3_sq < 0.0004:
+                    continue
+                if pcol_off is not None and t_idx < pcol_n:
+                    co = pcol_off + t_idx * 3
+                    tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
+                else:
+                    tri = (p0, p1, p2)
+                if a3_sq >= 0.25:
+                    large_3d.append(tri)
+                else:
+                    small_3d.append(tri)
+
+        if len(large_3d) > large_cap:
+            l_step = max(1, len(large_3d) // large_cap)
+            large_3d = large_3d[::l_step]
+        if len(small_3d) > small_cap:
+            s_step = max(1, len(small_3d) // small_cap)
+            small_3d = small_3d[::s_step]
+        t3 = large_3d + small_3d
+        objs.append({
+            "hidden": False,
+            "bbox": p.get("bbox"),
+            "color_hex": p.get("color_hex"),
+            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
+        })
+    return render_plate_thumb_png(objs, size=size, elev_deg=30.0, z_bias=0.0)
 
 
 def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None):

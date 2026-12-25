@@ -445,6 +445,14 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/fs/favorites":
             self._send_json(200, hub.fs_list_favorites())
             return
+        if p == "/api/assembly/thumb":
+            png = hub.assembly_thumb()
+            if png is None:
+                self._send_json(404, {"ok": False, "error": "assembly thumbnail not found"})
+            else:
+                cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, png, "image/png", cache_control=cc)
+            return
         if p == "/api/assembly/meta":
             meta = hub.assembly_meta()
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"

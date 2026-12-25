@@ -137,6 +137,8 @@ class WorkspaceHub:
         self.loaded_assembly = None         # Assembled World mesh payload (standalone CAD assembly)
         self._explicit_assembly_file = None  # Explicit standalone assembly file opened via world="assembly"
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
+        self._assembly_load_lock = threading.Lock()
+        self._assembly_thumb_cache = None    # (assembly_sig, png_bytes)
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
         self._select_seq = 0
@@ -2763,10 +2765,65 @@ class WorkspaceHub:
             )
             if self._project_assembly_cache is not None and self._project_assembly_cache[0] == cache_key:
                 return self._project_assembly_cache[1]
-        loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
+        with self._assembly_load_lock:
+            with self.lock:
+                if self.loaded_assembly is not None and self._explicit_assembly_file:
+                    return self.loaded_assembly
+                asm_f, _, _, _ = self._active_assembly_source_locked()
+                if not asm_f:
+                    return self.print_loaded_mesh
+                sess = self._session_for_file_locked(asm_f)
+                xml_ov = sess.get_xml_overrides() if sess is not None else None
+                cache_key = (
+                    asm_f,
+                    int(sess.geometry_rev) if sess else 1,
+                    int(sess.layout_rev) if sess else 0,
+                    "" if sess else self._file_sig(asm_f),
+                )
+                if self._project_assembly_cache is not None and self._project_assembly_cache[0] == cache_key:
+                    return self._project_assembly_cache[1]
+            loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
+            with self.lock:
+                self._project_assembly_cache = (cache_key, loaded)
+            return loaded
+
+    def _assembly_thumb_key_locked(self):
+        asm_f, _, _, is_explicit = self._active_assembly_source_locked()
+        if not asm_f:
+            return None
+        if is_explicit:
+            return ("explicit", asm_f, self._file_sig(asm_f))
+        sess = self._session_for_file_locked(asm_f)
+        return (
+            "project",
+            asm_f,
+            int(sess.geometry_rev) if sess else 1,
+            int(sess.layout_rev) if sess else 0,
+            "" if sess else self._file_sig(asm_f),
+        )
+
+    def assembly_thumb(self):
+        """Return a cached isometric 3D PNG thumbnail of the active Assembly world."""
         with self.lock:
-            self._project_assembly_cache = (cache_key, loaded)
-        return loaded
+            if not self.state.get("has_assembly_world"):
+                return None
+            sig = self._assembly_thumb_key_locked()
+            if sig is None:
+                return None
+            if self._assembly_thumb_cache is not None and self._assembly_thumb_cache[0] == sig:
+                return self._assembly_thumb_cache[1]
+        asm = self._ensure_project_assembly()
+        if not asm:
+            return None
+        try:
+            png = plate_thumbs.render_assembly_thumb_png(asm, size=180)
+        except Exception:
+            png = None
+        if png:
+            with self.lock:
+                if self._assembly_thumb_key_locked() == sig:
+                    self._assembly_thumb_cache = (sig, png)
+        return png
 
     def assembly_meta(self):
         a = self._ensure_project_assembly()
