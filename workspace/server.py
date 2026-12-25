@@ -2629,9 +2629,12 @@ class WorkspaceHub:
             for k, v in scfg.items():
                 if v is not None:
                     pt_cfg[k] = v
+        pr = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
         if bed_mm is None:
-            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
-            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+            bed_mm = tuple((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+        pr_model = (pr or {}).get("model")
+        pr_caps = printers.printer_capabilities_for_model(pr_model) if pr_model else {}
+        target_def_pos = pr_caps.get("default_wipe_tower_pos")
         # Snap to ground-truth sliced Prime Tower geometry whenever a valid parsed slice exists for this plate!
         sliced_tower = None
         parsed = (pl.get("_parsed_slice") if pl else None)
@@ -2641,6 +2644,7 @@ class WorkspaceHub:
             sliced_tower = layout.extract_sliced_prime_tower(parsed)
         return layout.compute_prime_tower(
             parts, cfg=pt_cfg, plate_num=pn, bed_mm=bed_mm, sliced_tower=sliced_tower,
+            target_printer_model=pr_model, target_default_pos=target_def_pos,
         )
 
     def print_meta(self, plate_id=None):

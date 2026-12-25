@@ -1566,6 +1566,58 @@ class PlateTransformAndPinTests(unittest.TestCase):
             hub.plate_edit("transform", {"plate_id": pid, "transforms": [{"part_id": part_id, "dx_mm": 5.0}]})
             self.assertEqual(hub.get_plate_violations(pid), [])
 
+    def test_prime_tower_retargets_on_printer_switch(self):
+        from workspace import printers as ws_printers
+        # A 256x256 P1S project with explicit wipe_tower_x/y at back-left [15, 214]
+        cfg = {
+            "enable_prime_tower": "1",
+            "printer_model": "Bambu Lab P1S",
+            "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+            "wipe_tower_x": ["15"],
+            "wipe_tower_y": ["214"],
+            "prime_tower_brim_width": "3",
+            "prime_tower_rib_wall": "1",
+            "prime_tower_rib_width": "8",
+            "filament_prime_volume": ["30", "30", "30"],
+            "layer_height": "0.2",
+        }
+        parts = [{"id": "p1", "extruders": [1, 2, 3], "bbox": [23.0, 23.0, 0.0, 250.0, 250.0, 4.2]}]
+
+        # Same bed + same default corner (P1S / X1C) preserves embedded [15, 214]
+        pt_p1s = layout.compute_prime_tower(
+            parts, cfg=cfg, plate_num=1, bed_mm=(256.0, 256.0),
+            target_printer_model="P1S",
+            target_default_pos=ws_printers.printer_capabilities_for_model("P1S")["default_wipe_tower_pos"],
+        )
+        self.assertAlmostEqual(pt_p1s["wipe_tower_xy"][0], 15.0, places=1)
+        self.assertAlmostEqual(pt_p1s["wipe_tower_xy"][1], 214.0, places=1)
+
+        # Switching to H3C (330x320, default '1x0') moves tower to front-right corner clear of [23..250]
+        pt_h3c = layout.compute_prime_tower(
+            parts, cfg=cfg, plate_num=1, bed_mm=(330.0, 320.0),
+            target_printer_model="H3C",
+            target_default_pos=ws_printers.printer_capabilities_for_model("H3C")["default_wipe_tower_pos"],
+        )
+        self.assertGreater(pt_h3c["rect_mm"][0], 260.0)
+        self.assertLess(pt_h3c["rect_mm"][1], 20.0)
+
+        # Switching to H2D (350x320, default '0.644x0.977') moves tower to back edge (>260mm Y)
+        pt_h2d = layout.compute_prime_tower(
+            parts, cfg=cfg, plate_num=1, bed_mm=(350.0, 320.0),
+            target_printer_model="H2D",
+            target_default_pos=ws_printers.printer_capabilities_for_model("H2D")["default_wipe_tower_pos"],
+        )
+        self.assertGreater(pt_h2d["rect_mm"][1], 260.0)
+
+        # Switching to A1 mini (180x180, default '0.0x1.0') moves tower to back-left inside 180x180
+        pt_a1m = layout.compute_prime_tower(
+            parts, cfg=cfg, plate_num=1, bed_mm=(180.0, 180.0),
+            target_printer_model="A1_MINI",
+            target_default_pos=ws_printers.printer_capabilities_for_model("A1_MINI")["default_wipe_tower_pos"],
+        )
+        self.assertLess(pt_a1m["rect_mm"][0], 20.0)
+        self.assertLessEqual(pt_a1m["brim_rect_mm"][3], 180.0)
+
 
 if __name__ == "__main__":
     unittest.main()

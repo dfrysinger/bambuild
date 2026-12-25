@@ -2365,6 +2365,10 @@ function onActivePrinterChanged(st) {
       if (st.plate_family) printMeta.plate_family = st.plate_family;
     }
   }
+  if (st.prime_tower !== undefined) {
+    if (printMeta) printMeta.prime_tower = st.prime_tower;
+    printView.setPrimeTower?.(st.prime_tower);
+  }
   printUI?.onActivePrinterChanged?.({
     id: st.selected_printer_id,
     model: st.selected_printer_model,
@@ -2412,6 +2416,44 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     && (st?.plate_view === '3d_sliced' || state?.plate_view === '3d_sliced' || slicedIntentPlateId === st?.active_plate_id)
   );
   if (st?.version != null && st.version === lastHandledLoadedVersion && !needMissingSlice3d) {
+    // Still apply live non-versioned deltas (e.g. printer switch, bed_mm, prime_tower) right away,
+    // since acceptRevision() above already consumed st.state_rev (so any matching SSE 'state' will dedup).
+    const prevPrinterId = state?.selected_printer_id;
+    const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm, state?.max_z_mm, state?.plate_family]);
+    const prevPtKey = JSON.stringify(state?.prime_tower ?? null);
+    state = st;
+    const printerChanged = onActivePrinterChanged(st) || (Boolean(prevPrinterId) && prevPrinterId !== st.selected_printer_id);
+    if (!printerChanged) renderSidebarPrinters();
+    const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm, st?.max_z_mm, st?.plate_family]);
+    const nextPtKey = JSON.stringify(st?.prime_tower ?? null);
+    if (nextBedKey !== prevBedKey && (st.bed_mm || st.exclude_mm || st.plate_family)) {
+      printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
+      if (printMeta) {
+        if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) printMeta.bed_mm = st.bed_mm;
+        if (Array.isArray(st.exclude_mm)) {
+          printMeta.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : printMeta.exclude_mm);
+        }
+        if (st.max_z_mm != null) printMeta.max_z_mm = st.max_z_mm;
+        if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
+        if (st.plate_family) printMeta.plate_family = st.plate_family;
+      }
+    }
+    if (st.prime_tower !== undefined && (printerChanged || nextBedKey !== prevBedKey || nextPtKey !== prevPtKey)) {
+      if (printMeta) printMeta.prime_tower = st.prime_tower;
+      printView.setPrimeTower?.(st.prime_tower);
+    }
+    if ((printerChanged || nextBedKey !== prevBedKey || nextPtKey !== prevPtKey) && state.world === 'print') {
+      const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
+      if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
+        platesUI?.evaluateLiveViolations?.();
+      } else if (state.plate_view === '3d_sliced' && !st.has_slice && Array.isArray(actPl?.violations) && actPl.violations.some((v) => v && v.blocking !== false)) {
+        bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
+      }
+      refreshActivePlateViolations(state.active_plate_id);
+    }
+    renderPlateList();
+    updateUndoRedoBtns();
+    renderSaveStatusBar();
     if (inFlightPrintLoad?.promise) {
       try { await inFlightPrintLoad.promise; } catch (_) {}
     }
@@ -2514,6 +2556,10 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
         printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       }
       if (st.bed_type) printView.setBedType?.(st.bed_type);
+      if (st.prime_tower !== undefined) {
+        if (printMeta) printMeta.prime_tower = st.prime_tower;
+        printView.setPrimeTower?.(st.prime_tower);
+      }
       const bootCam = targetWorld === 'print'
         ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
         : (st.camera_assembly?.pos ? st.camera_assembly : null);
@@ -2527,6 +2573,10 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
         printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       }
       if (st.bed_type) printView.setBedType?.(st.bed_type);
+      if (st.prime_tower !== undefined) {
+        if (printMeta) printMeta.prime_tower = st.prime_tower;
+        printView.setPrimeTower?.(st.prime_tower);
+      }
     }
 
     // Priority loading: load the ACTIVE world first so the canvas becomes interactive immediately,

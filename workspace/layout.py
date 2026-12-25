@@ -93,6 +93,8 @@ PRIME_TOWER_CFG_KEYS = (
     "filament_is_support",
     "brim_type",
     "brim_width",
+    "printable_area",
+    "printer_model",
 )
 
 
@@ -364,7 +366,26 @@ def extract_sliced_prime_tower(parsed_slice, align_offset=(0.0, 0.0)):
     return res
 
 
-def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sliced_tower=None):
+def _parse_printable_area_bed(area):
+    if not isinstance(area, (list, tuple)) or len(area) < 3:
+        return None
+    xs, ys = [], []
+    for pt in area:
+        parts = str(pt or "").strip().lower().split("x")
+        if len(parts) != 2:
+            continue
+        try:
+            xs.append(float(parts[0]))
+            ys.append(float(parts[1]))
+        except ValueError:
+            return None
+    if not xs or not ys:
+        return None
+    return (max(xs) - min(xs), max(ys) - min(ys))
+
+
+def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sliced_tower=None,
+                        target_printer_model=None, target_default_pos=None):
     """Compute physical Prime Tower state, exact XY footprint, brim rect, and height for a plate.
 
     Matches BambuStudio's `PartPlate::estimate_wipe_tower_size()` pre-slice prediction:
@@ -529,10 +550,36 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     raw_wx = _pick_plate_float(cfg.get("wipe_tower_x"), plate_num, None)
     raw_wy = _pick_plate_float(cfg.get("wipe_tower_y"), plate_num, None)
     explicit_pos = (raw_wx is not None and raw_wy is not None)
-    if explicit_pos:
+
+    # When retargeting a .3mf onto a printer with a different bed size or different canonical
+    # wipe-tower corner (e.g. P1S 256x256 -> H3C 330x320 '1x0', H2D 350x320, or A1 mini 180x180
+    # '0.0x1.0'), re-anchor from the embedded printer's coordinates to the target printer's
+    # canonical default_wipe_tower_pos so the tower moves immediately to the right corner.
+    emb_bed = _parse_printable_area_bed(cfg.get("printable_area"))
+    bed_retargeted = bool(
+        emb_bed is not None and (abs(bw - emb_bed[0]) > 1.0 or abs(bh - emb_bed[1]) > 1.0)
+    )
+    corner_retargeted = False
+    if target_printer_model and target_default_pos is not None and cfg.get("printer_model"):
+        try:
+            from workspace import printers as _printers
+            emb_norm = _printers.normalize_printer_model(cfg.get("printer_model"))
+            tgt_norm = _printers.normalize_printer_model(target_printer_model)
+            if emb_norm and tgt_norm and emb_norm != tgt_norm:
+                emb_def = _printers.printer_capabilities_for_model(emb_norm).get("default_wipe_tower_pos")
+                if str(emb_def or "").strip().lower() != str(target_default_pos or "").strip().lower():
+                    corner_retargeted = True
+        except Exception:
+            pass
+    retarget_pos = _parse_default_tower_pos(target_default_pos, bw, bh) if target_default_pos is not None else None
+
+    if (bed_retargeted or corner_retargeted) and retarget_pos is not None:
+        wx, wy = retarget_pos
+        explicit_pos = False
+    elif explicit_pos:
         wx, wy = float(raw_wx), float(raw_wy)
     else:
-        def_pos = _parse_default_tower_pos(cfg.get("default_wipe_tower_pos"), bw, bh)
+        def_pos = retarget_pos or _parse_default_tower_pos(cfg.get("default_wipe_tower_pos"), bw, bh)
         wx, wy = def_pos if def_pos is not None else DEFAULT_PRIME_TOWER_XY
 
     # Clamp inside build volume margin WITH brim clearance so the tower brim stays >= 2mm inside the bed
