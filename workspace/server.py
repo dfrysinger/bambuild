@@ -553,6 +553,11 @@ class WorkspaceHub:
         st["selected_printer_id"] = pr_id
         pr_sel = self.printer_mgr.get(pr_id) if hasattr(self, "printer_mgr") else None
         st["bed_mm"] = [float(x) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)]
+        st["max_z_mm"] = float(
+            (pr_sel or {}).get("max_z_mm")
+            or printers.printer_capabilities_for_model((pr_sel or {}).get("model")).get("max_z_mm")
+            or 250.0
+        )
         st["exclude_mm"] = [float(x) for x in ((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)]
         st["selected_printer_model"] = (pr_sel or {}).get("model") or ""
         st["selected_printer_name"] = (pr_sel or {}).get("name") or ""
@@ -4227,7 +4232,9 @@ class WorkspaceHub:
 
         mappings = filaments.auto_match_filaments(model_fils, status["trays"], manual_picks=picks)
         mats = [m["model_material"] for m in mappings]
-        preheat_def = print_pipeline.default_preheat_for_materials(mats)
+        preheat_def = print_pipeline.default_preheat_for_materials(
+            mats, max_bed_temp_c=(pr.get("capabilities") or {}).get("max_bed_temp_c")
+        )
 
         sq = self.orchestrator.get_slice_queue_state()
         pl_id = pl["id"] if pl else None

@@ -65,7 +65,7 @@ MODEL_SPECS = {
             "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2,
             "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2C": {"model_id": "O1C2", "product_name": "H2C", "serial_prefix": "094", "default_ams": "ams_2pro_ht",
-            "bed_mm": [350, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2,
+            "bed_mm": [330, 320], "max_nozzle_c": 350, "max_bed_c": 120, "chamber_heater": True, "nozzle_count": 2,
             "cameras": ["liveview", "nozzle", "birdseye"]},
     "P3C": {"model_id": "N11", "product_name": "P3C", "serial_prefix": "331", "default_ams": "ams_3p",
             "bed_mm": [256, 256], "max_nozzle_c": 300, "max_bed_c": 110, "chamber_heater": False, "nozzle_count": 7,

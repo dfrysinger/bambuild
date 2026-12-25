@@ -112,13 +112,14 @@ def compute_video_mode(video_opts, host_video_enabled):
     return ("hifps_fail" if fail_only else "hifps"), timelapse
 
 
-def default_preheat_for_materials(materials):
+def default_preheat_for_materials(materials, max_bed_temp_c=None):
+    temp_c = min(100, int(max_bed_temp_c)) if max_bed_temp_c is not None else 100
     mats = {str(m or "").strip().upper() for m in (materials or ())}
     for m in mats:
         for hot in HOT_PREHEAT_MATERIALS:
             if m.startswith(hot):
-                return {"enabled": True, "temp_c": 100, "duration_min": 30}
-    return {"enabled": False, "temp_c": 100, "duration_min": 30}
+                return {"enabled": True, "temp_c": temp_c, "duration_min": 30}
+    return {"enabled": False, "temp_c": temp_c, "duration_min": 30}
 
 
 class PrintOrchestrator:
@@ -419,6 +420,7 @@ class PrintOrchestrator:
             nozzle_t = temps.get("nozzle")
             bed_t = temps.get("bed")
             bed_tgt = temps.get("bed_target")
+            thermally_safe, _ = printers.is_printer_thermally_safe(temps, spec=prev_pr, safe_nozzle_c=50.0)
             telemetry_valid = (
                 bool(st.get("connected"))
                 and not st.get("gateway_error")
@@ -437,7 +439,7 @@ class PrintOrchestrator:
                     and telemetry_valid
                     and not st["busy"]
                     and not st["drying"]
-                    and float(nozzle_t) < 50.0
+                    and thermally_safe
                     and float(bed_tgt if bed_tgt is not None else 0.0) == 0.0
                     and float(bed_t) < 45.0
                 )
@@ -930,7 +932,12 @@ class PrintOrchestrator:
         video_mode, timelapse = compute_video_mode(opts.get("video"), bool(pr.get("video_mode_file")))
         preheat = opts.get("preheat") or {}
         preheat_enabled = bool(preheat.get("enabled", False))
-        preheat_temp = int(preheat.get("temp_c") or 100)
+        max_bed_c = int(
+            caps.get("max_bed_temp_c")
+            or printers.printer_capabilities_for_model(pr.get("model")).get("max_bed_temp_c")
+            or 100
+        )
+        preheat_temp = max(40, min(max_bed_c, int(preheat.get("temp_c") or 100)))
         preheat_min = max(1, int(preheat.get("duration_min") or 30))
 
         plate_num = int(req.get("plate_num") or 1)
@@ -1279,13 +1286,20 @@ class PrintOrchestrator:
                     return _fail("printer_offline", "Printer power dropped before preheat started")
 
                 # Command bed heater (heater_commanded=True already persisted atomically above!)
+                max_bed_c = int(
+                    (pr.get("capabilities") or {}).get("max_bed_temp_c")
+                    or printers.printer_capabilities_for_model(pr.get("model")).get("max_bed_temp_c")
+                    or 100
+                )
+                target_c = max(40, min(max_bed_c, int(cur_job["preheat_temp_c"])))
                 try:
-                    self.pm.set_bed_temp(pr, cur_job["preheat_temp_c"])
+                    bed_res = self.pm.set_bed_temp(pr, target_c)
+                    if isinstance(bed_res, dict) and bed_res.get("target") is not None:
+                        target_c = int(bed_res["target"])
                 except Exception as e:
                     return _fail("preheat_failed", "Failed to set bed temperature: %s" % e)
 
                 # Wait to reach target temperature (within 2 C), tolerating brief gateway blips
-                target_c = cur_job["preheat_temp_c"]
                 warm_deadline = self.clock() + self.warmup_timeout_s
                 warm_drop_streak = 0
                 while True:

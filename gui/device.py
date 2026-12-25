@@ -585,11 +585,11 @@ class Device:
         self._claim_state("lamp is %s" % ("on" if on else "off"), lamp_box, light=on, cloud_verified=use_cloud)
         return {"changed": True, "light": on, "cloud_verified": use_cloud}
 
-    TEMP_BOUNDS = {"bed": (0, 110), "nozzle": (0, 300)}
+    TEMP_BOUNDS = {"bed": (0, 120), "nozzle": (0, 350), "chamber": (0, 65)}
 
     def set_temp(self, which, target, dry_run=False):
         if which not in self.TEMP_BOUNDS:
-            raise bsapp.GuiError("heater must be 'bed' or 'nozzle', got %r" % (which,), exit_code=64)
+            raise bsapp.GuiError("heater must be one of %s, got %r" % (", ".join(self.TEMP_BOUNDS), which), exit_code=64)
         if isinstance(target, bool):
             raise bsapp.GuiError("temperature target must be an integer", exit_code=64)
         try:
@@ -607,13 +607,15 @@ class Device:
         c = cloud.read()
         use_cloud = c is not None
         key = "%s_target" % which
+        region = "%s_region" % which
+        if key not in g or region not in g:
+            raise bsapp.GuiError("%s temperature control is not available on this printer" % (which,), exit_code=64)
         if dry_run:
-            return {"dry_run": True, "which": which, "now": self._pair(self.text(g["%s_region" % which])),
+            return {"dry_run": True, "which": which, "now": self._pair(self.text(g[region])),
                     "would_type": target, "field": g[key]}
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.replace_field(g[key][0], g[key][1], str(target))
-        region = "%s_region" % which
         evidence.step("typed target", which=which, target=target, field=g[key])
         s_ok, c_ok, c_after = self._wait_both(lambda: self._pair(self.text(self.geom()[region]))[1] == target,
                                               lambda r: r[key] == target, 20, use_cloud=use_cloud)

@@ -388,8 +388,6 @@ export function createPlatesUI(ctx) {
       try {
         const res = await apiPost('/api/projects/close', { project_id: projectId });
         collapsedProjectIds.delete(projectId);
-        expandedProjectPins.delete(projectId);
-        expandedProjectLint.delete(projectId);
         if (res.state) await onStateUpdated(res.state, { forceReload: true });
         toast(`Closed ${projectName || 'project'}`, 1800);
       } catch (e) {

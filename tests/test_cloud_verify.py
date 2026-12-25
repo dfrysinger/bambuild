@@ -390,15 +390,16 @@ def test_ellipsized_plate_title_matching():
 
 def test_set_temp_safety_bounds():
     d = fake_device()
-    for which, bad_val in (("bed", -1), ("bed", 111), ("bed", 250), ("nozzle", -10), ("nozzle", 301), ("bed", True), ("chamber", 50)):
+    for which, bad_val in (("bed", -1), ("bed", 121), ("bed", 250), ("nozzle", -10), ("nozzle", 351), ("bed", True), ("chamber", 66), ("chamber", 50), ("unknown", 50)):
         try:
             d.set_temp(which, bad_val, dry_run=True)
             raise AssertionError("expected GuiError for set_temp(%r, %r)" % (which, bad_val))
         except bsapp.GuiError as e:
             assert e.exit_code == 64
-    # Valid edge bounds still work in dry_run
-    assert d.set_temp("bed", 110, dry_run=True)["would_type"] == 110
-    assert d.set_temp("nozzle", 300, dry_run=True)["would_type"] == 300
+    # Valid edge bounds (including H2D/X1E high-temp ranges) work in dry_run
+    assert d.set_temp("bed", 120, dry_run=True)["would_type"] == 120
+    assert d.set_temp("nozzle", 350, dry_run=True)["would_type"] == 350
+    assert d.set_temp("nozzle", 320, dry_run=True)["would_type"] == 320
     assert d.set_temp("bed", 0, dry_run=True)["would_type"] == 0
 
 

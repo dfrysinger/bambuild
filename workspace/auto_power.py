@@ -18,7 +18,7 @@ import os
 import threading
 import time
 
-from workspace.printers import DirectPlugAdapter, _http_json  # noqa: F401 (re-exported for backwards compat)
+from workspace.printers import DirectPlugAdapter, _http_json, is_printer_thermally_safe  # noqa: F401 (re-exported for backwards compat)
 
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
@@ -90,8 +90,9 @@ def _has_user_cancel_hms(status):
 class PrinterPowerWatcher:
     """Single-printer auto power-off state machine."""
 
-    def __init__(self, printer_id, policy=None, clock=time.monotonic):
+    def __init__(self, printer_id, policy=None, clock=time.monotonic, printer_spec=None):
         self.printer_id = str(printer_id)
+        self.printer_spec = printer_spec
         self.policy = dict(_default_policy())
         if policy:
             self.policy.update(policy)
@@ -230,12 +231,12 @@ class PrinterPowerWatcher:
             a["hold_reason"] = None
             return
 
-        noz = (s.get("temperatures") or {}).get("nozzle")
         cool_c = float(self.policy.get("cool_nozzle_c", 50))
-        if noz is None or float(noz) >= cool_c:
-            a["hold_reason"] = "Waiting for nozzle < %d°C (now %s°C)" % (
-                int(cool_c), ("%.0f" % float(noz)) if noz is not None else "?"
-            )
+        safe_now, hold_why = is_printer_thermally_safe(
+            s.get("temperatures"), spec=self.printer_spec, safe_nozzle_c=cool_c
+        )
+        if not safe_now:
+            a["hold_reason"] = hold_why
             return
 
         if a["kind"] == "failure" and self.policy.get("wait_for_failure_clip", True) and clip_ready_fn is not None:
@@ -251,6 +252,13 @@ class PrinterPowerWatcher:
             plug2 = p2.get("state") if isinstance(p2, dict) else p2
         except Exception:
             a["hold_reason"] = "Final safety re-check failed; retrying"
+            return
+
+        safe_final, hold_final = is_printer_thermally_safe(
+            (s2 or {}).get("temperatures"), spec=self.printer_spec, safe_nozzle_c=cool_c
+        )
+        if not safe_final:
+            a["hold_reason"] = hold_final
             return
 
         if (self._offline(s2) or self._busy(s2) or s2.get("drying") or self._has_open_queue(q2)
@@ -312,7 +320,7 @@ class AutoPowerManager:
                 pol.update(pr["auto_power"])
             if isinstance(ap_map.get(pid), dict):
                 pol.update(ap_map[pid])
-            self._watchers[pid] = PrinterPowerWatcher(pid, policy=pol)
+            self._watchers[pid] = PrinterPowerWatcher(pid, policy=pol, printer_spec=pr)
 
     def _save_policy_locked(self, printer_id, policy):
         update_automation_store("auto_power", dict(policy), path=self.config_path, subkey=str(printer_id))
@@ -320,7 +328,8 @@ class AutoPowerManager:
     def _ensure_watcher_locked(self, printer_id):
         w = self._watchers.get(printer_id)
         if w is None:
-            w = PrinterPowerWatcher(printer_id)
+            pr = self.printer_mgr.by_id.get(printer_id) if hasattr(self.printer_mgr, "by_id") else None
+            w = PrinterPowerWatcher(printer_id, printer_spec=pr)
             self._watchers[printer_id] = w
         return w
 
