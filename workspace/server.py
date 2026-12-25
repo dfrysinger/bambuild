@@ -1016,6 +1016,63 @@ class WorkspaceHub:
         pl["_viol_cache"] = (cache_key, blocking)
         return blocking
 
+    def _plate_preview_parts_locked(self, pl):
+        """Return lightweight metadata-only part rows for instant Left Menu expansion (<2ms, zero mesh load)."""
+        mesh = pl.get("_loaded_mesh")
+        if not isinstance(mesh, dict) and pl.get("id") == self.state.get("active_plate_id"):
+            mesh = self.print_loaded_mesh
+        if isinstance(mesh, dict) and isinstance(mesh.get("parts"), list):
+            grouped = {}
+            order = []
+            for p in mesh["parts"]:
+                oid = p.get("object_id")
+                key = ("obj:%s" % oid) if (oid is not None and str(oid) != "") else ("part:%s" % p.get("id"))
+                rec = grouped.get(key)
+                col = str(p.get("color_hex") or "#60708A")
+                if rec is None:
+                    rec = {
+                        "key": key,
+                        "object_id": str(oid) if (oid is not None and str(oid) != "") else None,
+                        "part_ids": [p["id"]] if p.get("id") else [],
+                        "name": str(p.get("name") or p.get("id") or "Part"),
+                        "colors": [col],
+                        "hidden": bool(p.get("hidden")),
+                        "parked": bool(p.get("parked")),
+                    }
+                    grouped[key] = rec
+                    order.append(key)
+                else:
+                    if p.get("id") and p["id"] not in rec["part_ids"]:
+                        rec["part_ids"].append(p["id"])
+                    if col and col not in rec["colors"]:
+                        rec["colors"].append(col)
+                    if not p.get("hidden"):
+                        rec["hidden"] = False
+                    if p.get("parked"):
+                        rec["parked"] = True
+            return [grouped[k] for k in order[:60]]
+
+        fpath = pl.get("file")
+        pnum = int(pl.get("plate_num") or 1)
+        fsig = self._file_sig(fpath) if fpath else ""
+        cached = pl.get("_preview_parts_cache")
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == fsig:
+            return cached[1]
+        if fpath and os.path.isfile(fpath) and str(fpath).lower().endswith(".3mf"):
+            try:
+                infos = assembly.inspect_3mf_plates(fpath)
+                by_pn = {int(x.get("plate_num") or 1): (x.get("preview_parts") or [])[:60] for x in infos}
+                # Populate sibling plates from the same .3mf in one pass!
+                for other in self.plates:
+                    if other.get("file") == fpath:
+                        opn = int(other.get("plate_num") or 1)
+                        other["_preview_parts_cache"] = (fsig, by_pn.get(opn, []))
+                return by_pn.get(pnum, [])
+            except Exception:
+                pass
+        pl["_preview_parts_cache"] = (fsig, [])
+        return []
+
     def _public_plates(self):
         pins = self.state.get("pins") or []
         pin_counts = {}
@@ -1066,6 +1123,7 @@ class WorkspaceHub:
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
+                "preview_parts": self._plate_preview_parts_locked(pl),
                 "pin_count": pin_counts.get(pl["id"], 0),
                 "lint_count": lint_count,
                 "lint_status": lint_status,

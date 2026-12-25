@@ -1304,11 +1304,13 @@ export function createPlatesUI(ctx) {
         if (entry.partsWrap) cancelPendingClose(entry.partsWrap);
         const cached = platePartsCache.get(pl.id);
         const hasValidCache = Boolean(cached && cached.sig === (pl.thumb_sig || ''));
-        const expectedCount = Number(pl.object_count) || 0;
+        const serverPreview = Array.isArray(pl.preview_parts) && pl.preview_parts.length > 0 ? pl.preview_parts : null;
+        const previewObjs = hasValidCache ? cached.objs : serverPreview;
+        const expectedCount = Number(pl.object_count) || (previewObjs ? previewObjs.length : 0);
         let nextMode = 'real';
         if (!metaMatches) {
           if (expectedCount === 0) nextMode = 'empty';
-          else if (hasValidCache) nextMode = 'cached';
+          else if (previewObjs) nextMode = 'cached';
           else nextMode = 'skeleton';
         }
 
@@ -1327,7 +1329,7 @@ export function createPlatesUI(ctx) {
           entry.skelCount = expectedCount;
           buildPartsContent(plist, pl, nextMode, {
             animateReveal: false,
-            cachedObjs: hasValidCache ? cached.objs : null,
+            cachedObjs: previewObjs,
           });
           card.appendChild(wrap);
           openAccordion(wrap);
@@ -1347,7 +1349,7 @@ export function createPlatesUI(ctx) {
             entry.annotSig = annotSig;
             buildPartsContent(entry.partsList, pl, nextMode, {
               animateReveal,
-              cachedObjs: hasValidCache ? cached.objs : null,
+              cachedObjs: previewObjs,
             });
           }
         }

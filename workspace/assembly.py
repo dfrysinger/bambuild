@@ -376,6 +376,56 @@ def _parse_slice_info_plates(xml_bytes):
     return info
 
 
+def _build_preview_parts_for_plate(obj_ids, obj_meta, fil_cols):
+    """Build lightweight metadata-only part previews for a plate from model_settings.config (<1ms)."""
+    if not obj_ids:
+        return []
+    out = []
+    for idx, oid in enumerate(obj_ids, 1):
+        oid_s = str(oid)
+        om = obj_meta.get(oid_s) or {}
+        name = str(om.get("name") or "").strip()
+        colors = []
+        parts_map = om.get("parts") or {}
+        for _, pinfo in parts_map.items():
+            sub = str(pinfo.get("subtype") or "normal_part")
+            if sub not in ("normal_part", ""):
+                continue
+            if pinfo.get("printed") is False:
+                continue
+            if not name and pinfo.get("name"):
+                name = str(pinfo["name"]).strip()
+            ext = pinfo.get("extruder")
+            if ext is None:
+                ext = om.get("extruder")
+            if ext and 1 <= int(ext) <= len(fil_cols):
+                hx = str(fil_cols[int(ext) - 1] or "").strip().upper()
+                if hx and not hx.startswith("#"):
+                    hx = "#" + hx
+                if hx and hx not in colors:
+                    colors.append(hx[:7])
+        if not colors:
+            ext = om.get("extruder") or 1
+            if 1 <= int(ext) <= len(fil_cols):
+                hx = str(fil_cols[int(ext) - 1] or "").strip().upper()
+                if hx and not hx.startswith("#"):
+                    hx = "#" + hx
+                if hx:
+                    colors.append(hx[:7])
+        if not colors:
+            colors = ["#60708A"]
+        out.append({
+            "key": "obj:%s" % oid_s,
+            "object_id": oid_s,
+            "part_ids": [],
+            "name": name or ("Part %d" % idx),
+            "colors": colors,
+            "hidden": bool(om.get("hidden")),
+            "parked": bool(om.get("parked")),
+        })
+    return out
+
+
 def inspect_3mf_plates(path):
     """Inspect all plates inside a Bambu Studio .3mf / .gcode.3mf without parsing full meshes."""
     ap = os.path.abspath(os.path.expanduser(path))
@@ -390,12 +440,21 @@ def inspect_3mf_plates(path):
             "prediction_s": None,
             "weight_g": None,
             "object_count": None,
+            "preview_parts": [],
         }]
     with zipfile.ZipFile(ap) as z:
         names = set(z.namelist())
-        ms_plates = _parse_model_settings_plates(
-            z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
-        )
+        ms_bytes = z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
+        ms_plates = _parse_model_settings_plates(ms_bytes)
+        obj_meta = _parse_model_settings_parts(ms_bytes)
+        fil_cols = []
+        if "Metadata/project_settings.config" in names:
+            try:
+                pcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+                if isinstance(pcfg, dict) and isinstance(pcfg.get("filament_colour"), list):
+                    fil_cols = pcfg["filament_colour"]
+            except Exception:
+                pass
         si_map = _parse_slice_info_plates(
             z.read("Metadata/slice_info.config") if "Metadata/slice_info.config" in names else None
         )
@@ -444,6 +503,7 @@ def inspect_3mf_plates(path):
             # while keeping explicitly user-created empty plates (bam_keep_empty="true")
             if not gc and not pl.get("keep_empty") and pl["object_ids"] is not None and len(pl["object_ids"]) == 0:
                 continue
+            prev_parts = _build_preview_parts_for_plate(pl["object_ids"], obj_meta, fil_cols)
             out.append({
                 "plate_num": pnum,
                 "name": pl["name"],
@@ -454,6 +514,7 @@ def inspect_3mf_plates(path):
                 "prediction_s": si.get("prediction_s"),
                 "weight_g": si.get("weight_g"),
                 "object_count": len(pl["object_ids"]) if pl["object_ids"] is not None else None,
+                "preview_parts": prev_parts,
             })
         return out
 
