@@ -583,25 +583,20 @@ def resolve_filament_preset_for_model(printer_model, orig_fil_id=None, material=
     return None, None
 
 
-_EXTRUDER_SYNC_KEYS = (
-    "nozzle_diameter", "extruder_offset", "extruder_colour", "extruder_type",
-    "extruder_variant_list", "extruder_printable_area", "extruder_printable_height",
-    "extruder_max_nozzle_count", "physical_extruder_map", "default_nozzle_volume_type",
-    "machine_min_extruding_rate", "machine_min_travel_rate", "min_layer_height",
-    "max_layer_height", "grab_length", "retraction_length", "retraction_speed",
-    "deretraction_speed", "deretract_speed_extruder_change", "z_hop", "z_hop_types",
-    "wipe", "wipe_distance", "retract_before_wipe", "retract_length_toolchange",
-    "retract_lift_above", "retract_lift_below", "retract_restart_extra",
-    "retract_restart_extra_toolchange", "retract_when_changing_layer",
-    "retraction_distances_when_cut", "retraction_minimum_travel",
-    "printer_extruder_id", "printer_extruder_variant", "nozzle_volume",
-    "nozzle_flush_dataset", "ams_nozzle_idx", "nozzle_type", "nozzle_hrc",
-    "machine_max_acceleration_e", "machine_max_acceleration_extruding",
-    "machine_max_acceleration_retracting", "machine_max_acceleration_travel",
-    "machine_max_acceleration_x", "machine_max_acceleration_y", "machine_max_acceleration_z",
-    "machine_max_jerk_e", "machine_max_jerk_x", "machine_max_jerk_y", "machine_max_jerk_z",
-    "machine_max_speed_e", "machine_max_speed_x", "machine_max_speed_y", "machine_max_speed_z",
+_STALE_MACHINE_OVERRIDE_KEYS = (
+    "extruder_nozzle_count", "extruder_nozzle_diameter", "extruder_nozzle_volume_type",
+    "extruder_nozzle_slot", "extruder_nozzle_stats", "extruder_ams_count",
+    "print_extruder_id", "print_extruder_variant",
+    "filament_nozzle_map", "filament_map", "filament_map_2",
+    "ams_nozzle_idx",
 )
+
+_MACHINE_CHAIN_SKIP_KEYS = frozenset({
+    "include", "default_filament_profile", "default_print_profile",
+    "upward_compatible_machine", "curr_bed_type",
+    "enable_prime_tower", "wipe_tower_x", "wipe_tower_y",
+    "printer_settings_id", "print_settings_id", "filament_settings_id",
+})
 
 
 def _parse_printable_area_size(area):
@@ -764,23 +759,23 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         if mach_name:
             new_cfg["printer_settings_id"] = mach_name
 
-        # Sync nozzle_diameter & extruder-indexed machine arrays to target machine's extruder count
-        old_noz_list = cfg.get("nozzle_diameter")
-        old_n_ext = len(old_noz_list) if isinstance(old_noz_list, list) and old_noz_list else 1
+        # Sync ALL target machine keys (master_extruder_id, handle_hotend_as_extruder,
+        # hotend_heating/cooling_rate, nozzle_diameter, extruder_max_nozzle_count, etc.)
+        # and clear stale source-machine nozzle/extruder runtime arrays (e.g. 1-nozzle
+        # extruder_nozzle_count=['1'] that causes H2D/H3C/P3C "No valid nozzle found").
+        for mk, mv in mchain.items():
+            if mk in _MACHINE_CHAIN_SKIP_KEYS:
+                continue
+            new_cfg[mk] = list(mv) if isinstance(mv, list) else mv
+        for sk in _STALE_MACHINE_OVERRIDE_KEYS:
+            new_cfg.pop(sk, None)
+        if mchain.get("printer_extruder_id"):
+            new_cfg["print_extruder_id"] = list(mchain["printer_extruder_id"])
+        if mchain.get("printer_extruder_variant"):
+            new_cfg["print_extruder_variant"] = list(mchain["printer_extruder_variant"])
         target_nozzles = list(mchain.get("nozzle_diameter") or [noz])
         new_n_ext = max(1, len(target_nozzles))
         new_cfg["nozzle_diameter"] = target_nozzles
-        for ek in _EXTRUDER_SYNC_KEYS:
-            if ek in mchain:
-                val = mchain[ek]
-                new_cfg[ek] = list(val) if isinstance(val, list) else val
-            elif ek in new_cfg and isinstance(new_cfg[ek], list) and len(new_cfg[ek]) == old_n_ext and old_n_ext != new_n_ext:
-                cur_list = list(new_cfg[ek])
-                if len(cur_list) < new_n_ext:
-                    cur_list.extend([cur_list[-1]] * (new_n_ext - len(cur_list)))
-                else:
-                    cur_list = cur_list[:new_n_ext]
-                new_cfg[ek] = cur_list
         if mchain.get("default_nozzle_volume_type"):
             new_cfg["nozzle_volume_type"] = list(mchain["default_nozzle_volume_type"])
         elif isinstance(new_cfg.get("nozzle_volume_type"), list):

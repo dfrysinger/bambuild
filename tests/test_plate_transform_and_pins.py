@@ -1523,6 +1523,35 @@ class PlateTransformAndPinTests(unittest.TestCase):
             if settings:
                 self.assertTrue(any("A1 mini" in os.path.basename(p) for p in settings))
 
+            # Retargeting a 1-nozzle P1S project with stale extruder_nozzle_count=['1'] onto
+            # dual-nozzle H2D must strip stale nozzle arrays and sync H2D's master_extruder_id='2'.
+            p1s_stale = dict(p1s_cfg, **{
+                "extruder_nozzle_count": ["1"],
+                "extruder_nozzle_diameter": ["0.4"],
+                "extruder_nozzle_volume_type": ["Standard"],
+                "print_extruder_id": ["1", "1"],
+                "master_extruder_id": "1",
+                "filament_nozzle_map": ["1", "1"],
+            })
+            src_h2d = os.path.join(td, "p1s_stale.3mf")
+            _make_multi_subpart_3mf(src_h2d, plate1_xy=(90.0, 90.0))
+            plate_ops._atomic_rewrite_3mf(
+                src_h2d, src_h2d, {"Metadata/project_settings.config": json.dumps(p1s_stale).encode("utf-8")}
+            )
+            out_h2d, _ = gui_slicer._apply_target_printer_for_cli(
+                src_h2d, 1, td,
+                printer_model="H2D",
+                bed_mm=(350.0, 320.0),
+                exclude_mm=(0.0, 0.0, 0.0, 0.0),
+            )
+            with zipfile.ZipFile(out_h2d, "r") as z:
+                hcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            self.assertNotIn("extruder_nozzle_count", hcfg)
+            self.assertNotIn("extruder_nozzle_diameter", hcfg)
+            self.assertNotIn("filament_nozzle_map", hcfg)
+            self.assertEqual(hcfg.get("nozzle_diameter"), ["0.4", "0.4"])
+            self.assertEqual(str(hcfg.get("master_extruder_id")), "2")
+
     def test_persisted_cli_violations_survive_poll_and_clear_on_edit(self):
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "cli_viol_test.3mf")
