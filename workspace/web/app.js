@@ -553,7 +553,8 @@ const printView = new AssemblyView($('print-host'), {
     }
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
-    renderContextChip();
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderSelectedPartControls();
   },
   onPartDragLive: () => platesUI?.evaluateLiveViolations?.(),
   onPartTransformCommit: (transforms, rollbackFn) => platesUI?.handlePartTransformCommit(transforms, rollbackFn),
@@ -607,6 +608,13 @@ const filamentStudio = createFilamentStudio({
   pushState,
   pushUndoSnapshot,
   renderContextChip,
+  onPrintSelectionChanged: () => {
+    platesUI?.renderPlatesDrawer();
+    platesUI?.renderSelectionUI();
+  },
+  onAmsUpdated: () => {
+    renderPlateList();
+  },
   onAssemblyThumbUpdated: (thumb) => {
     worldThumbs.assembly = thumb;
     worldThumbSigs.assembly = state?.assembly_sig || null;
@@ -1913,6 +1921,15 @@ function resetSlicerRailDisplay() {
   $('v-layer-tether')?.classList.add('hidden');
 }
 
+function syncRightPanelVisibility() {
+  const inAsm = state?.world === 'assembly' && !!state?.has_assembly_world;
+  const inPrintModel = state?.world === 'print' && !!state?.has_print_world && state?.plate_view !== '3d_sliced';
+  const showRight = inAsm || inPrintModel;
+  $('right-panel')?.classList.toggle('hidden', !showRight);
+  $('btn-mob-right')?.classList.toggle('hidden', !showRight);
+  if (!showRight && mobDrawer === 'right') setMobDrawer(null);
+}
+
 function updatePlateViewControls() {
   const inPrint = state?.world === 'print' && state?.has_print_world;
   const hasMesh = !!printMeta;
@@ -1944,6 +1961,7 @@ function updatePlateViewControls() {
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
+  syncRightPanelVisibility();
 }
 
 let viewNavSeq = 0;
@@ -2163,8 +2181,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   $('assembly-sidebar').classList.toggle('hidden', !inAsm || useUnifiedSidebar);
   $('print-sidebar').classList.toggle('hidden', !useUnifiedSidebar);
   $('global-pins-section')?.classList.toggle('hidden', useUnifiedSidebar || !inAsm);
-  $('right-panel').classList.toggle('hidden', !inAsm);
-  $('btn-mob-right')?.classList.toggle('hidden', !inAsm);
+  syncRightPanelVisibility();
   $('assembly-host').classList.toggle('hidden', !inAsm);
 
   const hasContent = inAsm ? !!state.has_assembly_world : !!state.has_print_world;
@@ -2200,6 +2217,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
       await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
     }
   }
+  filamentStudio.renderColorGroups();
   filamentStudio.renderSelectedPartControls();
   updateWorldPip();
   if (state?.slice_queue) printUI?.onSliceQueueEvent(state.slice_queue);
@@ -2570,6 +2588,8 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     renderFindingList();
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderSelectedPartControls();
     if (wantSliceNow && printView.slice3d) {
       printUI?.finishSlice3DLoad?.(st.active_plate_id);
     }
@@ -3997,6 +4017,10 @@ platesUI = createPlatesUI({
   toast,
   openFilePicker: () => openProjectUI ? openProjectUI.open() : $('file-picker-input')?.click(),
   renderContextChip,
+  onPrintSelectionChanged: () => {
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderSelectedPartControls();
+  },
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
   onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;

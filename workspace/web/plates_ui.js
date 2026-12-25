@@ -13,7 +13,7 @@ export function createPlatesUI(ctx) {
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
     onTransformsIdle, onOpenColorPicker,
     onSwitchToAssembly, onSwitchToPrint, onAssemblyExplodeChange, onAssemblyToggleVisibility,
-    onAssemblySelectParts, describePartFilament,
+    onAssemblySelectParts, describePartFilament, onPrintSelectionChanged,
   } = ctx;
 
   const packOpts = {
@@ -1086,7 +1086,8 @@ export function createPlatesUI(ctx) {
           else printView.selectParts(activeParts.map((p) => p.id));
           renderPlatesDrawer();
           canvasTools?.renderSelectionUI();
-          if (ctx.renderContextChip) ctx.renderContextChip();
+          if (onPrintSelectionChanged) onPrintSelectionChanged();
+          else if (ctx.renderContextChip) ctx.renderContextChip();
         };
         const doneBtn = document.createElement('button');
         doneBtn.className = 'pl-link-pill primary';
@@ -1186,7 +1187,8 @@ export function createPlatesUI(ctx) {
           }
           renderPlatesDrawer();
           canvasTools?.renderSelectionUI();
-          if (ctx.renderContextChip) ctx.renderContextChip();
+          if (onPrintSelectionChanged) onPrintSelectionChanged();
+          else if (ctx.renderContextChip) ctx.renderContextChip();
         };
         const togglePlatePartIdsVisibility = async (targetIds, nextHidden) => {
           const idSet = new Set(targetIds);
@@ -1224,7 +1226,8 @@ export function createPlatesUI(ctx) {
               onCloseDrawer?.();
               renderPlatesDrawer();
               canvasTools?.renderSelectionUI();
-              if (ctx.renderContextChip) ctx.renderContextChip();
+              if (onPrintSelectionChanged) onPrintSelectionChanged();
+              else if (ctx.renderContextChip) ctx.renderContextChip();
             },
             onToggleHideSub: (sp) => togglePlatePartIdsVisibility([sp.id], !sp.hidden),
             onPickSubColor: (sp, btn, lbl) => onOpenColorPicker?.([sp.id], btn, { world: 'print', label: lbl }),
@@ -2166,7 +2169,8 @@ export function createPlatesUI(ctx) {
           printView.selectParts([]);
           renderPlatesDrawer();
           canvasTools?.renderSelectionUI();
-          if (ctx.renderContextChip) ctx.renderContextChip();
+          if (onPrintSelectionChanged) onPrintSelectionChanged();
+          else if (ctx.renderContextChip) ctx.renderContextChip();
         }
       };
     }

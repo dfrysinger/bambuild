@@ -3,6 +3,12 @@
 
 import { escHtml, safeCssColor } from './shared/utils.js';
 import { isAmsSlotLabel } from './shared/printer_ui_helpers.js';
+import {
+  loadFilamentProfiles,
+  createAmsEditState,
+  renderAmsSlotEditorHtml,
+  bindAmsSlotEditorEvents,
+} from './ams_editor.js';
 
 export const FINISH_LABELS = {
   matte: 'Matte', satin: 'PLA', gloss: 'Gloss', silk: 'Silk',
@@ -33,12 +39,27 @@ export function createFilamentStudio(ctx) {
     $, toast, asmView, printView,
     getState, getAsmMeta, getPrintMeta, isMobileViewport, setMobDrawer,
     pushState, pushUndoSnapshot, renderContextChip, onAssemblyThumbUpdated,
-    onApplyProjectColor,
+    onApplyProjectColor, onPrintSelectionChanged, onAmsUpdated,
   } = ctx;
 
   let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
   let activePop = null; // { anchorKey, targetIds, title, excludeKey, world }
   const expandedFamilies = new Set();
+  let amsEditState = null;
+  let amsEditProfiles = [];
+  let amsEditLoading = false;
+
+  function currentWorld() {
+    return getState()?.world === 'print' ? 'print' : 'assembly';
+  }
+
+  function currentView() {
+    return currentWorld() === 'print' ? printView : asmView;
+  }
+
+  function currentMeta() {
+    return currentWorld() === 'print' ? getPrintMeta?.() : getAsmMeta();
+  }
 
   function cleanProfileLabel(s) {
     return String(s || '').replace(/\([^)]*\.3mf\)\s*$/i, '').trim();
@@ -199,6 +220,8 @@ export function createFilamentStudio(ctx) {
         const thumb = asmView.captureThumbDataUrl(true);
         if (thumb) onAssemblyThumbUpdated?.(thumb);
       } else {
+        renderColorGroups();
+        renderSelectedPartControls();
         renderContextChip?.();
       }
       onApplyProjectColor({
@@ -421,8 +444,82 @@ export function createFilamentStudio(ctx) {
       (filData.catalog.materials || []).map((m) => `<option value="${escHtml(m)}">${escHtml(m)}</option>`).join('');
   }
 
+  function closeAmsEditor() {
+    amsEditState = null;
+    amsEditProfiles = [];
+    amsEditLoading = false;
+    $('ams-editor-host')?.classList.add('hidden');
+    $('ams-swatches')?.classList.remove('hidden');
+  }
+
+  async function openAmsSlotEditor(spool) {
+    const slot = spool?.ams_slot || spool?.slot;
+    if (!slot) return;
+    amsEditState = createAmsEditState(spool, slot);
+    amsEditProfiles = [];
+    amsEditLoading = true;
+    renderAmsEditor();
+    try {
+      const list = await loadFilamentProfiles(amsEditState.material);
+      if (amsEditState && amsEditState.slot === slot) {
+        amsEditProfiles = list;
+        amsEditLoading = false;
+        renderAmsEditor();
+      }
+    } catch (_) {
+      if (amsEditState && amsEditState.slot === slot) {
+        amsEditLoading = false;
+        renderAmsEditor();
+      }
+    }
+  }
+
+  function renderAmsEditor() {
+    const host = $('ams-editor-host');
+    const swBox = $('ams-swatches');
+    if (!host) return;
+    if (!amsEditState) {
+      host.classList.add('hidden');
+      host.innerHTML = '';
+      swBox?.classList.remove('hidden');
+      return;
+    }
+    swBox?.classList.add('hidden');
+    host.classList.remove('hidden');
+    host.innerHTML = renderAmsSlotEditorHtml(amsEditState, amsEditProfiles, {
+      backLabel: `‹ Edit ${amsEditState.slot}`,
+      showClose: false,
+      loading: amsEditLoading,
+    });
+    const st = getState();
+    const printerId = st?.selected_printer_id || null;
+    bindAmsSlotEditorEvents(host, {
+      printerId,
+      editState: amsEditState,
+      profiles: amsEditProfiles,
+      onProfilesLoaded: (list) => { amsEditProfiles = list; amsEditLoading = false; },
+      onRender: renderAmsEditor,
+      onBack: closeAmsEditor,
+      onClose: closeAmsEditor,
+      onSaved: async () => {
+        closeAmsEditor();
+        await loadFilaments(printerId);
+        onAmsUpdated?.();
+      },
+      toast,
+    });
+  }
+
   function renderAmsSwatches() {
     const box = $('ams-swatches');
+    const badge = $('ams-printer-badge');
+    if (!box) return;
+    const st = getState();
+    if (badge) {
+      const pName = st?.selected_printer_name || '';
+      badge.textContent = pName;
+      badge.classList.toggle('hidden', !pName);
+    }
     const ams = (filData.ams || []).map(enrichAmsSpool);
     if (!ams.length) {
       box.innerHTML = '<span class="muted">Printer offline (no live AMS data)</span>';
@@ -430,16 +527,35 @@ export function createFilamentStudio(ctx) {
     }
     box.innerHTML = '';
     for (const s of ams) {
-      const el = document.createElement('button');
-      el.className = 'swatch-pill';
-      el.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
-      el.innerHTML = `<span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span><span class="fil-name-text">${escHtml(s.colorName)}</span><span class="muted">${escHtml(s.typeLabel)}</span>${amsBadgeHtml(s.ams_slot)}`;
-      el.onclick = () => {
-        const ids = [...asmView.selectedIds];
+      const row = document.createElement('div');
+      row.className = 'ams-row';
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.className = 'swatch-pill ams-apply-btn';
+      applyBtn.title = `Apply ${s.colorName} (${s.typeLabel}) [${s.ams_slot}] to selected part(s)`;
+      applyBtn.innerHTML = `<span class="swatch-chip" style="background:${safeCssColor(s.color_hex)}"></span><span class="fil-name-text">${escHtml(s.colorName)}</span><span class="muted">${escHtml(s.typeLabel)}</span>${amsBadgeHtml(s.ams_slot)}`;
+      applyBtn.onclick = () => {
+        const w = currentWorld();
+        const ids = [...currentView().selectedIds];
         if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
-        applyFilamentToIds(ids, { hex: s.color_hex, finish: s.finish, colorName: s.colorName, typeLabel: s.typeLabel, ams_slot: s.ams_slot });
+        applyFilamentToIds(ids, {
+          hex: s.color_hex, finish: s.finish, colorName: s.colorName,
+          typeLabel: s.typeLabel, material: s.material, filament: s.filament, ams_slot: s.ams_slot,
+        }, { world: w });
       };
-      box.appendChild(el);
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'ams-edit-btn';
+      editBtn.title = `Edit AMS slot ${s.ams_slot}`;
+      editBtn.setAttribute('aria-label', `Edit AMS slot ${s.ams_slot}`);
+      editBtn.textContent = 'Edit';
+      editBtn.onclick = (e) => {
+        e.stopPropagation();
+        openAmsSlotEditor(s);
+      };
+      row.appendChild(applyBtn);
+      row.appendChild(editBtn);
+      box.appendChild(row);
     }
   }
 
@@ -469,9 +585,10 @@ export function createFilamentStudio(ctx) {
       `;
       row.onclick = (e) => {
         if (e.target.closest('.star-btn')) return;
-        const ids = [...asmView.selectedIds];
+        const w = currentWorld();
+        const ids = [...currentView().selectedIds];
         if (!ids.length) { toast('Select a part or click a filament swatch above first'); return; }
-        applyFilamentToIds(ids, s);
+        applyFilamentToIds(ids, s, { world: w });
       };
       row.querySelector('.star-btn').onclick = () => toggleMySpool(s);
       box.appendChild(row);
@@ -494,16 +611,20 @@ export function createFilamentStudio(ctx) {
   function renderColorGroups() {
     const box = $('color-groups');
     if (!box) return;
-    const groups = activeFilamentGroups();
+    const w = currentWorld();
+    const view = currentView();
+    const groups = activeFilamentGroups(w);
+    const titleEl = $('groups-title');
+    if (titleEl) titleEl.textContent = w === 'print' ? 'Plate Filaments' : 'Filaments';
     box.innerHTML = '';
     if (!groups.length) {
-      box.innerHTML = '<span class="muted">No parts in this tab</span>';
+      box.innerHTML = '<span class="muted">No parts loaded</span>';
       return;
     }
     for (const g of groups) {
       const row = document.createElement('div');
       row.className = 'fil-group-row';
-      const allSel = g.ids.length > 0 && g.ids.every((id) => asmView.selectedIds.has(id)) && asmView.selectedIds.size === g.ids.length;
+      const allSel = g.ids.length > 0 && g.ids.every((id) => view.selectedIds.has(id)) && view.selectedIds.size === g.ids.length;
       if (allSel) row.classList.add('active-group');
 
       row.innerHTML = `
@@ -522,26 +643,32 @@ export function createFilamentStudio(ctx) {
       `;
       row.querySelector('.fil-group-swatch').onclick = (e) => {
         e.stopPropagation();
-        const aKey = `group:${g.key}`;
+        const aKey = `group:${w}:${g.key}`;
         if (activePop && activePop.anchorKey === aKey) { closePopover(); return; }
         const anchorRect = e.currentTarget.getBoundingClientRect();
-        asmView.selectParts(g.ids);
+        view.selectParts(g.ids);
         renderColorGroups();
-        renderPartList();
+        if (w === 'assembly') renderPartList();
+        else onPrintSelectionChanged?.();
         renderSelectedPartControls();
         openPopover(anchorRect, {
+          world: w,
           anchorKey: aKey,
           targetIds: g.ids,
-          title: `Replace ${g.colorName} (${g.ids.length} parts)`,
+          title: `Replace ${g.colorName} (${g.ids.length} part${g.ids.length === 1 ? '' : 's'})`,
           excludeKey: g.key,
         });
       };
       row.onclick = () => {
-        asmView.selectParts(g.ids);
+        view.selectParts(g.ids);
         renderColorGroups();
-        renderPartList();
+        if (w === 'assembly') {
+          renderPartList();
+          pushState({ selection: { part_id: g.ids[0] || null } });
+        } else {
+          onPrintSelectionChanged?.();
+        }
         renderSelectedPartControls();
-        pushState({ selection: { part_id: g.ids[0] || null } });
       };
       box.appendChild(row);
     }
@@ -760,10 +887,12 @@ export function createFilamentStudio(ctx) {
 
   function renderSelectedPartControls() {
     const st = getState();
+    const w = currentWorld();
+    const view = currentView();
+    const meta = currentMeta();
     const expSec = document.querySelector('#right-panel .export-section');
-    if (expSec) expSec.classList.toggle('hidden', Boolean(st?.assembly_is_project));
-    const asmMeta = getAsmMeta();
-    const ids = [...asmView.selectedIds];
+    if (expSec) expSec.classList.toggle('hidden', w === 'print' || Boolean(st?.assembly_is_project));
+    const ids = [...view.selectedIds];
     const infoEl = $('sel-part-info');
     const btn = $('btn-sel-filament');
     if (!ids.length) {
@@ -772,9 +901,9 @@ export function createFilamentStudio(ctx) {
       renderContextChip();
       return;
     }
-    const first = describePartFilament(ids[0]);
-    const allSame = ids.every((id) => describePartFilament(id).key === first.key);
-    const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
+    const first = describePartFilament(ids[0], w);
+    const allSame = ids.every((id) => describePartFilament(id, w).key === first.key);
+    const part0 = (meta?.parts || []).find((p) => p.id === ids[0]);
     const titleText = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts selected`;
     const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
     infoEl.textContent = titleText;
@@ -788,7 +917,8 @@ export function createFilamentStudio(ctx) {
       <span class="caret">▾</span>
     `;
     const openSelPop = (anchor) => openPopover(anchor, {
-      anchorKey: 'selection',
+      world: w,
+      anchorKey: `selection:${w}`,
       targetIds: ids,
       title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
       excludeKey: allSame ? first.key : null,
@@ -825,9 +955,9 @@ export function createFilamentStudio(ctx) {
     populatePopoverFilters();
     renderAmsSwatches();
     renderMySpools();
-    if (getAsmMeta()) {
+    if (currentMeta()) {
       renderColorGroups();
-      renderPartList();
+      if (currentWorld() === 'assembly') renderPartList();
       renderSelectedPartControls();
     }
   }
@@ -845,7 +975,7 @@ export function createFilamentStudio(ctx) {
       const pendingTargets = activePop?.targetIds ? [...activePop.targetIds] : null;
       const pendingWorld = activePop?.world || getState()?.world || 'assembly';
       closePopover();
-      if (isMobileViewport() && getState()?.world === 'assembly') {
+      if (isMobileViewport() && (getState()?.world === 'assembly' || getState()?.plate_view !== '3d_sliced')) {
         setMobDrawer?.('right');
       }
       $('add-fil-form').classList.remove('hidden');

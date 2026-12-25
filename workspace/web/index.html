@@ -477,7 +477,7 @@
       </aside>
     </main>
 
-    <!-- Right panel: Filament Studio (visible in Assembly mode) -->
+    <!-- Right panel: Unified Filament Studio & AMS Editor (Assembly & Print Model views) -->
     <aside id="right-panel" class="hidden">
       <div class="section">
         <div class="section-title">
@@ -493,9 +493,13 @@
         <button id="btn-sel-filament" class="fil-trigger hidden"></button>
       </div>
 
-      <div class="section">
-        <div class="section-title">Live AMS Spools</div>
+      <div class="section ams-studio-section">
+        <div class="section-title">
+          <span>Live AMS Spools</span>
+          <span id="ams-printer-badge" class="badge hidden"></span>
+        </div>
         <div id="ams-swatches" class="ams-list"></div>
+        <div id="ams-editor-host" class="ams-editor-host hidden"></div>
       </div>
 
       <div class="section myspools-section">

@@ -454,7 +454,24 @@ button.mini { padding: 3px 7px; font-size: 11px; }
 #finish-select { flex: 1; }
 
 .swatch-grid { display: flex; flex-wrap: wrap; gap: 5px; }
-.ams-list { display: flex; flex-direction: column; gap: 4px; }
+.ams-list { display: flex; flex-direction: column; gap: 5px; }
+.ams-row { display: flex; align-items: center; gap: 5px; }
+.ams-apply-btn { flex: 1; min-width: 0; }
+.ams-edit-btn {
+  flex: none; padding: 5px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--muted); cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.ams-edit-btn:hover { background: rgba(61, 165, 255, 0.16); color: #eef5ff; border-color: rgba(61, 165, 255, 0.45); }
+.ams-editor-host {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 8px; border-radius: 9px;
+  background: rgba(12, 16, 23, 0.72); border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.ams-editor-host .pd-head { padding: 0 0 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+.ams-editor-host .pd-prof-list { max-height: 170px; overflow-y: auto; }
+.ams-editor-host .pd-cta-row { padding: 4px 0 0; }
 .swatch-pill {
   display: flex; align-items: center; gap: 6px; padding: 5px 8px;
   background: var(--card); border: 1px solid var(--border); border-radius: 5px;
