@@ -363,7 +363,7 @@ class WorkspaceHub:
                 ):
                     if k in data and data[k] is not None:
                         self.state[k] = data[k]
-                if isinstance(data.get("palette"), dict) and data["palette"]:
+                if self._explicit_assembly_file and isinstance(data.get("palette"), dict) and data["palette"]:
                     merged = dict(self.state["palette"])
                     merged.update(data["palette"])
                     self.state["palette"] = merged

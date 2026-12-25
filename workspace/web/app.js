@@ -467,7 +467,7 @@ const asmView = new AssemblyView($('assembly-host'), {
     pushState({ selection: { part_id: asmView.selectedPartId } });
   },
   onPartsDiscovered: (parts) => {
-    if (!state) return;
+    if (!state || state.assembly_is_project) return;
     const pal = { ...(state.palette || {}) };
     for (const p of parts) {
       if (!pal[p.id]) pal[p.id] = { name: p.name, hex: p.color_hex, finish: p.finish, filament: '', ams_slot: null };
@@ -3086,7 +3086,7 @@ async function applyRemoteState(st) {
       renderFindingList();
     }
     if (asmMeta && state.world === 'assembly') {
-      asmView.applyPalette(st.palette);
+      if (!st.assembly_is_project) asmView.applyPalette(st.palette);
       asmView.setHiddenParts(st.hidden_parts);
       if (typeof st.explode === 'number') {
         $('explode-slider').value = String(Math.round(st.explode * 100));
