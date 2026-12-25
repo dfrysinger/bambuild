@@ -737,11 +737,21 @@ body.hud-hidden .canvas-hud {
 }
 .world-pip:hover { background: transparent; }
 .pip-square {
+  position: relative;
   width: 96px; height: 96px; border-radius: 12px; overflow: hidden; flex: none;
   background: #141821; border: 1.5px solid rgba(255, 255, 255, 0.22);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
   display: grid; place-items: center;
   transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+.pip-pill {
+  position: absolute; left: 4px; right: 4px; bottom: 4px;
+  padding: 2px 5px; border-radius: 6px;
+  background: rgba(14, 18, 26, 0.78); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 9.5px; font-weight: 700; letter-spacing: 0.02em; color: #eef3fb;
+  text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  pointer-events: none;
 }
 .world-pip:hover .pip-square {
   border-color: var(--accent);

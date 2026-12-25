@@ -305,6 +305,56 @@ def _parse_model_settings_parts(xml_bytes):
     return obj_meta
 
 
+def _parse_model_settings_assemble(xml_bytes):
+    """Parse Bambu Studio `<assemble><assemble_item .../></assemble>` from Metadata/model_settings.config.
+
+    Returns `(instance_map, volume_map)` matching `bbs_3mf.cpp::_handle_start_assemble_item`:
+      - `instance_map[(object_id, instance_id)] = {"transform": mat16, "offset": [ox, oy, oz]}`
+      - `volume_map[(object_id, volume_id)] = mat16`
+    """
+    inst_map = {}
+    vol_map = {}
+    if not xml_bytes:
+        return inst_map, vol_map
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return inst_map, vol_map
+    asm_el = root.find("assemble")
+    if asm_el is None:
+        return inst_map, vol_map
+    for item in asm_el.findall("assemble_item"):
+        oid = str(item.get("object_id") or "").strip()
+        if not oid:
+            continue
+        t_str = item.get("transform")
+        mat = _parse_3mf_transform(t_str) if t_str else _mat_identity()
+        vol_attr = item.get("volume_id")
+        if vol_attr is not None and str(vol_attr).strip() != "":
+            try:
+                vid = int(vol_attr)
+                if vid >= 0:
+                    vol_map[(oid, vid)] = mat
+            except ValueError:
+                pass
+        else:
+            try:
+                iid = int(item.get("instance_id") or 0)
+            except ValueError:
+                iid = 0
+            ofs = [0.0, 0.0, 0.0]
+            ofs_str = item.get("offset")
+            if ofs_str:
+                toks = ofs_str.split()
+                if len(toks) >= 3:
+                    try:
+                        ofs = [float(toks[0]), float(toks[1]), float(toks[2])]
+                    except ValueError:
+                        ofs = [0.0, 0.0, 0.0]
+            inst_map[(oid, iid)] = {"transform": mat, "offset": ofs}
+    return inst_map, vol_map
+
+
 def _parse_model_settings_plates(xml_bytes):
     """Extract Bambu Studio <plate> definitions from Metadata/model_settings.config."""
     plates = []
@@ -552,42 +602,60 @@ def _bed_mm_from_project_cfg(cfg):
     return None
 
 
-def _load_3mf(path, plate_num=None, bed_mm=None):
+def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrides=None):
     """Load a multi-object .3mf into normalized assembly dict + binary mesh buffers.
 
     When `plate_num` is given on a multi-plate Bambu Studio .3mf, loads only the objects
     assigned to that plate and shifts the plate's Bambu grid offset (`bed_mm * 1.2` steps)
     back to `[0..bed_w, 0..bed_h]` build-plate coordinates so it aligns 1:1 with
     `Metadata/plate_N.gcode`.
+
+    When `use_assemble=True`, loads all objects across all plates using Bambu Studio's
+    `<assemble>` instance & per-volume transforms from `Metadata/model_settings.config`
+    (`M_world = M_inst_assemble * M_vol_assemble`, falling back to print transforms when unset).
     """
+    ov = xml_overrides if isinstance(xml_overrides, dict) else {}
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
-        if "3D/3dmodel.model" not in names:
+        if "3D/3dmodel.model" not in names and "3D/3dmodel.model" not in ov:
             raise ValueError("3D/3dmodel.model not found in %s" % path)
 
+        def read_entry(entry_name):
+            if entry_name in ov and ov[entry_name] is not None:
+                return ov[entry_name]
+            return z.read(entry_name) if entry_name in names else None
+
         cfg = {}
-        if "Metadata/project_settings.config" in names:
+        cfg_bytes = read_entry("Metadata/project_settings.config")
+        if cfg_bytes:
             try:
-                cfg = json.loads(z.read("Metadata/project_settings.config"))
+                cfg = json.loads(cfg_bytes)
             except ValueError:
                 pass
         fil_cols = cfg.get("filament_colour") or []
         fil_types = cfg.get("filament_type") or []
         fil_ids = cfg.get("filament_settings_id") or []
 
-        ms_meta = _parse_model_settings_parts(
-            z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
-        )
+        ms_bytes = read_entry("Metadata/model_settings.config")
+        ms_meta = _parse_model_settings_parts(ms_bytes)
+        ms_plates = _parse_model_settings_plates(ms_bytes) if (plate_num is not None or use_assemble) else []
+        asm_inst_map, asm_vol_map = _parse_model_settings_assemble(ms_bytes) if use_assemble else ({}, {})
+        oid_to_plate = {}
+        if use_assemble:
+            for pl_rec in ms_plates:
+                for p_oid in (pl_rec.get("object_ids") or ()):
+                    oid_to_plate.setdefault(str(p_oid), int(pl_rec["plate_num"]))
 
         model_cache = {}
 
         def get_model(mpath):
             mpath = mpath.lstrip("/")
             if mpath not in model_cache:
-                if mpath not in names:
+                raw_m = read_entry(mpath)
+                if raw_m is None:
                     model_cache[mpath] = ({}, [], {})
                 else:
-                    model_cache[mpath] = _parse_model_xml(z.read(mpath))
+                    model_cache[mpath] = _parse_model_xml(raw_m)
             return model_cache[mpath]
 
         root_objs, build_items, root_base_colors = get_model("3D/3dmodel.model")
@@ -599,10 +667,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None):
         eff_bed_mm = bed_mm if bed_mm is not None else (_bed_mm_from_project_cfg(cfg) or _layout.DEFAULT_BED_MM)
         plate_offset = (0.0, 0.0)
         allow_empty_plate = False
-        if plate_num is not None:
-            ms_plates = _parse_model_settings_plates(
-                z.read("Metadata/model_settings.config") if "Metadata/model_settings.config" in names else None
-            )
+        if plate_num is not None and not use_assemble:
             target_pl = next((pl for pl in ms_plates if pl["plate_num"] == int(plate_num)), None)
             if target_pl is not None and target_pl.get("object_ids") is not None and len(target_pl["object_ids"]) == 0:
                 build_items = []
@@ -647,7 +712,8 @@ def _load_3mf(path, plate_num=None, bed_mm=None):
         fil_rgb_bytes = [_hex_to_rgb_bytes(c) for c in fil_norm_hex]
 
         def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None,
-                      hidden=False, parked=False, paint_exts=None):
+                      hidden=False, parked=False, paint_exts=None, instance_id=0, volume_id=0,
+                      part_plate_num=None, assemble_offset=None):
             t_verts, bbox = _apply_mat(mat, verts)
             # Determine initial color & finish
             hx = default_hex
@@ -728,6 +794,13 @@ def _load_3mf(path, plate_num=None, bed_mm=None):
                 part_rec["paint_colors"] = paint_colors
             if paint_extruders:
                 part_rec["paint_extruders"] = paint_extruders
+            if use_assemble:
+                part_rec["instance_id"] = int(instance_id)
+                part_rec["volume_id"] = int(volume_id)
+                if part_plate_num is not None:
+                    part_rec["plate_num"] = int(part_plate_num)
+                if assemble_offset is not None:
+                    part_rec["assemble_offset"] = [round(float(v), 3) for v in assemble_offset[:3]]
             parts.append(part_rec)
             # Pack binary payload: [uint32 n_verts][uint32 n_indices][float32...][uint32...][optional PCOL tail]
             header = struct.pack("<II", len(t_verts) // 3, len(idxs))
@@ -735,7 +808,8 @@ def _load_3mf(path, plate_num=None, bed_mm=None):
 
         counter = 0
 
-        def walk(mpath, oid, mat, top_oid, top_meta, inherited_ext):
+        def walk(mpath, oid, mat, top_oid, top_meta, inherited_ext, instance_id=0, volume_id=0,
+                 part_plate_num=None, assemble_offset=None):
             nonlocal counter
             objs, _, bcols = get_model(mpath)
             obj = objs.get(oid)
@@ -775,28 +849,60 @@ def _load_3mf(path, plate_num=None, bed_mm=None):
                 )
                 hid_flag = bool(top_meta.get("hidden")) if top_meta else False
                 prk_flag = bool(top_meta.get("parked")) if top_meta else False
-                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], mat, ext, def_hex, top_oid or oid, oid,
-                          printed=pr_flag, hidden=hid_flag, parked=prk_flag, paint_exts=obj["mesh"][2])
+                eff_mat = mat
+                if use_assemble and mpath == "3D/3dmodel.model" and (str(top_oid or oid), 0) in asm_vol_map:
+                    eff_mat = _mat_mul(mat, asm_vol_map[(str(top_oid or oid), 0)])
+                emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], eff_mat, ext, def_hex, top_oid or oid, oid,
+                          printed=pr_flag, hidden=hid_flag, parked=prk_flag, paint_exts=obj["mesh"][2],
+                          instance_id=instance_id, volume_id=volume_id,
+                          part_plate_num=part_plate_num, assemble_offset=assemble_offset)
 
-            for comp in obj["components"]:
+            for c_idx, comp in enumerate(obj["components"]):
                 cpath = comp["path"] or mpath
-                cmat = _mat_mul(mat, comp["transform"])
-                walk(cpath, comp["objectid"], cmat, top_oid, top_meta, inherited_ext)
+                vol_mat = comp["transform"]
+                child_vol_id = c_idx if mpath == "3D/3dmodel.model" else volume_id
+                if use_assemble and mpath == "3D/3dmodel.model":
+                    ov_vmat = asm_vol_map.get((str(top_oid or oid), c_idx))
+                    if ov_vmat is not None:
+                        vol_mat = ov_vmat
+                cmat = _mat_mul(mat, vol_mat)
+                walk(cpath, comp["objectid"], cmat, top_oid, top_meta, inherited_ext,
+                     instance_id=instance_id, volume_id=child_vol_id,
+                     part_plate_num=part_plate_num, assemble_offset=assemble_offset)
 
+        inst_counts = {}
         for item in build_items:
-            walk("3D/3dmodel.model", item["objectid"], item["transform"], item["objectid"],
-                 ms_meta.get(item["objectid"]), (ms_meta.get(item["objectid"]) or {}).get("extruder"))
+            oid = str(item["objectid"])
+            inst_idx = inst_counts.get(oid, 0)
+            inst_counts[oid] = inst_idx + 1
+            inst_mat = item["transform"]
+            asm_ofs = None
+            if use_assemble:
+                ai = asm_inst_map.get((oid, inst_idx))
+                if ai is not None:
+                    inst_mat = ai["transform"]
+                    asm_ofs = ai["offset"]
+                else:
+                    asm_ofs = [0.0, 0.0, 0.0]
+            walk("3D/3dmodel.model", oid, inst_mat, oid,
+                 ms_meta.get(oid), (ms_meta.get(oid) or {}).get("extruder"),
+                 instance_id=inst_idx, volume_id=0,
+                 part_plate_num=oid_to_plate.get(oid) if use_assemble else None,
+                 assemble_offset=asm_ofs)
 
     if not parts and not allow_empty_plate:
         raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)
     from workspace import layout as _layout
-    return _finalize_assembly(path, "3mf", parts, buffers, extra={
+    extra_meta = {
         "filament_colours": fil_cols,
         "filament_types": fil_types,
         "filament_settings_id": fil_ids,
         "bed_type": str(cfg.get("curr_bed_type") or "Textured PEI Plate"),
         "prime_tower_cfg": _layout.extract_prime_tower_cfg(cfg),
-    })
+    }
+    if use_assemble:
+        extra_meta["has_bambu_assemble"] = bool(asm_inst_map or asm_vol_map)
+    return _finalize_assembly(path, "3mf", parts, buffers, extra=extra_meta)
 
 
 def _parse_stl(path):
@@ -970,11 +1076,13 @@ def _finalize_assembly(path, fmt, parts, buffers, extra=None):
     return out
 
 
-def load(path, plate_num=None, bed_mm=None):
+def load(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrides=None):
     """Load an assembly (.3mf, .stl, directory of .stl, .obj, or .glb/.gltf).
 
     On multi-plate Bambu Studio .3mf files, pass `plate_num` (1-based) to load only that
-    plate's objects normalized to `[0..bed_w, 0..bed_h]` build-plate coordinates.
+    plate's objects normalized to `[0..bed_w, 0..bed_h]` build-plate coordinates, or
+    `use_assemble=True` to load all objects across all plates using Bambu Studio's
+    `<assemble>` transforms from `Metadata/model_settings.config`.
     """
     ap = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(ap):
@@ -983,7 +1091,7 @@ def load(path, plate_num=None, bed_mm=None):
         return _load_stl_or_dir(ap)
     low = ap.lower()
     if low.endswith(".3mf"):
-        return _load_3mf(ap, plate_num=plate_num, bed_mm=bed_mm)
+        return _load_3mf(ap, plate_num=plate_num, bed_mm=bed_mm, use_assemble=use_assemble, xml_overrides=xml_overrides)
     if low.endswith(".stl"):
         return _load_stl_or_dir(ap)
     if low.endswith(".obj"):

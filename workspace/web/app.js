@@ -37,6 +37,7 @@ let sliceMeta = null;
 let asmMeta = null;
 let printMeta = null;
 let loadedAsmFile = null;
+let loadedAsmKey = null;
 let loadedPlateKey = null;
 let loadedPrintSig = null;
 let loadedGeometrySig = null;
@@ -45,6 +46,12 @@ let plateSwitchPending = false;
 let pendingSwitchTargetId = null;
 let slicedIntentPlateId = null;
 let worldThumbs = { assembly: null, print: null };
+let worldThumbSigs = { assembly: null, print: null };
+
+function buildAsmKey(st) {
+  if (!st || !st.has_assembly_world) return '';
+  return `${st.assembly_file || ''}|${st.assembly_sig || ''}`;
+}
 let loadingProgressTimer = null;
 let loadingHideSeq = 0;
 let restorePollTimer = null;
@@ -341,8 +348,10 @@ function updateUndoRedoBtns() {
   const inPrintModel = Boolean(state?.world === 'print' && state?.has_print_world && state?.plate_view === '3d_model');
   if (pill) pill.classList.toggle('hidden', !(inAsm || inPrintModel));
   if (inAsm) {
-    if (u) u.disabled = undoStack.length === 0;
-    if (r) r.disabled = redoStack.length === 0;
+    const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
+    const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
+    if (u) u.disabled = !(undoStack.length > 0 || canSessionUndo);
+    if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
   } else if (inPrintModel) {
     if (platesUI?.isUndoRedoBusy?.()) {
       if (u) u.disabled = true;
@@ -431,6 +440,34 @@ const asmView = new AssemblyView($('assembly-host'), {
     pushState({ palette: pal });
   },
   onDropPin: (pin) => dropAndCreatePin(asmView, { ...pin, mode: 'assembly', camera: asmView.getCameraState() }),
+  onPartTransformCommit: async (transforms, rollbackFn) => {
+    if (!state?.assembly_is_project || !Array.isArray(transforms) || !transforms.length) {
+      if (typeof rollbackFn === 'function') rollbackFn();
+      return;
+    }
+    try {
+      const r = await fetch('/api/assembly/transform', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate_id: state.active_plate_id || null, transforms }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+      for (const rec of asmView.partMeshes.values()) {
+        if (rec?.mesh && rec.basePos) rec.basePos.copy(rec.mesh.position);
+      }
+      if (d.state) {
+        state = { ...(state || {}), ...d.state };
+        loadedAsmKey = buildAsmKey(state);
+        advanceContiguousStateRev(d.state);
+        renderSaveStatusBar();
+        updateUndoRedoBtns();
+      }
+    } catch (err) {
+      if (typeof rollbackFn === 'function') rollbackFn();
+      toast(`Assembly move failed: ${err.message}`, 2800);
+    }
+  },
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onStartMovePin: (pin) => beginPinMoveFromView(pin),
   onMovePin: (pin, dropInfo, rollbackFn) => commitPinReposition(asmView, pin, dropInfo, rollbackFn),
@@ -1573,22 +1610,28 @@ function updateWorldPip() {
   if (!bothLoaded) return;
   const img = $('world-pip-img');
   const ph = $('world-pip-placeholder');
+  const pill = $('world-pip-pill');
   if (state.world === 'assembly') {
     const plates = state.plates || [];
     const activePl = plates.find((p) => p.id === state.active_plate_id) || plates[0];
     $('world-pip-title').textContent = plates.length > 1 ? `Print Plates (${plates.length})` : 'Print Plate';
     $('world-pip-sub').textContent = activePl ? `P${activePl.plate_num} · ${activePl.name}` : 'Switch to Print Plates';
+    if (pill) pill.textContent = activePl ? `Plate ${activePl.plate_num}` : 'Plates';
     const src = worldThumbs.print || (activePl?.has_thumb ? `/api/plates/${encodeURIComponent(activePl.id)}/thumb` : null);
     if (src) { img.src = src; img.classList.remove('hidden'); ph.classList.add('hidden'); }
     else { img.classList.add('hidden'); ph.textContent = activePl ? `Plate ${activePl.plate_num}` : 'Plates'; ph.classList.remove('hidden'); }
   } else {
     const nParts = asmMeta?.parts?.length || 0;
-    const fname = state.assembly_file ? state.assembly_file.split('/').pop() : 'Assembly';
+    const fname = state.assembly_project_name || (state.assembly_file ? state.assembly_file.split('/').pop() : 'Assembly');
     $('world-pip-title').textContent = 'Assembly';
     $('world-pip-sub').textContent = nParts ? `${nParts} parts · ${fname}` : fname;
-    if (!worldThumbs.assembly && asmMeta) {
+    if (pill) pill.textContent = 'Assembly';
+    if (!worldThumbs.assembly && asmMeta && loadedAsmKey === buildAsmKey(state)) {
       const pre = asmView.captureThumbDataUrl(true);
-      if (pre) worldThumbs.assembly = pre;
+      if (pre) {
+        worldThumbs.assembly = pre;
+        worldThumbSigs.assembly = state.assembly_sig || null;
+      }
     }
     if (worldThumbs.assembly) { img.src = worldThumbs.assembly; img.classList.remove('hidden'); ph.classList.add('hidden'); }
     else { img.classList.add('hidden'); ph.textContent = 'Assembly'; ph.classList.remove('hidden'); }
@@ -1926,35 +1969,18 @@ async function setPlateView(pv, sync = true) {
 
 async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   if (!state) return;
-  if (!skipLoad) {
-    if (bgWorldPromise && bgWorldName === world) {
-      showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
-      try { await bgWorldPromise; } catch (_) {}
-      hideLoading();
-    } else if (world === 'assembly' && state.has_assembly_world && state.assembly_file !== loadedAsmFile) {
-      showLoading('Loading Assembly…', 10, 'Restoring workspace');
-      await loadAssemblyWorld(state, { showUi: true });
-      hideLoading();
-    } else if (world === 'print' && state.has_print_world) {
-      const pk = buildPlateKey(state);
-      if (pk !== loadedPlateKey) {
-        showLoading('Loading Print Plate…', 10, 'Restoring workspace');
-        await loadPrintWorld(state, pk, { showUi: true });
-        renderPlateList();
-        hideLoading();
-      }
-    }
-  }
-  if (state.world === 'assembly' && world === 'print' && asmMeta) {
+  if (state.world === 'assembly' && world === 'print' && asmMeta && loadedAsmKey === buildAsmKey(state)) {
     const t = asmView.captureThumbDataUrl();
     if (t) {
       worldThumbs.assembly = t;
+      worldThumbSigs.assembly = state.assembly_sig || null;
       saveCachedThumb('assembly', state.assembly_sig, t);
     }
   } else if (state.world === 'print' && world === 'assembly') {
     const t = printView.captureThumbDataUrl();
     if (t) {
       worldThumbs.print = t;
+      worldThumbSigs.print = state.print_sig || null;
       saveCachedThumb('print', state.print_sig, t);
     }
   }
@@ -1967,6 +1993,17 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
+
+  // Golden Rule: navigation flips the target canvas & chrome IMMEDIATELY on frame 1,
+  // showing a clean skeleton + canvas loading indicator while meshes stream in!
+  const targetAsmKey = buildAsmKey(state);
+  const needAsmLoad = !skipLoad && inAsm && state.has_assembly_world && targetAsmKey !== loadedAsmKey;
+  const targetPlateKey = buildPlateKey(state);
+  const needPrintLoad = !skipLoad && inPrint && state.has_print_world && targetPlateKey !== loadedPlateKey;
+  if (needAsmLoad) {
+    asmView.clearModel();
+    asmView.selectParts([]);
+  }
 
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
   updateUndoRedoBtns();
@@ -1997,7 +2034,8 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     asmView.viewCubeEl = $('viewcube');
     printView.viewCubeEl = null;
     state.mode = 'assembly';
-    $('file-label').textContent = state.assembly_file ? state.assembly_file.split('/').pop() : 'No assembly loaded';
+    const asmLabel = state.assembly_project_name || (state.assembly_file ? state.assembly_file.split('/').pop() : 'No assembly loaded');
+    $('file-label').textContent = state.assembly_is_project ? `${asmLabel} · Assembly` : asmLabel;
     $('file-label').title = state.assembly_file || '';
     asmView.resize();
   } else {
@@ -2016,6 +2054,32 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   updateUndoRedoBtns();
   platesUI?.renderSelectionUI();
   if (sync) pushState({ world, plate_view: state.plate_view });
+
+  if (!skipLoad) {
+    if (bgWorldPromise && bgWorldName === world) {
+      showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
+      try { await bgWorldPromise; } catch (_) {}
+      hideLoading();
+    } else if (needAsmLoad) {
+      showLoading('Loading Assembly…', 10, 'Building assembled model');
+      try {
+        await loadAssemblyWorld(state, { showUi: true });
+      } finally {
+        hideLoading();
+      }
+      updateWorldPip();
+      renderPins();
+    } else if (needPrintLoad) {
+      showLoading('Loading Print Plate…', 10, 'Restoring workspace');
+      try {
+        await loadPrintWorld(state, targetPlateKey, { showUi: true });
+        renderPlateList();
+      } finally {
+        hideLoading();
+      }
+      updateWorldPip();
+    }
+  }
 }
 
 async function loadAssemblyWorld(st, { showUi = true } = {}) {
@@ -2023,11 +2087,13 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
   redoStack = [];
   updateUndoRedoBtns();
   const sig = st.assembly_sig || '';
+  const targetKey = buildAsmKey(st);
   const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
   const data = await cachedJson(metaKey, '/api/assembly/meta', sig);
   if (!data) return;
   asmMeta = data;
   loadedAsmFile = st.assembly_file;
+  loadedAsmKey = targetKey;
   const fetchPart = (pid) => {
     const pk = sig ? `asm_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
     return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, sig);
@@ -2046,6 +2112,7 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
   const preThumb = asmView.captureThumbDataUrl(true);
   if (preThumb) {
     worldThumbs.assembly = preThumb;
+    worldThumbSigs.assembly = sig || null;
     saveCachedThumb('assembly', sig, preThumb);
   }
   filamentStudio.renderColorGroups();
@@ -2522,25 +2589,27 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       refreshActivePlateViolations(st.active_plate_id);
     }
 
-    const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
+    const asmKey = buildAsmKey(st);
+    const needAsm = st.has_assembly_world && asmKey !== loadedAsmKey;
     const plateKey = buildPlateKey(st);
     const needSliceHydrate = Boolean(st.has_slice && st.plate_view === '3d_sliced' && !printView.slice3d);
     const needPrint = st.has_print_world && (plateKey !== loadedPlateKey || needSliceHydrate);
     const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
 
-    // Seed instant portal thumbnails from localStorage so both world squares look crisp on frame 1!
-    if (!worldThumbs.assembly && st.assembly_sig) {
-      const cachedT = loadCachedThumb('assembly', st.assembly_sig);
-      if (cachedT) worldThumbs.assembly = cachedT;
+    // Keep portal thumbnails strictly scoped to the current project's assembly_sig & print_sig
+    if (st.assembly_sig !== worldThumbSigs.assembly) {
+      worldThumbSigs.assembly = st.assembly_sig || null;
+      worldThumbs.assembly = st.assembly_sig ? (loadCachedThumb('assembly', st.assembly_sig) || null) : null;
     }
-    if (!worldThumbs.print && st.print_sig) {
-      const cachedT = loadCachedThumb('print', st.print_sig);
-      if (cachedT) worldThumbs.print = cachedT;
+    if (st.print_sig !== worldThumbSigs.print) {
+      worldThumbSigs.print = st.print_sig || null;
+      worldThumbs.print = st.print_sig ? (loadCachedThumb('print', st.print_sig) || null) : null;
     }
 
     if (!st.has_assembly_world) {
       asmMeta = null;
       loadedAsmFile = null;
+      loadedAsmKey = null;
     }
     if (!st.has_print_world) {
       loadedPlateKey = null;
@@ -2600,7 +2669,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
           suppressPushDepth += 1;
           try {
             renderPlateList();
-            await switchWorld(targetWorld, false);
+            await switchWorld(targetWorld, false, { skipLoad: true });
             renderPins();
           } finally {
             suppressPushDepth = Math.max(0, suppressPushDepth - 1);
@@ -2620,18 +2689,18 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
         await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
       } else if (loadAsmFirst) {
-        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Building assembled model');
         await loadAssemblyWorld(st, { showUi: !hideOverlay });
-      } else if (needPrint) {
+      } else if (targetWorld === 'print' && needPrint) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
         await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
-      } else if (needAsm) {
-        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Restoring workspace');
+      } else if (targetWorld === 'assembly' && needAsm) {
+        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Building assembled model');
         await loadAssemblyWorld(st, { showUi: !hideOverlay });
       }
 
       renderPlateList();
-      await switchWorld(targetWorld, false);
+      await switchWorld(targetWorld, false, { skipLoad: true });
       renderPins();
     } finally {
       if (wasWaitingSliced && st?.has_slice) {
@@ -2646,16 +2715,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       releaseSuppress();
     }
 
-    // On desktop, warm the inactive world silently in the background.
-    // On mobile (<=900px), keep RAM lean for 1M+ segment prints and lazy-load the inactive world when tapped!
+    // Keep Assembly World lazy-loaded on portal click so Print Plate switching stays 0ms & low-RAM!
     const isMob = window.innerWidth <= 900;
-    if (!isMob && loadPrintFirst && needAsm) {
-      bgWorldName = 'assembly';
-      bgWorldPromise = loadAssemblyWorld(st, { showUi: false })
-        .then(() => { updateWorldPip(); })
-        .catch(() => {})
-        .finally(() => { bgWorldPromise = null; bgWorldName = null; });
-    } else if (!isMob && loadAsmFirst && needPrint) {
+    if (!isMob && loadAsmFirst && needPrint) {
       bgWorldName = 'print';
       bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false })
         .then(() => { updateWorldPip(); renderPlateList(); })
@@ -2746,7 +2808,9 @@ async function applyRemoteState(st) {
     lastHandledLoadedVersion = -1;
   }
   const plateKey = buildPlateKey(st);
-  if (!state || st.assembly_file !== loadedAsmFile || plateKey !== loadedPlateKey) {
+  const asmKey = buildAsmKey(st);
+  const needAsmReload = Boolean(st.world === 'assembly' && st.has_assembly_world && asmKey !== loadedAsmKey);
+  if (!state || needAsmReload || plateKey !== loadedPlateKey) {
     await handleLoaded(st);
     return;
   }
@@ -3064,15 +3128,19 @@ installTouchScrollGuard(document);
 $('btn-undo').onclick = () => {
   if (state?.world === 'print') {
     platesUI?.doPlateUndo?.(pendingPlateEditPromise);
-  } else {
+  } else if (undoStack.length > 0) {
     doUndo();
+  } else if (state?.assembly_is_project && state?.can_undo) {
+    platesUI?.doPlateUndo?.();
   }
 };
 $('btn-redo').onclick = () => {
   if (state?.world === 'print') {
     platesUI?.doPlateRedo?.(pendingPlateEditPromise);
-  } else {
+  } else if (redoStack.length > 0) {
     doRedo();
+  } else if (state?.assembly_is_project && state?.can_redo) {
+    platesUI?.doPlateRedo?.();
   }
 };
 $('btn-save-retry')?.addEventListener('click', async () => {

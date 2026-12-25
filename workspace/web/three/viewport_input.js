@@ -270,8 +270,8 @@ export function bindViewportInput() {
         return;
       }
 
-      // Direct XY drag on already-selected part in Print Model view (no Edit Plate mode needed!)
-      const hitSelTouch = (this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0)
+      // Direct XY drag on already-selected part in Print Model or Project Assembly view
+      const hitSelTouch = ((this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0)
         ? pickAssemblyPartAt(e.clientX, e.clientY)
         : null;
       if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
@@ -382,8 +382,8 @@ export function bindViewportInput() {
       }
     }
 
-    // Desktop mouse: Direct XY drag on already-selected part in Print Model view (plain Left drag)
-    if (e.button === 0 && !e.shiftKey && this.buildPlateMode && this.view3dMode === 'model' && this.selectedIds.size > 0) {
+    // Desktop mouse: Direct XY drag on already-selected part in Print Model or Project Assembly view (plain Left drag)
+    if (e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
         const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
@@ -622,7 +622,8 @@ export function bindViewportInput() {
         for (const [sid, p0] of nav.startPositions) {
           const rec = this.partMeshes.get(sid);
           if (!rec) continue;
-          const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
+          const iid = rec.meta?.instance_id ?? 0;
+          const oidKey = rec.meta?.object_id != null ? `${rec.meta.object_id}:${iid}` : `part:${sid}`;
           if (seenOids.has(oidKey)) continue;
           const dX = rec.mesh.position.x - p0.x;
           const dZ = rec.mesh.position.z - p0.z;
@@ -631,6 +632,7 @@ export function bindViewportInput() {
             transforms.push({
               part_id: sid,
               object_id: rec.meta?.object_id,
+              instance_id: iid,
               dx_mm: Number(dX.toFixed(3)),
               dy_mm: Number((-dZ).toFixed(3)),
             });

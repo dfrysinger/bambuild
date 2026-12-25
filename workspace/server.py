@@ -134,7 +134,9 @@ class WorkspaceHub:
         self._region_grid_lock = threading.Lock()
         self._slice_3d_build_lock = threading.Lock()
         self._mesh_reload_lock = threading.Lock()
-        self.loaded_assembly = None         # Assembled World mesh payload
+        self.loaded_assembly = None         # Assembled World mesh payload (standalone CAD assembly)
+        self._explicit_assembly_file = None  # Explicit standalone assembly file opened via world="assembly"
+        self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
         self._select_seq = 0
@@ -202,7 +204,7 @@ class WorkspaceHub:
             self._capture_active_plate_view_locked()
             active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
             data = {
-                "assembly_file": self.state.get("assembly_file"),
+                "assembly_file": self._explicit_assembly_file,
                 "plates": [
                     {
                         "id": pl["id"],
@@ -411,6 +413,7 @@ class WorkspaceHub:
                     with self.lock:
                         if self.loaded_assembly is None:
                             self.loaded_assembly = asm
+                            self._explicit_assembly_file = os.path.abspath(fp)
                             self.state["assembly_file"] = os.path.abspath(fp)
                             self.state["has_assembly"] = True
                             self.state["has_assembly_world"] = True
@@ -500,7 +503,6 @@ class WorkspaceHub:
             st["server_boot_id"] = self.server_boot_id
             st["state_rev"] = self.state_rev
             st["clients"] = len(self.clients)
-            st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             act_pl = next((x for x in self.plates if x["id"] == st.get("active_plate_id")), None)
             act_pid = act_pl["id"] if act_pl else (st.get("active_plate_id") or "")
             pn = int(st.get("plate") or (act_pl.get("plate_num") if act_pl else 1) or 1)
@@ -516,6 +518,10 @@ class WorkspaceHub:
             base_sig = (act_pl.get("_base_file_sig") if act_pl else None) or self._file_sig(src_key) or self._file_sig(f_cur)
             geo_rev = int(sess.geometry_rev) if sess else 1
             layout_rev = int(sess.layout_rev) if sess else 0
+            if st.get("assembly_is_project") and base_sig:
+                st["assembly_sig"] = f"{base_sig}:asm:g{geo_rev}:l{layout_rev}"
+            else:
+                st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
             if base_sig:
                 geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
@@ -1174,12 +1180,41 @@ class WorkspaceHub:
             except Exception:
                 pass
 
+    def _active_assembly_source_locked(self):
+        """Return (asm_file, project_id, project_name, is_explicit) for the Assembled World.
+
+        When no explicit standalone CAD assembly is loaded, automatically binds Assembled World
+        to the active project's .3mf (using Bambu Studio's native `<assemble>` transforms across
+        all plates in that project).
+        """
+        if self.loaded_assembly is not None and self._explicit_assembly_file:
+            return (self._explicit_assembly_file, None, None, True)
+        act_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+        if act_pl is None and self.plates:
+            act_pl = self.plates[0]
+        if act_pl is not None:
+            f = act_pl.get("file")
+            if f and str(f).lower().endswith(".3mf") and act_pl.get("has_mesh", True) and os.path.isfile(f):
+                proj_id = self._plate_project_id_locked(act_pl)
+                src_file = self._plate_source_file_locked(act_pl)
+                proj_name = self._project_display_name_locked(
+                    proj_id, src_file, fallback_plate_name=act_pl.get("name") or "",
+                )
+                return (f, proj_id, proj_name, False)
+        return (None, None, None, False)
+
     def _sync_active_world_fields(self):
         w = self.state["world"]
         pv = self.state["plate_view"]
         self.state["plates"] = self._public_plates()
         self.state["projects"] = self._public_projects_locked()
-        self.state["has_assembly_world"] = self.loaded_assembly is not None
+        asm_f, asm_pid, asm_pname, is_explicit = self._active_assembly_source_locked()
+        self.state["assembly_file"] = asm_f
+        self.state["assembly_project_id"] = asm_pid
+        self.state["assembly_project_name"] = asm_pname
+        self.state["assembly_is_project"] = bool(asm_f and not is_explicit)
+        self.state["has_assembly_world"] = bool(asm_f)
+        self.state["has_assembly"] = bool(asm_f) or (self.print_loaded_mesh is not None)
         self.state["has_print_world"] = len(self.plates) > 0
         self.state["mode"] = "slice" if (w == "print" and pv == "2d") else "assembly"
         self.state["view_3d"] = (
@@ -1779,6 +1814,7 @@ class WorkspaceHub:
             asm = assembly.load(ap)
             with self.lock:
                 self.loaded_assembly = asm
+                self._explicit_assembly_file = ap
                 self.state["world"] = "assembly"
                 self.state["assembly_file"] = ap
                 self.state["has_assembly"] = True
@@ -2661,17 +2697,67 @@ class WorkspaceHub:
             out.update(extra)
         return out
 
-    def assembly_meta(self):
+    def _ensure_project_assembly(self):
+        """Lazily load and cache the active project's Bambu Studio `<assemble>` 3D view.
+
+        Parses outside `self.lock` so the HTTP server stays responsive while loading multi-plate 3MFs.
+        """
         with self.lock:
-            a = self.loaded_assembly or self.print_loaded_mesh
-            return self._format_mesh_meta(a)
+            if self.loaded_assembly is not None and self._explicit_assembly_file:
+                return self.loaded_assembly
+            asm_f, _, _, _ = self._active_assembly_source_locked()
+            if not asm_f:
+                return self.print_loaded_mesh
+            sess = self._session_for_file_locked(asm_f)
+            xml_ov = sess.get_xml_overrides() if sess is not None else None
+            cache_key = (
+                asm_f,
+                int(sess.geometry_rev) if sess else 1,
+                int(sess.layout_rev) if sess else 0,
+                "" if sess else self._file_sig(asm_f),
+            )
+            if self._project_assembly_cache is not None and self._project_assembly_cache[0] == cache_key:
+                return self._project_assembly_cache[1]
+        loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
+        with self.lock:
+            self._project_assembly_cache = (cache_key, loaded)
+        return loaded
+
+    def assembly_meta(self):
+        a = self._ensure_project_assembly()
+        with self.lock:
+            extra = {}
+            if a and self.state.get("assembly_is_project"):
+                extra["project_id"] = self.state.get("assembly_project_id")
+                extra["project_name"] = self.state.get("assembly_project_name")
+                extra["has_bambu_assemble"] = bool(a.get("has_bambu_assemble"))
+            return self._format_mesh_meta(a, extra=extra or None)
 
     def assembly_buffer(self, part_id):
+        a = self._ensure_project_assembly()
+        if not a:
+            return None
+        return a["buffers"].get(part_id)
+
+    def assembly_edit(self, op, body):
+        """Mutate Bambu Studio `<assemble>` poses in the active project's working .3mf non-destructively."""
+        if op != "transform":
+            raise ValueError("unknown assembly op: %s" % op)
+        body = body if isinstance(body, dict) else {}
+        transforms = body.get("transforms") or []
+        asm_cur = self._ensure_project_assembly()
+        known_parts = list((asm_cur or {}).get("parts") or [])
         with self.lock:
-            a = self.loaded_assembly or self.print_loaded_mesh
-            if not a:
-                return None
-            return a["buffers"].get(part_id)
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            res = sess.transform_assemble(transforms, known_parts=known_parts, defer_disk=True)
+            self._project_assembly_cache = None
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        res["state"] = st
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        return res
 
     def _prime_tower_for_plate_locked(self, pl, mesh=None, bed_mm=None):
         if not pl and not mesh:
@@ -3792,6 +3878,7 @@ class WorkspaceHub:
                 raise ValueError("unknown plate op: %s" % op)
 
             # Recompute plate-id map for target sess (may differ from initial sess on cross-file merge/move)
+            self._project_assembly_cache = None
             cur_old_map = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path} or old_plate_id_by_pnum
             if fast_xml_mode:
                 st = self._apply_fast_xml_plate_state_locked(pl, fast_xml_mesh, sess, invalidate_all_plates=fast_xml_all_plates)

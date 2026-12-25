@@ -135,6 +135,30 @@ def mat_translate(dx, dy, dz=0.0):
     ]
 
 
+def mat_rot_x(deg):
+    """Return 4x4 X-axis rotation matrix for `deg` degrees."""
+    r = math.radians(float(deg))
+    c, s = math.cos(r), math.sin(r)
+    return [
+        1.0, 0.0, 0.0, 0.0,
+        0.0,  c,  -s,  0.0,
+        0.0,  s,   c,  0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def mat_rot_y(deg):
+    """Return 4x4 Y-axis rotation matrix for `deg` degrees."""
+    r = math.radians(float(deg))
+    c, s = math.cos(r), math.sin(r)
+    return [
+         c,  0.0,  s,  0.0,
+        0.0, 1.0, 0.0, 0.0,
+        -s,  0.0,  c,  0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
 def mat_rot_z(deg):
     """Return 4x4 Z-axis rotation matrix for `deg` degrees."""
     r = math.radians(float(deg))

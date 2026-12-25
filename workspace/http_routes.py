@@ -776,6 +776,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/plates/transform":
                 self._send_json(200, hub.plate_edit("transform", self._read_json()))
                 return
+            if p == "/api/assembly/transform":
+                self._send_json(200, hub.assembly_edit("transform", self._read_json()))
+                return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))
                 return

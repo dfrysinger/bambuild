@@ -2355,3 +2355,150 @@ class PlateWorkingSession:
         )
         res["fixed"] = len(fixes)
         return res
+
+    def get_xml_overrides(self):
+        """Return a snapshot of dirty in-memory XML overrides for immediate read-back before disk flush."""
+        with self._io_lock:
+            return dict(self._dirty_overrides)
+
+    def transform_assemble(self, transforms, known_parts=None, defer_disk=True):
+        """Update Bambu Studio `<assemble><assemble_item .../></assemble>` poses in model_settings.config.
+
+        Never modifies `3D/3dmodel.model` build items or invalidates print plates/G-code, keeping
+        Assembly View edits 100% non-destructive and bidirectionally compatible with Bambu Studio.
+        """
+        if not transforms:
+            return {"ok": True, "updated": 0, "revision": self.revision}
+        _, _, build_el, ms_root, _ = self._read_xml_state()
+        build_items = list(build_el) if build_el is not None else []
+
+        # Map (object_id, instance_id) -> <build><item> transform string
+        build_inst_tf = {}
+        inst_counts = {}
+        ordered_inst_keys = []
+        for it in build_items:
+            if threemf.local_tag(it.tag) != "item":
+                continue
+            oid = str(it.get("objectid") or "").strip()
+            if not oid:
+                continue
+            iid = inst_counts.get(oid, 0)
+            inst_counts[oid] = iid + 1
+            key = (oid, iid)
+            build_inst_tf[key] = it.get("transform") or _format_3mf_transform(threemf.mat_identity())
+            ordered_inst_keys.append(key)
+
+        asm_el = ms_root.find("assemble")
+        if asm_el is None:
+            asm_el = ET.SubElement(ms_root, "assemble")
+
+        # Index existing instance-level <assemble_item> tags (preserving any volume_id entries untouched)
+        asm_inst_els = {}
+        for ai in asm_el.findall("assemble_item"):
+            if ai.get("volume_id") is not None and str(ai.get("volume_id")).strip() != "":
+                continue
+            oid = str(ai.get("object_id") or "").strip()
+            if not oid:
+                continue
+            try:
+                iid = int(ai.get("instance_id") or 0)
+            except ValueError:
+                iid = 0
+            asm_inst_els[(oid, iid)] = ai
+
+        # Ensure every build instance has a baseline <assemble_item> so untouched parts stay anchored in BS
+        for key in ordered_inst_keys:
+            if key not in asm_inst_els:
+                oid, iid = key
+                ai = ET.SubElement(asm_el, "assemble_item", {
+                    "object_id": oid,
+                    "instance_id": str(iid),
+                    "transform": build_inst_tf[key],
+                    "offset": "0 0 0",
+                })
+                asm_inst_els[key] = ai
+
+        # Optional part_id -> (object_id, instance_id, center) lookup from known_parts
+        part_lookup = {}
+        obj_centers = {}
+        for p in (known_parts or ()):
+            pid = str(p.get("id") or "")
+            oid = str(p.get("object_id") or "")
+            iid = int(p.get("instance_id") or 0)
+            ctr = p.get("center")
+            if pid and oid:
+                part_lookup[pid] = (oid, iid, ctr)
+            if oid and isinstance(ctr, (list, tuple)) and len(ctr) >= 3:
+                obj_centers.setdefault((oid, iid), [float(ctr[0]), float(ctr[1]), float(ctr[2])])
+
+        updated = 0
+        seen_keys = set()
+        for tr in transforms:
+            if not isinstance(tr, dict):
+                continue
+            oid = str(tr.get("object_id") or "").strip()
+            iid = int(tr.get("instance_id") or 0) if tr.get("instance_id") is not None else 0
+            ctr = tr.get("center")
+            if not oid and tr.get("part_id"):
+                hit = part_lookup.get(str(tr["part_id"]))
+                if hit:
+                    oid, iid, hit_ctr = hit
+                    if ctr is None:
+                        ctr = hit_ctr
+            key = (oid, iid)
+            if not oid or key not in asm_inst_els or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            ai = asm_inst_els[key]
+            if tr.get("reset"):
+                ai.set("transform", build_inst_tf.get(key, _format_3mf_transform(threemf.mat_identity())))
+                ai.set("offset", "0 0 0")
+                updated += 1
+                continue
+
+            cur_m = threemf.parse_transform(ai.get("transform"))
+            if isinstance(ctr, (list, tuple)) and len(ctr) >= 3:
+                cx, cy, cz = float(ctr[0]), float(ctr[1]), float(ctr[2])
+            elif key in obj_centers:
+                cx, cy, cz = obj_centers[key]
+            else:
+                cx, cy, cz = cur_m[3], cur_m[7], cur_m[11]
+
+            dx = float(tr.get("dx_mm") or 0.0)
+            dy = float(tr.get("dy_mm") or 0.0)
+            dz = float(tr.get("dz_mm") or 0.0)
+            rx = float(tr.get("rot_x_deg") or 0.0)
+            ry = float(tr.get("rot_y_deg") or 0.0)
+            rz = float(tr.get("rot_z_deg") or 0.0)
+
+            m = cur_m
+            if abs(rx) > 1e-6 or abs(ry) > 1e-6 or abs(rz) > 1e-6:
+                m = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
+                if abs(rx) > 1e-6:
+                    m = threemf.mat_mul(threemf.mat_rot_x(rx), m)
+                if abs(ry) > 1e-6:
+                    m = threemf.mat_mul(threemf.mat_rot_y(ry), m)
+                if abs(rz) > 1e-6:
+                    m = threemf.mat_mul(_mat_rot_z(rz), m)
+                m = threemf.mat_mul(_mat_translate(cx, cy, cz), m)
+            if abs(dx) > 1e-6 or abs(dy) > 1e-6 or abs(dz) > 1e-6:
+                m = threemf.mat_mul(_mat_translate(dx, dy, dz), m)
+            ai.set("transform", _format_3mf_transform(m))
+
+            ofs = tr.get("offset")
+            if isinstance(ofs, (list, tuple)) and len(ofs) >= 3:
+                ai.set("offset", "%.6g %.6g %.6g" % (float(ofs[0]), float(ofs[1]), float(ofs[2])))
+            elif ai.get("offset") is None:
+                ai.set("offset", "0 0 0")
+            updated += 1
+
+        if not updated:
+            return {"ok": True, "updated": 0, "revision": self.revision}
+        rev = self._commit_xml(
+            "Assemble %d part(s)" % updated,
+            ms_root=ms_root,
+            invalidate_plates=None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {"ok": True, "updated": updated, "revision": rev}

@@ -2013,7 +2013,16 @@ export class AssemblyView {
           (loadPose.meshScaleZ || 1.0) * relSy,
         );
       }
-      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, meta: p, edgesGeo, hasVertexColors, loadPose });
+      let assembleOffsetVec = null;
+      if (Array.isArray(p.assemble_offset) && p.assemble_offset.length >= 3) {
+        const ox = Number(p.assemble_offset[0]) || 0;
+        const oy = Number(p.assemble_offset[1]) || 0;
+        const oz = Number(p.assemble_offset[2]) || 0;
+        if (Math.hypot(ox, oy, oz) > 1e-3) {
+          assembleOffsetVec = new THREE.Vector3(ox, oz, -oy);
+        }
+      }
+      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, assembleOffsetVec, meta: p, edgesGeo, hasVertexColors, loadPose });
     };
 
     // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
@@ -2028,6 +2037,8 @@ export class AssemblyView {
     await Promise.all(workers);
     if (this._disposed || myGen !== this._loadGen) return;
     this._updateModelBounds();
+    const baseBox = new THREE.Box3().setFromObject(this.modelRoot);
+    this._baseExplodeSpan = Math.max(40, baseBox.isEmpty() ? 100 : baseBox.getSize(new THREE.Vector3()).length() * 0.45);
     this._syncGroundShadowVisibility();
     if (this.buildPlateMode) {
       if (meta?.bed_type) this.setBedType(meta.bed_type);
@@ -2363,10 +2374,13 @@ export class AssemblyView {
 
   setExplode(fraction) {
     this.explodeAmt = fraction;
-    const box = new THREE.Box3().setFromObject(this.modelRoot);
-    const span = Math.max(40, box.isEmpty() ? 100 : box.getSize(new THREE.Vector3()).length() * 0.45);
+    const span = this._baseExplodeSpan || 100;
     for (const rec of this.partMeshes.values()) {
-      rec.mesh.position.copy(rec.basePos).addScaledVector(rec.dir, fraction * span);
+      if (rec.assembleOffsetVec) {
+        rec.mesh.position.copy(rec.basePos).addScaledVector(rec.assembleOffsetVec, fraction);
+      } else {
+        rec.mesh.position.copy(rec.basePos).addScaledVector(rec.dir, fraction * span);
+      }
     }
     this._refreshSelectionBoxes();
     this.markDirty(2);

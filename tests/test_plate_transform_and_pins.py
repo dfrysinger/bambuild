@@ -1806,6 +1806,86 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertAlmostEqual(items["2"][9], 435.2 + 112.8, places=3)
         self.assertAlmostEqual(items["2"][10], 128.0, places=3)
 
+    def test_bambu_assemble_view_bidirectional_read_write_and_undo(self):
+        import xml.etree.ElementTree as ET
+        from workspace import threemf
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "asm_roundtrip.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            # Inject a BambuStudio <assemble> block with custom instance transform & explode offset
+            with zipfile.ZipFile(src, "r") as zin:
+                ms_root = ET.fromstring(zin.read("Metadata/model_settings.config"))
+                orig_model_bytes = zin.read("3D/3dmodel.model")
+            asm_el = ET.SubElement(ms_root, "assemble")
+            ET.SubElement(asm_el, "assemble_item", {
+                "object_id": "5",
+                "instance_id": "0",
+                "transform": "1 0 0 0 1 0 0 0 1 200 50 10",
+                "offset": "0 0 25",
+            })
+            plate_ops._atomic_rewrite_3mf(
+                src, src, {
+                    "Metadata/model_settings.config": ET.tostring(ms_root, encoding="utf-8", xml_declaration=True),
+                },
+            )
+
+            # 1. Direct BambuStudio <assemble> read via assembly.load(..., use_assemble=True)
+            asm_loaded = assembly.load(src, use_assemble=True)
+            self.assertTrue(asm_loaded.get("has_bambu_assemble"))
+            p0 = asm_loaded["parts"][0]
+            self.assertEqual(p0["object_id"], "5")
+            self.assertEqual(p0["instance_id"], 0)
+            self.assertEqual(p0["plate_num"], 1)
+            self.assertEqual(p0["assemble_offset"], [0.0, 0.0, 25.0])
+            # Center should reflect the <assemble_item> translation (200, 50, 10+) instead of print plate (128, 128, 0+)
+            self.assertAlmostEqual(p0["center"][0], 200.0, places=1)
+            self.assertAlmostEqual(p0["center"][1], 50.0, places=1)
+
+            # 2. Per-project Assembly World in WorkspaceHub is exposed lazily (no eager parse on open_file)
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            st0 = hub.open_file(src, world="print")
+            self.assertTrue(st0["has_assembly_world"])
+            self.assertTrue(st0["assembly_is_project"])
+            self.assertTrue(st0["assembly_sig"])
+            self.assertIsNone(hub._project_assembly_cache)
+
+            meta0 = hub.assembly_meta()
+            self.assertIsNotNone(meta0)
+            self.assertTrue(meta0.get("has_bambu_assemble"))
+            self.assertAlmostEqual(meta0["parts"][0]["center"][0], 200.0, places=1)
+
+            # 3. Bidirectional write: edit Assembly pose -> updates <assemble_item>, NEVER mutates print plate build item!
+            res = hub.assembly_edit("transform", {
+                "transforms": [{"object_id": "5", "instance_id": 0, "dx_mm": 15.0, "dy_mm": -10.0}],
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["updated"], 1)
+            meta1 = hub.assembly_meta()
+            self.assertAlmostEqual(meta1["parts"][0]["center"][0], 215.0, places=1)
+            self.assertAlmostEqual(meta1["parts"][0]["center"][1], 40.0, places=1)
+
+            # Flush working.3mf to disk and verify BambuStudio-compatible <assemble_item> + untouched 3D/3dmodel.model
+            sess = next(iter(hub.plate_sessions.values()))
+            sess.flush_to_disk(wait=True)
+            with zipfile.ZipFile(sess.working_path, "r") as zchk:
+                self.assertEqual(zchk.read("3D/3dmodel.model"), orig_model_bytes)
+                ms_after = ET.fromstring(zchk.read("Metadata/model_settings.config"))
+            ai_after = ms_after.find("./assemble/assemble_item[@object_id='5']")
+            self.assertIsNotNone(ai_after)
+            tf_after = threemf.parse_transform(ai_after.get("transform"))
+            self.assertAlmostEqual(tf_after[3], 215.0, places=2)
+            self.assertAlmostEqual(tf_after[7], 40.0, places=2)
+            self.assertEqual(ai_after.get("offset"), "0 0 25")
+
+            # 4. Undo restores original <assemble_item> pose cleanly
+            hub.plate_edit("undo", {"plate_id": st0["active_plate_id"]})
+            meta_undo = hub.assembly_meta()
+            self.assertAlmostEqual(meta_undo["parts"][0]["center"][0], 200.0, places=1)
+            self.assertAlmostEqual(meta_undo["parts"][0]["center"][1], 50.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
