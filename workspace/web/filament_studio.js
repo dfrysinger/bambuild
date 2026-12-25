@@ -31,16 +31,24 @@ function amsBadgeHtml(slot) {
 export function createFilamentStudio(ctx) {
   const {
     $, toast, asmView, printView,
-    getState, getAsmMeta, isMobileViewport, setMobDrawer,
+    getState, getAsmMeta, getPrintMeta, isMobileViewport, setMobDrawer,
     pushState, pushUndoSnapshot, renderContextChip, onAssemblyThumbUpdated,
+    onApplyProjectColor,
   } = ctx;
 
   let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
-  let activePop = null; // { anchorKey, targetIds, title, excludeKey }
+  let activePop = null; // { anchorKey, targetIds, title, excludeKey, world }
   let partCategory = 'printed'; // 'printed' | 'hardware'
   const expandedFamilies = new Set();
 
-  function partsInActiveCategory() {
+  function cleanProfileLabel(s) {
+    return String(s || '').replace(/\([^)]*\.3mf\)\s*$/i, '').trim();
+  }
+
+  function partsInActiveCategory(world = 'assembly') {
+    if (world === 'print') {
+      return getPrintMeta?.()?.parts || [];
+    }
     return (getAsmMeta()?.parts || []).filter((p) => (partCategory === 'printed' ? isPartPrinted(p) : !isPartPrinted(p)));
   }
 
@@ -73,11 +81,12 @@ export function createFilamentStudio(ctx) {
   }
 
   // Unified filament display model for any part: Color name first, Filament type second, optional AMS badge
-  function describePartFilament(pid) {
+  function describePartFilament(pid, world = 'assembly') {
     const state = getState();
-    const asmMeta = getAsmMeta();
-    const pal = state?.palette?.[pid] || {};
-    const part = (asmMeta?.parts || []).find((p) => p.id === pid);
+    const meta = world === 'print' ? getPrintMeta?.() : getAsmMeta();
+    const usePal = !(world === 'print' || state?.assembly_is_project);
+    const pal = usePal ? (state?.palette?.[pid] || {}) : {};
+    const part = (meta?.parts || []).find((p) => p.id === pid);
     const hx = (pal.hex || part?.color_hex || '#888888').toUpperCase();
     const fin = pal.finish || part?.finish || 'satin';
     const finLabel = FINISH_LABELS[fin] || fin;
@@ -92,46 +101,47 @@ export function createFilamentStudio(ctx) {
     }
 
     if (!colorName) {
-      const raw = (pal.filament || part?.filament || '').trim();
+      const raw = cleanProfileLabel(pal.filament || part?.filament || '');
       const isGeneric = !raw || isAmsSlotLabel(raw) || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(raw)
-        || /^PETG(\s+HF)?$/i.test(raw) || /^TPU/i.test(raw) || raw.includes('@BBL') || raw === 'Custom';
+        || /^Generic\s+/i.test(raw) || /^PETG(\s+HF)?$/i.test(raw) || /^TPU/i.test(raw) || raw.includes('@BBL') || raw === 'Custom';
       if (!isGeneric && raw.includes('—')) {
         const [left, right] = raw.split('—').map((x) => x.trim());
         colorName = right || left;
         typeLabel = typeLabel || left;
       } else {
-        const m = resolveColorName(hx, fin, '');
+        const m = resolveColorName(hx, fin, part?.material || '');
         colorName = m.color;
         if (!typeLabel) {
           typeLabel = (raw && !raw.includes('@BBL') && !isAmsSlotLabel(raw) && raw !== 'Custom')
-            ? raw : (m.filament || finLabel);
+            ? raw : (m.filament || part?.material || finLabel);
         }
       }
     }
-    if (!typeLabel) typeLabel = finLabel;
+    if (!typeLabel) typeLabel = part?.material || finLabel;
 
     const label = `${colorName} (${typeLabel})`;
     return { hex: hx, finish: fin, finishLabel: finLabel, colorName, typeLabel, ams_slot: amsSlot, label, key: `${hx}|${fin}` };
   }
 
-  function activeFilamentGroups() {
-    const parts = partsInActiveCategory();
+  function activeFilamentGroups(world = 'assembly') {
+    const parts = partsInActiveCategory(world);
     const map = new Map();
     for (const p of parts) {
-      const info = describePartFilament(p.id);
+      const info = describePartFilament(p.id, world);
       if (!map.has(info.key)) map.set(info.key, { ...info, ids: [] });
       map.get(info.key).ids.push(p.id);
     }
     return [...map.values()].sort((a, b) => b.ids.length - a.ids.length);
   }
 
-  function applyFilamentToIds(ids, spec) {
+  function applyFilamentToIds(ids, spec, { world = null } = {}) {
     const state = getState();
     if (!ids || !ids.length || !state) return;
-    pushUndoSnapshot();
+    const targetWorld = world || state.world || 'assembly';
     const hx = (spec.color_hex || spec.hex || '#888888').toUpperCase();
     const fin = spec.finish || 'satin';
-    const colorName = (spec.colorName || spec.color || resolveColorName(hx, fin, spec.material).color).trim();
+    const matGuess = spec.material || (fin === 'tpu' ? 'TPU' : (fin === 'gloss' ? 'PETG' : 'PLA'));
+    const colorName = (spec.colorName || spec.color || resolveColorName(hx, fin, matGuess).color).trim();
     const typeParts = [];
     if (spec.typeLabel) typeParts.push(spec.typeLabel);
     else if (spec.filament) typeParts.push(spec.filament);
@@ -140,6 +150,72 @@ export function createFilamentStudio(ctx) {
     if (spec.brand && !/^AMS\s/i.test(spec.brand) && spec.brand !== 'Custom') typeParts.push(spec.brand);
     const typeLabel = typeParts.join(' · ');
     const filName = `${typeLabel} — ${colorName}`;
+
+    // Project .3mf (Print Model OR Project Assembly): optimistic 0ms GPU update across BOTH views
+    // + non-destructive working .3mf XML persistence with full Undo/Redo!
+    if ((targetWorld === 'print' || state.assembly_is_project) && typeof onApplyProjectColor === 'function') {
+      const srcMeta = targetWorld === 'print' ? getPrintMeta?.() : getAsmMeta();
+      const idSet = new Set(ids);
+      const touchedPairs = new Set();
+      const touchedOids = new Set();
+      const targets = [];
+      for (const p of (srcMeta?.parts || [])) {
+        if (!idSet.has(p.id)) continue;
+        const oid = p.object_id != null ? String(p.object_id) : '';
+        const spid = p.part_id != null ? String(p.part_id) : '';
+        if (oid) {
+          touchedOids.add(oid);
+          touchedPairs.add(`${oid}|${spid}`);
+          targets.push({ part_id: p.id, object_id: oid, sub_part_id: spid || undefined });
+        }
+      }
+      const patchView = (view, meta) => {
+        if (!view || !meta?.parts) return;
+        const palPatch = {};
+        for (const p of meta.parts) {
+          const oid = p.object_id != null ? String(p.object_id) : '';
+          const spid = p.part_id != null ? String(p.part_id) : '';
+          const hit = (meta === srcMeta && idSet.has(p.id))
+            || (oid && (touchedPairs.has(`${oid}|${spid}`) || touchedPairs.has(`${oid}|`)))
+            || (targetWorld === 'print' && oid && touchedOids.has(oid));
+          if (!hit) continue;
+          p.color_hex = hx;
+          p.finish = fin;
+          p.material = matGuess;
+          p.filament = spec.filament || typeLabel || matGuess;
+          p.has_vertex_colors = false;
+          delete p.paint_colors;
+          palPatch[p.id] = { hex: hx, finish: fin };
+        }
+        if (Object.keys(palPatch).length) {
+          view.applyPalette(palPatch);
+        }
+      };
+      patchView(asmView, getAsmMeta());
+      patchView(printView, getPrintMeta?.());
+      if (state.world === 'assembly') {
+        renderColorGroups();
+        renderPartList();
+        renderSelectedPartControls();
+        const thumb = asmView.captureThumbDataUrl(true);
+        if (thumb) onAssemblyThumbUpdated?.(thumb);
+      } else {
+        renderContextChip?.();
+      }
+      onApplyProjectColor({
+        ids,
+        targets: targets.length ? targets : ids,
+        world: targetWorld,
+        hex: hx,
+        finish: fin,
+        material: matGuess,
+        filament: spec.filament || typeLabel || matGuess,
+        colorName,
+      });
+      return;
+    }
+
+    pushUndoSnapshot();
     const patch = {};
     for (const pid of ids) {
       const cur = (state.palette && state.palette[pid]) || {};
@@ -182,19 +258,25 @@ export function createFilamentStudio(ctx) {
     $('pop-mat').value = '';
     pop.classList.remove('hidden');
 
-    const popW = 320;
-    const popH = Math.min(500, window.innerHeight - 64);
-    pop.style.maxHeight = `${popH}px`;
-    const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
-    let top = rect.bottom + 6;
-    if (top + popH > window.innerHeight - 12) {
-      top = Math.max(50, Math.min(window.innerHeight - popH - 12, rect.top - popH - 6));
+    const popW = Math.min(320, window.innerWidth - 24);
+    const mobPadB = isMobileViewport() ? 104 : 16;
+    const popH = Math.min(480, window.innerHeight - 64 - mobPadB);
+    pop.style.width = `${Math.round(popW)}px`;
+    pop.style.maxHeight = `${Math.max(220, Math.round(popH))}px`;
+    const left = window.innerWidth <= 520
+      ? Math.round((window.innerWidth - popW) * 0.5)
+      : Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
+    let top = rect.bottom + 8;
+    if (top + popH > window.innerHeight - mobPadB) {
+      top = Math.max(54, Math.min(window.innerHeight - popH - mobPadB, rect.top - popH - 8));
     }
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
 
     renderPopoverBody();
-    setTimeout(() => $('pop-search-input').focus(), 20);
+    if (!isMobileViewport()) {
+      setTimeout(() => $('pop-search-input').focus(), 20);
+    }
   }
 
   function renderPopoverBody() {
@@ -213,8 +295,9 @@ export function createFilamentStudio(ctx) {
       body.appendChild(h);
     };
 
+    const popWorld = activePop.world || getState()?.world || 'assembly';
     const pick = (spec) => {
-      applyFilamentToIds(activePop.targetIds, spec);
+      applyFilamentToIds(activePop.targetIds, spec, { world: popWorld });
       closePopover();
     };
 
@@ -247,13 +330,13 @@ export function createFilamentStudio(ctx) {
     };
 
     if (!brand && !mat) {
-      const others = activeFilamentGroups().filter((g) => {
+      const others = activeFilamentGroups(popWorld).filter((g) => {
         if (activePop.excludeKey && g.key === activePop.excludeKey) return false;
         if (q && !`${g.label} ${g.typeLabel} ${g.ams_slot || ''} ${g.hex}`.toLowerCase().includes(q)) return false;
         return true;
       });
       if (others.length) {
-        addSec('In This Assembly (merge / match)');
+        addSec(popWorld === 'print' ? 'On This Plate (merge / match)' : 'In This Assembly (merge / match)');
         for (const g of others) {
           addRow({
             hex: g.hex,
@@ -532,10 +615,12 @@ export function createFilamentStudio(ctx) {
       row.className = isSub ? 'part-row sub-part' : 'part-row';
       if (isSel) row.classList.add('selected');
       if (hidden.has(p.id)) row.classList.add('hidden-part');
+      const pTag = p.plate_num != null ? `<span class="part-plate-tag" title="Printed on Plate ${p.plate_num}">P${p.plate_num}</span>` : '';
       row.innerHTML = `
         ${isSub ? '' : '<span class="part-exp"></span>'}
         <button class="part-swatch-btn" style="background:${safeCssColor(info.hex)}" title="Change filament (${escHtml(info.label)})"></button>
         <span class="part-name" title="${escHtml(p.name)} — ${escHtml(info.label)} (Cmd-click to multi-select, double-click to frame)">${escHtml(p.name)}</span>
+        ${pTag}
         <button class="part-eye" title="Click: hide/show · Option-click: solo">${hidden.has(p.id) ? '○' : '●'}</button>
       `;
       const toggleId = (id) => {
@@ -679,6 +764,9 @@ export function createFilamentStudio(ctx) {
   }
 
   function renderSelectedPartControls() {
+    const st = getState();
+    const expSec = document.querySelector('#right-panel .export-section');
+    if (expSec) expSec.classList.toggle('hidden', Boolean(st?.assembly_is_project));
     const asmMeta = getAsmMeta();
     const ids = [...asmView.selectedIds];
     const infoEl = $('sel-part-info');
@@ -743,8 +831,10 @@ export function createFilamentStudio(ctx) {
     pushState({ hidden_parts: state.hidden_parts });
   }
 
-  async function loadFilaments() {
-    const r = await fetch('/api/filaments');
+  async function loadFilaments(printerId = null) {
+    const pid = printerId || getState()?.selected_printer_id || '';
+    const qs = pid ? `?printer_id=${encodeURIComponent(pid)}` : '';
+    const r = await fetch(`/api/filaments${qs}`);
     if (!r.ok) return;
     filData = await r.json();
     if (filData.catalog?.finish_presets) {
@@ -778,9 +868,14 @@ export function createFilamentStudio(ctx) {
     $('pop-mat').onchange = renderPopoverBody;
     $('pop-add-custom').onclick = () => {
       const pendingTargets = activePop?.targetIds ? [...activePop.targetIds] : null;
+      const pendingWorld = activePop?.world || getState()?.world || 'assembly';
       closePopover();
+      if (isMobileViewport() && getState()?.world === 'assembly') {
+        setMobDrawer?.('right');
+      }
       $('add-fil-form').classList.remove('hidden');
       $('add-fil-form').dataset.applyTargets = pendingTargets ? JSON.stringify(pendingTargets) : '';
+      $('add-fil-form').dataset.applyWorld = pendingWorld;
       $('new-fil-name').focus();
     };
 
@@ -817,8 +912,9 @@ export function createFilamentStudio(ctx) {
         }
       });
       const rawTargets = $('add-fil-form').dataset.applyTargets;
+      const rawWorld = $('add-fil-form').dataset.applyWorld || getState()?.world || 'assembly';
       if (rawTargets) {
-        try { applyFilamentToIds(JSON.parse(rawTargets), rec); } catch (_) {}
+        try { applyFilamentToIds(JSON.parse(rawTargets), rec, { world: rawWorld }); } catch (_) {}
       }
       $('add-fil-form').classList.add('hidden');
       $('new-fil-name').value = '';

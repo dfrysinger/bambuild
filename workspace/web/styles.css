@@ -2264,6 +2264,16 @@ html.pwa-standalone body {
 .pcm-item.sep { border-top: 1px solid rgba(255, 255, 255, 0.08); margin-top: 2px; padding-top: 9px; }
 .pcm-item.danger { color: #ff7b7b; }
 .pcm-hint { color: var(--muted); font-size: 12px; }
+.pcm-swatch-dot {
+  width: 12px; height: 12px; border-radius: 50%; flex: none;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.25);
+}
+.part-plate-tag {
+  font-size: 9.5px; font-weight: 700; color: var(--muted);
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px; padding: 1px 4px; flex: none;
+}
 
 .dup-dock {
   position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: var(--z-canvas-dock);

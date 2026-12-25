@@ -12,7 +12,7 @@ export function createPlateCanvasTools(opts) {
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
     setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
-    onSwitchToModel,
+    onSwitchToModel, onOpenColorPicker,
   } = opts;
 
   let dupBarOpen = false;
@@ -384,8 +384,10 @@ export function createPlateCanvasTools(opts) {
     const p0 = (meta?.parts || []).find((p) => p.id === ids[0]);
     const title = selObjs.length > 1 ? `${selObjs.length} parts` : (obj0?.name || p0?.name || 'Part');
 
+    const swHex = (obj0?.colors && obj0.colors[0]) || p0?.color_hex || '#8e9089';
     menu.innerHTML = `
       <div class="pcm-head"><strong>${escapeHtml(title)}</strong><span>Plate ${getState()?.plate || 1}</span></div>
+      <button class="pcm-item" data-act="color"><span>Color / Filament…</span><span class="pcm-swatch-dot" style="background:${safeCssColor(swHex)}"></span></button>
       <button class="pcm-item" data-act="dup"><span>Duplicate ×N…</span><span class="pcm-hint">›</span></button>
       <button class="pcm-item" data-act="scale"><span>Scale…</span><span class="pcm-hint">⤢</span></button>
       <button class="pcm-item" data-act="move"><span>Move to New Plate</span><span class="pcm-hint">›</span></button>
@@ -405,7 +407,9 @@ export function createPlateCanvasTools(opts) {
         const act = btn.dataset.act;
         closeContextMenu();
         try {
-          if (act === 'dup') {
+          if (act === 'color') {
+            onOpenColorPicker?.(ids, $('btn-chip-swatch')?.offsetParent ? $('btn-chip-swatch') : ($('pbc-color')?.offsetParent ? $('pbc-color') : { left: menuX || window.innerWidth * 0.5 - 160, top: menuY || window.innerHeight - 120, bottom: menuY || window.innerHeight - 120 }));
+          } else if (act === 'dup') {
             openDupDock(ids);
           } else if (act === 'scale') {
             openScaleDock(ids);
@@ -935,6 +939,11 @@ export function createPlateCanvasTools(opts) {
   // ==================== BULK SELECTION CHIP & BED VIOLATION BAR ====================
 
   function initBulkChipAndViolationBar() {
+    $('pbc-color')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const ids = [...printView.selectedIds];
+      if (ids.length) onOpenColorPicker?.(ids, $('pbc-color'));
+    });
     $('pbc-dup')?.addEventListener('click', () => openDupDock([...printView.selectedIds]));
     $('pbc-plate')?.addEventListener('click', async () => {
       const ids = [...printView.selectedIds];

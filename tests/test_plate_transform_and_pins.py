@@ -1886,6 +1886,79 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertAlmostEqual(meta_undo["parts"][0]["center"][0], 200.0, places=1)
             self.assertAlmostEqual(meta_undo["parts"][0]["center"][1], 50.0, places=1)
 
+    def test_project_parts_color_edit_persists_3mf_and_undoes_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "color_edit_test.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            # Give the project a 2.x multi-variant (K=2) project_settings.config to verify array alignment too
+            cfg_mv = {
+                "printer_model": "Bambu Lab H2D",
+                "printable_area": ["0x0", "350x0", "350x320", "0x320"],
+                "filament_colour": ["#FFFFFF", "#000000"],
+                "filament_type": ["PLA", "PLA"],
+                "filament_settings_id": ["Bambu PLA Basic", "Bambu PLA Basic"],
+                "filament_extruder_variant": [
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                ],
+                "filament_self_index": ["1", "1", "2", "2"],
+                "nozzle_temperature": ["220", "220", "220", "220"],
+            }
+            plate_ops._atomic_rewrite_3mf(
+                src, src, {"Metadata/project_settings.config": json.dumps(cfg_mv).encode("utf-8")}
+            )
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            st0 = hub.open_file(src, world="print")
+            geo_before = st0["geometry_sig"]
+            pm0 = hub.print_meta(st0["active_plate_id"])
+            am0 = hub.assembly_meta()
+            pid0 = pm0["parts"][0]["id"]
+            orig_hex = pm0["parts"][0]["color_hex"]
+
+            # 1. Assign a brand-new color -> appends slot 3 cleanly (preserving K=2 multi-variant alignment)
+            res = hub.set_parts_color({
+                "plate_id": st0["active_plate_id"],
+                "part_ids": [pid0],
+                "hex": "#E05A2B",
+                "material": "PLA",
+                "filament": "Bambu PLA Matte",
+                "finish": "matte",
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["extruder"], 3)
+            self.assertEqual(res["color_hex"], "#E05A2B")
+            self.assertEqual(res["state"]["geometry_sig"], geo_before)
+            self.assertEqual(hub.print_meta(st0["active_plate_id"])["parts"][0]["color_hex"], "#E05A2B")
+            self.assertEqual(hub.assembly_meta()["parts"][0]["color_hex"], "#E05A2B")
+
+            # Flush working.3mf and verify K=2 variant arrays stayed aligned (len 6 = 3 * 2)
+            sess = next(iter(hub.plate_sessions.values()))
+            sess.flush_to_disk(wait=True)
+            with zipfile.ZipFile(sess.working_path, "r") as zchk:
+                rcfg = json.loads(zchk.read("Metadata/project_settings.config").decode("utf-8"))
+            self.assertEqual(rcfg["filament_colour"], ["#FFFFFF", "#000000", "#E05A2B"])
+            self.assertEqual(rcfg["filament_self_index"], ["1", "1", "2", "2", "3", "3"])
+            self.assertEqual(len(rcfg["filament_extruder_variant"]), 6)
+            self.assertEqual(len(rcfg["nozzle_temperature"]), 6)
+
+            # 2. Selecting an existing color (#000000) reuses slot 2 instead of appending slot 4
+            res2 = hub.set_parts_color({
+                "plate_id": st0["active_plate_id"],
+                "part_ids": [pid0],
+                "hex": "#000000",
+                "material": "PLA",
+            })
+            self.assertEqual(res2["extruder"], 2)
+
+            # 3. Undo restores #E05A2B, second Undo restores orig_hex
+            hub.plate_edit("undo", {"plate_id": st0["active_plate_id"]})
+            self.assertEqual(hub.print_meta(st0["active_plate_id"])["parts"][0]["color_hex"], "#E05A2B")
+            hub.plate_edit("undo", {"plate_id": st0["active_plate_id"]})
+            self.assertEqual(hub.print_meta(st0["active_plate_id"])["parts"][0]["color_hex"], orig_hex)
+
 
 if __name__ == "__main__":
     unittest.main()

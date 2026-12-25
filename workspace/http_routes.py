@@ -496,10 +496,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/filaments":
             refresh = (qs.get("refresh", ["0"])[0] == "1")
+            pr_id = (qs.get("printer_id", [""])[0] or "").strip() or None
             cat = hub.get_catalog(refresh=refresh)
             self._send_json(200, {
                 "ok": True,
-                "ams": filaments.load_ams_spools(),
+                "ams": hub.get_selected_printer_ams_spools(printer_id=pr_id),
                 "my_spools": filaments.load_my_spools(),
                 "catalog": cat,
             })
@@ -787,6 +788,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/plates/parts/visibility":
                 self._send_json(200, hub.plate_edit("visibility", self._read_json()))
+                return
+            if p == "/api/plates/parts/color":
+                self._send_json(200, hub.set_parts_color(self._read_json()))
                 return
             if p == "/api/plates/parts/delete":
                 self._send_json(200, hub.plate_edit("delete_parts", self._read_json()))

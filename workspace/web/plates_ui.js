@@ -11,7 +11,7 @@ export function createPlatesUI(ctx) {
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
-    onTransformsIdle,
+    onTransformsIdle, onOpenColorPicker,
   } = ctx;
 
   const packOpts = {
@@ -1836,6 +1836,7 @@ export function createPlatesUI(ctx) {
     onStateUpdated,
     onRequestSlice,
     onDropPinFromMenu,
+    onOpenColorPicker,
     onBeforePlateEdit,
     renderContextChip: () => ctx.renderContextChip?.(),
     packOpts,

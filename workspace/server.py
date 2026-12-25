@@ -432,6 +432,47 @@ class WorkspaceHub:
             self._sync_remembered_printer_for_plate(act_pid)
         return True
 
+    def get_selected_printer_ams_spools(self, printer_id=None):
+        """Return Live AMS spools for the active/requested printer (virtual or hardware, with overrides)."""
+        pid = str(printer_id or "").strip() or getattr(self.orchestrator, "selected_printer_id", None)
+        trays = []
+        if pid and hasattr(self, "printer_mgr"):
+            try:
+                st = self.printer_mgr.get_status(pid, refresh=False)
+                if isinstance(st, dict) and isinstance(st.get("trays"), list):
+                    trays = st["trays"]
+            except Exception:
+                trays = []
+        if trays:
+            out = []
+            for tr in trays:
+                if not isinstance(tr, dict):
+                    continue
+                slot = str(tr.get("slot") or "").strip().upper()
+                hx = str(tr.get("color_hex") or tr.get("hex") or "").strip()
+                mat = str(tr.get("material") or "PLA").strip()
+                if not slot or (not hx and not mat):
+                    continue
+                sub = str(tr.get("sub_brand") or tr.get("filament") or tr.get("name") or mat).strip()
+                fin = str(tr.get("finish") or filaments.infer_finish(sub, mat, "")).strip()
+                out.append({
+                    "id": "ams-%s" % slot,
+                    "ams_slot": slot,
+                    "unit_id": tr.get("unit_id", 0),
+                    "tray_id": tr.get("tray_id", 0),
+                    "brand": str(tr.get("vendor") or ("AMS %s" % slot)),
+                    "material": mat or "PLA",
+                    "filament": sub or mat or "PLA",
+                    "color": str(tr.get("color") or sub or ("Slot %s" % slot)),
+                    "color_hex": filaments.normalize_hex(hx or "#888888"),
+                    "finish": fin or "satin",
+                    "remain_pct": tr.get("remain_pct", tr.get("remain")),
+                    "remain_g": tr.get("remain_g"),
+                })
+            if out:
+                return out
+        return filaments.load_ams_spools()
+
     def get_catalog(self, refresh=False):
         if self._catalog_cache is None or refresh:
             self._catalog_cache = filaments.load_catalog()
@@ -2751,6 +2792,157 @@ class WorkspaceHub:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             res = sess.transform_assemble(transforms, known_parts=known_parts, defer_disk=True)
             self._project_assembly_cache = None
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        res["state"] = st
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        return res
+
+    def set_parts_color(self, body):
+        """Change filament color/material on selected part(s) across Print Model & Assembly views.
+
+        Persists non-destructively to the project's working `.3mf` (`project_settings.config` +
+        `model_settings.config`) with full Undo/Redo, updates loaded plate & assembly meshes in place
+        without re-downloading geometry, and invalidates affected plates' cached G-code.
+        """
+        body = body if isinstance(body, dict) else {}
+        targets = body.get("targets") or body.get("part_ids") or []
+        hex_color = body.get("hex") or body.get("color_hex")
+        if not hex_color or not targets:
+            raise ValueError("targets/part_ids and hex required")
+        material = body.get("material")
+        filament_name = body.get("filament") or body.get("filament_name")
+        finish = body.get("finish")
+
+        with self.lock:
+            import copy as _copy
+            pins_before = _copy.deepcopy(self.state.get("pins") or [])
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            pn = int(body.get("plate_num") or pl["plate_num"])
+            prev_mesh = pl.get("_loaded_mesh") or (
+                self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+            )
+            if prev_mesh is not None:
+                self._ensure_mesh_poses(prev_mesh)
+
+            # Gather known_parts from BOTH loaded plate meshes AND cached project assembly so IDs from either view match!
+            known_parts = []
+            if self._project_assembly_cache is not None and self._project_assembly_cache[0][0] == sess.working_path:
+                known_parts.extend(self._project_assembly_cache[1].get("parts") or [])
+            for x in self.plates:
+                if x.get("file") == sess.working_path and x.get("_loaded_mesh"):
+                    known_parts.extend(x["_loaded_mesh"].get("parts") or [])
+            if prev_mesh is not None:
+                known_parts.extend(prev_mesh.get("parts") or [])
+
+            prev_snap = (
+                {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before, "plate_num": pn}
+                if prev_mesh is not None else None
+            )
+            rev_before = sess.revision
+            res = sess.set_parts_filament(
+                targets, hex_color, material=material, filament_name=filament_name,
+                finish=finish, known_parts=known_parts, defer_disk=True,
+            )
+            if prev_snap is not None and sess.revision != rev_before:
+                sess.attach_top_undo_meta(prev_snap)
+
+            touched_oids = set(str(o) for o in (res.get("touched_oids") or ()))
+            target_sub_pairs = set()
+            part_by_id = {str(p.get("id") or ""): p for p in known_parts}
+            for t in targets:
+                if isinstance(t, str) and t in part_by_id:
+                    p = part_by_id[t]
+                    target_sub_pairs.add((str(p.get("object_id") or ""), str(p.get("part_id") or "")))
+                elif isinstance(t, dict):
+                    oid = str(t.get("object_id") or "")
+                    spid = str(t.get("sub_part_id") or "")
+                    if not oid and t.get("part_id") and str(t["part_id"]) in part_by_id:
+                        p = part_by_id[str(t["part_id"])]
+                        oid = str(p.get("object_id") or "")
+                        spid = spid or str(p.get("part_id") or "")
+                    if oid:
+                        target_sub_pairs.add((oid, spid))
+
+            new_hex = res["color_hex"]
+            new_ext = res["extruder"]
+            new_mat = res["material"]
+            new_fil = res["filament"]
+            new_fin = res["finish"]
+
+            def _patch_mesh_colors(m_obj):
+                if not isinstance(m_obj, dict):
+                    return
+                fcols = list(m_obj.get("filament_colours") or [])
+                ftypes = list(m_obj.get("filament_types") or [])
+                fids = list(m_obj.get("filament_settings_id") or [])
+                while len(fcols) < new_ext:
+                    fcols.append(new_hex)
+                fcols[new_ext - 1] = new_hex
+                while len(ftypes) < new_ext:
+                    ftypes.append(new_mat)
+                ftypes[new_ext - 1] = new_mat
+                while len(fids) < new_ext:
+                    fids.append(new_fil)
+                fids[new_ext - 1] = new_fil
+                m_obj["filament_colours"] = fcols
+                m_obj["filament_types"] = ftypes
+                m_obj["filament_settings_id"] = fids
+                for p in (m_obj.get("parts") or []):
+                    p_oid = str(p.get("object_id") or "")
+                    p_spid = str(p.get("part_id") or "")
+                    if p_oid not in touched_oids:
+                        continue
+                    if target_sub_pairs and (p_oid, p_spid) not in target_sub_pairs and (p_oid, "") not in target_sub_pairs:
+                        continue
+                    p["color_hex"] = new_hex
+                    p["extruder"] = new_ext
+                    p["material"] = new_mat
+                    p["filament"] = new_fil
+                    p["finish"] = new_fin
+                    p.pop("paint_colors", None)
+                    p.pop("paint_extruders", None)
+                    p["has_vertex_colors"] = False
+
+            affected_set = set(int(x) for x in (res.get("affected_plates") or ()))
+            for x in self.plates:
+                if x.get("file") != sess.working_path:
+                    continue
+                if x.get("_loaded_mesh") is not None:
+                    _patch_mesh_colors(x["_loaded_mesh"])
+                if isinstance(x.get("preview_parts"), list):
+                    for pp in x["preview_parts"]:
+                        if str(pp.get("object_id") or "") in touched_oids:
+                            pp["colors"] = [new_hex]
+                if int(x.get("plate_num") or 0) in affected_set:
+                    x["has_gcode"] = False
+                    x["_parsed_slice"] = None
+                    x["_lint_report"] = None
+                    x["_layer_cache"] = {}
+                    x["_slice_3d_cache"] = None
+                    x["_cached_gcode_path"] = None
+                    x["_cached_cli_res"] = None
+                    x["_cli_violations"] = None
+                    x["_viol_cache"] = None
+                    self.slice_summaries.pop((x.get("file"), x.get("plate_num")), None)
+                    if x["id"] == self.state.get("active_plate_id"):
+                        self.parsed_slice = None
+                        self.lint_report = None
+                        self.layer_cache = {}
+                        self._slice_3d_cache = None
+                        self.state["has_slice"] = False
+                        if self.state.get("plate_view") in ("3d_sliced", "overlay", "2d"):
+                            self.state["plate_view"] = "3d_model"
+
+            if self._project_assembly_cache is not None and self._project_assembly_cache[0][0] == sess.working_path:
+                _patch_mesh_colors(self._project_assembly_cache[1])
+                new_ck = (sess.working_path, int(sess.geometry_rev), int(sess.layout_rev), "")
+                self._project_assembly_cache = (new_ck, self._project_assembly_cache[1])
+            else:
+                self._project_assembly_cache = None
+
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
             st = self.snapshot_state()

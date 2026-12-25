@@ -2502,3 +2502,181 @@ class PlateWorkingSession:
             structural=False,
         )
         return {"ok": True, "updated": updated, "revision": rev}
+
+    def set_parts_filament(self, targets, hex_color, material=None, filament_name=None,
+                           finish=None, known_parts=None, defer_disk=True):
+        """Assign a filament color/material to one or more objects/parts in working .3mf XML.
+
+        Reuses an existing matching extruder slot in `Metadata/project_settings.config` or
+        appends a new slot cleanly (preserving both 1.x `N`-length and 2.x `K*N` multi-variant
+        filament arrays), then updates `<metadata key="extruder">` in `Metadata/model_settings.config`.
+        """
+        from workspace.filaments import normalize_hex as _norm_hex, infer_finish as _infer_finish
+
+        if not targets:
+            return {"ok": True, "updated": 0, "revision": self.revision}
+        target_hex = _norm_hex(hex_color, "#888888").upper()
+        want_mat = str(material or "").strip().upper()
+        want_fil = str(filament_name or "").strip()
+
+        # Resolve targets into [(object_id, part_id_or_None)]
+        part_by_id = {str(p.get("id") or ""): p for p in (known_parts or ())}
+        resolved = []
+        seen = set()
+        for t in targets:
+            oid = None
+            spid = None
+            if isinstance(t, str):
+                p = part_by_id.get(t)
+                if p:
+                    oid = str(p.get("object_id") or "")
+                    spid = str(p.get("part_id") or "") or None
+                else:
+                    oid = t
+            elif isinstance(t, dict):
+                pid = str(t.get("part_id") or "")
+                oid = str(t.get("object_id") or "")
+                spid = str(t.get("sub_part_id") or "") or None
+                if pid and pid in part_by_id:
+                    p = part_by_id[pid]
+                    if not oid:
+                        oid = str(p.get("object_id") or "")
+                    if not spid and p.get("part_id"):
+                        spid = str(p.get("part_id"))
+            if not oid:
+                continue
+            key = (oid, spid)
+            if key not in seen:
+                seen.add(key)
+                resolved.append(key)
+        if not resolved:
+            return {"ok": True, "updated": 0, "revision": self.revision}
+
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        if not isinstance(cfg, dict):
+            cfg = {}
+        fil_cols = list(cfg.get("filament_colour") or [])
+        fil_types = list(cfg.get("filament_type") or [])
+        fil_ids = list(cfg.get("filament_settings_id") or [])
+        old_n = len(fil_cols)
+
+        # Look for an existing slot matching hex (and material when specified)
+        slot_idx = None
+        for i in range(old_n):
+            chx = _norm_hex(fil_cols[i], "").upper()
+            if chx != target_hex:
+                continue
+            cmat = str(fil_types[i]).strip().upper() if i < len(fil_types) else ""
+            if want_mat and cmat and cmat != want_mat:
+                continue
+            slot_idx = i + 1
+            break
+
+        if slot_idx is None:
+            slot_idx = old_n + 1
+            eff_mat = want_mat or (str(fil_types[0]).strip() if fil_types else "PLA") or "PLA"
+            eff_fil = want_fil or (str(fil_ids[0]).strip() if fil_ids else ("Generic %s" % eff_mat))
+            # Detect BambuStudio 2.x multi-variant factor K (e.g. Standard + High Flow -> K=2)
+            cur_fsi = cfg.get("filament_self_index")
+            k_var = 1
+            if old_n > 0 and isinstance(cur_fsi, list) and len(cur_fsi) > old_n and (len(cur_fsi) % old_n) == 0:
+                k_var = len(cur_fsi) // old_n
+
+            # Extend all filament-indexed arrays cleanly so BambuStudio CLI stays valid
+            if old_n > 0:
+                for k, v in list(cfg.items()):
+                    if not isinstance(v, list) or not v:
+                        continue
+                    if k == "filament_self_index" and k_var > 1 and len(v) == old_n * k_var:
+                        cfg[k] = list(v) + [str(slot_idx)] * k_var
+                    elif k == "filament_self_index" and len(v) == old_n:
+                        cfg[k] = list(v) + [str(slot_idx)]
+                    elif k_var > 1 and len(v) == old_n * k_var and (
+                        k.startswith("filament_") or k in (
+                            "nozzle_temperature", "nozzle_temperature_initial_layer",
+                            "flush_volumes_vector", "slow_down_min_speed", "volumetric_speed_coefficients",
+                            "long_retractions_when_ec", "retraction_distances_when_ec",
+                            "override_process_overhang_speed",
+                        )
+                    ):
+                        cfg[k] = list(v) + list(v[:k_var])
+                    elif len(v) == old_n and (
+                        k.startswith("filament_") or k in (
+                            "default_filament_colour", "chamber_temperatures",
+                            "cool_plate_temp", "cool_plate_temp_initial_layer",
+                            "hot_plate_temp", "hot_plate_temp_initial_layer",
+                            "textured_plate_temp", "textured_plate_temp_initial_layer",
+                            "eng_plate_temp", "eng_plate_temp_initial_layer",
+                            "supertack_plate_temp", "supertack_plate_temp_initial_layer",
+                            "nozzle_temperature", "nozzle_temperature_initial_layer",
+                            "nozzle_temperature_range_low", "nozzle_temperature_range_high",
+                            "fan_min_speed", "fan_max_speed", "overhang_fan_speed",
+                            "additional_cooling_fan_speed", "slow_down_layer_time",
+                        )
+                    ):
+                        cfg[k] = list(v) + [v[0]]
+            fil_cols.append(target_hex)
+            while len(fil_types) < slot_idx - 1:
+                fil_types.append(eff_mat)
+            fil_types.append(eff_mat)
+            while len(fil_ids) < slot_idx - 1:
+                fil_ids.append(eff_fil)
+            fil_ids.append(eff_fil)
+            cfg["filament_colour"] = fil_cols
+            cfg["filament_type"] = fil_types
+            cfg["filament_settings_id"] = fil_ids
+
+        ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
+        touched_oids = set()
+        updated = 0
+        for oid, spid in resolved:
+            obj_el = ms_objs.get(oid)
+            if obj_el is None:
+                obj_el = ET.SubElement(ms_root, "object", {"id": oid})
+                ms_objs[oid] = obj_el
+            part_els = obj_el.findall("part")
+            matched_part = next((pt for pt in part_els if spid and str(pt.get("id") or "") == spid), None)
+            if matched_part is not None:
+                _set_meta(matched_part, "extruder", str(slot_idx))
+                normal_pts = [pt for pt in part_els if (pt.get("subtype") or "normal_part") in ("normal_part", "")]
+                if len(normal_pts) <= 1 or all(_get_meta(pt, "extruder") == str(slot_idx) for pt in normal_pts):
+                    _set_meta(obj_el, "extruder", str(slot_idx))
+            else:
+                _set_meta(obj_el, "extruder", str(slot_idx))
+                for pt in part_els:
+                    if (pt.get("subtype") or "normal_part") in ("normal_part", ""):
+                        _set_meta(pt, "extruder", str(slot_idx))
+            touched_oids.add(oid)
+            updated += 1
+
+        affected_plates = set()
+        for pl in ms_root.findall("plate"):
+            try:
+                pn = int(_get_meta(pl, "plater_id", 1))
+            except ValueError:
+                pn = 1
+            for mi in pl.findall("model_instance"):
+                if str(_get_meta(mi, "object_id") or "") in touched_oids:
+                    affected_plates.add(pn)
+
+        eff_fin = finish or _infer_finish(want_fil, want_mat, "")
+        rev = self._commit_xml(
+            "Color %d part(s)" % updated,
+            ms_root=ms_root,
+            cfg=cfg,
+            invalidate_plates=affected_plates or None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {
+            "ok": True,
+            "updated": updated,
+            "extruder": slot_idx,
+            "color_hex": target_hex,
+            "material": want_mat or (fil_types[slot_idx - 1] if slot_idx - 1 < len(fil_types) else "PLA"),
+            "filament": want_fil or (fil_ids[slot_idx - 1] if slot_idx - 1 < len(fil_ids) else ""),
+            "finish": eff_fin,
+            "touched_oids": sorted(touched_oids),
+            "affected_plates": sorted(affected_plates),
+            "revision": rev,
+        }

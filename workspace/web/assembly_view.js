@@ -3530,11 +3530,28 @@ export class AssemblyView {
       }
       rec.mesh.visible = !p.hidden;
       rec.basePos = rec.mesh.position.clone();
-      if (rec.mesh.material) {
+      const mat = rec.origMat || rec.mesh.material;
+      if (mat) {
+        if (p.color_hex) {
+          if (rec.hasVertexColors && p.has_vertex_colors) {
+            mat.vertexColors = true;
+            mat.color.set('#ffffff');
+          } else {
+            if (mat.vertexColors) mat.vertexColors = false;
+            mat.color.set(p.color_hex);
+          }
+        }
+        const fin = this.finishPresets[p.finish] || this.finishPresets.satin;
+        if (fin) {
+          mat.roughness = fin.roughness;
+          mat.metalness = fin.metalness;
+          mat.clearcoat = fin.clearcoat || 0;
+        }
         const wantParked = Boolean(p.parked);
-        rec.mesh.material.transparent = wantParked;
-        rec.mesh.material.opacity = wantParked ? 0.62 : 1.0;
-        rec.mesh.material.needsUpdate = true;
+        const baseOp = fin?.opacity ?? 1.0;
+        mat.opacity = wantParked ? 0.62 : baseOp;
+        mat.transparent = wantParked || baseOp < 0.99;
+        mat.needsUpdate = true;
       }
     }
     this._liveRotOrigin = null;

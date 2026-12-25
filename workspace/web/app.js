@@ -98,6 +98,10 @@ function toggleHud() {
     setMobDrawer(null);
     return;
   }
+  if (filamentStudio?.isPopoverOpen?.()) {
+    filamentStudio.closePopover();
+    return;
+  }
   const cmPop = $('color-menu-pop');
   if (cmPop && !cmPop.classList.contains('hidden')) {
     closeColorMenu();
@@ -549,6 +553,7 @@ const filamentStudio = createFilamentStudio({
   printView,
   getState: () => state,
   getAsmMeta: () => asmMeta,
+  getPrintMeta: () => printMeta,
   isMobileViewport,
   setMobDrawer,
   pushState,
@@ -556,7 +561,41 @@ const filamentStudio = createFilamentStudio({
   renderContextChip,
   onAssemblyThumbUpdated: (thumb) => {
     worldThumbs.assembly = thumb;
+    worldThumbSigs.assembly = state?.assembly_sig || null;
+    if (state?.assembly_sig) saveCachedThumb('assembly', state.assembly_sig, thumb);
     updateWorldPip();
+  },
+  onApplyProjectColor: async ({ targets, hex, finish, material, filament, colorName }) => {
+    try {
+      const r = await fetch('/api/plates/parts/color', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plate_id: state?.active_plate_id || null,
+          targets,
+          hex,
+          finish,
+          material,
+          filament,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+      if (d.state) {
+        state = { ...(state || {}), ...d.state };
+        if (state.world === 'assembly') loadedAsmKey = buildAsmKey(state);
+        if (state.print_sig) loadedPrintSig = state.print_sig;
+        advanceContiguousStateRev(d.state);
+        platesUI?.renderPlatesDrawer?.();
+        renderContextChip();
+        renderSaveStatusBar();
+        updateUndoRedoBtns();
+        printUI?.updateTopbarPrintBtn?.();
+      }
+      if (colorName) toast(`Color set to ${colorName}`, 1400);
+    } catch (err) {
+      toast(`Color update failed: ${err.message}`, 2800);
+    }
   },
 });
 
@@ -1292,14 +1331,25 @@ function renderContextChip() {
       const isHid = Boolean(obj0?.hidden ?? part0?.hidden) || objIds.every((id) => printHiddenParts.has(id));
       const baseTitle = obj0?.name || part0?.name || ids[0];
       const titleText = isHid ? `${baseTitle} (hidden)` : baseTitle;
+      const firstPrintFil = filamentStudio.describePartFilament(objIds[0], 'print');
+      const allSamePrint = objIds.every((id) => filamentStudio.describePartFilament(id, 'print').key === firstPrintFil.key);
+      const printSwBg = allSamePrint ? ((obj0?.colors && obj0.colors[0]) || part0?.color_hex || firstPrintFil.hex) : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
-        dotBg: (obj0?.colors && obj0.colors[0]) || part0?.color_hex || '#8e9089',
+        swatchBtnBg: printSwBg,
+        onSwatch: () => filamentStudio.openPopover(swBtn, {
+          world: 'print',
+          anchorKey: 'print-selection',
+          targetIds: objIds,
+          title: `Filament for ${baseTitle}`,
+          excludeKey: allSamePrint ? firstPrintFil.key : null,
+        }),
         label: titleText,
         onFocus: isHid ? null : () => printView.frameSelection(true),
         focusTitle: isHid ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
         onDup: () => platesUI?.openDupDock(objIds),
         onMore: () => platesUI?.openContextMenu(objIds[0], 0, 0),
         onClear: () => {
+          filamentStudio.closePopover();
           printView.selectParts([]);
           platesUI?.renderSelectionUI();
           renderContextChip();
@@ -2098,7 +2148,7 @@ async function loadAssemblyWorld(st, { showUi = true } = {}) {
     const pk = sig ? `asm_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
     return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, sig);
   };
-  await asmView.loadAssembly(asmMeta, st.palette, (done, total) => {
+  await asmView.loadAssembly(asmMeta, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
   }, fetchPart);
   if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
@@ -2426,6 +2476,7 @@ function onActivePrinterChanged(st) {
   const prevId = lastActivePrinterId;
   lastActivePrinterId = st.selected_printer_id;
   if (!prevId || prevId === st.selected_printer_id) return false;
+  filamentStudio.loadFilaments(st.selected_printer_id).catch(() => {});
   if (st.bed_mm || st.exclude_mm || st.plate_family) {
     printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
     if (printMeta) {
@@ -3499,7 +3550,9 @@ document.addEventListener('pointerdown', (e) => {
       && !e.target.closest('.part-swatch-btn')
       && !e.target.closest('#btn-sel-filament')
       && !e.target.closest('#btn-chip-swatch')
-      && !e.target.closest('#btn-chip-filament')) {
+      && !e.target.closest('#btn-chip-filament')
+      && !e.target.closest('#pbc-color')
+      && !e.target.closest('#part-ctx-menu')) {
     filamentStudio.closePopover();
     if (onCanvas) {
       e.stopPropagation();
@@ -3733,6 +3786,22 @@ platesUI = createPlatesUI({
   toast,
   openFilePicker: () => openProjectUI ? openProjectUI.open() : $('file-picker-input')?.click(),
   renderContextChip,
+  onOpenColorPicker: (ids, anchorEl) => {
+    if (!ids || !ids.length) return;
+    const first = filamentStudio.describePartFilament(ids[0], 'print');
+    const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'print').key === first.key);
+    const selObjs = platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
+    const title = selObjs.length > 1
+      ? `Filament for ${selObjs.length} selected parts`
+      : `Filament for ${selObjs[0]?.name || 'selected part'}`;
+    filamentStudio.openPopover(anchorEl || $('btn-chip-swatch') || $('pbc-color'), {
+      world: 'print',
+      anchorKey: 'print-selection',
+      targetIds: ids,
+      title,
+      excludeKey: allSame ? first.key : null,
+    });
+  },
   onClickPin: (pin) => activatePinFromSidebar(pin),
   onDblClickPin: (pin) => zoomIntoPin(pin),
   onDeletePin: async (pin) => {

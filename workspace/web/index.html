@@ -54,7 +54,14 @@
       </button>
     </div>
     <button id="btn-top-print" class="tb-print-btn hidden" title="Open Print & AMS Drawer"><span>Print</span></button>
-    <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">🎨</button>
+    <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.26-1.26-.69-1.7a1.5 1.5 0 0 1 1.06-2.55H17a5 5 0 0 0 5-5c0-4.56-4.48-8.25-10-8.25z"/>
+        <circle cx="7.5" cy="11.5" r="1.1" fill="currentColor"/>
+        <circle cx="10.5" cy="7.5" r="1.1" fill="currentColor"/>
+        <circle cx="15.5" cy="8.5" r="1.1" fill="currentColor"/>
+      </svg>
+    </button>
     <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
   </header>
 
@@ -344,6 +351,7 @@
         <div id="print-bulk-chip" class="print-bulk-chip hidden">
           <strong id="pbc-title">2 parts selected</strong>
           <div class="pbc-acts">
+            <button id="pbc-color" class="pbc-btn" title="Change filament color">Color</button>
             <button id="pbc-dup" class="pbc-btn">Duplicate</button>
             <button id="pbc-plate" class="pbc-btn">→ Plate</button>
             <button id="pbc-pack" class="pbc-btn primary">Pack</button>
