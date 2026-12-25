@@ -98,6 +98,7 @@ CAMERA_LABELS = {
 PRINTER_MODEL_CAPABILITIES = {
     "P1S": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab P1S", "plate_family": "p_series",
+            "process_preset_tag": "X1C", "filament_preset_tag": "P1S", "camera_protocol": "tls_jpeg",
             "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": False,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -106,6 +107,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": False, "cameras": ["liveview"]},
     "P1P": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab P1P", "plate_family": "p_series",
+            "process_preset_tag": "P1P", "filament_preset_tag": "P1P", "camera_protocol": "tls_jpeg",
             "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 0, "bed_leveling_mode": 1, "flow_calibration": False,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -114,6 +116,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": False, "cameras": ["liveview"]},
     "P2S": {"bed_mm": [256.0, 256.0], "max_z_mm": 256.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab P2S", "plate_family": "p2s",
+            "process_preset_tag": "P2S", "filament_preset_tag": "P2S", "camera_protocol": "rtsps",
             "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -122,6 +125,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "X1": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
            "slicer_machine_name": "Bambu Lab X1", "plate_family": "p_series",
+           "process_preset_tag": "X1C", "filament_preset_tag": "X1", "camera_protocol": "rtsps",
            "max_bed_temp_c": 120, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -130,6 +134,7 @@ PRINTER_MODEL_CAPABILITIES = {
            "print_without_sd": True, "cameras": ["liveview"]},
     "X1C": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab X1 Carbon", "plate_family": "p_series",
+            "process_preset_tag": "X1C", "filament_preset_tag": "X1C", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -138,6 +143,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview"]},
     "X1E": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 320,
             "slicer_machine_name": "Bambu Lab X1E", "plate_family": "p_series",
+            "process_preset_tag": "X1C", "filament_preset_tag": "X1C", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 60, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -146,6 +152,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview"]},
     "X2D": {"bed_mm": [256.0, 256.0], "max_z_mm": 261.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab X2D", "plate_family": "p_series",
+            "process_preset_tag": "X2D", "filament_preset_tag": "X2D", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": False,
@@ -154,6 +161,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "A1": {"bed_mm": [256.0, 256.0], "max_z_mm": 256.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
            "slicer_machine_name": "Bambu Lab A1", "plate_family": "p_series",
+           "process_preset_tag": "A1", "filament_preset_tag": "A1", "camera_protocol": "tls_jpeg",
            "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -162,6 +170,7 @@ PRINTER_MODEL_CAPABILITIES = {
            "print_without_sd": False, "cameras": ["liveview"]},
     "A1_MINI": {"bed_mm": [180.0, 180.0], "max_z_mm": 180.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
                 "slicer_machine_name": "Bambu Lab A1 mini", "plate_family": "a1_mini",
+                "process_preset_tag": "A1M", "filament_preset_tag": "A1M", "camera_protocol": "tls_jpeg",
                 "max_bed_temp_c": 80, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
                 "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
                 "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -170,6 +179,7 @@ PRINTER_MODEL_CAPABILITIES = {
                 "print_without_sd": False, "cameras": ["liveview"]},
     "A2L": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab A2L", "plate_family": "h_series",
+            "process_preset_tag": "A2L", "filament_preset_tag": "A2L", "camera_protocol": "tls_jpeg",
             "max_bed_temp_c": 80, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -178,6 +188,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": False, "cameras": ["liveview"]},
     "H2S": {"bed_mm": [340.0, 320.0], "max_z_mm": 340.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
             "slicer_machine_name": "Bambu Lab H2S", "plate_family": "h_series",
+            "process_preset_tag": "H2S", "filament_preset_tag": "H2S", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -186,6 +197,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H2D": {"bed_mm": [350.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
             "slicer_machine_name": "Bambu Lab H2D", "plate_family": "h_series",
+            "process_preset_tag": "H2D", "filament_preset_tag": "H2D", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -194,6 +206,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2D_PRO": {"bed_mm": [350.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
                 "slicer_machine_name": "Bambu Lab H2D Pro", "plate_family": "h_series",
+                "process_preset_tag": "H2DP", "filament_preset_tag": "H2DP", "camera_protocol": "rtsps",
                 "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
                 "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
                 "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -202,6 +215,7 @@ PRINTER_MODEL_CAPABILITIES = {
                 "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2C": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
             "slicer_machine_name": "Bambu Lab H2C", "plate_family": "h_series",
+            "process_preset_tag": "H2C", "filament_preset_tag": "H2C", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": False,
@@ -210,6 +224,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "P3C": {"bed_mm": [256.0, 256.0], "max_z_mm": 260.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
             "slicer_machine_name": "Bambu Lab P3C", "plate_family": "p_series",
+            "process_preset_tag": "P3C", "filament_preset_tag": "P3C", "camera_protocol": "rtsps",
             "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 7,
             "default_ams_slots": 7, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -218,6 +233,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H3C": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
             "slicer_machine_name": "Bambu Lab H3C", "plate_family": "h_series",
+            "process_preset_tag": "H3C", "filament_preset_tag": "H3C", "camera_protocol": "rtsps",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 9,
             "default_ams_slots": 9, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -241,7 +257,7 @@ def normalize_printer_model(model):
     if not model:
         return ""
     s = str(model).strip().upper()
-    s = re.sub(r"^BAMBU\s+LAB\s+", "", s)
+    s = re.sub(r"^BAMBU\s+LABS?\s+", "", s)
     s = re.sub(r"\s+\d+(?:\.\d+)?\s+NOZZLE.*$", "", s)
     s = re.sub(r"[^A-Z0-9_-]+", "_", s).strip("_")
     if not s:
@@ -259,6 +275,27 @@ def slicer_machine_name_for_model(model):
 def plate_family_for_model(model):
     """Return canonical 3D build-plate silhouette family ('a1_mini'|'p_series'|'p2s'|'h_series')."""
     return printer_capabilities_for_model(model).get("plate_family") or "p_series"
+
+
+def process_preset_tag_for_model(model):
+    """Return Bambu Studio process preset '@BBL <TAG>' suffix for a printer model, or None."""
+    key = normalize_printer_model(model)
+    spec = PRINTER_SPECS.get(key)
+    return spec.get("process_preset_tag") if spec else None
+
+
+def filament_preset_tag_for_model(model):
+    """Return Bambu Studio filament preset '@BBL <TAG>' suffix for a printer model, or None."""
+    key = normalize_printer_model(model)
+    spec = PRINTER_SPECS.get(key)
+    return spec.get("filament_preset_tag") if spec else None
+
+
+def camera_protocol_for_model(model):
+    """Return LAN live-view camera protocol for a printer model: 'tls_jpeg' (:6000) or 'rtsps' (:322)."""
+    key = normalize_printer_model(model)
+    spec = PRINTER_SPECS.get(key)
+    return (spec.get("camera_protocol") if spec else None) or "tls_jpeg"
 
 
 def _opt_temp_float(val):
@@ -1327,10 +1364,15 @@ class PrinterManager:
         if not printer.get("bsgui_url"):
             raise AdapterError("bsgui_url not configured for speed control")
         name = SPEED_LEVEL_LABELS[lvl][0].lower()
+        bs_args = {"level": name}
+        if printer.get("name"):
+            bs_args["printer_name"] = printer["name"]
+        if printer.get("model"):
+            bs_args["printer_model"] = printer["model"]
         code, data = self.http.request_json(
             "POST",
             "%s/action" % printer["bsgui_url"],
-            body={"cmd": "speed", "args": {"level": name}},
+            body={"cmd": "speed", "args": bs_args},
             timeout=30.0,
         )
         if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
@@ -1493,6 +1535,10 @@ class PrinterManager:
             "skip_objects": list(skip_objects or []),
             "pre_sliced": bool(pre_sliced),
         }
+        if printer.get("name"):
+            args["printer_name"] = printer["name"]
+        if printer.get("model"):
+            args["printer_model"] = printer["model"]
         code, data = self.http.request_json(
             "POST",
             "%s/action" % printer["bsgui_url"],
@@ -1509,10 +1555,15 @@ class PrinterManager:
             norm = normalize_bsgui_slot(slot)
             if norm == "Ext":
                 return {"ok": False, "skipped": "external"}
+            bs_args = {"slot": norm, "colour": color_hex, "vendor": vendor, "preset": preset}
+            if printer.get("name"):
+                bs_args["printer_name"] = printer["name"]
+            if printer.get("model"):
+                bs_args["printer_model"] = printer["model"]
             code, data = self.http.request_json(
                 "POST",
                 "%s/action" % printer["bsgui_url"],
-                body={"cmd": "ams-set", "args": {"slot": norm, "colour": color_hex, "vendor": vendor, "preset": preset}},
+                body={"cmd": "ams-set", "args": bs_args},
                 timeout=30.0,
             )
             return data if 200 <= code < 300 else {"ok": False, "error": str(data)}

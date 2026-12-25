@@ -169,7 +169,7 @@ def read_send_dialog(w):
     bl_xy = _toggle_coords(words, "bed_leveling")
     job = next((t for t, b in words if 95 < b[1] < 125 and b[0] > 200), None)
     pm = _PRINTER_MODEL_RE.search(text)
-    printer_name = "Bambu Labs P1S" if "P1S" in text else (pm.group(1) if pm else None)
+    printer_name = pm.group(1) if pm else ("Bambu Labs P1S" if "P1S" in text else None)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
             "printer": printer_name,
@@ -325,7 +325,7 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
 
 
 def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None,
-         pre_sliced=False):
+         pre_sliced=False, printer_name=None, printer_model=None):
     """Print `path` (a .3mf, .gcode.3mf, or .stl). mapping: list like ["A1"] for the file's filaments in order.
     Slices headlessly via Bambu Studio's CLI (`--slice N --min-save --export-3mf`) so Studio opens directly
     on Preview with "Print plate" enabled (no GUI slicing or thumbnail-strip plate selection).
@@ -338,6 +338,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     d = device.Device()
     out = {"file": path}
     d.show_device_tab()          # exit 4 when offline — dry runs too: offline, Print plate never enables (13:36)
+    d.verify_selected_printer(printer_name, expected_model=printer_model)
     if not dry_run:
         c = cloud.read()
         if d.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
@@ -412,6 +413,17 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
             time.sleep(2.5)                     # it fetches printer state before the controls settle
             state = read_send_dialog(w)
+            if printer_name and state.get("printer") and not device.printer_names_match(
+                printer_name, state["printer"], expected_model=printer_model
+            ):
+                shot = bsapp.save_shot(bsapp.capture(w["id"]), "printer-mismatch")
+                bsapp.key("escape")
+                raise bsapp.GuiError(
+                    "send dialog printer mismatch: expected %r but dialog targets %r"
+                    % (printer_name, state["printer"]),
+                    exit_code=4,
+                    shot=shot,
+                )
             norm_mapping = [normalize_slot_label(s) for s in (mapping or [])]
             for i, slot in enumerate(norm_mapping):
                 if i < len(state["mapping"]) and state["mapping"][i] == slot:

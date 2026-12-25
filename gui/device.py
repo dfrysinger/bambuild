@@ -9,11 +9,16 @@ camera panel widens while printing and pushes the control column right). Anchors
 Every action reads the state first and verifies the effect from the printer's own reporting (icons,
 temperatures, readouts), never from a label that only reflects the click.
 """
+import os
 import re
 import sys
 import time
 
 import Quartz
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 if __package__:
     from . import bsapp, cloud, evidence, screen_status, tabs
@@ -25,6 +30,52 @@ else:
     import evidence
     import tabs
     import screen_status
+
+_DEVICE_CHROME_RE = re.compile(
+    r"^(status|update|device|microsd|hms|printer|printers|failed\s+to\s+connect.*|connecting.*|offline|online)$",
+    re.I,
+)
+
+
+def _canonical_bambu_model(text):
+    """Return canonical PRINTER_SPECS key if `text` is a recognized Bambu model label, else None."""
+    if not text:
+        return None
+    try:
+        from workspace import printers as _ws_printers
+        key = _ws_printers.normalize_printer_model(text)
+        return key if key in _ws_printers.PRINTER_SPECS else None
+    except Exception:
+        return None
+
+
+def _norm_printer_label(text):
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").strip().lower()).strip()
+
+
+def printer_names_match(expected_name, observed_name, expected_model=None):
+    """True unless `observed_name` is readable and clearly mismatches `expected_name` / `expected_model`."""
+    if not expected_name or not observed_name:
+        return True
+    exp_norm = _norm_printer_label(expected_name)
+    obs_norm = _norm_printer_label(observed_name)
+    if not exp_norm or not obs_norm:
+        return True
+    if exp_norm == obs_norm:
+        return True
+
+    exp_model = _canonical_bambu_model(expected_model) or _canonical_bambu_model(expected_name)
+    obs_model = _canonical_bambu_model(observed_name)
+
+    # If both resolve to canonical Bambu models (e.g. "A1 mini" vs "A1", or "P3C" vs "P1S"),
+    # only match when they are the same model (and if observed is a custom name, require exact match).
+    if obs_model is not None:
+        if exp_model is not None:
+            return exp_model == obs_model
+        return False
+
+    # Observed is a custom user-assigned printer name (e.g. "P1S Right"): do not blindly match a different custom name.
+    return False
 
 
 class Device:
@@ -336,6 +387,38 @@ class Device:
             return True
         icon = self.connection_icon()
         return icon is not None and not icon["green"]
+
+    def selected_printer_name(self):
+        """Read the currently selected printer's name from the Device tab sidebar, or None if unreadable."""
+        if not self.words:
+            return None
+        cands = []
+        for t, (x0, y0, x1, y1) in self.words:
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            if not (0 <= cx <= 245 and 55 <= cy <= 165):
+                continue
+            s = str(t or "").strip()
+            if not s or len(s) < 2 or _DEVICE_CHROME_RE.fullmatch(s):
+                continue
+            is_bambu = 0 if re.search(r"bambu\s+labs?", s, re.I) else 1
+            cands.append((is_bambu, cy, cx, s))
+        if not cands:
+            return None
+        cands.sort()
+        return cands[0][3]
+
+    def verify_selected_printer(self, expected_name, expected_model=None):
+        """Fail closed if `expected_name` is given and Bambu Studio clearly has a different printer selected."""
+        if not expected_name:
+            return None
+        observed = self.selected_printer_name()
+        if observed and not printer_names_match(expected_name, observed, expected_model=expected_model):
+            raise bsapp.GuiError(
+                "selected printer mismatch: expected %r but Bambu Studio has %r selected"
+                % (expected_name, observed),
+                exit_code=4,
+            )
+        return observed
 
     def connection_icon(self):
         """{"green": bool, "orange": bool, "box"} for the icon right of the printer name in the device list,

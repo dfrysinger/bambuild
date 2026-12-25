@@ -244,6 +244,7 @@ def _bambu_system_profile_dir():
     cands = [
         os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),
         os.path.join(os.path.expanduser("~"), ".config", "BambuStudio", "system", "BBL"),
+        os.path.join(APP_PATH, "Contents", "Resources", "profiles", "BBL"),
     ]
     for c in cands:
         if os.path.isdir(c):
@@ -251,35 +252,84 @@ def _bambu_system_profile_dir():
     return None
 
 
-def _load_bambu_preset_chain(sys_dir, kind, preset_name):
-    """Resolve and merge a BambuStudio system JSON inheritance chain (`machine`, `process`, or `filament`)."""
+_PRESET_INDEX_CACHE = {}
+
+
+def _index_bambu_presets(sys_dir, kind):
+    """Index all BambuStudio system JSON presets under `sys_dir/kind` (including nested subdirs) -> {name: (path, dict)}."""
+    if not sys_dir:
+        return {}
     folder = os.path.join(sys_dir, kind)
     if not os.path.isdir(folder):
         return {}
+    key = (os.path.abspath(folder), kind)
+    cached = _PRESET_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
     by_name = {}
-    for fn in os.listdir(folder):
-        if not fn.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(folder, fn), "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if isinstance(d, dict) and d.get("name"):
-                by_name[d["name"]] = d
-        except Exception:
-            pass
-    chain = []
-    cur = preset_name
+    for root_dir, _, files in os.walk(folder):
+        for fn in sorted(files):
+            if not fn.endswith(".json"):
+                continue
+            fp = os.path.join(root_dir, fn)
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict) and d.get("name"):
+                    by_name[d["name"]] = (fp, d)
+            except Exception:
+                pass
+    _PRESET_INDEX_CACHE[key] = by_name
+    return by_name
+
+
+def _resolve_bambu_preset_raw(sys_dir, kind, preset_name):
+    """Resolve and merge a BambuStudio system JSON inheritance chain preserving metadata (`compatible_printers`, etc.)."""
+    by_name = _index_bambu_presets(sys_dir, kind)
+    if not by_name or preset_name not in by_name:
+        return {}
     seen = set()
-    while cur and cur not in seen and cur in by_name:
-        seen.add(cur)
-        d = by_name[cur]
-        chain.append(d)
-        cur = d.get("inherits")
-    merged = {}
-    for d in reversed(chain):
-        merged.update(d)
+
+    def _rec(name):
+        if not name or name in seen or name not in by_name:
+            return {}
+        seen.add(name)
+        _, doc = by_name[name]
+        merged = {}
+        for inc in doc.get("include") or ():
+            if isinstance(inc, str) and inc in by_name:
+                merged.update(_rec(inc))
+        parent = doc.get("inherits")
+        if isinstance(parent, str) and parent:
+            merged.update(_rec(parent))
+        merged.update(doc)
+        return merged
+
+    return _rec(preset_name)
+
+
+def _write_flattened_bambu_preset(sys_dir, kind, preset_name, out_path, extra_overrides=None):
+    """Write a flattened BambuStudio preset JSON (`inherits` resolved, `compatible_printers` preserved) for CLI flags."""
+    merged = _resolve_bambu_preset_raw(sys_dir, kind, preset_name)
+    if not merged:
+        return None
+    merged.pop("inherits", None)
+    merged.pop("include", None)
+    merged["type"] = kind
+    merged["name"] = preset_name
+    merged["instantiation"] = "true"
+    if extra_overrides:
+        merged.update(extra_overrides)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh)
+    return out_path
+
+
+def _load_bambu_preset_chain(sys_dir, kind, preset_name):
+    """Resolve and merge a BambuStudio system JSON inheritance chain (`machine`, `process`, or `filament`)."""
+    merged = _resolve_bambu_preset_raw(sys_dir, kind, preset_name)
     for meta_k in (
-        "type", "name", "from", "instantiation", "inherits",
+        "type", "name", "from", "instantiation", "inherits", "include",
         "setting_id", "filament_id", "compatible_printers",
         "compatible_prints", "compatible_prints_condition",
         "compatible_printers_condition",
@@ -364,7 +414,8 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
             cfg[k] = v
     cfg["printer_settings_id"] = mach_name
     cfg["print_settings_id"] = proc_name
-    cfg["nozzle_volume_type"] = ["Standard"]
+    n_ext = len(m.get("nozzle_diameter") or ["0.4"]) if isinstance(m.get("nozzle_diameter"), list) else 1
+    cfg["nozzle_volume_type"] = list(m.get("default_nozzle_volume_type") or (["Standard"] * max(1, n_ext)))
     cfg["filament_settings_id"] = [fil_name] * n_slots
     if raw_cols:
         cfg["filament_colour"] = list(raw_cols)
@@ -416,6 +467,141 @@ def resolve_machine_preset_for_model(printer_model, nozzle_mm="0.4", sys_dir=Non
         if os.path.isfile(path):
             return name, path
     return None, None
+
+
+def _strip_bbl_tag(preset_name):
+    return re.sub(r"\s*@BBL\b.*$", "", str(preset_name or "")).strip()
+
+
+def resolve_process_preset_for_model(printer_model, orig_print_id=None, nozzle_mm="0.4", sys_dir=None):
+    """Resolve a target-printer-compatible process `(preset_name, json_path)` from Bambu Studio's profiles."""
+    sdir = sys_dir or _bambu_system_profile_dir()
+    if not sdir:
+        return None, None
+    mach_name, _ = resolve_machine_preset_for_model(printer_model, nozzle_mm=nozzle_mm, sys_dir=sdir)
+    if not mach_name:
+        return None, None
+    p_idx = _index_bambu_presets(sdir, "process")
+    proc_tag = _ws_printers.process_preset_tag_for_model(printer_model)
+
+    def _compat(doc):
+        comp = doc.get("compatible_printers")
+        return (not comp) or (mach_name in comp)
+
+    if orig_print_id:
+        orig_s = str(orig_print_id).strip()
+        if orig_s in p_idx and _compat(p_idx[orig_s][1]):
+            return orig_s, p_idx[orig_s][0]
+        base = _strip_bbl_tag(orig_s)
+        if base and proc_tag:
+            cand = "%s @BBL %s" % (base, proc_tag)
+            if cand in p_idx and _compat(p_idx[cand][1]):
+                return cand, p_idx[cand][0]
+            # Also match variants like "0.20mm Standard @BBL X2D 0.4 nozzle" if present
+            for nm, (fp, doc) in p_idx.items():
+                if nm.startswith(base + " @BBL") and _compat(doc):
+                    return nm, fp
+
+    mchain = _load_bambu_preset_chain(sdir, "machine", mach_name)
+    dp = mchain.get("default_print_profile")
+    if isinstance(dp, str) and dp in p_idx:
+        return dp, p_idx[dp][0]
+    if proc_tag:
+        std = "0.20mm Standard @BBL %s" % proc_tag
+        if std in p_idx:
+            return std, p_idx[std][0]
+    for nm, (fp, doc) in p_idx.items():
+        if nm.startswith("0.20mm Standard") and _compat(doc):
+            return nm, fp
+    return None, None
+
+
+def resolve_filament_preset_for_model(printer_model, orig_fil_id=None, material=None, nozzle_mm="0.4", sys_dir=None):
+    """Resolve a target-printer-compatible filament `(preset_name, json_path)` from Bambu Studio's profiles."""
+    sdir = sys_dir or _bambu_system_profile_dir()
+    if not sdir:
+        return None, None
+    mach_name, _ = resolve_machine_preset_for_model(printer_model, nozzle_mm=nozzle_mm, sys_dir=sdir)
+    if not mach_name:
+        return None, None
+    f_idx = _index_bambu_presets(sdir, "filament")
+    fil_tag = _ws_printers.filament_preset_tag_for_model(printer_model)
+
+    def _compat(doc):
+        if str(doc.get("instantiation", "true")).lower() == "false":
+            return False
+        comp = doc.get("compatible_printers")
+        return bool(comp and mach_name in comp)
+
+    if orig_fil_id:
+        orig_s = str(orig_fil_id).strip()
+        if orig_s in f_idx and _compat(f_idx[orig_s][1]):
+            return orig_s, f_idx[orig_s][0]
+        base = _strip_bbl_tag(orig_s)
+        if base:
+            matches = [
+                (nm, fp) for nm, (fp, doc) in f_idx.items()
+                if nm.startswith(base + " @BBL") and _compat(doc)
+            ]
+            if matches:
+                if fil_tag:
+                    matches.sort(key=lambda kv: (0 if ("@BBL " + fil_tag) in kv[0] else 1, kv[0]))
+                return matches[0]
+
+    mchain = _load_bambu_preset_chain(sdir, "machine", mach_name)
+    df = mchain.get("default_filament_profile")
+    df0 = df[0] if isinstance(df, list) and df else df
+
+    if material:
+        mat_u = str(material).strip().upper()
+        # Prefer machine's official default filament profile when material matches (e.g. PLA -> Bambu PLA Basic)
+        if isinstance(df0, str) and df0 in f_idx:
+            df_resolved = _resolve_bambu_preset_raw(sdir, "filament", df0)
+            df_ft = df_resolved.get("filament_type")
+            df_ft0 = str(df_ft[0] if isinstance(df_ft, list) and df_ft else (df_ft or "")).strip().upper()
+            if df_ft0 == mat_u or (not df_ft0 and mat_u == "PLA"):
+                return df0, f_idx[df0][0]
+        mat_matches = []
+        for nm, (fp, doc) in f_idx.items():
+            if not _compat(doc):
+                continue
+            ft = doc.get("filament_type")
+            ft0 = str(ft[0] if isinstance(ft, list) and ft else (ft or "")).strip().upper()
+            if ft0 == mat_u or (not ft0 and re.search(r"\b" + re.escape(mat_u) + r"\b", nm, re.I)):
+                is_std = 0 if any(tok in nm for tok in ("Basic", " HF ", "Standard")) else 1
+                pref = 0 if nm.startswith("Bambu ") else (1 if nm.startswith("Generic ") else 2)
+                mat_matches.append((pref, is_std, nm, fp))
+        if mat_matches:
+            mat_matches.sort()
+            return mat_matches[0][2], mat_matches[0][3]
+
+    if isinstance(df0, str) and df0 in f_idx:
+        return df0, f_idx[df0][0]
+    for nm, (fp, doc) in f_idx.items():
+        if nm.startswith("Bambu PLA Basic") and _compat(doc):
+            return nm, fp
+    return None, None
+
+
+_EXTRUDER_SYNC_KEYS = (
+    "nozzle_diameter", "extruder_offset", "extruder_colour", "extruder_type",
+    "extruder_variant_list", "extruder_printable_area", "extruder_printable_height",
+    "extruder_max_nozzle_count", "physical_extruder_map", "default_nozzle_volume_type",
+    "machine_min_extruding_rate", "machine_min_travel_rate", "min_layer_height",
+    "max_layer_height", "grab_length", "retraction_length", "retraction_speed",
+    "deretraction_speed", "deretract_speed_extruder_change", "z_hop", "z_hop_types",
+    "wipe", "wipe_distance", "retract_before_wipe", "retract_length_toolchange",
+    "retract_lift_above", "retract_lift_below", "retract_restart_extra",
+    "retract_restart_extra_toolchange", "retract_when_changing_layer",
+    "retraction_distances_when_cut", "retraction_minimum_travel",
+    "printer_extruder_id", "printer_extruder_variant", "nozzle_volume",
+    "nozzle_flush_dataset", "ams_nozzle_idx", "nozzle_type", "nozzle_hrc",
+    "machine_max_acceleration_e", "machine_max_acceleration_extruding",
+    "machine_max_acceleration_retracting", "machine_max_acceleration_travel",
+    "machine_max_acceleration_x", "machine_max_acceleration_y", "machine_max_acceleration_z",
+    "machine_max_jerk_e", "machine_max_jerk_x", "machine_max_jerk_y", "machine_max_jerk_z",
+    "machine_max_speed_e", "machine_max_speed_x", "machine_max_speed_y", "machine_max_speed_z",
+)
 
 
 def _parse_printable_area_size(area):
@@ -568,6 +754,63 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     if mchain.get("default_wipe_tower_pos"):
         new_cfg["default_wipe_tower_pos"] = mchain["default_wipe_tower_pos"]
 
+    proc_name = None
+    proc_path = None
+    if model_differs and target_model:
+        if mchain.get("printer_model"):
+            new_cfg["printer_model"] = mchain["printer_model"]
+        elif _ws_printers.slicer_machine_name_for_model(target_model):
+            new_cfg["printer_model"] = _ws_printers.slicer_machine_name_for_model(target_model)
+        if mach_name:
+            new_cfg["printer_settings_id"] = mach_name
+
+        # Sync nozzle_diameter & extruder-indexed machine arrays to target machine's extruder count
+        old_noz_list = cfg.get("nozzle_diameter")
+        old_n_ext = len(old_noz_list) if isinstance(old_noz_list, list) and old_noz_list else 1
+        target_nozzles = list(mchain.get("nozzle_diameter") or [noz])
+        new_n_ext = max(1, len(target_nozzles))
+        new_cfg["nozzle_diameter"] = target_nozzles
+        for ek in _EXTRUDER_SYNC_KEYS:
+            if ek in mchain:
+                val = mchain[ek]
+                new_cfg[ek] = list(val) if isinstance(val, list) else val
+            elif ek in new_cfg and isinstance(new_cfg[ek], list) and len(new_cfg[ek]) == old_n_ext and old_n_ext != new_n_ext:
+                cur_list = list(new_cfg[ek])
+                if len(cur_list) < new_n_ext:
+                    cur_list.extend([cur_list[-1]] * (new_n_ext - len(cur_list)))
+                else:
+                    cur_list = cur_list[:new_n_ext]
+                new_cfg[ek] = cur_list
+        if mchain.get("default_nozzle_volume_type"):
+            new_cfg["nozzle_volume_type"] = list(mchain["default_nozzle_volume_type"])
+        elif isinstance(new_cfg.get("nozzle_volume_type"), list):
+            nvt = list(new_cfg["nozzle_volume_type"])
+            if len(nvt) < new_n_ext:
+                nvt.extend([nvt[-1] if nvt else "Standard"] * (new_n_ext - len(nvt)))
+            elif len(nvt) > new_n_ext:
+                nvt = nvt[:new_n_ext]
+            new_cfg["nozzle_volume_type"] = nvt
+
+        # Retarget print_settings_id (process preset) to target-compatible preset
+        proc_name, proc_path = resolve_process_preset_for_model(
+            target_model, orig_print_id=cfg.get("print_settings_id"), nozzle_mm=noz, sys_dir=sys_dir,
+        )
+        if proc_name:
+            new_cfg["print_settings_id"] = proc_name
+
+        # Retarget filament_settings_id entries to target-compatible filament presets
+        orig_fils = cfg.get("filament_settings_id")
+        if isinstance(orig_fils, list) and orig_fils:
+            orig_ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+            new_fil_ids = []
+            for idx, orig_fid in enumerate(orig_fils):
+                mat_i = orig_ftypes[idx] if idx < len(orig_ftypes) else None
+                fnm, _ = resolve_filament_preset_for_model(
+                    target_model, orig_fil_id=orig_fid, material=mat_i, nozzle_mm=noz, sys_dir=sys_dir,
+                )
+                new_fil_ids.append(fnm or orig_fid)
+            new_cfg["filament_settings_id"] = new_fil_ids
+
     pt_xy = prime_tower.get("wipe_tower_xy") if isinstance(prime_tower, dict) else None
     if isinstance(pt_xy, (list, tuple)) and len(pt_xy) >= 2:
         tx_val, ty_val = float(pt_xy[0]), float(pt_xy[1])
@@ -604,21 +847,76 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         return path, load_settings
 
     settings_out = list(load_settings or [])
-    if model_differs and mach_path and os.path.isfile(mach_path):
+    if model_differs and mach_name and mach_path and os.path.isfile(mach_path):
         has_machine_setting = False
+        has_process_setting = False
         for sp in settings_out:
             try:
                 with open(sp, "r", encoding="utf-8") as sf:
                     sd = json.load(sf)
-                if isinstance(sd, dict) and sd.get("type") == "machine":
-                    has_machine_setting = True
-                    break
+                if isinstance(sd, dict):
+                    if sd.get("type") == "machine":
+                        has_machine_setting = True
+                    elif sd.get("type") == "process":
+                        has_process_setting = True
             except Exception:
                 pass
         if not has_machine_setting:
-            settings_out.insert(0, mach_path)
+            flat_mach = os.path.join(out_dir, "_retarget_%s.json" % mach_name)
+            written_m = _write_flattened_bambu_preset(sys_dir, "machine", mach_name, flat_mach)
+            settings_out.insert(0, written_m or mach_path)
+        if not has_process_setting and proc_name and proc_path and os.path.isfile(proc_path):
+            flat_proc = os.path.join(out_dir, "_retarget_%s.json" % proc_name)
+            p_ov = {}
+            if new_cfg.get("curr_bed_type"):
+                p_ov["curr_bed_type"] = new_cfg["curr_bed_type"]
+            if new_cfg.get("enable_prime_tower") is not None:
+                p_ov["enable_prime_tower"] = str(new_cfg["enable_prime_tower"])
+            written_p = _write_flattened_bambu_preset(sys_dir, "process", proc_name, flat_proc, extra_overrides=p_ov)
+            settings_out.append(written_p or proc_path)
 
     return retargeted_path, (settings_out or None)
+
+
+def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filaments=None):
+    """Supply flattened target-compatible filament JSON(s) when a .3mf was retargeted to a new printer model."""
+    if load_filaments or not printer_model or not str(path).lower().endswith(".3mf") or not os.path.isfile(path):
+        return load_filaments
+    sys_dir = _bambu_system_profile_dir()
+    if not sys_dir:
+        return load_filaments
+    try:
+        with zipfile.ZipFile(path, "r") as z:
+            if "Metadata/project_settings.config" not in z.namelist():
+                return load_filaments
+            cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+    except Exception:
+        return load_filaments
+    if not isinstance(cfg, dict):
+        return load_filaments
+    fil_ids = cfg.get("filament_settings_id")
+    if not isinstance(fil_ids, list) or not fil_ids:
+        return load_filaments
+    raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+    raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+    out_paths = []
+    for idx, fid in enumerate(fil_ids):
+        mat_i = raw_types[idx] if idx < len(raw_types) else None
+        fnm, _ = resolve_filament_preset_for_model(printer_model, orig_fil_id=fid, material=mat_i, sys_dir=sys_dir)
+        if not fnm:
+            return load_filaments
+        ov = {}
+        if idx < len(raw_cols) and raw_cols[idx]:
+            ov["default_filament_colour"] = [raw_cols[idx]]
+            ov["filament_colour"] = [raw_cols[idx]]
+        if len(fil_ids) > 1:
+            ov["name"] = "%s #%d" % (fnm, idx + 1)
+        fp = os.path.join(out_dir, "_retarget_fil_%d.json" % idx)
+        written = _write_flattened_bambu_preset(sys_dir, "filament", fnm, fp, extra_overrides=ov)
+        if not written:
+            return load_filaments
+        out_paths.append(written)
+    return out_paths or load_filaments
 
 
 def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None,
@@ -659,27 +957,25 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
     filaments_out = list(load_filaments or [])
     orig_colors = []
 
-    mach_cands = [
-        ("Bambu Lab P1S 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab P1S 0.4 nozzle.json")),
-        ("Bambu Lab X1 Carbon 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab X1 Carbon 0.4 nozzle.json")),
-        ("Bambu Lab A1 0.4 nozzle", os.path.join(sys_dir, "machine", "Bambu Lab A1 0.4 nozzle.json")),
-    ]
-    if printer_model:
-        req_mname, req_mpath = resolve_machine_preset_for_model(printer_model, sys_dir=sys_dir)
-        if req_mname and req_mpath:
-            mach_cands.insert(0, (req_mname, req_mpath))
-    proc_cands = [
-        ("0.20mm Standard @BBL X1C", os.path.join(sys_dir, "process", "0.20mm Standard @BBL X1C.json")),
-        ("0.20mm Standard @BBL A1", os.path.join(sys_dir, "process", "0.20mm Standard @BBL A1.json")),
-    ]
-    fil_cands = [
-        ("Bambu PLA Basic @BBL X1C", os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL X1C.json")),
-        ("Generic PLA @BBL X1C", os.path.join(sys_dir, "filament", "Generic PLA @BBL X1C.json")),
-        ("Bambu PLA Basic @BBL A1", os.path.join(sys_dir, "filament", "Bambu PLA Basic @BBL A1.json")),
-    ]
-    mach_pair = next(((n, p) for n, p in mach_cands if os.path.isfile(p)), None)
-    proc_pair = next(((n, p) for n, p in proc_cands if os.path.isfile(p)), None)
-    fil_pair = next(((n, p) for n, p in fil_cands if os.path.isfile(p)), None)
+    eff_model = printer_model or "P1S"
+    mach_pair = None
+    proc_pair = None
+    fil_pair = None
+    for cand_model in (eff_model, "P1S", "X1C", "A1"):
+        if mach_pair is None:
+            mn, mp = resolve_machine_preset_for_model(cand_model, sys_dir=sys_dir)
+            if mn and mp:
+                mach_pair = (mn, mp)
+        if proc_pair is None:
+            pn, pp = resolve_process_preset_for_model(cand_model, sys_dir=sys_dir)
+            if pn and pp:
+                proc_pair = (pn, pp)
+        if fil_pair is None:
+            fn, fp = resolve_filament_preset_for_model(cand_model, material="PLA", sys_dir=sys_dir)
+            if fn and fp:
+                fil_pair = (fn, fp)
+        if mach_pair and proc_pair and fil_pair:
+            break
 
     promoted_path = path
     if is_3mf and mach_pair and proc_pair and fil_pair and (not has_machine or not has_bambu_hdr):
@@ -720,55 +1016,36 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
             promoted_path = path
 
     if not settings_out and not has_machine and mach_pair and proc_pair:
-        mach_p = mach_pair[1]
-        proc_p = proc_pair[1]
-        try:
-            with open(proc_p, "r", encoding="utf-8") as f:
-                pdata = json.load(f)
-            if cfg.get("curr_bed_type"):
-                pdata["curr_bed_type"] = cfg["curr_bed_type"]
-            elif default_bed_type:
-                pdata["curr_bed_type"] = default_bed_type
-            pt_val = cfg.get("enable_prime_tower")
-            pdata["enable_prime_tower"] = str(pt_val) if pt_val is not None else "1"
-            patched_proc = os.path.join(out_dir, "_default_process.json")
-            with open(patched_proc, "w", encoding="utf-8") as f:
-                json.dump(pdata, f)
-            proc_p = patched_proc
-        except Exception:
-            pass
+        flat_mach = os.path.join(out_dir, "_default_%s.json" % mach_pair[0])
+        mach_p = _write_flattened_bambu_preset(sys_dir, "machine", mach_pair[0], flat_mach) or mach_pair[1]
+        p_ov = {"enable_prime_tower": str(cfg.get("enable_prime_tower")) if cfg.get("enable_prime_tower") is not None else "1"}
+        if cfg.get("curr_bed_type"):
+            p_ov["curr_bed_type"] = cfg["curr_bed_type"]
+        elif default_bed_type:
+            p_ov["curr_bed_type"] = default_bed_type
+        flat_proc = os.path.join(out_dir, "_default_process.json")
+        proc_p = _write_flattened_bambu_preset(sys_dir, "process", proc_pair[0], flat_proc, extra_overrides=p_ov) or proc_pair[1]
         settings_out = [mach_p, proc_p]
 
     if not filaments_out and not has_fil_profiles and fil_pair:
-        fil_p = fil_pair[1]
         raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
         raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
         n_slots = max(1, len(raw_cols), len(raw_types))
         if raw_cols:
             orig_colors = list(raw_cols)
-        if n_slots > 1:
-            try:
-                with open(fil_p, "r", encoding="utf-8") as f:
-                    fbase = json.load(f)
-                base_name = str(fbase.get("name") or fil_pair[0] or "Bambu PLA Basic @BBL X1C")
-                base_fid = str(fbase.get("filament_id") or "GFA00")
-                slot_paths = []
-                for idx in range(n_slots):
-                    fd = dict(fbase)
-                    col = raw_cols[idx] if idx < len(raw_cols) and raw_cols[idx] else "#808080"
-                    fd["name"] = "%s #%d" % (base_name, idx + 1)
-                    fd["filament_id"] = "%s_%d" % (base_fid, idx + 1)
-                    fd["default_filament_colour"] = [col]
-                    fd["filament_colour"] = [col]
-                    sp = os.path.join(out_dir, "_default_fil_%d.json" % idx)
-                    with open(sp, "w", encoding="utf-8") as outf:
-                        json.dump(fd, outf)
-                    slot_paths.append(sp)
-                filaments_out = slot_paths
-            except Exception:
-                filaments_out = [fil_p] * n_slots
-        else:
-            filaments_out = [fil_p]
+        slot_paths = []
+        for idx in range(n_slots):
+            col = raw_cols[idx] if idx < len(raw_cols) and raw_cols[idx] else None
+            ov = {}
+            if col:
+                ov["default_filament_colour"] = [col]
+                ov["filament_colour"] = [col]
+            if n_slots > 1:
+                ov["name"] = "%s #%d" % (fil_pair[0], idx + 1)
+            sp = os.path.join(out_dir, "_default_fil_%d.json" % idx)
+            written = _write_flattened_bambu_preset(sys_dir, "filament", fil_pair[0], sp, extra_overrides=ov)
+            slot_paths.append(written or fil_pair[1])
+        filaments_out = slot_paths
 
     return promoted_path, (settings_out or None), (filaments_out or None), orig_colors
 
@@ -879,6 +1156,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         default_bed_type=expected_bed_type,
         printer_model=printer_model,
     )
+    pre_retarget_path = cli_input_path
     cli_input_path, eff_settings = _apply_target_printer_for_cli(
         cli_input_path,
         cli_plate,
@@ -889,6 +1167,13 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         prime_tower=prime_tower,
         load_settings=eff_settings,
     )
+    if cli_input_path != pre_retarget_path and not eff_filaments:
+        eff_filaments = _retarget_filaments_for_cli(
+            cli_input_path,
+            work_dir,
+            printer_model=printer_model,
+            load_filaments=eff_filaments,
+        )
     return {
         "input_path": cli_input_path,
         "cli_plate": cli_plate,

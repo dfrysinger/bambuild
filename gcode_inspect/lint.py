@@ -320,10 +320,29 @@ def _check_config(parsed, expect_plate=None):
                 })
 
     # 1e. Stale flush_volumes_matrix check (dark -> light transition with suspiciously low flush)
+    # Skip false positives on multi-nozzle toolhead swaps (distinct extruders / nozzle_count >= 2 without M620).
     cols = cfg.get("filament_colour") or []
     fmat = cfg.get("flush_volumes_matrix") or []
     n_fil = len(cols)
-    if n_fil >= 2 and len(used_idx) >= 2 and len(fmat) == n_fil * n_fil:
+    m620_swaps = int(parsed.get("m620_swaps") or 0)
+    tool_swaps = int(parsed.get("tool_swaps") or 0)
+    tool_temps = parsed.get("tool_temps") or {}
+    raw_noz = cfg.get("nozzle_diameter")
+    is_multi_nozzle_printer = isinstance(raw_noz, list) and len(raw_noz) >= 2
+    if not is_multi_nozzle_printer:
+        pm_str = cfg.get("printer_model") or cfg.get("printer_settings_id")
+        if pm_str:
+            try:
+                from workspace import printers as _ws_printers
+                if _ws_printers.printer_capabilities_for_model(pm_str).get("nozzle_count", 1) >= 2:
+                    is_multi_nozzle_printer = True
+            except Exception:
+                pass
+    is_multi_nozzle_only = (
+        (is_multi_nozzle_printer and m620_swaps == 0)
+        or (len(tool_temps) >= 2 and tool_swaps > 0 and m620_swaps == 0)
+    )
+    if (not is_multi_nozzle_only) and n_fil >= 2 and len(used_idx) >= 2 and len(fmat) == n_fil * n_fil:
         for i in used_idx:
             for j in used_idx:
                 if i == j:
@@ -372,6 +391,10 @@ def _check_config(parsed, expect_plate=None):
         "max_accel": parsed["max_accel"],
         "support_used": bool(si.get("support_used")) or has_support,
         "label_object_enabled": si.get("label_object_enabled"),
+        "chamber_temp": float(parsed.get("chamber_temp") or 0.0),
+        "tool_temps": dict(parsed.get("tool_temps") or {}),
+        "tools_used": list(parsed.get("tools_used") or []),
+        "tool_count": int(parsed.get("tool_count") or 1),
     }
 
 

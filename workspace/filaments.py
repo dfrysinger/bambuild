@@ -413,8 +413,27 @@ def _resolve_profile_chain(name, raw_by_name, seen=None):
     return merged
 
 
-def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
-    """Index & flatten BambuStudio system + user filament profiles, optionally filtered by material."""
+def _profile_matches_printer(profile, machine_prefix=None, machine_name=None, preset_tag=None):
+    """Return match rank (0=exact compatible_printers, 1=prefix compatible_printers, 2=universal user, 3=tag) or None."""
+    compat = profile.get("compatible_printers") or []
+    if machine_name and machine_name in compat:
+        return 0
+    if machine_prefix:
+        prefix_lo = machine_prefix.lower()
+        for cp in compat:
+            cp_s = str(cp or "").strip().lower()
+            if cp_s == prefix_lo or cp_s.startswith(prefix_lo + " "):
+                return 0 if (machine_name and cp_s == machine_name.lower()) else 1
+    if profile.get("source") == "user" and not compat:
+        return 2
+    if preset_tag and not compat:
+        if ("@bbl " + str(preset_tag).lower()) in str(profile.get("name") or "").lower():
+            return 3
+    return None
+
+
+def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False, printer_model=None, machine_name=None):
+    """Index & flatten BambuStudio system + user filament profiles, optionally filtered by material and printer."""
     dirs = _bambu_profile_dirs(data_dirs=data_dirs)
     sig_parts = []
     for d, src in dirs:
@@ -469,6 +488,9 @@ def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
             vendor = str(_first_scalar(resolved.get("filament_vendor")) or "").strip()
             fp, src = meta_by_name[nm]
             pid = re.sub(r"[^a-z0-9]+", "-", ("%s-%s" % (src, nm)).lower()).strip("-")
+            compat = resolved.get("compatible_printers")
+            if not isinstance(compat, list):
+                compat = raw.get("compatible_printers") if isinstance(raw.get("compatible_printers"), list) else []
             profiles.append({
                 "id": pid,
                 "name": nm,
@@ -477,6 +499,7 @@ def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
                 "nozzle_temp": int(round(float(noz))) if noz not in (None, "") else None,
                 "bed_temp": int(round(float(bed))) if bed not in (None, "") else None,
                 "max_volumetric_speed": round(float(mvs), 1) if mvs not in (None, "") else None,
+                "compatible_printers": list(compat),
                 "source": src,
                 "path": fp,
                 "resolved": resolved,
@@ -500,10 +523,27 @@ def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False):
             _PROFILE_CACHE["profiles"] = profiles
             _PROFILE_CACHE["by_filament_id"] = by_fid
 
+    out = list(profiles)
     if material and str(material).strip().upper() != "ALL":
         want = str(material).strip().upper()
-        return [p for p in profiles if p["material"].upper().startswith(want)]
-    return list(profiles)
+        out = [p for p in out if p["material"].upper().startswith(want)]
+
+    if printer_model or machine_name:
+        from workspace import printers as _printers
+        m_prefix = _printers.slicer_machine_name_for_model(printer_model) if printer_model else None
+        m_name = str(machine_name).strip() if machine_name else (("%s 0.4 nozzle" % m_prefix) if m_prefix else None)
+        if not m_prefix and m_name:
+            m_prefix = _printers.slicer_machine_name_for_model(m_name)
+        f_tag = _printers.filament_preset_tag_for_model(printer_model or m_name)
+        ranked = []
+        for p in out:
+            rk = _profile_matches_printer(p, machine_prefix=m_prefix, machine_name=m_name, preset_tag=f_tag)
+            if rk is not None:
+                ranked.append((0 if p.get("source") == "user" else 1, rk, p["name"].lower(), p))
+        if ranked:
+            ranked.sort(key=lambda t: (t[0], t[1], t[2]))
+            return [t[3] for t in ranked]
+    return out
 
 
 def resolve_tray_info_profile(tray_info_idx, data_dirs=None):

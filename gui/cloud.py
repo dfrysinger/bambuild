@@ -89,7 +89,7 @@ def read(now=None):
         "chamber_light": lights.get("chamber_light") == "on" if "chamber_light" in lights else None,
         "speed_pct": _num(p.get("spd_mag")),
         "speed_level": _num(p.get("spd_lvl")),
-        "tray_now": tn if tn is not None and tn < 254 else None,
+        "tray_now": tn if tn is not None and tn not in (254, 255) else None,
         "ams_trays": trays,
     }
 

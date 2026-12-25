@@ -506,7 +506,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/filaments/profiles":
             mat = (qs.get("material", ["ALL"])[0] or "ALL")
-            profs = filaments.load_bambu_profiles(material=mat)
+            p_model = (qs.get("printer_model", [""])[0] or "").strip() or None
+            if not p_model:
+                pr_id = (qs.get("printer_id", [""])[0] or "").strip() or None
+                if pr_id:
+                    try:
+                        p_model = hub.printer_mgr.get(pr_id).get("model")
+                    except KeyError:
+                        pass
+            profs = filaments.load_bambu_profiles(material=mat, printer_model=p_model)
             slim = [
                 {k: v for k, v in pr.items() if k != "resolved"}
                 for pr in profs

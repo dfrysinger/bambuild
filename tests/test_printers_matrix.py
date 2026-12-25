@@ -1124,4 +1124,447 @@ class Slice2OriginZHeightCacheRememberedPrinterTest(unittest.TestCase):
         self.assertIn("setBedType", du)
 
 
+class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
+    """Slice 3: CLI retargeting, filament compatible_printers, bsgui safety, multi-nozzle gcode, MakerWorld, RTSPS :322."""
+
+    def test_cli_retargeting_a1_mini_h2d_p3c_and_all_16_models(self):
+        import zipfile
+        from gui import slicer as gui_slicer
+        from workspace import assembly
+
+        sys_dir = gui_slicer._bambu_system_profile_dir()
+        if not sys_dir:
+            self.skipTest("BambuStudio system profiles not installed")
+
+        # 1. Verify all 16 PRINTER_SPECS models resolve machine, process, and filament presets cleanly
+        for key in printers.PRINTER_SPECS:
+            mn, mp = gui_slicer.resolve_machine_preset_for_model(key, sys_dir=sys_dir)
+            pn, pp = gui_slicer.resolve_process_preset_for_model(key, sys_dir=sys_dir)
+            fn, fp = gui_slicer.resolve_filament_preset_for_model(key, material="PLA", sys_dir=sys_dir)
+            self.assertTrue(mn and mp and os.path.isfile(mp), f"machine preset missing for {key}")
+            self.assertTrue(pn and pp and os.path.isfile(pp), f"process preset missing for {key}")
+            self.assertTrue(fn and fp and os.path.isfile(fp), f"filament preset missing for {key}")
+
+        # 2. Build a P1S .3mf and retarget to A1 mini, H2D (dual-nozzle), and P3C
+        with tempfile.TemporaryDirectory() as td:
+            raw_3mf = os.path.join(td, "p1s_src.3mf")
+            v = [(80, 80, 0), (100, 80, 0), (100, 100, 0), (80, 100, 0),
+                 (80, 80, 4), (100, 80, 4), (100, 100, 4), (80, 100, 4)]
+            t = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+                 (2, 3, 7), (2, 7, 6), (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5)]
+            assembly.write_assembly_3mf([{"name": "Cube", "vertices": v, "triangles": t, "color_hex": "#3DA5FF"}], raw_3mf)
+
+            # Promote minimal 3mf to P1S first
+            p1s_dir = os.path.join(td, "p1s_dir")
+            os.makedirs(p1s_dir)
+            p1s_prep = gui_slicer.prepare_3mf_for_cli(raw_3mf, 1, p1s_dir, printer_model="P1S")
+            p1s_3mf = p1s_prep["input_path"]
+
+            expectations = [
+                ("A1 mini", "Bambu Lab A1 mini 0.4 nozzle", "0.20mm Standard @BBL A1M", "Bambu PLA Basic @BBL A1M", 1, ["0x0", "180x0", "180x180", "0x180"]),
+                ("H2D", "Bambu Lab H2D 0.4 nozzle", "0.20mm Standard @BBL H2D", "Bambu PLA Basic @BBL H2D", 2, ["0x0", "350x0", "350x320", "0x320"]),
+                ("P3C", "Bambu Lab P3C 0.4 nozzle", "0.20mm Standard @BBL P3C", "Bambu PLA Basic @BBL P3C", 1, ["0x0", "256x0", "256x256", "0x256"]),
+            ]
+            for target_model, want_mach, want_proc, want_fil, want_noz_len, want_area in expectations:
+                wdir = os.path.join(td, "rt_" + target_model.replace(" ", "_"))
+                os.makedirs(wdir)
+                prep = gui_slicer.prepare_3mf_for_cli(p1s_3mf, 1, wdir, printer_model=target_model)
+                with zipfile.ZipFile(prep["input_path"], "r") as z:
+                    cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+                self.assertEqual(cfg["printer_settings_id"], want_mach)
+                self.assertEqual(cfg["print_settings_id"], want_proc)
+                self.assertEqual(cfg["filament_settings_id"], [want_fil])
+                self.assertEqual(len(cfg["nozzle_diameter"]), want_noz_len, f"nozzle_diameter len mismatch for {target_model}")
+                self.assertEqual(len(cfg["nozzle_volume_type"]), want_noz_len)
+                self.assertEqual(cfg["printable_area"], want_area)
+                if want_noz_len == 2:
+                    self.assertEqual(len(cfg["extruder_offset"]), 2)
+                # Flattened machine + process settings + filament JSONs must be prepared
+                self.assertTrue(prep["load_settings"] and len(prep["load_settings"]) >= 2)
+                self.assertTrue(prep["load_filaments"] and len(prep["load_filaments"]) == 1)
+                for sp in prep["load_settings"]:
+                    sd = json.loads(pathlib.Path(sp).read_text(encoding="utf-8"))
+                    self.assertNotIn("inherits", sd)
+                fd = json.loads(pathlib.Path(prep["load_filaments"][0]).read_text(encoding="utf-8"))
+                self.assertEqual(fd["name"], want_fil)
+                self.assertNotIn("inherits", fd)
+
+            # 3. Unconfigured / raw STL preset selection resolves target printer's preset tag (not hardcoded X1C)
+            stl_path = os.path.join(td, "part.stl")
+            pathlib.Path(stl_path).write_text("solid empty\nendsolid empty\n", encoding="utf-8")
+            stl_dir = os.path.join(td, "stl_p3c")
+            os.makedirs(stl_dir)
+            _, st_settings, st_fils, _ = gui_slicer._default_cli_presets_for_unconfigured_3mf(
+                stl_path, stl_dir, printer_model="P3C"
+            )
+            self.assertEqual(len(st_settings), 2)
+            m_doc = json.loads(pathlib.Path(st_settings[0]).read_text(encoding="utf-8"))
+            p_doc = json.loads(pathlib.Path(st_settings[1]).read_text(encoding="utf-8"))
+            f_doc = json.loads(pathlib.Path(st_fils[0]).read_text(encoding="utf-8"))
+            self.assertEqual(m_doc["name"], "Bambu Lab P3C 0.4 nozzle")
+            self.assertEqual(p_doc["name"], "0.20mm Standard @BBL P3C")
+            self.assertEqual(f_doc["name"], "Bambu PLA Basic @BBL P3C")
+
+    def test_filaments_load_bambu_profiles_filters_by_compatible_printers(self):
+        from workspace import filaments
+
+        with tempfile.TemporaryDirectory() as td:
+            sys_dir = os.path.join(td, "sys")
+            usr_dir = os.path.join(td, "usr")
+            os.makedirs(sys_dir)
+            os.makedirs(usr_dir)
+
+            presets = [
+                ("a_h2d.json", {"type": "filament", "name": "Bambu PLA Basic @BBL H2D", "instantiation": "true",
+                                "filament_type": ["PLA"], "nozzle_temperature": ["220"],
+                                "compatible_printers": ["Bambu Lab H2D 0.4 nozzle"]}),
+                ("b_p1s.json", {"type": "filament", "name": "Bambu PLA Basic @BBL P1S 0.4 nozzle", "instantiation": "true",
+                                "filament_type": ["PLA"], "nozzle_temperature": ["220"],
+                                "compatible_printers": ["Bambu Lab P1S 0.4 nozzle"]}),
+                ("c_p3c.json", {"type": "filament", "name": "Bambu PLA Basic @BBL P3C", "instantiation": "true",
+                                "filament_type": ["PLA"], "nozzle_temperature": ["225"],
+                                "compatible_printers": ["Bambu Lab P3C 0.4 nozzle"]}),
+            ]
+            for fn, doc in presets:
+                with open(os.path.join(sys_dir, fn), "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh)
+            with open(os.path.join(usr_dir, "user_pla.json"), "w", encoding="utf-8") as fh:
+                json.dump({"type": "filament", "name": "My Universal PLA", "instantiation": "true",
+                           "filament_type": ["PLA"], "nozzle_temperature": ["215"]}, fh)
+
+            dirs = [(sys_dir, "system"), (usr_dir, "user")]
+            h2d_profs = filaments.load_bambu_profiles(material="PLA", data_dirs=dirs, printer_model="H2D")
+            self.assertEqual([p["name"] for p in h2d_profs], ["My Universal PLA", "Bambu PLA Basic @BBL H2D"])
+
+            p3c_profs = filaments.load_bambu_profiles(material="PLA", data_dirs=dirs, printer_model="P3C")
+            self.assertEqual([p["name"] for p in p3c_profs], ["My Universal PLA", "Bambu PLA Basic @BBL P3C"])
+
+            # Fallback cleanly when no system profile matches an unrepresented model
+            a2l_sys_only = filaments.load_bambu_profiles(material="PLA", data_dirs=[(sys_dir, "system")], printer_model="A2L")
+            self.assertEqual(len(a2l_sys_only), 3)
+
+    def test_gcode_inspect_dual_nozzle_chamber_and_flush_matrix_guard(self):
+        import zipfile
+        from gcode_inspect import lint as gc_lint, parser as gc_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Dual-nozzle gcode with M104 T0/T1, M141/M191 chamber, and T0->T1 toolhead swap (no M620)
+            dual_gcode = "\n".join([
+                "; HEADER_BLOCK_START",
+                "; total layer number: 2",
+                "; max_z_height: 0.40",
+                "; filament: 1, 2",
+                "; HEADER_BLOCK_END",
+                "M83",
+                "M141 S60",
+                "M191 S65",
+                "M104 T0 S220",
+                "M104 T1 S260",
+                "M109 T1 S260",
+                "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+                "T0",
+                "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+                "G1 X50 Y50 F12000", "G1 X60 Y50 E0.4 F3000", "G1 X60 Y60 E0.4 F3000",
+                "G1 X50 Y60 E0.4 F3000", "G1 X50 Y50 E0.4 F3000",
+                "T1",
+                "G1 X80 Y50 F12000", "G1 X90 Y50 E0.4 F3000", "G1 X90 Y60 E0.4 F3000",
+                "G1 X80 Y60 E0.4 F3000", "G1 X80 Y50 E0.4 F3000",
+                "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+                "T0",
+                "G1 X50 Y50 F12000", "G1 X60 Y50 E0.4 F3000", "G1 X60 Y60 E0.4 F3000",
+                "G1 X50 Y60 E0.4 F3000", "G1 X50 Y50 E0.4 F3000",
+                "M141 S0",
+            ])
+            h2d_cfg = {
+                "printer_model": "Bambu Lab H2D",
+                "nozzle_diameter": ["0.4", "0.4"],
+                "curr_bed_type": "Textured PEI Plate",
+                "filament_type": ["PLA", "ASA"],
+                "filament_colour": ["#111111", "#FFFFFF"],
+                "flush_volumes_matrix": ["0", "50", "50", "0"],
+            }
+            dual_path = os.path.join(td, "dual.gcode.3mf")
+            with zipfile.ZipFile(dual_path, "w") as z:
+                z.writestr("Metadata/plate_1.gcode", dual_gcode)
+                z.writestr("Metadata/project_settings.config", json.dumps(h2d_cfg))
+
+            p_dual = gc_parser.parse(dual_path)
+            self.assertEqual(p_dual["tool_temps"], {0: 220.0, 1: 260.0})
+            self.assertEqual(p_dual["tools_used"], [0, 1])
+            self.assertEqual(p_dual["tool_count"], 2)
+            self.assertEqual(p_dual["tool_swaps"], 2)
+            self.assertEqual(p_dual["m620_swaps"], 0)
+            self.assertEqual(p_dual["chamber_temp"], 65.0)
+            l1_segs = p_dual["layers"][1]["segs"]
+            t0_temps = {s[gc_parser.SEG_TEMP] for s in l1_segs if s[gc_parser.SEG_FIL] == 0}
+            t1_temps = {s[gc_parser.SEG_TEMP] for s in l1_segs if s[gc_parser.SEG_FIL] == 1}
+            self.assertEqual(t0_temps, {220.0})
+            self.assertEqual(t1_temps, {260.0})
+
+            rep_dual = gc_lint.lint(p_dual)
+            self.assertNotIn("FLUSH_MATRIX_STALE", rep_dual["summary"]["by_category"])
+            self.assertEqual(rep_dual["config"]["chamber_temp"], 65.0)
+
+            # 2. Single-nozzle AMS swap (M620 S0 / M620 S1) on P1S MUST still fire FLUSH_MATRIX_STALE
+            ams_gcode = "\n".join([
+                "; HEADER_BLOCK_START",
+                "; total layer number: 2",
+                "; max_z_height: 0.40",
+                "; filament: 1, 2",
+                "; HEADER_BLOCK_END",
+                "M83",
+                "M104 S220",
+                "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+                "M620 S0A",
+                "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+                "G1 X50 Y50 F12000", "G1 X60 Y50 E0.4 F3000", "G1 X60 Y60 E0.4 F3000",
+                "G1 X50 Y60 E0.4 F3000", "G1 X50 Y50 E0.4 F3000",
+                "M620 S1A",
+                "G1 X80 Y50 F12000", "G1 X90 Y50 E0.4 F3000", "G1 X90 Y60 E0.4 F3000",
+                "G1 X80 Y60 E0.4 F3000", "G1 X80 Y50 E0.4 F3000",
+                "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+                "G1 X50 Y50 F12000", "G1 X60 Y50 E0.4 F3000", "G1 X60 Y60 E0.4 F3000",
+                "G1 X50 Y60 E0.4 F3000", "G1 X50 Y50 E0.4 F3000",
+            ])
+            p1s_cfg = {
+                "printer_model": "Bambu Lab P1S",
+                "nozzle_diameter": ["0.4"],
+                "curr_bed_type": "Textured PEI Plate",
+                "filament_type": ["PLA", "PLA"],
+                "filament_colour": ["#111111", "#FFFFFF"],
+                "flush_volumes_matrix": ["0", "50", "50", "0"],
+            }
+            ams_path = os.path.join(td, "ams.gcode.3mf")
+            with zipfile.ZipFile(ams_path, "w") as z:
+                z.writestr("Metadata/plate_1.gcode", ams_gcode)
+                z.writestr("Metadata/project_settings.config", json.dumps(p1s_cfg))
+
+            p_ams = gc_parser.parse(ams_path)
+            self.assertEqual(p_ams["m620_swaps"], 2)
+            self.assertEqual(p_ams["tool_swaps"], 0)
+            rep_ams = gc_lint.lint(p_ams)
+            self.assertIn("FLUSH_MATRIX_STALE", rep_ams["summary"]["by_category"])
+
+    def test_makerworld_a1_mini_profiles_and_dynamic_bed_zones(self):
+        from cloud import makerworld as mw
+
+        instances = [
+            {"id": 101, "profile_id": 901, "title": "A1 mini 180mm profile"},
+            {"id": 202, "profile_id": 902, "title": "P1S standard 256mm profile"},
+            {"id": 303, "profile_id": 903, "title": "H2D large 350mm profile"},
+        ]
+        # A1 mini must pick the A1 mini profile (not blindly skip "mini"!)
+        self.assertEqual(mw._pick_instance(instances, printer_model="A1 mini")["id"], 101)
+        self.assertEqual(mw._pick_instance(instances, bed_mm=(180, 180))["id"], 101)
+        # P1S / default still skips mini and picks P1S
+        self.assertEqual(mw._pick_instance(instances)["id"], 202)
+        self.assertEqual(mw._pick_instance(instances, printer_model="P1S")["id"], 202)
+        # H2D prefers H2D profile
+        self.assertEqual(mw._pick_instance(instances, printer_model="H2D")["id"], 303)
+
+        # Prime tower zone scales relative to bed_mm (and preserves exact P1S default on 256x256)
+        self.assertEqual(mw._prime_tower_zone_for_bed(256, 256), mw.PRIME_TOWER_ZONE)
+        pt_mini = mw._prime_tower_zone_for_bed(180, 180)
+        self.assertTrue(100 < pt_mini[0] < 180 and 120 < pt_mini[1] < 180 and pt_mini[2:] == (180.0, 180.0))
+
+        # Packing onto A1 mini bed keeps centers inside 180x180 and rejects oversized 200mm parts
+        centers_mini = mw._pack_rectangles([("a", 60, 60), ("b", 50, 50)], reserve_tower=True, printer_model="A1 mini")
+        for cx, cy in centers_mini.values():
+            self.assertTrue(12.0 < cx < 168.0 and 12.0 < cy < 168.0)
+        with self.assertRaises(mw.MakerWorldError):
+            mw._pack_rectangles([("huge", 200, 100)], printer_model="A1 mini")
+
+        # Packing onto H2D 350x320 bed accepts a 280mm wide part that wouldn't fit on P1S!
+        centers_h2d = mw._pack_rectangles([("wide", 280, 120)], reserve_tower=True, printer_model="H2D")
+        self.assertIn("wide", centers_h2d)
+
+    def test_p1_camera_rtsps_322_protocol_urls_and_secret_redaction(self):
+        import io
+        from unittest import mock
+        from cloud import p1_camera
+
+        # Protocol selection from single SSOT (workspace/printers.py)
+        for m in ("P3C", "P2S", "X1C", "X1E", "X2D", "H2S", "H2D", "H2D Pro", "H2C", "H3C"):
+            self.assertEqual(p1_camera.camera_protocol_for_model(m), "rtsps", f"expected rtsps for {m}")
+        for m in ("P1S", "P1P", "A1", "A1 mini"):
+            self.assertEqual(p1_camera.camera_protocol_for_model(m), "tls_jpeg", f"expected tls_jpeg for {m}")
+
+        # URL builder + multi-camera paths
+        secret = "AbC9!xyz"
+        u_live = p1_camera.build_rtsps_url("192.0.2.10", secret, cam="liveview")
+        self.assertEqual(u_live, "rtsps://bblp:AbC9%21xyz@192.0.2.10:322/streaming/live/1")
+        self.assertTrue(p1_camera.build_rtsps_url("192.0.2.10", secret, cam="nozzle").endswith(":322/streaming/live/2"))
+        self.assertTrue(p1_camera.build_rtsps_url("192.0.2.10", secret, cam="birdseye").endswith(":322/streaming/live/3"))
+
+        # Credential redaction strips both URL password and raw/encoded secret
+        redacted = p1_camera.redact_credentials(
+            f"Connection failed to {u_live} (code={secret})", secret=secret
+        )
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn("AbC9%21xyz", redacted)
+        self.assertIn("rtsps://bblp:<REDACTED>@192.0.2.10:322/streaming/live/1", redacted)
+
+        # Graceful error when ffmpeg is unavailable
+        with mock.patch.object(p1_camera.shutil, "which", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret))
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertIn("ffmpeg", str(ctx.exception).lower())
+
+        # Mocked ffmpeg stdout yields valid JPEG frames and passes -rtsp_transport tcp
+        fake_jpg1 = b"\xff\xd8\xff\xe0FAKEJPEG1\xff\xd9"
+        fake_jpg2 = b"\xff\xd8\xff\xe0FAKEJPEG2\xff\xd9"
+        seen_cmd = []
+
+        class _FakeProcOk:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                seen_cmd[:] = cmd
+                self.stdout = io.BytesIO(fake_jpg1 + fake_jpg2)
+                self.stderr = io.BytesIO(b"")
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+        with mock.patch.object(p1_camera.subprocess, "Popen", side_effect=_FakeProcOk):
+            got = list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
+        self.assertEqual(got, [fake_jpg1, fake_jpg2])
+        self.assertIn("-rtsp_transport", seen_cmd)
+        self.assertEqual(seen_cmd[seen_cmd.index("-rtsp_transport") + 1], "tcp")
+
+        # Mocked ffmpeg failure with secret in stderr MUST redact secret before raising!
+        class _FakeProcErr:
+            def __init__(self, cmd, stdout=None, stderr=None):
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(
+                    ("Error opening input rtsps://bblp:AbC9%21xyz@192.0.2.10:322/streaming/live/1: 401 Unauthorized " + secret).encode("utf-8")
+                )
+
+            def wait(self, timeout=None):
+                return 1
+
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+        with mock.patch.object(p1_camera.subprocess, "Popen", side_effect=_FakeProcErr):
+            with self.assertRaises(p1_camera.AuthDropped) as ctx_err:
+                list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
+            self.assertNotIn(secret, str(ctx_err.exception))
+            self.assertNotIn("AbC9%21xyz", str(ctx_err.exception))
+            self.assertIn("<REDACTED>", str(ctx_err.exception))
+
+    def test_bsgui_printer_name_mismatch_fail_closed_and_forwarding(self):
+        from unittest import mock
+        from gui import bsapp, device as gui_device, server as gui_server
+
+        # 1. Pure matcher checks
+        self.assertTrue(gui_device.printer_names_match("P1S", "Bambu Lab P1S"))
+        self.assertTrue(gui_device.printer_names_match("Workshop P1S", "Bambu Labs P1S", expected_model="P1S"))
+        self.assertTrue(gui_device.printer_names_match("Studio H2D", "Studio H2D"))
+        self.assertFalse(gui_device.printer_names_match("My P3C", "Bambu Lab P1S", expected_model="P3C"))
+        self.assertFalse(gui_device.printer_names_match("A1 mini", "A1"))
+        self.assertFalse(gui_device.printer_names_match("P1S Left", "P1S Right", expected_model="P1S"))
+
+        # 2. PrinterManager forwards printer_name and printer_model to bsgui /action
+        http = _RecordingHttpClient()
+        p3c_cfg = {
+            **printers.default_printer_config(),
+            "id": "p3c-1", "name": "My P3C", "model": "P3C",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            pm = printers.PrinterManager(printers=[p3c_cfg], ams_cache_path=os.path.join(td, "ams.json"), http_client=http)
+            fake_3mf = os.path.join(td, "p.gcode.3mf")
+            pathlib.Path(fake_3mf).write_bytes(b"PK\x03\x04")
+            pm.send_print(p3c_cfg, fake_3mf, 1, ["A1"])
+            pm.set_speed(p3c_cfg, 2)
+            pm.ams_set_best_effort(p3c_cfg, "A1", color_hex="#FF0000")
+            action_bodies = [b for _, u, b in http.calls if u.endswith("/action")]
+            self.assertEqual(len(action_bodies), 3)
+            for b in action_bodies:
+                self.assertEqual(b["args"]["printer_name"], "My P3C")
+                self.assertEqual(b["args"]["printer_model"], "P3C")
+
+        # 3. gui/server.py fails closed on printer_name mismatch and allows match / omitted printer_name
+        class _FakeDevice:
+            def __init__(self):
+                self.words = [("Bambu Lab P1S", (20, 80, 180, 100))]
+                self.temp_calls = []
+
+            def show_device_tab(self, need_printer=True):
+                return self
+
+            selected_printer_name = gui_device.Device.selected_printer_name
+            verify_selected_printer = gui_device.Device.verify_selected_printer
+
+            def set_temp(self, which, c, dry_run=False):
+                self.temp_calls.append((which, c, dry_run))
+                return {"which": which, "target": c}
+
+            def close_popovers(self, opener=None):
+                return None
+
+        with mock.patch.object(gui_server.device, "Device", _FakeDevice), \
+             mock.patch.object(gui_server.bsapp, "app_pid", return_value=None):
+            # Mismatch -> fail closed with exit_code=4!
+            code_bad, res_bad = gui_server.run_action(
+                "temp", {"which": "bed", "c": 60, "printer_name": "My P3C", "printer_model": "P3C"}, dry=True
+            )
+            self.assertEqual(code_bad, 4)
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("mismatch", res_bad["error"].lower())
+
+            # Match -> succeeds!
+            code_ok, res_ok = gui_server.run_action(
+                "temp", {"which": "bed", "c": 60, "printer_name": "P1S", "printer_model": "P1S"}, dry=True
+            )
+            self.assertEqual(code_ok, 0)
+            self.assertTrue(res_ok["ok"])
+
+            # Omitted printer_name -> backwards-compatible success!
+            code_compat, res_compat = gui_server.run_action(
+                "temp", {"which": "bed", "c": 60}, dry=True
+            )
+            self.assertEqual(code_compat, 0)
+            self.assertTrue(res_compat["ok"])
+
+    def test_gui_cloud_reads_all_ams_units_without_truncation(self):
+        from gui import cloud as gui_cloud
+
+        with tempfile.TemporaryDirectory() as td:
+            st_file = os.path.join(td, "cloud-status.json")
+            st_mix = vp.VirtualPrinterState(model="H3C", ams_preset="mixed_h3c_ht").build_cloud_status()
+            payload = {
+                "connected": True,
+                "at": time.time(),
+                "print": {
+                    "gcode_state": "IDLE",
+                    "ams": {
+                        "tray_now": (32 << 8) | 6,
+                        "ams": st_mix["ams"],
+                    },
+                },
+            }
+            pathlib.Path(st_file).write_text(json.dumps(payload), encoding="utf-8")
+            old_sf = gui_cloud.STATUS_FILE
+            gui_cloud.STATUS_FILE = st_file
+            try:
+                rep = gui_cloud.read()
+            finally:
+                gui_cloud.STATUS_FILE = old_sf
+            self.assertIsNotNone(rep)
+            trays = rep["ams_trays"]
+            self.assertIn("A9", trays)
+            self.assertIn("HT1", trays)
+            self.assertEqual(rep["tray_now"], (32 << 8) | 6)
+
+
+
 

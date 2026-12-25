@@ -54,7 +54,8 @@ class GcodeModalState:
         "layer_num", "x", "y", "z_cur", "layer_z", "layer_h", "layer_h_set",
         "have_xy", "abs_xy", "abs_e", "last_e",
         "feat", "speed", "line_w", "accel", "max_accel",
-        "nozzle_temp", "bed_temp", "fan_pct", "retracted", "fil",
+        "nozzle_temp", "bed_temp", "chamber_temp", "fan_pct", "retracted", "fil",
+        "active_tool", "tool_temps", "tools_used", "tool_swaps", "m620_swaps",
     )
 
     def __init__(self, nozzle_temp=220.0, speed=50.0):
@@ -76,15 +77,22 @@ class GcodeModalState:
         self.max_accel = 0.0
         self.nozzle_temp = nozzle_temp
         self.bed_temp = 0.0
+        self.chamber_temp = 0.0
         self.fan_pct = 0.0          # part cooling fan 0..100%
         self.retracted = False
         self.fil = 0
+        self.active_tool = 0
+        self.tool_temps = {}
+        self.tools_used = set()
+        self.tool_swaps = 0
+        self.m620_swaps = 0
 
     def snapshot(self):
         return (
             self.x, self.y, self.z_cur, self.have_xy, self.abs_xy, self.abs_e, self.last_e,
             self.feat, self.speed, self.line_w, self.accel,
-            self.nozzle_temp, self.bed_temp, self.fan_pct, self.retracted, self.fil,
+            self.nozzle_temp, self.bed_temp, self.chamber_temp, self.fan_pct, self.retracted, self.fil,
+            self.active_tool, dict(self.tool_temps),
         )
 
     @classmethod
@@ -93,8 +101,10 @@ class GcodeModalState:
         (
             st.x, st.y, st.z_cur, st.have_xy, st.abs_xy, st.abs_e, st.last_e,
             st.feat, st.speed, st.line_w, st.accel,
-            st.nozzle_temp, st.bed_temp, st.fan_pct, st.retracted, st.fil,
+            st.nozzle_temp, st.bed_temp, st.chamber_temp, st.fan_pct, st.retracted, st.fil,
+            st.active_tool, tool_temps,
         ) = snap
+        st.tool_temps = dict(tool_temps)
         st.layer_z = st.z_cur
         return st
 
@@ -163,14 +173,23 @@ class GcodeModalState:
             return True, None
         if cmd in ("M104", "M109"):
             tv = None
+            t_idx = None
             for tok in parts[1:]:
                 if tok.startswith("S") and len(tok) > 1:
                     try:
                         tv = float(tok[1:])
                     except ValueError:
                         pass
+                elif tok.startswith("T") and len(tok) > 1:
+                    try:
+                        t_idx = int(tok[1:])
+                    except ValueError:
+                        pass
             if tv is not None and tv > 0:
-                self.nozzle_temp = tv
+                target_tool = t_idx if t_idx is not None else self.active_tool
+                self.tool_temps[target_tool] = tv
+                if t_idx is None or t_idx == self.active_tool:
+                    self.nozzle_temp = tv
             return True, tv
         if cmd in ("M140", "M190"):
             tv = None
@@ -182,6 +201,18 @@ class GcodeModalState:
                         pass
             if tv is not None and tv > 0:
                 self.bed_temp = tv
+            return True, tv
+        if cmd in ("M141", "M191"):
+            tv = None
+            for tok in parts[1:]:
+                if tok.startswith("S") and len(tok) > 1:
+                    try:
+                        tv = float(tok[1:])
+                    except ValueError:
+                        pass
+            if tv is not None and tv > 0:
+                if tv > self.chamber_temp:
+                    self.chamber_temp = tv
             return True, tv
         if cmd == "M106":
             p_idx = 1
@@ -231,11 +262,19 @@ class GcodeModalState:
                     if idx < 254:
                         self.fil = idx
                         new_fil = idx
+            if new_fil is not None:
+                self.m620_swaps += 1
             return True, new_fil
         if cmd.startswith("T") and cmd[1:].isdigit():
             idx = int(cmd[1:])
             if idx < 254:
+                if self.tools_used and idx != self.active_tool:
+                    self.tool_swaps += 1
+                self.tools_used.add(idx)
+                self.active_tool = idx
                 self.fil = idx
+                if idx in self.tool_temps:
+                    self.nozzle_temp = self.tool_temps[idx]
                 return True, idx
             return True, None
         return False, None
@@ -629,6 +668,12 @@ def parse(path, plate=None):
         "bbox": bbox,
         "max_accel": st.max_accel,
         "m900_events": m900_events,
+        "tool_temps": dict(st.tool_temps),
+        "tools_used": sorted(st.tools_used),
+        "tool_count": len(st.tools_used) if st.tools_used else 1,
+        "tool_swaps": st.tool_swaps,
+        "m620_swaps": st.m620_swaps,
+        "chamber_temp": st.chamber_temp,
     }
 
 
@@ -987,11 +1032,19 @@ def extract_layer_gcode(gcode_index, target_layer):
                     if abs(info - old_nt) >= 0.5:
                         changed.append("temp")
                     tag = "temp"
-                    plain = ("Wait for nozzle → %.0f °C" if cmd == "M109" else "Nozzle temp → %.0f °C") % info
+                    t_tok = next((tok for tok in parts[1:] if tok.startswith("T") and tok[1:].isdigit()), None)
+                    lbl = ("nozzle %s" % t_tok) if t_tok else "nozzle"
+                    plain = (("Wait for %s → %.0f °C" if cmd == "M109" else "%s temp → %.0f °C") % (lbl, info))
+                    if cmd == "M104":
+                        plain = plain[0].upper() + plain[1:]
             elif cmd in ("M140", "M190"):
                 if info is not None and info > 0:
                     tag = "temp"
                     plain = ("Wait for bed → %.0f °C" if cmd == "M190" else "Bed temp → %.0f °C") % info
+            elif cmd in ("M141", "M191"):
+                if info is not None and info > 0:
+                    tag = "temp"
+                    plain = ("Wait for chamber → %.0f °C" if cmd == "M191" else "Chamber temp → %.0f °C") % info
             elif cmd == "M106":
                 p_idx, s_val = info
                 if s_val is not None:

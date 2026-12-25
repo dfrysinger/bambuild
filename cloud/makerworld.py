@@ -62,6 +62,57 @@ CUTTER_ZONE = (0.0, 0.0, 20.0, 30.0)
 PRIME_TOWER_ZONE = (160.0, 195.0, 256.0, 256.0)
 
 
+def _prime_tower_zone_for_bed(bed_w, bed_d):
+    """Compute top-right prime tower keep-out zone relative to bed size (matches PRIME_TOWER_ZONE on 256x256)."""
+    bw = float(bed_w)
+    bd = float(bed_d)
+    tw = min(96.0, bw * 0.375)
+    td = min(61.0, bd * 0.24)
+    return (round(bw - tw, 3), round(bd - td, 3), bw, bd)
+
+
+def _resolve_printer_geometry(printer_model=None, bed_mm=None, exclude_mm=None, bed=None):
+    """Resolve (bed_w, bed_d, exclude_zone_or_None, prime_tower_zone) with P1S 256x256 backwards-compatible defaults."""
+    bw = P1S_BED_MM
+    bd = P1S_BED_MM
+    excl = CUTTER_ZONE
+    if printer_model:
+        try:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from workspace import printers as _ws_printers
+            caps = _ws_printers.printer_capabilities_for_model(printer_model)
+            cb = caps.get("bed_mm")
+            if isinstance(cb, (list, tuple)) and len(cb) >= 2:
+                bw, bd = float(cb[0]), float(cb[1])
+            ce = caps.get("exclude_mm")
+            if isinstance(ce, (list, tuple)) and len(ce) >= 4 and (float(ce[2]) > float(ce[0]) and float(ce[3]) > float(ce[1])):
+                excl = (float(ce[0]), float(ce[1]), float(ce[2]), float(ce[3]))
+            else:
+                excl = None
+        except Exception:
+            pass
+    if bed is not None and bed_mm is None:
+        if isinstance(bed, (list, tuple)) and len(bed) >= 2:
+            bw, bd = float(bed[0]), float(bed[1])
+        else:
+            bw = bd = float(bed)
+    if bed_mm is not None:
+        if isinstance(bed_mm, (list, tuple)) and len(bed_mm) >= 2:
+            bw, bd = float(bed_mm[0]), float(bed_mm[1])
+        else:
+            bw = bd = float(bed_mm)
+    if exclude_mm is not None:
+        if isinstance(exclude_mm, (list, tuple)) and len(exclude_mm) >= 4 and (
+            float(exclude_mm[2]) > float(exclude_mm[0]) and float(exclude_mm[3]) > float(exclude_mm[1])
+        ):
+            excl = (float(exclude_mm[0]), float(exclude_mm[1]), float(exclude_mm[2]), float(exclude_mm[3]))
+        else:
+            excl = None
+    return bw, bd, excl, _prime_tower_zone_for_bed(bw, bd)
+
+
 class MakerWorldError(Exception):
     def __init__(self, msg, exit_code=6):
         super().__init__(msg)
@@ -175,7 +226,7 @@ def fetch_design(url_or_id):
     }
 
 
-def _pick_instance(instances, instance_id=None):
+def _pick_instance(instances, instance_id=None, printer_model=None, bed_mm=None):
     if not instances:
         raise MakerWorldError("no published print profiles (instances) found for this model", exit_code=4)
     if instance_id is not None:
@@ -188,21 +239,66 @@ def _pick_instance(instances, instance_id=None):
             % (want, ", ".join(str(i.get("id")) for i in instances)),
             exit_code=4,
         )
+
+    bw, bd, _, _ = _resolve_printer_geometry(printer_model=printer_model, bed_mm=bed_mm)
+    norm_model = ""
+    if printer_model:
+        try:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from workspace import printers as _ws_printers
+            norm_model = _ws_printers.normalize_printer_model(printer_model)
+        except Exception:
+            norm_model = str(printer_model).strip().upper()
+
+    is_mini = (norm_model == "A1_MINI") or (min(bw, bd) <= 190.0)
+    is_large = max(bw, bd) >= 300.0
+
+    if is_mini:
+        for ins in instances:
+            title = (ins.get("title") or "").lower()
+            if any(k in title for k in ("a1 mini", "a1m", "mini", "180")):
+                return ins
+        return instances[0]
+
+    # Prefer exact target model mention (excluding mini profiles on non-mini beds)
+    if norm_model:
+        tok = norm_model.lower().replace("_", " ")
+        tok_compact = norm_model.lower().replace("_", "")
+        for ins in instances:
+            title = (ins.get("title") or "").lower()
+            if "mini" in title:
+                continue
+            if tok in title or tok_compact in title:
+                return ins
+
+    preferred = ("h2d", "h2c", "h2s", "h3c", "a2l", "350", "340", "330", "320") if is_large else (
+        "p1s", "p1p", "p2s", "p3c", "x1", "a1", "256", "standard"
+    )
     for ins in instances:
         title = (ins.get("title") or "").lower()
         if "mini" in title:
             continue
-        if any(k in title for k in ("p1s", "p1p", "x1", "a1", "256", "standard")):
+        if any(k in title for k in preferred):
+            return ins
+    if is_large:
+        for ins in instances:
+            title = (ins.get("title") or "").lower()
+            if "mini" not in title and any(k in title for k in ("p1s", "x1", "256", "standard")):
+                return ins
+    for ins in instances:
+        if "mini" not in (ins.get("title") or "").lower():
             return ins
     return instances[0]
 
 
-def download_3mf(url_or_id, instance_id=None, out_path=None, out_dir=None):
+def download_3mf(url_or_id, instance_id=None, out_path=None, out_dir=None, printer_model=None, bed_mm=None):
     """Download a MakerWorld print profile .3mf via the authenticated Bambu Cloud API."""
     tok = _load_bearer_token(required=True)
     design = fetch_design(url_or_id)
     mid = design["model_id"]
-    picked = _pick_instance(design["instances"], instance_id=instance_id)
+    picked = _pick_instance(design["instances"], instance_id=instance_id, printer_model=printer_model, bed_mm=bed_mm)
     iid = picked["id"]
 
     dl = _get_json("%s/instance/%s/f3mf?type=download" % (API_BASE, iid), token=tok)
@@ -455,14 +551,20 @@ def _rects_overlap(a, b):
     return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
 
 
-def _pack_rectangles(items, gap=6.0, reserve_tower=False, bed=P1S_BED_MM, margin=12.0):
-    """Deterministic collision-free 2D bottom-left packer avoiding the cutter zone (and optional prime tower).
+def _pack_rectangles(items, gap=6.0, reserve_tower=False, bed=None, margin=12.0,
+                     bed_mm=None, exclude_mm=None, printer_model=None):
+    """Deterministic collision-free 2D bottom-left packer avoiding exclusion zone (and optional prime tower).
 
     `items`: list of (key, width, depth). Returns {key: (cx, cy)}.
     """
-    forbidden = [CUTTER_ZONE]
+    bw, bd, excl, pt_zone = _resolve_printer_geometry(
+        printer_model=printer_model, bed_mm=bed_mm, exclude_mm=exclude_mm, bed=bed,
+    )
+    forbidden = []
+    if excl is not None:
+        forbidden.append(excl)
     if reserve_tower:
-        forbidden.append(PRIME_TOWER_ZONE)
+        forbidden.append(pt_zone)
 
     ordered = sorted(items, key=lambda it: (-(it[1] * it[2]), -max(it[1], it[2])))
     step = 4.0
@@ -473,9 +575,9 @@ def _pack_rectangles(items, gap=6.0, reserve_tower=False, bed=P1S_BED_MM, margin
         for key, w, d in ordered:
             best = None
             y = margin
-            while y + d <= bed - margin + 1e-6:
+            while y + d <= bd - margin + 1e-6:
                 x = margin
-                while x + w <= bed - margin + 1e-6:
+                while x + w <= bw - margin + 1e-6:
                     cand = (x, y, x + w, y + d)
                     padded = (x - gap, y - gap, x + w + gap, y + d + gap)
                     if not any(_rects_overlap(cand, f) for f in forbidden) and not any(
@@ -498,7 +600,7 @@ def _pack_rectangles(items, gap=6.0, reserve_tower=False, bed=P1S_BED_MM, margin
     if result is None:
         raise MakerWorldError(
             "selected parts do not fit onto one %.0fx%.0f mm plate (failed placing %s %.1fx%.1f mm)"
-            % (bed, bed, fail_key, fail_w, fail_d),
+            % (bw, bd, fail_key, fail_w, fail_d),
             exit_code=4,
         )
 
@@ -507,14 +609,14 @@ def _pack_rectangles(items, gap=6.0, reserve_tower=False, bed=P1S_BED_MM, margin
     min_y = min(p[1] for p in placed)
     max_x = max(p[2] for p in placed)
     max_y = max(p[3] for p in placed)
-    dx = (bed / 2.0) - (min_x + max_x) / 2.0
-    dy = (bed / 2.0) - (min_y + max_y) / 2.0
+    dx = (bw / 2.0) - (min_x + max_x) / 2.0
+    dy = (bd / 2.0) - (min_y + max_y) / 2.0
     for scale in (1.0, 0.5):
         sdx, sdy = dx * scale, dy * scale
         shifted = [(p[0] + sdx, p[1] + sdy, p[2] + sdx, p[3] + sdy) for p in placed]
         if all(
             s[0] >= margin - 1e-6 and s[1] >= margin - 1e-6
-            and s[2] <= bed - margin + 1e-6 and s[3] <= bed - margin + 1e-6
+            and s[2] <= bw - margin + 1e-6 and s[3] <= bd - margin + 1e-6
             and not any(_rects_overlap(s, f) for f in forbidden)
             for s in shifted
         ):
@@ -530,7 +632,8 @@ def _resolve_bed_type(bed):
     return BED_TYPE_ALIASES.get(key, str(bed).strip())
 
 
-def remix_plate(src_3mf, out_3mf, picks, plate_name="Custom Plate", bed_type=None, gap_mm=6.0):
+def remix_plate(src_3mf, out_3mf, picks, plate_name="Custom Plate", bed_type=None, gap_mm=6.0,
+                printer_model=None, bed_mm=None, exclude_mm=None):
     """Extract picked objects across plates, set extruders/rotations, auto-pack onto Plate 1, and write a clean .3mf."""
     src = os.path.abspath(os.path.expanduser(src_3mf))
     dst = os.path.abspath(os.path.expanduser(out_3mf))
@@ -611,7 +714,13 @@ def remix_plate(src_3mf, out_3mf, picks, plate_name="Custom Plate", bed_type=Non
             extruders_used.add(str(ext or orig_ext))
 
         reserve_tower = has_paint or len(extruders_used) > 1
-        centers = _pack_rectangles(pack_inputs, gap=gap_mm, reserve_tower=reserve_tower)
+        bw, bd, _, pt_zone = _resolve_printer_geometry(
+            printer_model=printer_model, bed_mm=bed_mm, exclude_mm=exclude_mm,
+        )
+        centers = _pack_rectangles(
+            pack_inputs, gap=gap_mm, reserve_tower=reserve_tower,
+            printer_model=printer_model, bed_mm=bed_mm, exclude_mm=exclude_mm,
+        )
 
         # Rebuild 3D/3dmodel.model resources & build
         for o in list(res.findall("{%s}object" % NS_M)):
@@ -709,10 +818,14 @@ def remix_plate(src_3mf, out_3mf, picks, plate_name="Custom Plate", bed_type=Non
                 for tk in ("hot_plate_temp", "hot_plate_temp_initial_layer"):
                     if isinstance(cfg.get(tk), list) and len(cfg[tk]) == len(ftypes):
                         cfg[tk] = ["65" if t == "PLA" else v for t, v in zip(ftypes, cfg[tk])]
+        wx_val = round(pt_zone[0] + 5.0, 3)
+        wy_val = round(bd - 39.028, 3)
+        wx_str = str(int(wx_val)) if abs(wx_val - round(wx_val)) < 1e-6 else ("%g" % wx_val)
+        wy_str = str(int(wy_val)) if abs(wy_val - round(wy_val)) < 1e-6 else ("%g" % wy_val)
         if "wipe_tower_x" in cfg and isinstance(cfg["wipe_tower_x"], list):
-            cfg["wipe_tower_x"] = ["165"]
+            cfg["wipe_tower_x"] = [wx_str]
         if "wipe_tower_y" in cfg and isinstance(cfg["wipe_tower_y"], list):
-            cfg["wipe_tower_y"] = ["216.972"]
+            cfg["wipe_tower_y"] = [wy_str]
 
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
         tmp = dst + ".tmp"
@@ -758,7 +871,8 @@ def main(argv=None):
 
     s = sub.add_parser("download", help="download a profile .3mf via your Bambu Cloud token")
     s.add_argument("model", help="MakerWorld URL or numeric model ID")
-    s.add_argument("--instance", help="profile instance ID (defaults to best P1/X1/A1 profile)")
+    s.add_argument("--instance", help="profile instance ID (defaults to best compatible profile)")
+    s.add_argument("--printer-model", help="target printer model (e.g. 'A1 mini', 'P3C', 'H2D')")
     s.add_argument("--out", help="destination .3mf file path")
     s.add_argument("--dir", help="destination directory (default ~/.bam-agent/downloads)")
 
@@ -772,6 +886,7 @@ def main(argv=None):
                    help="object pick ID[:EXTRUDER[@ROT_DEG]] (repeatable; duplicate IDs clone cleanly)")
     s.add_argument("--plate-name", default="Custom Plate")
     s.add_argument("--bed", help="bed type override: smooth, textured, cool, supertack")
+    s.add_argument("--printer-model", help="target printer model for bed & exclusion geometry")
     s.add_argument("--gap", type=float, default=6.0, help="minimum part spacing in mm (default 6)")
 
     a = ap.parse_args(argv)
@@ -779,11 +894,13 @@ def main(argv=None):
         if a.cmd == "info":
             res = fetch_design(a.model)
         elif a.cmd == "download":
-            res = download_3mf(a.model, instance_id=a.instance, out_path=a.out, out_dir=a.dir)
+            res = download_3mf(a.model, instance_id=a.instance, out_path=a.out, out_dir=a.dir,
+                               printer_model=a.printer_model)
         elif a.cmd == "parts":
             res = inspect_3mf(a.file)
         elif a.cmd == "remix":
-            res = remix_plate(a.file, a.out, a.pick, plate_name=a.plate_name, bed_type=a.bed, gap_mm=a.gap)
+            res = remix_plate(a.file, a.out, a.pick, plate_name=a.plate_name, bed_type=a.bed, gap_mm=a.gap,
+                              printer_model=a.printer_model)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     except MakerWorldError as e:

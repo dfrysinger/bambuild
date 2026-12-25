@@ -3792,9 +3792,19 @@ class WorkspaceHub:
         """Resolve ordered filament JSON paths for CLI --load-filaments from active mapping + overrides."""
         if not mapping:
             return []
-        profiles = filaments.load_bambu_profiles()
-        by_id = {p["id"]: p for p in profiles}
-        by_name = {p["name"]: p for p in profiles}
+        printer_model = None
+        try:
+            pr = self.printer_mgr.get(printer_id)
+            printer_model = pr.get("model")
+        except (KeyError, AttributeError):
+            pass
+        all_profiles = filaments.load_bambu_profiles()
+        compat_profiles = (
+            filaments.load_bambu_profiles(printer_model=printer_model)
+            if printer_model else all_profiles
+        )
+        by_id = {p["id"]: p for p in all_profiles}
+        by_name = {p["name"]: p for p in all_profiles}
         overrides = filaments.load_ams_overrides().get(str(printer_id)) or {}
         out_dir = os.path.join(tempfile.gettempdir(), "bam-agent-resolved-filaments")
         os.makedirs(out_dir, exist_ok=True)
@@ -3810,7 +3820,10 @@ class WorkspaceHub:
                 any_custom = True
             prof = by_id.get(pid) or by_name.get(pnm)
             if not prof and m.get("expected_material"):
-                mat_cands = [p for p in profiles if p["material"].upper().startswith(str(m["expected_material"]).upper())]
+                want_mat = str(m["expected_material"]).upper()
+                mat_cands = [p for p in compat_profiles if p["material"].upper().startswith(want_mat)]
+                if not mat_cands:
+                    mat_cands = [p for p in all_profiles if p["material"].upper().startswith(want_mat)]
                 if mat_cands:
                     prof = mat_cands[0]
             if prof:

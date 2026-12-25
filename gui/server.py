@@ -50,6 +50,7 @@ ACTIONS = {
     "stop": lambda d, a, dry: d.stop(dry_run=dry),
     "load": lambda d, a, dry: d.load(a["slot"], dry_run=dry),
     "unload": lambda d, a, dry: d.unload(a.get("slot"), dry_run=dry),
+    "ams-get": lambda d, a, dry: d.ams_get(a["slot"]),
     "ams-set": lambda d, a, dry: d.ams_set(a["slot"], colour=a.get("colour"), vendor=a.get("vendor"),
                                            preset=a.get("preset"), dry_run=dry),
 }
@@ -66,13 +67,20 @@ def _run_action(cmd, args, dry):
         ev = None
         try:
             with evidence.run(cmd, args, dry) as ev:
+                printer_name = args.get("printer_name")
+                printer_model = args.get("printer_model")
                 if cmd == "print":
                     r = printjob.send(args["file"], timelapse=args.get("timelapse", False),
                                       bed_leveling=args.get("bed_leveling", True), mapping=args.get("mapping"),
                                       dry_run=dry, plate=args.get("plate"), skip_objects=args.get("skip_objects"),
-                                      pre_sliced=bool(args.get("pre_sliced", False)))
+                                      pre_sliced=bool(args.get("pre_sliced", False)),
+                                      printer_name=printer_name, printer_model=printer_model)
                 elif cmd in ACTIONS:
-                    r = ACTIONS[cmd](device.Device(), args, dry)
+                    d = device.Device()
+                    if printer_name:
+                        d.show_device_tab()
+                        d.verify_selected_printer(printer_name, expected_model=printer_model)
+                    r = ACTIONS[cmd](d, args, dry)
                 else:
                     raise bsapp.GuiError("unknown command %r" % cmd, exit_code=64)
                 if ev.data["claim"] is None:
@@ -141,8 +149,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             return self.send_json(400, {"ok": False, "error": "bad json", "exit_code": 64})
         cmd = body.get("cmd")
-        log("action", cmd, json.dumps(body.get("args") or {}), "dry" if body.get("dry_run") else "")
-        code, r = run_action(cmd, body.get("args") or {}, bool(body.get("dry_run")))
+        args = dict(body.get("args") or {})
+        if body.get("printer_name") and "printer_name" not in args:
+            args["printer_name"] = body.get("printer_name")
+        if body.get("printer_model") and "printer_model" not in args:
+            args["printer_model"] = body.get("printer_model")
+        log("action", cmd, json.dumps(args), "dry" if body.get("dry_run") else "")
+        code, r = run_action(cmd, args, bool(body.get("dry_run")))
         log("  ->", code, json.dumps(r, default=str)[:300])
         r["exit_code"] = code
         self.send_json(200, r)
