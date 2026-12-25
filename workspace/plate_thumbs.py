@@ -268,6 +268,147 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
 _render_plate_thumb_png = render_plate_thumb_png
 
 
+def _extract_part_triangles_3d(p, buf, large_cap=12000, small_cap=4000):
+    """Extract area-filtered 3D triangles (with live `asm_mat` delta & `PCOL` vertex paint) from one part buffer."""
+    if not buf or len(buf) < 8:
+        return []
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    v_end = 8 + nv * 12
+    if len(buf) < v_end:
+        return []
+
+    rel = None
+    cur_m = p.get("asm_mat")
+    buf_m = p.get("buf_mat")
+    if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
+        if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
+            inv_b = threemf.mat_inv(buf_m)
+            if inv_b is not None:
+                rel = threemf.mat_mul(cur_m, inv_b)
+
+    verts = array.array("f")
+    verts.frombytes(buf[8:v_end])
+    if rel is not None:
+        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+        def _vtx(idx):
+            b = idx * 3
+            x, y, z = verts[b], verts[b + 1], verts[b + 2]
+            return (
+                m0 * x + m1 * y + m2 * z + m3,
+                m4 * x + m5 * y + m6 * z + m7,
+                m8 * x + m9 * y + m10 * z + m11,
+            )
+    else:
+        def _vtx(idx):
+            b = idx * 3
+            return (verts[b], verts[b + 1], verts[b + 2])
+
+    i_end = v_end + (ni * 4 if ni > 0 else 0)
+    pcol_off = None
+    pcol_n = 0
+    if len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
+        pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
+        if len(buf) >= i_end + 8 + pcol_n * 3:
+            pcol_off = i_end + 8
+
+    large_3d = []
+    small_3d = []
+    if ni > 0 and len(buf) >= i_end:
+        idxs = array.array("I")
+        idxs.frombytes(buf[v_end:i_end])
+        n_tris = ni // 3
+        for t_idx in range(n_tris):
+            ti = t_idx * 3
+            i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
+            if i0 >= nv or i1 >= nv or i2 >= nv:
+                continue
+            p0 = _vtx(i0)
+            p1 = _vtx(i1)
+            p2 = _vtx(i2)
+            ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            cx = ay * bz - az_ * by
+            cy = az_ * bx - ax * bz
+            cz = ax * by - ay * bx
+            a3_sq = cx * cx + cy * cy + cz * cz
+            if a3_sq < 0.0004:
+                continue
+            if pcol_off is not None and t_idx < pcol_n:
+                co = pcol_off + t_idx * 3
+                tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
+            else:
+                tri = (p0, p1, p2)
+            if a3_sq >= 0.25:
+                large_3d.append(tri)
+            else:
+                small_3d.append(tri)
+    else:
+        n_tris = nv // 3
+        for t_idx in range(n_tris):
+            v0 = t_idx * 3
+            p0 = _vtx(v0)
+            p1 = _vtx(v0 + 1)
+            p2 = _vtx(v0 + 2)
+            ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            cx = ay * bz - az_ * by
+            cy = az_ * bx - ax * bz
+            cz = ax * by - ay * bx
+            a3_sq = cx * cx + cy * cy + cz * cz
+            if a3_sq < 0.0004:
+                continue
+            if pcol_off is not None and t_idx < pcol_n:
+                co = pcol_off + t_idx * 3
+                tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
+            else:
+                tri = (p0, p1, p2)
+            if a3_sq >= 0.25:
+                large_3d.append(tri)
+            else:
+                small_3d.append(tri)
+
+    if len(large_3d) > large_cap:
+        l_step = max(1, len(large_3d) // large_cap)
+        large_3d = large_3d[::l_step]
+    if len(small_3d) > small_cap:
+        s_step = max(1, len(small_3d) // small_cap)
+        small_3d = small_3d[::s_step]
+    return large_3d + small_3d
+
+
+def render_parts_thumb_png(asm_data, part_ids=None, size=72):
+    """Render a crisp isometric 3D shaded PNG thumbnail for a specific subset of part IDs."""
+    if not asm_data:
+        return None
+    parts = asm_data.get("parts") or []
+    buffers = asm_data.get("buffers") or {}
+    id_set = set(part_ids) if part_ids is not None else None
+    picked = [
+        p for p in parts
+        if buffers.get(p.get("id")) and (id_set is None or p.get("id") in id_set)
+    ]
+    if not picked:
+        return None
+    small_cap = max(1200, min(4000, 12000 // max(1, len(picked))))
+    large_cap = max(3000, min(12000, 24000 // max(1, len(picked))))
+    objs = []
+    for p in picked:
+        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
+        if not t3:
+            continue
+        objs.append({
+            "hidden": False,
+            "bbox": p.get("bbox"),
+            "color_hex": p.get("color_hex"),
+            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
+        })
+    if not objs:
+        return None
+    return render_plate_thumb_png(objs, size=size, elev_deg=30.0, z_bias=0.0)
+
+
 def render_assembly_thumb_png(asm_data, size=180):
     """Render an isometric 3D shaded PNG thumbnail directly from a loaded assembly dict.
 
@@ -286,113 +427,7 @@ def render_assembly_thumb_png(asm_data, size=180):
     large_cap = max(4000, min(18000, 36000 // max(1, len(visible_parts))))
     objs = []
     for p in visible_parts:
-        buf = buffers.get(p["id"])
-        if not buf or len(buf) < 8:
-            continue
-        nv, ni = struct.unpack_from("<II", buf, 0)
-        v_end = 8 + nv * 12
-        if len(buf) < v_end:
-            continue
-
-        rel = None
-        cur_m = p.get("asm_mat")
-        buf_m = p.get("buf_mat")
-        if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
-            if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
-                inv_b = threemf.mat_inv(buf_m)
-                if inv_b is not None:
-                    rel = threemf.mat_mul(cur_m, inv_b)
-
-        verts = array.array("f")
-        verts.frombytes(buf[8:v_end])
-        if rel is not None:
-            m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
-            m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
-            m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
-            def _vtx(idx):
-                b = idx * 3
-                x, y, z = verts[b], verts[b + 1], verts[b + 2]
-                return (
-                    m0 * x + m1 * y + m2 * z + m3,
-                    m4 * x + m5 * y + m6 * z + m7,
-                    m8 * x + m9 * y + m10 * z + m11,
-                )
-        else:
-            def _vtx(idx):
-                b = idx * 3
-                return (verts[b], verts[b + 1], verts[b + 2])
-
-        i_end = v_end + (ni * 4 if ni > 0 else 0)
-        pcol_off = None
-        pcol_n = 0
-        if len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
-            pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
-            if len(buf) >= i_end + 8 + pcol_n * 3:
-                pcol_off = i_end + 8
-
-        large_3d = []
-        small_3d = []
-        if ni > 0 and len(buf) >= i_end:
-            idxs = array.array("I")
-            idxs.frombytes(buf[v_end:i_end])
-            n_tris = ni // 3
-            for t_idx in range(n_tris):
-                ti = t_idx * 3
-                i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
-                if i0 >= nv or i1 >= nv or i2 >= nv:
-                    continue
-                p0 = _vtx(i0)
-                p1 = _vtx(i1)
-                p2 = _vtx(i2)
-                ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                cx = ay * bz - az_ * by
-                cy = az_ * bx - ax * bz
-                cz = ax * by - ay * bx
-                a3_sq = cx * cx + cy * cy + cz * cz
-                if a3_sq < 0.0004:
-                    continue
-                if pcol_off is not None and t_idx < pcol_n:
-                    co = pcol_off + t_idx * 3
-                    tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
-                else:
-                    tri = (p0, p1, p2)
-                if a3_sq >= 0.25:
-                    large_3d.append(tri)
-                else:
-                    small_3d.append(tri)
-        else:
-            n_tris = nv // 3
-            for t_idx in range(n_tris):
-                v0 = t_idx * 3
-                p0 = _vtx(v0)
-                p1 = _vtx(v0 + 1)
-                p2 = _vtx(v0 + 2)
-                ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-                bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-                cx = ay * bz - az_ * by
-                cy = az_ * bx - ax * bz
-                cz = ax * by - ay * bx
-                a3_sq = cx * cx + cy * cy + cz * cz
-                if a3_sq < 0.0004:
-                    continue
-                if pcol_off is not None and t_idx < pcol_n:
-                    co = pcol_off + t_idx * 3
-                    tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
-                else:
-                    tri = (p0, p1, p2)
-                if a3_sq >= 0.25:
-                    large_3d.append(tri)
-                else:
-                    small_3d.append(tri)
-
-        if len(large_3d) > large_cap:
-            l_step = max(1, len(large_3d) // large_cap)
-            large_3d = large_3d[::l_step]
-        if len(small_3d) > small_cap:
-            s_step = max(1, len(small_3d) // small_cap)
-            small_3d = small_3d[::s_step]
-        t3 = large_3d + small_3d
+        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
         objs.append({
             "hidden": False,
             "bbox": p.get("bbox"),

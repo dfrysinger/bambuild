@@ -2058,6 +2058,31 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertTrue(png1.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertNotEqual(png1, png0)
 
+            # Per-part & multi-subpart thumbnails render valid RGBA PNGs in both plate and assembly scopes
+            pm = hub.print_meta(hub.plates[0]["id"])
+            am = hub.assembly_meta()
+            p_ids = [p["id"] for p in pm["parts"]]
+            a_ids = [p["id"] for p in am["parts"]]
+            self.assertGreaterEqual(len(p_ids), 2)
+            pt_all = hub.part_thumb("plate", p_ids, plate_id=hub.plates[0]["id"])
+            pt_sub = hub.part_thumb("plate", [p_ids[0]], plate_id=hub.plates[0]["id"])
+            at_sub = hub.part_thumb("assembly", [a_ids[0]])
+            for img in (pt_all, pt_sub, at_sub):
+                self.assertIsNotNone(img)
+                self.assertTrue(img.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertGreater(len(img), 200)
+            self.assertIs(hub.part_thumb("plate", [p_ids[0]], plate_id=hub.plates[0]["id"]), pt_sub)
+
+            # Project payload exposes assembly_thumb_sig and total_object_count
+            st = hub.snapshot_state()
+            self.assertTrue(st["projects"])
+            self.assertTrue(st["projects"][0].get("assembly_thumb_sig"))
+            self.assertGreaterEqual(st["projects"][0].get("total_object_count", 0), 1)
+            # assembly_thumb accepts explicit project_id
+            proj_png = hub.assembly_thumb(project_id=st["projects"][0]["id"])
+            self.assertIsNotNone(proj_png)
+            self.assertTrue(proj_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

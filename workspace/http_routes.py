@@ -446,9 +446,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, hub.fs_list_favorites())
             return
         if p == "/api/assembly/thumb":
-            png = hub.assembly_thumb()
+            proj_q = qs.get("project_id", [None])[0]
+            png = hub.assembly_thumb(project_id=proj_q)
             if png is None:
                 self._send_json(404, {"ok": False, "error": "assembly thumbnail not found"})
+            else:
+                cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
+                self._send_bytes(200, png, "image/png", cache_control=cc)
+            return
+        if p == "/api/parts/thumb":
+            scope_q = qs.get("scope", ["plate"])[0]
+            pl_q = qs.get("plate_id", [None])[0]
+            ids_raw = qs.get("ids", [""])[0]
+            pids = [x for x in ids_raw.split(",") if x]
+            png = hub.part_thumb(scope_q, pids, plate_id=pl_q)
+            if png is None:
+                self._send_json(404, {"ok": False, "error": "part thumbnail not found"})
             else:
                 cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
                 self._send_bytes(200, png, "image/png", cache_control=cc)

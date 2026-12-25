@@ -7,11 +7,13 @@ import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
 export function createPlatesUI(ctx) {
   const {
-    $, getState, getPrintMeta, printView, toast, openFilePicker,
+    $, getState, getPrintMeta, getAsmMeta, printView, asmView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
     onTransformsIdle, onOpenColorPicker,
+    onSwitchToAssembly, onSwitchToPrint, onAssemblyExplodeChange, onAssemblyToggleVisibility,
+    onAssemblySelectParts, describePartFilament,
   } = ctx;
 
   const packOpts = {
@@ -24,6 +26,8 @@ export function createPlatesUI(ctx) {
   };
 
   let expandedPlateIds = new Set();
+  const expandedAsmProjectIds = new Set();
+  const expandedMultiPartKeys = new Set();
   let selectMode = false;
   let plateSelectMode = false;
   let selectedPlateIds = new Set();
@@ -33,6 +37,7 @@ export function createPlatesUI(ctx) {
   let desiredShowLoading = false;
   let selectInFlight = false;
   const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
+  const partThumbImgCache = new Map(); // partThumbUrl -> decoded HTMLImageElement (LRU capped)
   const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
   const projectGroupCache = new Map(); // projectId -> reconciled project folder container
   const collapsedProjectIds = new Set(); // projectId -> collapsed state
@@ -242,11 +247,16 @@ export function createPlatesUI(ctx) {
         if (curSt?.active_plate_id === targetId && curMeta?.plate_id === targetId) {
           if (pendingPlateId === targetId) pendingPlateId = null;
           if (showUi) onPlateSwitchFailed?.();
+          if (curSt?.world !== 'print') onSwitchToPrint?.();
           renderPlatesDrawer();
           continue;
         }
         try {
           const r = await apiPost('/api/plates/select', { plate_id: targetId });
+          if (r.state && r.state.world !== 'print') {
+            r.state.world = 'print';
+            onSwitchToPrint?.();
+          }
           if (desiredPlateId && desiredPlateId !== targetId) {
             // User already tapped a newer plate — skip heavy 3D canvas load for this superseded one!
             continue;
@@ -314,21 +324,25 @@ export function createPlatesUI(ctx) {
     }
   }
 
-  function groupPlateObjects(parts) {
-    // Group multi-color sub-meshes sharing the same 3MF `object_id` into one rigid plate object
-    // so part counts match `pl.object_count` consistently and eye/drag/checkbox act on the real 3MF object.
+  function groupPlateObjects(parts, { byInstance = false } = {}) {
+    // Group multi-color sub-meshes sharing the same 3MF `object_id` (and `instance_id` in Assembly)
+    // into one rigid object row while keeping `subparts` intact for split-swatch expansion.
     const byKey = new Map();
     const out = [];
     for (const p of (parts || [])) {
       const oid = p.object_id != null && String(p.object_id) !== '' ? String(p.object_id) : '';
-      const key = oid || p.id;
+      const iid = p.instance_id != null ? String(p.instance_id) : '0';
+      const key = oid ? (byInstance ? `${oid}:${iid}` : oid) : p.id;
       let g = byKey.get(key);
       if (!g) {
         g = {
           key,
           id: p.id,
           object_id: oid,
+          instance_id: p.instance_id ?? 0,
+          plate_num: p.plate_num ?? null,
           part_ids: [p.id],
+          subparts: [p],
           name: p.name,
           colors: [p.color_hex || '#60708a'],
           hidden: Boolean(p.hidden),
@@ -338,6 +352,7 @@ export function createPlatesUI(ctx) {
         out.push(g);
       } else {
         g.part_ids.push(p.id);
+        g.subparts.push(p);
         const c = p.color_hex || '#60708a';
         if (!g.colors.includes(c)) g.colors.push(c);
         g.hidden = g.hidden && Boolean(p.hidden);
@@ -496,7 +511,7 @@ export function createPlatesUI(ctx) {
     const srcPlateId = payload.type === 'plate' ? payload.plateId : payload.sourcePlateId;
 
     const findDropCard = (cx, cy) => {
-      const sel = payload.type === 'part' ? '.pl-card, .pl-new-card' : '.pl-card';
+      const sel = payload.type === 'part' ? '.pl-card:not(.pl-asm-card), .pl-new-card' : '.pl-card:not(.pl-asm-card)';
       const cards = listEl.querySelectorAll(sel);
       for (const c of cards) {
         if (c.dataset.plateId === srcPlateId) continue;
@@ -644,6 +659,7 @@ export function createPlatesUI(ctx) {
     }
 
     const allPins = (st.pins || []).filter((p) => p.mode === 'print' || p.mode === 'slice');
+    const allAsmPins = (st.pins || []).filter((p) => p.mode === 'assembly');
     const activePinId = getActivePinId ? getActivePinId() : null;
     const pinsByPlateId = new Map();
     for (const pin of allPins) {
@@ -656,6 +672,13 @@ export function createPlatesUI(ctx) {
       if (!targetPid) continue;
       if (!pinsByPlateId.has(targetPid)) pinsByPlateId.set(targetPid, []);
       pinsByPlateId.get(targetPid).push(pin);
+    }
+    const asmPinsByProjId = new Map();
+    for (const pin of allAsmPins) {
+      const targetProjId = pin.project_id || st.assembly_project_id || projects[0]?.id || null;
+      if (!targetProjId) continue;
+      if (!asmPinsByProjId.has(targetProjId)) asmPinsByProjId.set(targetProjId, []);
+      asmPinsByProjId.get(targetProjId).push(pin);
     }
     const findingsByPlateId = new Map();
     for (const pl of plates) {
@@ -856,6 +879,97 @@ export function createPlatesUI(ctx) {
     };
 
     const activeThumbUrls = new Set();
+    const activePartThumbUrls = new Set();
+    const inPrintWorld = st.world === 'print';
+    const inAsmWorld = st.world === 'assembly';
+
+    const buildPartThumbUrl = (scope, partIds, revSig, plateId = null) => {
+      if (!partIds || !partIds.length) return '';
+      const q = new URLSearchParams();
+      q.set('scope', scope);
+      if (plateId) q.set('plate_id', plateId);
+      q.set('ids', partIds.join(','));
+      if (revSig) q.set('v', revSig);
+      return `/api/parts/thumb?${q.toString()}`;
+    };
+
+    const makePartThumbEl = (url, small = false) => {
+      const box = document.createElement('span');
+      box.className = 'pl-part-thumb' + (small ? ' sm' : '');
+      if (!url) return box;
+      activePartThumbUrls.add(url);
+      let img = partThumbImgCache.get(url);
+      if (!img) {
+        img = document.createElement('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.src = url;
+        partThumbImgCache.set(url, img);
+      }
+      // Clone if already attached elsewhere in DOM, otherwise reuse cached decoded node
+      const node = img.parentNode ? img.cloneNode(true) : img;
+      box.appendChild(node);
+      return box;
+    };
+
+    const renderSubpartsList = (parentEl, obj, {
+      scope, plateId = null, revBase = '', isSubSel, isSubHidden, onSelectSub, onToggleHideSub, onPickSubColor,
+    }) => {
+      const subWrap = document.createElement('div');
+      subWrap.className = 'pl-subparts-list';
+      for (const sp of (obj.subparts || [])) {
+        const spSel = isSubSel(sp);
+        const spHid = isSubHidden(sp);
+        const spHex = sp.color_hex || '#60708a';
+        const spInfo = describePartFilament ? describePartFilament(sp.id, scope === 'assembly' ? 'assembly' : 'print') : null;
+        const spLabel = (sp.name && sp.name !== obj.name)
+          ? sp.name
+          : (spInfo?.colorName || spInfo?.label || sp.name || sp.id);
+        const subRow = document.createElement('div');
+        subRow.className = 'pl-subpart-row' + (spSel ? ' checked' : '') + (spHid ? ' is-hidden' : '');
+        const spUrl = buildPartThumbUrl(scope, [sp.id], `${revBase}:${spHex}`, plateId);
+        subRow.appendChild(makePartThumbEl(spUrl, true));
+        const swBtn = document.createElement('button');
+        swBtn.type = 'button';
+        swBtn.className = 'pl-sw pl-sw-btn sm';
+        swBtn.style.cssText = swatchStyleForColors([spHex]);
+        swBtn.title = `Change filament (${spInfo?.label || spLabel})`;
+        swBtn.setAttribute('aria-label', `Change filament for ${spLabel}`);
+        swBtn.onclick = (e) => {
+          e.stopPropagation();
+          onPickSubColor(sp, swBtn, spLabel);
+        };
+        subRow.appendChild(swBtn);
+
+        const nm = document.createElement('span');
+        nm.className = 'pl-part-nm';
+        nm.textContent = spLabel + (spHid ? ' (hidden)' : '');
+        nm.title = spInfo?.label ? `${spLabel} — ${spInfo.label}` : spLabel;
+        subRow.appendChild(nm);
+
+        const eyeBtn = document.createElement('button');
+        eyeBtn.type = 'button';
+        eyeBtn.className = `pl-sq-sm pl-part-hide ${spHid ? 'is-off' : ''}`;
+        eyeBtn.title = spHid ? 'Show sub-part' : 'Hide sub-part';
+        eyeBtn.setAttribute('aria-label', spHid ? 'Show sub-part' : 'Hide sub-part');
+        eyeBtn.innerHTML = spHid ? SVG_EYE_OFF : SVG_EYE;
+        eyeBtn.onclick = (e) => {
+          e.stopPropagation();
+          onToggleHideSub(sp, e.altKey);
+        };
+        subRow.appendChild(eyeBtn);
+
+        subRow.onclick = (e) => {
+          if (e.target.closest('.pl-sw-btn') || e.target.closest('.pl-part-hide')) return;
+          e.stopPropagation();
+          onSelectSub(sp, e);
+        };
+        subWrap.appendChild(subRow);
+      }
+      parentEl.appendChild(subWrap);
+    };
+
     const buildPartsContent = (plist, pl, mode, { animateReveal = false, cachedObjs = null } = {}) => {
       plist.innerHTML = '';
       const plViols = violationsForPlate(pl);
@@ -1001,10 +1115,14 @@ export function createPlatesUI(ctx) {
       }
       plist.appendChild(bar);
 
+      const plThumbRev = `${st.geometry_sig || ''}:${pl.thumb_sig || ''}`;
       activeObjs.forEach((obj, objIdx) => {
         const isSel = isObjSel(obj);
         const bucket = byPart.get(obj.key);
         const hasErr = Boolean(bucket?.viols?.length);
+        const hasSubparts = Array.isArray(obj.subparts) && obj.subparts.length > 1;
+        const multiKey = `plate:${pl.id}:${obj.key}`;
+        const isMultiOpen = hasSubparts && expandedMultiPartKeys.has(multiKey);
         const block = document.createElement('div');
         block.className = 'pl-part-block' + (hasErr ? ' has-err' : '');
         const row = document.createElement('div');
@@ -1017,11 +1135,31 @@ export function createPlatesUI(ctx) {
 
         row.innerHTML = `
           ${selectMode ? `<span class="pl-chk ${isSel ? 'on' : ''}">${isSel ? '✓' : ''}</span>` : ''}
-          <span class="pl-sw" style="${swatchStyleForColors(obj.colors)}"></span>
+          ${hasSubparts ? `<button type="button" class="pl-sub-exp ${isMultiOpen ? 'open' : ''}" title="${isMultiOpen ? 'Collapse color sub-parts' : 'Expand color sub-parts'}" aria-label="Toggle color sub-parts">${SVG_CHEVRON}</button>` : ''}
+          <span class="pl-part-thumb-slot"></span>
+          <button type="button" class="pl-sw pl-sw-btn" style="${swatchStyleForColors(obj.colors)}" title="Change filament / color" aria-label="Change filament for ${escapeHtml(obj.name)}"></button>
           <span class="pl-part-nm">${escapeHtml(obj.name)}${obj.hidden ? ' (hidden)' : ''}${obj.parked ? ' (parked)' : ''}</span>
           <button class="pl-sq-sm pl-part-hide ${obj.hidden ? 'is-off' : ''}" title="${obj.hidden ? 'Show part' : 'Hide part'}" aria-label="${obj.hidden ? 'Show part' : 'Hide part'}">${obj.hidden ? SVG_EYE_OFF : SVG_EYE}</button>
           <span class="pl-grip" title="Drag part onto another plate" aria-label="Drag part">${SVG_GRIP}</span>
         `;
+        const thumbSlot = row.querySelector('.pl-part-thumb-slot');
+        const objThumbUrl = buildPartThumbUrl('plate', obj.part_ids, `${plThumbRev}:${obj.colors.join(',')}`, pl.id);
+        thumbSlot.replaceWith(makePartThumbEl(objThumbUrl));
+
+        const swBtn = row.querySelector('.pl-sw-btn');
+        swBtn.onclick = (e) => {
+          e.stopPropagation();
+          onOpenColorPicker?.([...obj.part_ids], swBtn, { world: 'print', label: obj.name });
+        };
+        const subExpBtn = row.querySelector('.pl-sub-exp');
+        if (subExpBtn) {
+          subExpBtn.onclick = (e) => {
+            e.stopPropagation();
+            if (expandedMultiPartKeys.has(multiKey)) expandedMultiPartKeys.delete(multiKey);
+            else expandedMultiPartKeys.add(multiKey);
+            renderPlatesDrawer();
+          };
+        }
         row.querySelector('.pl-grip').addEventListener('pointerdown', (e) => {
           const dragIds = isSel && printView.selectedIds.size > 0
             ? [...printView.selectedIds]
@@ -1029,7 +1167,7 @@ export function createPlatesUI(ctx) {
           startPointerDrag(e, row, { type: 'part', sourcePlateId: pl.id, partIds: dragIds }, list);
         });
         row.onclick = (e) => {
-          if (dragPayload || e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip') || e.target.closest('.pl-sw')) return;
+          if (dragPayload || e.target.closest('.pl-part-hide') || e.target.closest('.pl-grip') || e.target.closest('.pl-sw-btn') || e.target.closest('.pl-sub-exp')) return;
           if (selectMode) {
             const next = new Set(printView.selectedIds);
             if (isSel) obj.part_ids.forEach((id) => next.delete(id));
@@ -1050,17 +1188,14 @@ export function createPlatesUI(ctx) {
           canvasTools?.renderSelectionUI();
           if (ctx.renderContextChip) ctx.renderContextChip();
         };
-        row.querySelector('.pl-part-hide').onclick = async (e) => {
-          e.stopPropagation();
-          const nextHidden = !obj.hidden;
-          // Optimistic UI & 3D canvas update so toggling feels instant with zero flash
-          const idSet = new Set(obj.part_ids);
+        const togglePlatePartIdsVisibility = async (targetIds, nextHidden) => {
+          const idSet = new Set(targetIds);
           activeParts.forEach((x) => { if (idSet.has(x.id)) x.hidden = nextHidden; });
           printView.setHiddenParts(activeParts.filter((x) => x.hidden).map((x) => x.id));
           renderPlatesDrawer();
           try {
             const res = await apiPost('/api/plates/parts/visibility', {
-              plate_id: pl.id, part_ids: [...obj.part_ids], hidden: nextHidden,
+              plate_id: pl.id, part_ids: [...targetIds], hidden: nextHidden,
             });
             if (res.state) await onStateUpdated(res.state, { silent: true });
           } catch (err) {
@@ -1070,7 +1205,31 @@ export function createPlatesUI(ctx) {
             toast(err.message, 2500);
           }
         };
+        row.querySelector('.pl-part-hide').onclick = (e) => {
+          e.stopPropagation();
+          togglePlatePartIdsVisibility(obj.part_ids, !obj.hidden);
+        };
         block.appendChild(row);
+        if (isMultiOpen) {
+          renderSubpartsList(block, obj, {
+            scope: 'plate',
+            plateId: pl.id,
+            revBase: plThumbRev,
+            isSubSel: (sp) => printView.selectedIds.has(sp.id),
+            isSubHidden: (sp) => Boolean(sp.hidden),
+            onSelectSub: (sp) => {
+              const onlyThis = printView.selectedIds.size === 1 && printView.selectedIds.has(sp.id);
+              printView.selectParts(onlyThis ? [] : [sp.id]);
+              if (!onlyThis) printView.frameSelection(true);
+              onCloseDrawer?.();
+              renderPlatesDrawer();
+              canvasTools?.renderSelectionUI();
+              if (ctx.renderContextChip) ctx.renderContextChip();
+            },
+            onToggleHideSub: (sp) => togglePlatePartIdsVisibility([sp.id], !sp.hidden),
+            onPickSubColor: (sp, btn, lbl) => onOpenColorPicker?.([sp.id], btn, { world: 'print', label: lbl }),
+          });
+        }
         renderPartChildren(block, bucket);
         plist.appendChild(block);
       });
@@ -1127,9 +1286,14 @@ export function createPlatesUI(ctx) {
 
       const selectPlate = () => {
         if (plateSelectMode || dragPayload) return;
-        const switching = !entry.isAct;
+        const curInPrint = getState()?.world === 'print';
+        const switching = !entry.isAct || !curInPrint;
         onCloseDrawer?.();
-        if (switching) requestPlateSwitch(entry.id, { expand: false, showUi: true });
+        if (!entry.isAct) {
+          requestPlateSwitch(entry.id, { expand: false, showUi: true });
+        } else if (switching) {
+          onSwitchToPrint?.();
+        }
       };
       main.onclick = () => {
         if (!plateSelectMode) return;
@@ -1142,8 +1306,14 @@ export function createPlatesUI(ctx) {
       entry.expBtn.onclick = (e) => {
         e.stopPropagation();
         if (plateSelectMode) return;
+        const curInPrint = getState()?.world === 'print';
         if (!entry.isAct) {
           requestPlateSwitch(entry.id, { expand: true });
+          return;
+        }
+        if (!curInPrint) {
+          expandedPlateIds.add(entry.id);
+          onSwitchToPrint?.();
           return;
         }
         if (expandedPlateIds.has(entry.id)) expandedPlateIds.delete(entry.id);
@@ -1188,10 +1358,11 @@ export function createPlatesUI(ctx) {
       entry.isAct = isAct;
 
       const card = entry.card;
+      const isCardSelected = isAct && inPrintWorld && !plateSelectMode;
       card.className = 'pl-card'
-        + (isAct && !plateSelectMode ? ' active' : '')
+        + (isCardSelected ? ' active' : '')
         + (isPlateSel ? ' checked' : '')
-        + (isExp && isAct ? ' expanded' : '')
+        + (isExp && isAct && inPrintWorld ? ' expanded' : '')
         + (isBusy ? ' is-busy' : '');
       card.dataset.plateLabel = displayName;
 
@@ -1256,7 +1427,7 @@ export function createPlatesUI(ctx) {
       }
 
       entry.expBtn.classList.toggle('hidden', plateSelectMode);
-      const expOpen = isExp && isAct;
+      const expOpen = isExp && isAct && inPrintWorld;
       entry.expBtn.classList.toggle('open', expOpen);
       entry.expBtn.title = expOpen ? 'Hide parts' : 'Show parts';
 
@@ -1370,9 +1541,6 @@ export function createPlatesUI(ctx) {
 
       cardsByPlateId.set(pl.id, card);
     });
-    for (const url of [...thumbImgCache.keys()]) {
-      if (!activeThumbUrls.has(url)) thumbImgCache.delete(url);
-    }
 
     // Prune closed projects from projectGroupCache
     for (const projId of [...projectGroupCache.keys()]) {
@@ -1384,6 +1552,156 @@ export function createPlatesUI(ctx) {
     }
 
     const plateById = new Map(plates.map((p) => [p.id, p]));
+    const asmMeta = getAsmMeta ? getAsmMeta() : null;
+    const asmParts = asmMeta?.parts || [];
+    const asmObjs = groupPlateObjects(asmParts, { byInstance: true });
+    const asmHiddenSet = new Set(st.hidden_parts || []);
+
+    const buildAsmPartsContent = (plist, proj, projAsmPins) => {
+      plist.innerHTML = '';
+      const hasLoadedAsm = Boolean(
+        asmMeta && asmParts.length > 0
+        && (!st.assembly_project_id || st.assembly_project_id === proj.id)
+      );
+      if (!hasLoadedAsm) {
+        const expected = Math.max(1, Number(proj.total_object_count) || 1);
+        const visibleSkels = Math.min(expected, 10);
+        const bar = document.createElement('div');
+        bar.className = 'pl-parts-bar';
+        bar.innerHTML = `<span>${expected} part${expected === 1 ? '' : 's'}</span><span class="pl-skel-pill" aria-hidden="true"></span>`;
+        plist.appendChild(bar);
+        for (let i = 0; i < visibleSkels; i += 1) {
+          const sk = document.createElement('div');
+          sk.className = 'pl-skel-row';
+          sk.style.setProperty('--skel-i', String(i));
+          sk.innerHTML = `<span class="pl-skel-sw"></span><span class="pl-skel-bar" style="width:${SKEL_WIDTHS[i % SKEL_WIDTHS.length]}%"></span><span class="pl-skel-ico"></span>`;
+          plist.appendChild(sk);
+        }
+        return;
+      }
+
+      const allIds = asmParts.map((p) => p.id);
+      const allHidden = allIds.length > 0 && allIds.every((id) => asmHiddenSet.has(id));
+      const bar = document.createElement('div');
+      bar.className = 'pl-parts-bar';
+      bar.innerHTML = `<span>${asmObjs.length} part${asmObjs.length === 1 ? '' : 's'}</span>`;
+      const visAllBtn = document.createElement('button');
+      visAllBtn.type = 'button';
+      visAllBtn.className = 'pl-link-pill';
+      visAllBtn.textContent = allHidden ? 'Show All' : 'Hide All';
+      visAllBtn.onclick = (e) => {
+        e.stopPropagation();
+        onAssemblyToggleVisibility?.(allIds, false);
+      };
+      bar.appendChild(visAllBtn);
+      plist.appendChild(bar);
+
+      const asmThumbRev = `${st.assembly_sig || proj.assembly_thumb_sig || ''}`;
+      const byPart = new Map(asmObjs.map((o) => [o.key, []]));
+      const asmOnlyPins = [];
+      for (const pin of (projAsmPins || [])) {
+        const hit = matchPinToObj(pin, asmObjs);
+        if (hit) byPart.get(hit.key).push(pin);
+        else asmOnlyPins.push(pin);
+      }
+
+      for (const obj of asmObjs) {
+        const isSel = Boolean(asmView && obj.part_ids.some((id) => asmView.selectedIds.has(id)));
+        const isHid = obj.part_ids.every((id) => asmHiddenSet.has(id));
+        const hasSubparts = Array.isArray(obj.subparts) && obj.subparts.length > 1;
+        const multiKey = `asm:${proj.id}:${obj.key}`;
+        const isMultiOpen = hasSubparts && expandedMultiPartKeys.has(multiKey);
+        const block = document.createElement('div');
+        block.className = 'pl-part-block';
+        const row = document.createElement('div');
+        row.className = 'pl-part-row' + (isSel ? ' checked' : '') + (isHid ? ' is-hidden' : '');
+        const pTag = obj.plate_num != null ? `<span class="part-plate-tag" title="Printed on Plate ${obj.plate_num}">P${obj.plate_num}</span>` : '';
+        row.innerHTML = `
+          ${hasSubparts ? `<button type="button" class="pl-sub-exp ${isMultiOpen ? 'open' : ''}" title="${isMultiOpen ? 'Collapse color sub-parts' : 'Expand color sub-parts'}" aria-label="Toggle color sub-parts">${SVG_CHEVRON}</button>` : ''}
+          <span class="pl-part-thumb-slot"></span>
+          <button type="button" class="pl-sw pl-sw-btn" style="${swatchStyleForColors(obj.colors)}" title="Change filament / color" aria-label="Change filament for ${escapeHtml(obj.name)}"></button>
+          <span class="pl-part-nm">${escapeHtml(obj.name)}${isHid ? ' (hidden)' : ''}</span>
+          ${pTag}
+          <button type="button" class="pl-sq-sm pl-part-hide ${isHid ? 'is-off' : ''}" title="${isHid ? 'Show part (Option-click: solo)' : 'Hide part (Option-click: solo)'}" aria-label="${isHid ? 'Show part' : 'Hide part'}">${isHid ? SVG_EYE_OFF : SVG_EYE}</button>
+        `;
+        const thumbSlot = row.querySelector('.pl-part-thumb-slot');
+        const objThumbUrl = buildPartThumbUrl('assembly', obj.part_ids, `${asmThumbRev}:${obj.colors.join(',')}`);
+        thumbSlot.replaceWith(makePartThumbEl(objThumbUrl));
+
+        const swBtn = row.querySelector('.pl-sw-btn');
+        swBtn.onclick = (e) => {
+          e.stopPropagation();
+          onOpenColorPicker?.([...obj.part_ids], swBtn, { world: 'assembly', label: obj.name });
+        };
+        const subExpBtn = row.querySelector('.pl-sub-exp');
+        if (subExpBtn) {
+          subExpBtn.onclick = (e) => {
+            e.stopPropagation();
+            if (expandedMultiPartKeys.has(multiKey)) expandedMultiPartKeys.delete(multiKey);
+            else expandedMultiPartKeys.add(multiKey);
+            renderPlatesDrawer();
+          };
+        }
+        row.querySelector('.pl-part-hide').onclick = (e) => {
+          e.stopPropagation();
+          onAssemblyToggleVisibility?.([...obj.part_ids], e.altKey);
+        };
+        row.onclick = (e) => {
+          if (e.target.closest('.pl-sw-btn') || e.target.closest('.pl-part-hide') || e.target.closest('.pl-sub-exp')) return;
+          const additive = e.metaKey || e.ctrlKey || e.shiftKey;
+          if (additive && asmView) {
+            const next = new Set(asmView.selectedIds);
+            const allIn = obj.part_ids.every((id) => next.has(id));
+            obj.part_ids.forEach((id) => { if (allIn) next.delete(id); else next.add(id); });
+            onAssemblySelectParts?.([...next], { frame: false, closeDrawer: false });
+          } else {
+            const onlyThis = Boolean(asmView && obj.part_ids.every((id) => asmView.selectedIds.has(id)) && asmView.selectedIds.size === obj.part_ids.length);
+            onAssemblySelectParts?.(onlyThis ? [] : [...obj.part_ids], { frame: !onlyThis, closeDrawer: true });
+          }
+        };
+        block.appendChild(row);
+        if (isMultiOpen) {
+          renderSubpartsList(block, obj, {
+            scope: 'assembly',
+            revBase: asmThumbRev,
+            isSubSel: (sp) => Boolean(asmView && asmView.selectedIds.has(sp.id)),
+            isSubHidden: (sp) => asmHiddenSet.has(sp.id),
+            onSelectSub: (sp, ev) => {
+              const additive = ev?.metaKey || ev?.ctrlKey || ev?.shiftKey;
+              if (additive && asmView) {
+                const next = new Set(asmView.selectedIds);
+                if (next.has(sp.id)) next.delete(sp.id); else next.add(sp.id);
+                onAssemblySelectParts?.([...next], { frame: false, closeDrawer: false });
+              } else {
+                const onlyThis = Boolean(asmView && asmView.selectedIds.size === 1 && asmView.selectedIds.has(sp.id));
+                onAssemblySelectParts?.(onlyThis ? [] : [sp.id], { frame: !onlyThis, closeDrawer: true });
+              }
+            },
+            onToggleHideSub: (sp, solo) => onAssemblyToggleVisibility?.([sp.id], solo),
+            onPickSubColor: (sp, btn, lbl) => onOpenColorPicker?.([sp.id], btn, { world: 'assembly', label: lbl }),
+          });
+        }
+        const partPins = byPart.get(obj.key) || [];
+        if (partPins.length) {
+          const sub = document.createElement('div');
+          sub.className = 'pl-part-children';
+          for (const pin of partPins) sub.appendChild(createPinEl(pin, { compact: true }));
+          block.appendChild(sub);
+        }
+        plist.appendChild(block);
+      }
+
+      if (asmOnlyPins.length) {
+        const box = document.createElement('div');
+        box.className = 'pl-plate-notes';
+        const hdr = document.createElement('div');
+        hdr.className = 'pl-notes-hdr pin';
+        hdr.textContent = `Assembly Pins (${asmOnlyPins.length})`;
+        box.appendChild(hdr);
+        for (const pin of asmOnlyPins) box.appendChild(createPinEl(pin));
+        plist.appendChild(box);
+      }
+    };
 
     const getOrCreateProjectGroup = (proj) => {
       let g = projectGroupCache.get(proj.id);
@@ -1403,6 +1721,26 @@ export function createPlatesUI(ctx) {
         </div>
         <div class="proj-body">
           <div class="proj-plates"></div>
+        </div>
+      `;
+      const asmCard = document.createElement('div');
+      asmCard.className = 'pl-card pl-asm-card';
+      asmCard.dataset.projectId = proj.id;
+      asmCard.innerHTML = `
+        <div class="pl-card-main">
+          <div class="pl-thumb-box pl-asm-thumb"></div>
+          <div class="pl-info">
+            <div class="pl-title">Assembly</div>
+            <div class="pl-meta"></div>
+          </div>
+          <button class="pl-sq-btn pl-exp-btn" type="button" title="Show assembly parts" aria-label="Expand assembly parts">${SVG_CHEVRON}</button>
+        </div>
+        <div class="pl-asm-explode hidden">
+          <label class="pl-explode-row">
+            <span>Explode</span>
+            <input type="range" class="pl-explode-range" min="0" max="100" value="0" />
+            <span class="pl-explode-val">0%</span>
+          </label>
         </div>
       `;
       const newCard = document.createElement('div');
@@ -1432,7 +1770,44 @@ export function createPlatesUI(ctx) {
         menuEl: root.querySelector('.proj-menu'),
         bodyEl: root.querySelector('.proj-body'),
         platesBox: root.querySelector('.proj-plates'),
+        asmCard,
+        asmThumbBox: asmCard.querySelector('.pl-asm-thumb'),
+        asmThumbUrl: null,
+        asmMetaEl: asmCard.querySelector('.pl-meta'),
+        asmMetaHtml: '',
+        asmExpBtn: asmCard.querySelector('.pl-exp-btn'),
+        asmExplodeBox: asmCard.querySelector('.pl-asm-explode'),
+        asmExplodeInput: asmCard.querySelector('.pl-explode-range'),
+        asmExplodeVal: asmCard.querySelector('.pl-explode-val'),
+        asmPartsWrap: null,
+        asmPartsList: null,
         newCard,
+      };
+      const selectAsm = () => {
+        if (plateSelectMode || dragPayload) return;
+        onCloseDrawer?.();
+        onSwitchToAssembly?.(g.id, { expand: false });
+      };
+      asmCard.querySelector('.pl-info').onclick = selectAsm;
+      g.asmThumbBox.onclick = selectAsm;
+      g.asmExpBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (plateSelectMode) return;
+        const curSt = getState();
+        const isActAsm = curSt?.world === 'assembly' && (curSt.assembly_project_id === g.id || (!curSt.assembly_project_id && g.proj?.plate_ids?.includes(curSt.active_plate_id)));
+        if (!isActAsm) {
+          expandedAsmProjectIds.add(g.id);
+          onSwitchToAssembly?.(g.id, { expand: true });
+          return;
+        }
+        if (expandedAsmProjectIds.has(g.id)) expandedAsmProjectIds.delete(g.id);
+        else expandedAsmProjectIds.add(g.id);
+        renderPlatesDrawer();
+      };
+      g.asmExplodeInput.oninput = () => {
+        const pct = Number(g.asmExplodeInput.value) || 0;
+        g.asmExplodeVal.textContent = `${pct}%`;
+        onAssemblyExplodeChange?.(pct / 100);
       };
       g.toggleBtn.onclick = () => {
         if (collapsedProjectIds.has(g.id)) collapsedProjectIds.delete(g.id);
@@ -1482,8 +1857,9 @@ export function createPlatesUI(ctx) {
 
         // Project header summary badges (errors, pins, lint live inside each plate & part below!)
         const projPlates = projPlateIds.map((pid) => plateById.get(pid)).filter(Boolean);
+        const projAsmPins = asmPinsByProjId.get(proj.id) || [];
         const projViolCount = projPlates.reduce((acc, pl) => acc + violationsForPlate(pl).length, 0);
-        const projPinCount = projPlates.reduce((acc, pl) => acc + (pinsByPlateId.get(pl.id)?.length || 0), 0);
+        const projPinCount = projAsmPins.length + projPlates.reduce((acc, pl) => acc + (pinsByPlateId.get(pl.id)?.length || 0), 0);
         const projFindings = proj.lint_findings || [];
         const lintStatus = proj.lint_status || 'unsliced';
         const lintCount = proj.lint_count ?? projFindings.length;
@@ -1553,8 +1929,97 @@ export function createPlatesUI(ctx) {
 
         g.bodyEl.classList.toggle('hidden', isCollapsed);
         if (!isCollapsed) {
-          // Reconcile this project's plate cards in place
+          // Reconcile project-level Assembly card (with hidden-until-selected Explode slider)
+          const isAsmSelected = isActiveProject && inAsmWorld && !plateSelectMode;
+          const isAsmExp = isAsmSelected && expandedAsmProjectIds.has(proj.id);
+          g.asmCard.className = 'pl-card pl-asm-card'
+            + (isAsmSelected ? ' active' : '')
+            + (isAsmExp ? ' expanded' : '');
+          g.asmExpBtn.classList.toggle('hidden', plateSelectMode);
+          g.asmExpBtn.classList.toggle('open', isAsmExp);
+
+          const asmThumbSig = proj.assembly_thumb_sig || (isActiveProject ? st.assembly_sig : '') || '';
+          const asmThumbUrl = `/api/assembly/thumb?project_id=${encodeURIComponent(proj.id)}${asmThumbSig ? `&v=${encodeURIComponent(asmThumbSig)}` : ''}`;
+          activeThumbUrls.add(asmThumbUrl);
+          if (g.asmThumbUrl !== asmThumbUrl) {
+            g.asmThumbUrl = asmThumbUrl;
+            let img = thumbImgCache.get(asmThumbUrl);
+            if (!img) {
+              img = document.createElement('img');
+              img.alt = '';
+              img.decoding = 'async';
+              img.src = asmThumbUrl;
+              thumbImgCache.set(asmThumbUrl, img);
+            }
+            const loaded = img.complete && img.naturalWidth > 0;
+            g.asmThumbBox.classList.toggle('is-loading', !loaded);
+            if (!loaded) {
+              img.onload = () => {
+                if (g.asmThumbUrl === asmThumbUrl) g.asmThumbBox.classList.remove('is-loading');
+              };
+              img.onerror = () => {
+                if (g.asmThumbUrl === asmThumbUrl) g.asmThumbBox.classList.remove('is-loading');
+              };
+            }
+            g.asmThumbBox.replaceChildren(img);
+          }
+
+          const asmPartCount = (isActiveProject && asmMeta && asmObjs.length)
+            ? asmObjs.length
+            : (proj.total_object_count ?? projPlates.reduce((a, p) => a + (Number(p.object_count) || 0), 0));
+          const asmPinPill = projAsmPins.length > 0
+            ? `<span class="pl-card-pills"><span class="pl-mini-pill pin" title="${projAsmPins.length} assembly pin${projAsmPins.length === 1 ? '' : 's'}">📍${projAsmPins.length}</span></span>`
+            : '';
+          const nextAsmMetaHtml = `<span class="pl-dot asm"></span><span>${asmPartCount} part${asmPartCount === 1 ? '' : 's'}</span>${asmPinPill}`;
+          if (g.asmMetaHtml !== nextAsmMetaHtml) {
+            g.asmMetaEl.innerHTML = nextAsmMetaHtml;
+            g.asmMetaHtml = nextAsmMetaHtml;
+          }
+
+          // Project-level Explode slider: hidden until this project's Assembly is selected!
+          g.asmExplodeBox.classList.toggle('hidden', !isAsmSelected);
+          if (isAsmSelected && document.activeElement !== g.asmExplodeInput) {
+            const pct = Math.round((Number(st.explode) || 0) * 100);
+            g.asmExplodeInput.value = String(pct);
+            g.asmExplodeVal.textContent = `${pct}%`;
+          }
+
+          if (isAsmExp) {
+            if (!g.asmPartsWrap) {
+              const wrap = document.createElement('div');
+              wrap.className = 'pl-parts-wrap ui-acc';
+              const inner = document.createElement('div');
+              inner.className = 'ui-acc-inner';
+              const plist = document.createElement('div');
+              plist.className = 'pl-parts-list';
+              inner.appendChild(plist);
+              wrap.appendChild(inner);
+              g.asmCard.appendChild(wrap);
+              g.asmPartsWrap = wrap;
+              g.asmPartsList = plist;
+              buildAsmPartsContent(plist, proj, projAsmPins);
+              openAccordion(wrap);
+            } else {
+              openAccordion(g.asmPartsWrap);
+              buildAsmPartsContent(g.asmPartsList, proj, projAsmPins);
+            }
+          } else if (g.asmPartsWrap) {
+            const closingWrap = g.asmPartsWrap;
+            closeAccordion(closingWrap, {
+              immediate: plateSelectMode,
+              onClosed: () => {
+                if (g.asmPartsWrap === closingWrap) {
+                  closingWrap.remove();
+                  g.asmPartsWrap = null;
+                  g.asmPartsList = null;
+                }
+              },
+            });
+          }
+
+          // Reconcile this project's cards in place: Assembly first, then Plates, then + New Plate
           const projNodes = [];
+          if (!plateSelectMode) projNodes.push(g.asmCard);
           for (const pid of projPlateIds) {
             const c = cardsByPlateId.get(pid);
             if (c) projNodes.push(c);
@@ -1572,6 +2037,15 @@ export function createPlatesUI(ctx) {
           });
         }
         desiredNodes.push(g.root);
+      }
+    }
+
+    for (const url of [...thumbImgCache.keys()]) {
+      if (!activeThumbUrls.has(url)) thumbImgCache.delete(url);
+    }
+    if (partThumbImgCache.size > 160) {
+      for (const url of [...partThumbImgCache.keys()]) {
+        if (!activePartThumbUrls.has(url)) partThumbImgCache.delete(url);
       }
     }
 

@@ -138,7 +138,8 @@ class WorkspaceHub:
         self._explicit_assembly_file = None  # Explicit standalone assembly file opened via world="assembly"
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self._assembly_load_lock = threading.Lock()
-        self._assembly_thumb_cache = None    # (assembly_sig, png_bytes)
+        self._assembly_thumb_cache = {}      # cache_key -> png_bytes (LRU capped at 24)
+        self._part_thumb_cache = {}          # cache_key -> png_bytes (LRU capped at 256)
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
         self._select_seq = 0
@@ -763,12 +764,17 @@ class WorkspaceHub:
         for pl in self.plates:
             plate_to_proj[pl["id"]] = self._plate_project_id_locked(pl)
 
-        # Ensure every open print/slice pin carries its owning project_id
+        # Ensure every open print/slice/assembly pin carries its owning project_id
         pins_by_proj = {}
+        asm_proj_id = self.state.get("assembly_project_id")
         for pin in pins:
-            if pin.get("mode") not in ("print", "slice"):
+            mode = pin.get("mode")
+            if mode in ("print", "slice"):
+                ppid = plate_to_proj.get(pin.get("plate_id")) or pin.get("project_id")
+            elif mode == "assembly":
+                ppid = pin.get("project_id") or asm_proj_id
+            else:
                 continue
-            ppid = plate_to_proj.get(pin.get("plate_id")) or pin.get("project_id")
             if ppid:
                 pin["project_id"] = ppid
                 pins_by_proj.setdefault(ppid, []).append(pin)
@@ -829,6 +835,11 @@ class WorkspaceHub:
                             worst_sev = fsev
             lint_status = "processing" if any_processing else ("ready" if any_sliced else "unsliced")
             proj_pins = pins_by_proj.get(proj_id) or []
+            geo_rev = int(sess.geometry_rev) if sess else 1
+            layout_rev = int(sess.layout_rev) if sess else 0
+            fsig = self._file_sig(work_file)
+            asm_thumb_sig = f"asm:{proj_id}:{fsig}:g{geo_rev}:l{layout_rev}"
+            total_objs = sum(int(pl.get("object_count") or 0) for pl in pls)
             out.append({
                 "id": proj_id,
                 "name": self._project_display_name_locked(proj_id, src_file, fallback_plate_name=first_pl.get("name") or ""),
@@ -839,6 +850,8 @@ class WorkspaceHub:
                 "can_revert": bool(has_working and src_file != work_file and os.path.isfile(src_file)),
                 "plate_ids": [pl["id"] for pl in pls],
                 "plate_count": len(pls),
+                "total_object_count": total_objs,
+                "assembly_thumb_sig": asm_thumb_sig,
                 "pin_count": len(proj_pins),
                 "lint_count": len(proj_findings),
                 "lint_status": lint_status,
@@ -2443,7 +2456,11 @@ class WorkspaceHub:
                 "id": "P%d" % self._pin_seq,
                 "author": pin_data.get("author") or "human",
                 "mode": mode,
-                "project_id": self._plate_project_id_locked(target_pl) if target_pl else pin_data.get("project_id"),
+                "project_id": (
+                    self._plate_project_id_locked(target_pl)
+                    if target_pl
+                    else (pin_data.get("project_id") or (self.state.get("assembly_project_id") if mode == "assembly" else None))
+                ),
                 "plate_id": target_pid,
                 "plate_file": target_pl["file"] if target_pl else pin_data.get("plate_file"),
                 "plate_num": target_pl["plate_num"] if target_pl else pin_data.get("plate_num"),
@@ -2802,17 +2819,47 @@ class WorkspaceHub:
             "" if sess else self._file_sig(asm_f),
         )
 
-    def assembly_thumb(self):
-        """Return a cached isometric 3D PNG thumbnail of the active Assembly world."""
+    def assembly_thumb(self, project_id=None):
+        """Return a cached isometric 3D PNG thumbnail of the active or named project's Assembly."""
         with self.lock:
-            if not self.state.get("has_assembly_world"):
-                return None
-            sig = self._assembly_thumb_key_locked()
-            if sig is None:
-                return None
-            if self._assembly_thumb_cache is not None and self._assembly_thumb_cache[0] == sig:
-                return self._assembly_thumb_cache[1]
-        asm = self._ensure_project_assembly()
+            active_proj_id = self.state.get("assembly_project_id")
+            use_active = (not project_id) or (project_id == active_proj_id)
+            if use_active:
+                if not self.state.get("has_assembly_world"):
+                    return None
+                sig = self._assembly_thumb_key_locked()
+                if sig is None:
+                    return None
+                cached = self._assembly_thumb_cache.get(sig)
+                if cached is not None:
+                    return cached
+                other_file = None
+                other_xml_ov = None
+            else:
+                pl = next((x for x in self.plates if self._plate_project_id_locked(x) == project_id), None)
+                if not pl:
+                    return None
+                other_file = pl["file"]
+                sess = self._session_for_file_locked(other_file)
+                other_xml_ov = sess.get_xml_overrides() if sess is not None else None
+                sig = (
+                    "project",
+                    other_file,
+                    int(sess.geometry_rev) if sess else 1,
+                    int(sess.layout_rev) if sess else 0,
+                    "" if sess else self._file_sig(other_file),
+                )
+                cached = self._assembly_thumb_cache.get(sig)
+                if cached is not None:
+                    return cached
+
+        if use_active:
+            asm = self._ensure_project_assembly()
+        else:
+            try:
+                asm = assembly.load(other_file, use_assemble=True, xml_overrides=other_xml_ov)
+            except Exception:
+                asm = None
         if not asm:
             return None
         try:
@@ -2821,8 +2868,77 @@ class WorkspaceHub:
             png = None
         if png:
             with self.lock:
-                if self._assembly_thumb_key_locked() == sig:
-                    self._assembly_thumb_cache = (sig, png)
+                if len(self._assembly_thumb_cache) >= 24:
+                    self._assembly_thumb_cache.pop(next(iter(self._assembly_thumb_cache)))
+                self._assembly_thumb_cache[sig] = png
+        return png
+
+    def part_thumb(self, scope, part_ids, plate_id=None):
+        """Return a cached isometric 3D PNG thumbnail for one part (or multi-color object sub-parts)."""
+        pids = tuple(str(x).strip() for x in (part_ids or ()) if str(x).strip())
+        if not pids:
+            return None
+        scope = (scope or "plate").strip().lower()
+        with self.lock:
+            if scope == "assembly":
+                if not self.state.get("has_assembly_world"):
+                    return None
+                rev_sig = self._assembly_thumb_key_locked()
+                if rev_sig is None:
+                    return None
+                ck = ("assembly", rev_sig, pids)
+                cached = self._part_thumb_cache.get(ck)
+                if cached is not None:
+                    return cached
+                pl_mesh = None
+                pl_file = None
+                pl_num = None
+                pl_xml_ov = None
+            else:
+                target_pid = plate_id or self.state.get("active_plate_id")
+                pl = next((x for x in self.plates if x["id"] == target_pid), None)
+                if not pl:
+                    return None
+                pl_file = pl["file"]
+                pl_num = pl.get("plate_num") or 1
+                sess = self._session_for_file_locked(pl_file)
+                pl_xml_ov = sess.get_xml_overrides() if sess is not None else None
+                rev_sig = (
+                    pl["id"],
+                    pl_file,
+                    pl_num,
+                    int(sess.geometry_rev) if sess else 1,
+                    int(sess.layout_rev) if sess else 0,
+                    "" if sess else self._file_sig(pl_file),
+                )
+                ck = ("plate", rev_sig, pids)
+                cached = self._part_thumb_cache.get(ck)
+                if cached is not None:
+                    return cached
+                pl_mesh = pl.get("_loaded_mesh") or (
+                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+                )
+
+        if scope == "assembly":
+            src_data = self._ensure_project_assembly()
+        else:
+            src_data = pl_mesh
+            if src_data is None and pl_file:
+                try:
+                    src_data = assembly.load(pl_file, plate_num=pl_num, xml_overrides=pl_xml_ov)
+                except Exception:
+                    src_data = None
+        if not src_data:
+            return None
+        try:
+            png = plate_thumbs.render_parts_thumb_png(src_data, part_ids=pids, size=72)
+        except Exception:
+            png = None
+        if png:
+            with self.lock:
+                if len(self._part_thumb_cache) >= 256:
+                    self._part_thumb_cache.pop(next(iter(self._part_thumb_cache)))
+                self._part_thumb_cache[ck] = png
         return png
 
     def assembly_meta(self):

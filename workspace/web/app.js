@@ -464,6 +464,7 @@ const asmView = new AssemblyView($('assembly-host'), {
       }
     }
     filamentStudio.renderAll();
+    renderPlateList();
     pushState({ selection: { part_id: asmView.selectedPartId } });
   },
   onPartsDiscovered: (parts) => {
@@ -613,6 +614,7 @@ const filamentStudio = createFilamentStudio({
     updateWorldPip();
   },
   onApplyProjectColor: async ({ targets, hex, finish, material, filament, colorName }) => {
+    renderPlateList();
     try {
       const r = await fetch('/api/plates/parts/color', {
         method: 'POST',
@@ -2157,9 +2159,10 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
 
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
   updateUndoRedoBtns();
-  $('assembly-sidebar').classList.toggle('hidden', !inAsm);
-  $('print-sidebar').classList.toggle('hidden', !inPrint);
-  $('global-pins-section')?.classList.toggle('hidden', inPrint);
+  const useUnifiedSidebar = !!state.has_print_world;
+  $('assembly-sidebar').classList.toggle('hidden', !inAsm || useUnifiedSidebar);
+  $('print-sidebar').classList.toggle('hidden', !useUnifiedSidebar);
+  $('global-pins-section')?.classList.toggle('hidden', useUnifiedSidebar || !inAsm);
   $('right-panel').classList.toggle('hidden', !inAsm);
   $('btn-mob-right')?.classList.toggle('hidden', !inAsm);
   $('assembly-host').classList.toggle('hidden', !inAsm);
@@ -2203,6 +2206,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   printUI?.updateTopbarPrintBtn();
   updateUndoRedoBtns();
   platesUI?.renderSelectionUI();
+  renderPlateList();
   asmTools?.syncHudToolButtons?.();
   if (sync) pushState({ world, plate_view: state.plate_view });
 
@@ -2211,6 +2215,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
       showLoading(world === 'assembly' ? 'Finishing Assembly…' : 'Finishing Print Plate…', 75, 'Almost ready');
       try { await bgWorldPromise; } catch (_) {}
       hideLoading();
+      renderPlateList();
     } else if (needAsmLoad) {
       if (needAsmGeoReload) showLoading('Loading Assembly…', 10, 'Building assembled model');
       try {
@@ -2219,6 +2224,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
         if (needAsmGeoReload) hideLoading();
       }
       updateWorldPip();
+      renderPlateList();
       renderPins();
     } else if (needPrintLoad) {
       showLoading('Loading Print Plate…', 10, 'Restoring workspace');
@@ -2255,6 +2261,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
     filamentStudio.renderPartList();
     filamentStudio.renderSelectedPartControls();
     asmTools?.syncHudToolButtons?.();
+    renderPlateList();
     updateUndoRedoBtns();
     return;
   }
@@ -2291,6 +2298,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   filamentStudio.renderPartList();
   filamentStudio.renderSelectedPartControls();
   asmTools?.syncHudToolButtons?.();
+  renderPlateList();
 }
 
 let printLoadSeq = 0;
@@ -3098,6 +3106,7 @@ async function applyRemoteState(st) {
       filamentStudio.renderColorGroups();
       filamentStudio.renderPartList();
       filamentStudio.renderSelectedPartControls();
+      renderPlateList();
     }
     if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
       await applyRemoteFocus(st.focus, st);
@@ -3982,25 +3991,101 @@ platesUI = createPlatesUI({
   $,
   getState: () => state,
   getPrintMeta: () => printMeta,
+  getAsmMeta: () => asmMeta,
   printView,
+  asmView,
   toast,
   openFilePicker: () => openProjectUI ? openProjectUI.open() : $('file-picker-input')?.click(),
   renderContextChip,
-  onOpenColorPicker: (ids, anchorEl) => {
+  describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
+  onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;
-    const first = filamentStudio.describePartFilament(ids[0], 'print');
-    const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'print').key === first.key);
-    const selObjs = platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
-    const title = selObjs.length > 1
-      ? `Filament for ${selObjs.length} selected parts`
-      : `Filament for ${selObjs[0]?.name || 'selected part'}`;
+    const targetWorld = opts.world || (state?.world === 'assembly' ? 'assembly' : 'print');
+    const first = filamentStudio.describePartFilament(ids[0], targetWorld);
+    const allSame = ids.every((id) => filamentStudio.describePartFilament(id, targetWorld).key === first.key);
+    let title = opts.label ? `Filament for ${opts.label}` : '';
+    if (!title) {
+      const selObjs = targetWorld === 'print' && platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
+      title = selObjs.length > 1
+        ? `Filament for ${selObjs.length} selected parts`
+        : `Filament for ${selObjs[0]?.name || 'selected part'}`;
+    }
     filamentStudio.openPopover(anchorEl || $('btn-chip-swatch') || $('pbc-color'), {
-      world: 'print',
-      anchorKey: 'print-selection',
+      world: targetWorld,
+      anchorKey: `${targetWorld}-${ids.join(',')}`,
       targetIds: ids,
       title,
       excludeKey: allSame ? first.key : null,
     });
+  },
+  onSwitchToAssembly: async (projId) => {
+    if (!state) return;
+    const curProjId = state.assembly_project_id;
+    if (projId && curProjId && projId !== curProjId) {
+      const proj = (state.projects || []).find((pr) => pr.id === projId);
+      const firstPlateId = proj?.plate_ids?.[0];
+      if (firstPlateId) {
+        try {
+          const resp = await fetch('/api/plates/select', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plate_id: firstPlateId }),
+          });
+          const r = await resp.json().catch(() => ({}));
+          if (!resp.ok || r?.ok === false) throw new Error(r?.error || `HTTP ${resp.status}`);
+          if (r?.state) {
+            r.state.world = 'assembly';
+            await handleLoaded(r.state, { silent: true });
+          }
+        } catch (err) {
+          toast(err?.message || 'Failed to switch project', 2400);
+          return;
+        }
+      }
+    }
+    await switchWorld('assembly', true);
+  },
+  onSwitchToPrint: () => switchWorld('print', true),
+  onAssemblyExplodeChange: (frac) => {
+    if (!state) return;
+    state.explode = frac;
+    const pct = Math.round(frac * 100);
+    if ($('explode-slider')) $('explode-slider').value = String(pct);
+    if ($('explode-val')) $('explode-val').textContent = `${pct}%`;
+    asmView.setExplode(frac);
+    pushStateDebounced({ explode: frac });
+  },
+  onAssemblyToggleVisibility: (ids, solo = false) => {
+    if (!state || !ids || !ids.length) return;
+    const allIds = (asmMeta?.parts || []).map((p) => p.id);
+    const hidden = new Set(state.hidden_parts || []);
+    if (solo) {
+      const keep = new Set(ids);
+      const others = allIds.filter((id) => !keep.has(id));
+      const alreadySolo = others.length > 0 && others.every((id) => hidden.has(id)) && ids.every((id) => !hidden.has(id));
+      if (alreadySolo) {
+        for (const id of allIds) hidden.delete(id);
+      } else {
+        for (const id of allIds) { if (keep.has(id)) hidden.delete(id); else hidden.add(id); }
+      }
+    } else {
+      const allHid = ids.every((id) => hidden.has(id));
+      for (const id of ids) { if (allHid) hidden.delete(id); else hidden.add(id); }
+    }
+    state.hidden_parts = [...hidden];
+    asmView.setHiddenParts(state.hidden_parts);
+    filamentStudio.renderPartList();
+    renderPlateList();
+    pushState({ hidden_parts: state.hidden_parts });
+  },
+  onAssemblySelectParts: (ids, { frame = false, closeDrawer = false } = {}) => {
+    asmView.selectParts(ids || []);
+    if (frame && ids?.length) asmView.frameSelection(true);
+    filamentStudio.renderAll();
+    asmTools?.syncHudToolButtons?.();
+    renderPlateList();
+    if (closeDrawer && isMobileViewport()) setMobDrawer(null);
+    pushState({ selection: { part_id: asmView.selectedPartId } });
   },
   onClickPin: (pin) => activatePinFromSidebar(pin),
   onDblClickPin: (pin) => zoomIntoPin(pin),
