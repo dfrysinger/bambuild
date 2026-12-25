@@ -23,26 +23,11 @@ DEFAULT_PART_COLORS = [
 ]
 
 
-PRINTED_HINT_RE = re.compile(
-    r"\b(holder|lid|lids|knob|knobs|clamp|base|link|links|knuckle|insert|body|ring|rings|"
-    r"border|borders|housing|case|bracket|mount|cover|arm|post|frame|shell|cap|tray|stand)\b",
-    re.I,
-)
-NON_PRINTED_RE = re.compile(
-    r"\b(steel|bolt|bolts|screw|screws|nut|nuts|washer|bearing|magnet|pcb|board|"
-    r"gold|brass|copper|aluminum|aluminium|jumper|jumpers|wire|wires|cable|connector|dupont|"
-    r"header|test\s+pads?|pogo|led|resistor|capacitor|qfp|hardware)\b",
-    re.I,
-)
-
-
 def infer_printed(name="", explicit=None):
+    """Return True unless explicitly marked non-printed (Bambu Studio treats all model parts uniformly)."""
     if explicit is not None:
         return bool(explicit)
-    s = str(name or "")
-    if PRINTED_HINT_RE.search(s):
-        return True
-    return not bool(NON_PRINTED_RE.search(s))
+    return True
 # Backwards-compatible aliases to workspace.threemf primitives
 _local = threemf.local_tag
 _mat_identity = threemf.mat_identity

@@ -38,7 +38,6 @@ export function createFilamentStudio(ctx) {
 
   let filData = { ams: [], my_spools: [], catalog: { records: [], brands: [], materials: [], finish_presets: {} } };
   let activePop = null; // { anchorKey, targetIds, title, excludeKey, world }
-  let partCategory = 'printed'; // 'printed' | 'hardware'
   const expandedFamilies = new Set();
 
   function cleanProfileLabel(s) {
@@ -49,7 +48,7 @@ export function createFilamentStudio(ctx) {
     if (world === 'print') {
       return getPrintMeta?.()?.parts || [];
     }
-    return (getAsmMeta()?.parts || []).filter((p) => (partCategory === 'printed' ? isPartPrinted(p) : !isPartPrinted(p)));
+    return getAsmMeta()?.parts || [];
   }
 
   // Match a hex color against My Spools and Filament Catalog to get a real human color name
@@ -552,22 +551,18 @@ export function createFilamentStudio(ctx) {
     const state = getState();
     const asmMeta = getAsmMeta();
     const list = $('part-list');
-    const allParts = asmMeta?.parts || [];
-    const printedParts = allParts.filter(isPartPrinted);
-    const hwParts = allParts.filter((p) => !isPartPrinted(p));
-    $('printed-count').textContent = String(printedParts.length);
-    $('hardware-count').textContent = String(hwParts.length);
-    const parts = partCategory === 'printed' ? printedParts : hwParts;
+    const parts = asmMeta?.parts || [];
+    const cntEl = $('printed-count');
+    if (cntEl) cntEl.textContent = String(parts.length);
     const hidden = new Set(state?.hidden_parts || []);
 
-    const allPrHidden = printedParts.length > 0 && printedParts.every((p) => hidden.has(p.id));
-    const allHwHidden = hwParts.length > 0 && hwParts.every((p) => hidden.has(p.id));
-    $('btn-vis-printed').textContent = allPrHidden ? '○' : '●';
-    $('btn-vis-printed').classList.toggle('is-hidden', allPrHidden);
-    $('btn-vis-printed').title = allPrHidden ? 'Show all Printed parts' : 'Hide all Printed parts';
-    $('btn-vis-hardware').textContent = allHwHidden ? '○' : '●';
-    $('btn-vis-hardware').classList.toggle('is-hidden', allHwHidden);
-    $('btn-vis-hardware').title = allHwHidden ? 'Show all Hardware parts' : 'Hide all Hardware parts';
+    const allHidden = parts.length > 0 && parts.every((p) => hidden.has(p.id));
+    const visBtn = $('btn-vis-printed');
+    if (visBtn) {
+      visBtn.textContent = allHidden ? '○' : '●';
+      visBtn.classList.toggle('is-hidden', allHidden);
+      visBtn.title = allHidden ? 'Show all parts' : 'Hide all parts';
+    }
 
     list.innerHTML = '';
     if (!parts.length) {
@@ -802,25 +797,11 @@ export function createFilamentStudio(ctx) {
     renderContextChip();
   }
 
-  function setPartCategory(cat) {
-    partCategory = cat === 'hardware' ? 'hardware' : 'printed';
-    closePopover();
-    document.querySelectorAll('#part-cat-tabs .seg').forEach((b) => {
-      b.classList.toggle('active', b.dataset.pcat === partCategory);
-    });
-    $('groups-title').textContent = partCategory === 'printed' ? 'Printed Filaments' : 'Hardware Materials';
-    const allowed = new Set(partsInActiveCategory().map((p) => p.id));
-    asmView.selectParts([...asmView.selectedIds].filter((id) => allowed.has(id)));
-    renderColorGroups();
-    renderPartList();
-    renderSelectedPartControls();
-  }
-
-  function toggleCategoryVisibility(wantPrinted) {
+  function toggleAllVisibility() {
     const state = getState();
     const asmMeta = getAsmMeta();
     if (!state || !asmMeta?.parts) return;
-    const ids = asmMeta.parts.filter((p) => isPartPrinted(p) === wantPrinted).map((p) => p.id);
+    const ids = asmMeta.parts.map((p) => p.id);
     if (!ids.length) return;
     const hidden = new Set(state.hidden_parts || []);
     const allHidden = ids.every((id) => hidden.has(id));
@@ -852,14 +833,8 @@ export function createFilamentStudio(ctx) {
   }
 
   function bindEvents() {
-    document.querySelectorAll('#part-cat-tabs .seg').forEach((tab) => {
-      tab.onclick = (e) => {
-        if (e.target.closest('.tab-eye')) return;
-        setPartCategory(tab.dataset.pcat);
-      };
-    });
-    $('btn-vis-printed').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(true); };
-    $('btn-vis-hardware').onclick = (e) => { e.stopPropagation(); toggleCategoryVisibility(false); };
+    const visBtn = $('btn-vis-printed');
+    if (visBtn) visBtn.onclick = (e) => { e.stopPropagation(); toggleAllVisibility(); };
 
     // Popover bindings
     $('pop-close').onclick = closePopover;
@@ -951,13 +926,11 @@ export function createFilamentStudio(ctx) {
 
   return {
     getFilData: () => filData,
-    getPartCategory: () => partCategory,
     isPopoverOpen: () => Boolean(activePop),
     partsInActiveCategory,
     describePartFilament,
     activeFilamentGroups,
     applyFilamentToIds,
-    setPartCategory,
     openPopover,
     closePopover,
     renderColorGroups,
@@ -968,7 +941,7 @@ export function createFilamentStudio(ctx) {
       renderPartList();
       renderSelectedPartControls();
     },
-    toggleCategoryVisibility,
+    toggleAllVisibility,
     loadFilaments,
     bindEvents,
   };

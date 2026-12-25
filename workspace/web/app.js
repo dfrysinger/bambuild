@@ -23,7 +23,7 @@ import {
   loadCachedThumb,
   saveCachedThumb,
 } from './blob_cache.js';
-import { isPartPrinted, createFilamentStudio } from './filament_studio.js';
+import { createFilamentStudio } from './filament_studio.js';
 import { createGcodeInspector } from './gcode_inspector.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
@@ -412,22 +412,12 @@ const asmView = new AssemblyView($('assembly-host'), {
     filamentStudio.closePopover();
     if (!pid) {
       asmView.selectParts([]);
+    } else if (additive) {
+      const next = new Set(asmView.selectedIds);
+      if (next.has(pid)) next.delete(pid); else next.add(pid);
+      asmView.selectParts([...next]);
     } else {
-      const part = (asmMeta?.parts || []).find((p) => p.id === pid);
-      if (part && filamentStudio.getPartCategory() === 'printed' && !isPartPrinted(part)) {
-        toast(`"${part.name}" is non-printed hardware — switch to the Hardware tab to edit it`, 2600);
-        return;
-      }
-      if (part && filamentStudio.getPartCategory() === 'hardware' && isPartPrinted(part)) {
-        filamentStudio.setPartCategory('printed');
-      }
-      if (additive) {
-        const next = new Set(asmView.selectedIds);
-        if (next.has(pid)) next.delete(pid); else next.add(pid);
-        asmView.selectParts([...next]);
-      } else {
-        asmView.selectParts([pid]);
-      }
+      asmView.selectParts([pid]);
     }
     filamentStudio.renderAll();
     pushState({ selection: { part_id: asmView.selectedPartId } });
@@ -2814,7 +2804,6 @@ async function applyRemoteFocus(focus, st) {
       : (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase() === targetName)
         || (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase().includes(targetName));
     if (part) {
-      filamentStudio.setPartCategory(isPartPrinted(part) ? 'printed' : 'hardware');
       asmView.selectParts([part.id]);
       filamentStudio.renderColorGroups();
       filamentStudio.renderPartList();
