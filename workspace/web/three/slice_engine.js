@@ -234,6 +234,7 @@ export const sliceEngineMethods = {
   clearSlice3D({ keepViewMode = false } = {}) {
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
+    this.slice3dGroup.position.set(0, 0, 0);
     this.slice3d = null;
     this._nozzlePoseOverride = null;
     this.highlightedFinding = null;
@@ -253,6 +254,7 @@ export const sliceEngineMethods = {
     const _loadT0 = performance.now();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
+    this.slice3dGroup.position.set(0, 0, 0);
     this.slice3d = null;
     this._nozzlePoseOverride = null;
 
@@ -288,7 +290,15 @@ export const sliceEngineMethods = {
     }, { forcePersist: true });
 
     if (this.buildPlateMode) {
-      this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
+      const bm = (Array.isArray(this._bedMm) && this._bedMm.length >= 2)
+        ? this._bedMm
+        : ((Array.isArray(this.bedMm) && this.bedMm.length >= 2)
+          ? this.bedMm
+          : ((Array.isArray(hdr.bed_mm) && hdr.bed_mm.length >= 2) ? hdr.bed_mm : [256.0, 256.0]));
+      const bedW = Math.max(60, Number(bm[0]) || 256.0);
+      const bedD = Math.max(60, Number(bm[1]) || 256.0);
+      this.originOffset = { cx: bedW * 0.5, cy: bedD * 0.5, cz: 0.0 };
+      this._syncBedTransform?.();
     } else if (this.partMeshes.size === 0 && hdr.bbox) {
       this.originOffset = {
         cx: (hdr.bbox[0] + hdr.bbox[2]) * 0.5,
@@ -2040,9 +2050,20 @@ export const sliceEngineMethods = {
       this._amsStations.visible = showAms;
       if (showAms && pose.pos) {
         const [pxMm, pyMm] = pose.pos;
-        const atCutter = pxMm <= 12 && pyMm <= 24;
-        const atWiper = pyMm >= 245 && pxMm >= 78;
-        const atChute = pyMm >= 245 && pxMm < 78;
+        const bedW = Math.max(60, Number(this._bedMm?.[0]) || 256.0);
+        const bedD = Math.max(60, Number(this._bedMm?.[1]) || 256.0);
+        const ex = this._excludeMm || [0, 0, 0, 0];
+        const ex0 = Number(ex[0]) || 0;
+        const ey0 = Number(ex[1]) || 0;
+        const ex1 = Number(ex[2]) || 0;
+        const ey1 = Number(ex[3]) || 0;
+        const hasCutter = (ex1 - ex0) > 0.1 && (ey1 - ey0) > 0.1;
+        if (this._amsCutterMesh) this._amsCutterMesh.visible = hasCutter;
+        const atCutter = hasCutter && pxMm >= (ex0 - 4) && pxMm <= ex1 && pyMm >= (ey0 - 4) && pyMm <= ey1;
+        const rearY = bedD - 11;
+        const chuteSplitX = bedW * (78 / 256);
+        const atWiper = pyMm >= rearY && pxMm >= chuteSplitX;
+        const atChute = pyMm >= rearY && pxMm < chuteSplitX;
         this._amsCutterMesh.material.opacity = atCutter ? 0.92 : 0.30;
         this._amsChuteMesh.material.opacity = atChute ? 0.92 : 0.30;
         this._amsWiperMesh.material.opacity = atWiper ? 0.92 : 0.30;

@@ -2263,7 +2263,7 @@ class PlateWorkingSession:
 
     def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
                       exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
-                      defer_disk=False, prime_tower=None, repack=False):
+                      defer_disk=False, prime_tower=None, repack=False, max_z_mm=None):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         pt_cfg = self.get_prime_tower_cfg()
         pt_info = prime_tower if isinstance(prime_tower, dict) else layout.compute_prime_tower(
@@ -2335,9 +2335,10 @@ class PlateWorkingSession:
                         sp["bbox"] = [min(xs), min(ys), bb[2], max(xs), max(ys), bb[5]]
                     sim_parts.append(sp)
                 rem_viols = layout.detect_plate_violations(
-                    sim_parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=pt_info,
+                    sim_parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=pt_info, max_z_mm=max_z_mm,
                 )
-                if not rem_viols:
+                rem_xy_viols = [v for v in rem_viols if v.get("kind") != "z_overflow"]
+                if not rem_xy_viols:
                     fixes = cand_fixes
             if not fixes:
                 return {

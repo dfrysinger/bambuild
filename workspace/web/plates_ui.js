@@ -92,6 +92,8 @@ export function createPlatesUI(ctx) {
     const viols = detectPlateViolationsClient(liveParts, {
       bedMm: st.bed_mm ?? meta?.bed_mm ?? [256, 256],
       excludeMm: st.exclude_mm ?? meta?.exclude_mm ?? [0, 0, 18, 28],
+      maxZMm: st.max_z_mm ?? meta?.max_z_mm ?? null,
+      printerModel: st.selected_printer_model || meta?.printer_model || '',
       primeTower: meta?.prime_tower || null,
     });
     if (!clearCli) {

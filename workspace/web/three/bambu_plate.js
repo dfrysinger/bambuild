@@ -134,8 +134,21 @@ const PLATE_PRESETS = {
   },
 };
 
-const _texCache = new Map();       // `${bedType}|${profile}|${bedW}x${bedH}` -> { map, normalMap }
+const _TEX_CACHE_MAX = 4;
+const _texCache = new Map();       // 4-entry LRU: `${bedType}|${profile}|${bedW}x${bedH}` -> { key, map, normalMap, refs }
 const _grainTileCache = new Map(); // bedType -> { grainCol, grainNorm }
+
+function _evictPlateTexCache(keepKey = null) {
+  if (_texCache.size <= _TEX_CACHE_MAX) return;
+  for (const [k, entry] of _texCache) {
+    if (_texCache.size <= _TEX_CACHE_MAX) break;
+    if (k === keepKey) continue;
+    if ((entry.refs || 0) > 0) continue;
+    _texCache.delete(k);
+    try { entry.map?.dispose(); } catch (_) {}
+    try { entry.normalMap?.dispose(); } catch (_) {}
+  }
+}
 
 function normalizeBedType(bedType) {
   const s = String(bedType || '').trim();
@@ -614,7 +627,12 @@ function getPlateTextures(bedType, profile, m) {
   const key = normalizeBedType(bedType);
   const cacheKey = `${key}|${profile}|${Math.round(m.bedW)}x${Math.round(m.bedH)}`;
   const cached = _texCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    // Re-insert at tail to preserve LRU order
+    _texCache.delete(cacheKey);
+    _texCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const preset = PLATE_PRESETS[key];
   const size = 2048;
@@ -863,8 +881,9 @@ function getPlateTextures(bedType, profile, m) {
   normalMap.wrapT = THREE.ClampToEdgeWrapping;
   normalMap.needsUpdate = true;
 
-  const entry = { map, normalMap };
+  const entry = { key: cacheKey, map, normalMap, refs: 0 };
   _texCache.set(cacheKey, entry);
+  _evictPlateTexCache(cacheKey);
   return entry;
 }
 
@@ -1002,14 +1021,32 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', ini
   group.add(bodyMesh, topMesh, ghostOutline, innerOutline);
 
   let appliedKey = '';
+  let boundTexEntry = null;
   let lastSolidOp = 1.0;
 
   function applyMaterialForCurrent() {
     const key = currentBedType;
     const preset = PLATE_PRESETS[key];
     const tex = getPlateTextures(key, currentProfile, currentMetrics);
-    topMat.map = tex.map;
-    topMat.normalMap = tex.normalMap;
+    if (tex !== boundTexEntry) {
+      tex.refs = (tex.refs || 0) + 1;
+      const prevTex = boundTexEntry;
+      boundTexEntry = tex;
+      topMat.map = tex.map;
+      topMat.normalMap = tex.normalMap;
+      if (prevTex) {
+        prevTex.refs = Math.max(0, (prevTex.refs || 1) - 1);
+        if (prevTex.refs === 0 && !_texCache.has(prevTex.key)) {
+          try { prevTex.map?.dispose(); } catch (_) {}
+          try { prevTex.normalMap?.dispose(); } catch (_) {}
+        } else {
+          _evictPlateTexCache(tex.key);
+        }
+      }
+    } else {
+      topMat.map = tex.map;
+      topMat.normalMap = tex.normalMap;
+    }
     topMat.normalScale.set(preset.normalScale ?? 0.35, preset.normalScale ?? 0.35);
     topMat.roughness = preset.roughness;
     topMat.metalness = preset.metalness;
@@ -1097,6 +1134,19 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', ini
   }
 
   function dispose() {
+    if (boundTexEntry) {
+      boundTexEntry.refs = Math.max(0, (boundTexEntry.refs || 1) - 1);
+      const prevTex = boundTexEntry;
+      boundTexEntry = null;
+      topMat.map = null;
+      topMat.normalMap = null;
+      if (prevTex.refs === 0 && !_texCache.has(prevTex.key)) {
+        try { prevTex.map?.dispose(); } catch (_) {}
+        try { prevTex.normalMap?.dispose(); } catch (_) {}
+      } else {
+        _evictPlateTexCache();
+      }
+    }
     geos.topGeo.dispose();
     geos.bodyGeo.dispose();
     geos.ghostGeo.dispose();

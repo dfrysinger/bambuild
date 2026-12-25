@@ -144,7 +144,11 @@ export const blobCache = (() => {
 export function buildPlateKey(st, forceHasSlice = null) {
   if (!st?.has_print_world) return null;
   const hasSlice = forceHasSlice != null ? (forceHasSlice ? 1 : 0) : (st.has_slice ? 1 : 0);
-  return `${st.active_plate_id || ''}|${st.plate || 1}|${st.print_file || ''}|${st.print_sig || ''}|${hasSlice}|${st.slice_cache_key || ''}|${st.slice_version || 0}`;
+  const prId = st.selected_printer_id || '';
+  const bedKey = Array.isArray(st.bed_mm) && st.bed_mm.length >= 2
+    ? `${Math.round(Number(st.bed_mm[0]) || 0)}x${Math.round(Number(st.bed_mm[1]) || 0)}`
+    : '';
+  return `${st.active_plate_id || ''}|${st.plate || 1}|${st.print_file || ''}|${st.print_sig || ''}|${hasSlice}|${st.slice_cache_key || ''}|${st.slice_version || 0}|${prId}|${bedKey}`;
 }
 
 export function withVersionParam(url, ver) {

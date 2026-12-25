@@ -379,6 +379,7 @@ export class AssemblyView {
     this._amsStations.add(this._amsCutterMesh, this._amsChuteMesh, this._amsWiperMesh);
     this._amsStations.visible = false;
     this.scene.add(this._amsStations);
+    if (this.buildPlateMode) this._syncAmsStations();
     // Physically proportional 0.4mm nozzle tip: wider machined brass flat (0.68mm dia) surrounding a smaller
     // central orifice, with an axisymmetric molten filament stream (_nozNeckMesh) flowing seamlessly into a
     // full-rounded bead cap (_nozPuddleMesh) built from makeJointCapGeometry() so its curved underside, belly,
@@ -1546,6 +1547,37 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  _syncAmsStations() {
+    if (!this._amsStations || !this.buildPlateMode) return;
+    const bedW = Math.max(60, Number(this._bedMm?.[0]) || 256.0);
+    const bedD = Math.max(60, Number(this._bedMm?.[1]) || 256.0);
+    const { cx, cy } = this.originOffset;
+    const ex = this._excludeMm || [0, 0, 0, 0];
+    const ex0 = Number(ex[0]) || 0;
+    const ey0 = Number(ex[1]) || 0;
+    const ex1 = Number(ex[2]) || 0;
+    const ey1 = Number(ex[3]) || 0;
+    const hasCutter = (ex1 - ex0) > 0.1 && (ey1 - ey0) > 0.1;
+    if (this._amsCutterMesh) {
+      this._amsCutterMesh.visible = hasCutter;
+      if (hasCutter) {
+        const cutterX = ex0 + Math.min(3.0, (ex1 - ex0) * 0.5);
+        const cutterY = ey0 + Math.min(8.0, (ey1 - ey0) * 0.5);
+        this._amsCutterMesh.position.set(cutterX - cx, 0.45, -(cutterY - cy));
+      }
+    }
+    if (this._amsChuteMesh) {
+      const chuteX = bedW * (66 / 256);
+      const chuteY = bedD + 2;
+      this._amsChuteMesh.position.set(chuteX - cx, 0.45, -(chuteY - cy));
+    }
+    if (this._amsWiperMesh) {
+      const wiperX = bedW * (86 / 256);
+      const wiperY = bedD;
+      this._amsWiperMesh.position.set(wiperX - cx, 0.45, -(wiperY - cy));
+    }
+  }
+
   _syncBedTransform() {
     if (!this.buildPlateMode) return;
     const bedW = Number(this._bedMm?.[0]) || 256.0;
@@ -1559,8 +1591,21 @@ export class AssemblyView {
     }
     if (this.grid) {
       this.grid.scale.set(bedW / 256.0, 1.0, bedH / 256.0);
-      this.grid.position.set(px, 0, pz);
+      this.grid.position.set(px, -0.12, pz);
     }
+    if (this.keyLight?.shadow?.camera) {
+      const d = Math.max(220, Math.max(bedW, bedH) * 0.85);
+      const sc = this.keyLight.shadow.camera;
+      if (Math.abs(sc.right - d) > 0.5) {
+        sc.left = -d;
+        sc.right = d;
+        sc.top = d;
+        sc.bottom = -d;
+        sc.updateProjectionMatrix();
+        if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+    this._syncAmsStations();
   }
 
   _rebuildCutterZone() {
@@ -1651,14 +1696,50 @@ export class AssemblyView {
     const exChanged = nextEx.some((v, i) => Math.abs(v - (this._excludeMm[i] ?? 0)) > 0.01);
     const familyChanged = nextFamily !== this._plateFamily;
     if (!bedChanged && !exChanged && !familyChanged) return;
+    const oldCx = Number(this.originOffset?.cx ?? (this._bedMm[0] * 0.5));
+    const oldCy = Number(this.originOffset?.cy ?? (this._bedMm[1] * 0.5));
+    const newCx = nextBed[0] * 0.5;
+    const newCy = nextBed[1] * 0.5;
+    const dx = oldCx - newCx;
+    const dz = newCy - oldCy;
     this._bedMm = nextBed;
     this._excludeMm = nextEx;
     this._plateFamily = nextFamily;
-    if (this.partMeshes.size === 0 && !this.slice3d) {
-      this.originOffset = { cx: nextBed[0] * 0.5, cy: nextBed[1] * 0.5, cz: 0.0 };
+    this.originOffset = { cx: newCx, cy: newCy, cz: 0.0 };
+    if (Math.abs(dx) > 1e-4 || Math.abs(dz) > 1e-4) {
+      for (const rec of this.partMeshes.values()) {
+        if (rec?.mesh) {
+          rec.mesh.position.x += dx;
+          rec.mesh.position.z += dz;
+        }
+        if (rec?.basePos) {
+          rec.basePos.x += dx;
+          rec.basePos.z += dz;
+        }
+      }
+      if (this.slice3d && this.slice3dGroup) {
+        this.slice3dGroup.position.x += dx;
+        this.slice3dGroup.position.z += dz;
+      }
+      if (this.pinGroup) {
+        for (const ch of this.pinGroup.children) {
+          ch.position.x += dx;
+          ch.position.z += dz;
+        }
+      }
+      if (this._primeTowerData) {
+        this.setPrimeTower(this._primeTowerData);
+      }
+      this._updateModelBounds();
+      this._refreshSelectionBoxes();
+      this._syncViolationOverlayTransforms();
+      if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     }
     this._syncBedTransform();
     this._rebuildCutterZone();
+    if (this._violSurfaceMat?.uniforms?.uOrigin) {
+      this._violSurfaceMat.uniforms.uOrigin.value.set(newCx, newCy, 0.0);
+    }
     if (this._violSurfaceMat?.uniforms?.uBed) {
       this._violSurfaceMat.uniforms.uBed.value.set(nextBed[0], nextBed[1]);
     }
@@ -2019,6 +2100,7 @@ export class AssemblyView {
       this.bambuPlate.setBackdrop(this._backdropName);
     }
     this.scene.add(this.grid);
+    if (this.buildPlateMode) this._syncBedTransform();
   }
 
   _animateTo(pos, target, animate = true) {
@@ -2905,7 +2987,7 @@ export class AssemblyView {
 
     for (const v of list) {
       const k = v.kind || 'out_of_bounds';
-      const isFullPart = (k === 'part_collision' || k === 'slice_error');
+      const isFullPart = (k === 'part_collision' || k === 'slice_error' || k === 'z_overflow');
       if (k === 'cutter_zone') hasCutter = true;
       else if (k === 'prime_tower_collision') {
         hasTower = true;

@@ -868,21 +868,7 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/printers/") and p.endswith("/select"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/select")])
                 body = self._read_json()
-                prev_pr = hub.printer_mgr.get(hub.orchestrator.selected_printer_id)
-                prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
-                res = hub.orchestrator.select_printer(pr_id, wake_new=bool(body.get("wake", True)))
-                new_pr = hub.printer_mgr.get(hub.orchestrator.selected_printer_id)
-                new_model = str((new_pr or {}).get("model") or "").strip().upper()
-                with hub.lock:
-                    if new_model and new_model != prev_model:
-                        hub.invalidate_slices_for_printer_change_locked(new_model)
-                    hub._sync_active_world_fields()
-                    hub.state_rev += 1
-                snap = hub.snapshot_state()
-                hub.broadcast("state", snap)
-                if isinstance(res, dict):
-                    res = dict(res)
-                    res["state"] = snap
+                res = hub.select_printer(pr_id, wake_new=bool(body.get("wake", True)))
                 self._send_json(200, res)
                 return
             if p.startswith("/api/printers/") and p.endswith("/cycle-plug"):

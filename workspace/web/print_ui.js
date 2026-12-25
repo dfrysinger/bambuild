@@ -49,7 +49,13 @@ export function createPrintUI(ctx) {
   let profilesCache = [];
   let profilesLoading = false;
   let printCtx = null;
-  const ctxCacheByPlate = new Map(); // plateId -> last PrintContext (instant 0ms open on revisit!)
+  const ctxCacheByPlate = new Map(); // `${plateId}::${printerId}` -> last PrintContext (instant 0ms open on revisit!)
+
+  function ctxCacheKey(plateId, printerId = null) {
+    if (!plateId) return null;
+    const pid = printerId || getState()?.selected_printer_id || '';
+    return `${plateId}::${pid}`;
+  }
   let breakdownOpen = false;
   let featureMode = 'time'; // 'time' | 'weight'
   let warningsOpen = false;
@@ -293,8 +299,33 @@ export function createPrintUI(ctx) {
     return Boolean(activeJob && activeJob.state === 'printing');
   }
 
+  function clampOptsToPrinterCapabilities(caps) {
+    if (!caps || typeof caps !== 'object') return;
+    const maxBed = Number(caps.max_bed_temp_c);
+    if (Number.isFinite(maxBed) && maxBed > 0 && opts.preheat.temp_c > maxBed) {
+      opts.preheat.temp_c = maxBed;
+    }
+    if (!caps.chamber_heater) {
+      opts.preheat.chamber_temp_c = 0;
+    } else {
+      const maxChm = Number(caps.max_chamber_temp_c);
+      if (Number.isFinite(maxChm) && maxChm > 0 && opts.preheat.chamber_temp_c > maxChm) {
+        opts.preheat.chamber_temp_c = maxChm;
+      }
+    }
+    if (!caps.flow_calibration) {
+      opts.calib.flow_calibration = false;
+      opts.calib.flow_calibration_mode = 'off';
+    }
+    if (!caps.nozzle_offset_calibration) opts.calib.nozzle_offset_calibration = false;
+    if (!caps.first_layer_inspect) opts.calib.first_layer_inspect = false;
+    if (!caps.high_tempbed_calibration) opts.calib.high_tempbed_calibration = false;
+    if (!caps.multi_diameter_calibration) opts.calib.multi_diameter_calibration = false;
+    if (!caps.motor_noise_cali) opts.calib.motor_noise_cali = false;
+  }
+
   function resolvePrinterId() {
-    return printCtx?.printer?.id || getState()?.selected_printer_id || null;
+    return getState()?.selected_printer_id || printCtx?.printer?.id || null;
   }
 
   async function pollBackgroundPrinterStatus() {
@@ -471,10 +502,12 @@ export function createPrintUI(ctx) {
     subView = 'main';
     openAmsDropdownKey = null;
     openOptPop = null;
-    // Reuse cached context for the active plate so Print Dialog renders on frame 1 (0ms) while refreshing quietly!
+    // Reuse cached context for the active plate & printer so Print Dialog renders on frame 1 (0ms) while refreshing quietly!
     const curPlateId = getState()?.active_plate_id || null;
-    if (!printCtx || printCtx.plate?.id !== curPlateId) {
-      printCtx = (curPlateId && ctxCacheByPlate.get(curPlateId)) || null;
+    const curPrinterId = getState()?.selected_printer_id || null;
+    if (!printCtx || printCtx.plate?.id !== curPlateId || (curPrinterId && printCtx.printer?.id !== curPrinterId)) {
+      const ck = ctxCacheKey(curPlateId, curPrinterId);
+      printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
@@ -563,7 +596,8 @@ export function createPrintUI(ctx) {
   function applyPrintContext(data, printerId = null) {
     printCtx = data;
     if (data?.plate?.id) {
-      ctxCacheByPlate.set(data.plate.id, data);
+      const ck = ctxCacheKey(data.plate.id, data.printer?.id || printerId);
+      if (ck) ctxCacheByPlate.set(ck, data);
     }
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
     const needsQuickRetry = Boolean(
@@ -584,6 +618,7 @@ export function createPrintUI(ctx) {
       opts.preheat.temp_c = data.preheat_default.temp_c || 100;
       opts.preheat.duration_min = data.preheat_default.duration_min || 30;
     }
+    clampOptsToPrinterCapabilities(data?.printer?.capabilities || null);
     // Sync monotonic timeout-paced Boot progress bar with live server boot state
     const prId = data.printer?.id;
     const bKey = bootTrackKey(prId);
@@ -633,11 +668,12 @@ export function createPrintUI(ctx) {
     const st = getState();
     const qs = new URLSearchParams();
     if (st?.active_plate_id) qs.set('plate_id', st.active_plate_id);
-    if (printerId || printCtx?.printer?.id) qs.set('printer_id', printerId || printCtx.printer.id);
+    const targetPrId = printerId || st?.selected_printer_id || printCtx?.printer?.id || null;
+    if (targetPrId) qs.set('printer_id', targetPrId);
     if (fresh) qs.set('fresh', '1');
     const data = await apiGet(`/api/print/context?${qs.toString()}`);
     if (mySeq !== ctxReqSeq) return data;
-    applyPrintContext(data, printerId);
+    applyPrintContext(data, targetPrId);
     return data;
   }
 
@@ -1849,7 +1885,7 @@ export function createPrintUI(ctx) {
       const ovMatch = ovById.get(p.id) || {};
       return { ...ctxMatch, ...ovMatch, ...p };
     });
-    const curId = printCtx?.printer?.id || getState()?.selected_printer_id || null;
+    const curId = getState()?.selected_printer_id || printCtx?.printer?.id || null;
     const headLeft = isDashMode
       ? '<h3>Printers</h3>'
       : '<button class="pd-back-title" id="pr-back">‹ Select Printer</button>';
@@ -2137,6 +2173,21 @@ export function createPrintUI(ctx) {
             }
           }
         }
+      }
+    },
+    onActivePrinterChanged(printer) {
+      const nextId = printer?.id || printer?.selected_printer_id || getState()?.selected_printer_id || null;
+      if (printCtx && nextId && printCtx.printer?.id !== nextId) {
+        printCtx = null;
+      }
+      livePrinterStatus = null;
+      opts.preheat.touched = false;
+      clampOptsToPrinterCapabilities(printer?.capabilities || null);
+      updateTopbarPrintBtn();
+      if (drawerOpen) {
+        refreshContext(nextId).catch(() => {});
+      } else {
+        pollBackgroundPrinterStatus().catch(() => {});
       }
     },
     onPrintJobEvent(job) {

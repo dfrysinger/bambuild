@@ -1358,8 +1358,8 @@ def _poly_area(poly):
 
 
 def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
-                            margin_mm=0.0, prime_tower=None):
-    """Detect blocking out-of-bounds, filament-cutter exclusion zone, and prime tower collisions.
+                            margin_mm=0.0, prime_tower=None, max_z_mm=None, printer_model=None):
+    """Detect blocking out-of-bounds, cutter exclusion, prime tower, and Z-height overflow violations.
 
     Uses exact 2D convex-hull polygon clipping (`part["hull_2d"]` when available, falling back
     to `bbox` corners) so round/diagonal parts whose empty bounding-box corners reach an
@@ -1370,6 +1370,14 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
     """
     bw, bh = float(bed_mm[0]), float(bed_mm[1])
     ex0, ey0, ex1, ey1 = resolve_exclude_mm(exclude_mm)
+    max_z = None
+    if max_z_mm is not None:
+        try:
+            mz = float(max_z_mm)
+            if mz > 0.0:
+                max_z = mz
+        except (TypeError, ValueError):
+            max_z = None
     pt_rect = None
     pt_h = 0.0
     if isinstance(prime_tower, dict) and prime_tower.get("active"):
@@ -1505,6 +1513,31 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
                             "part_bbox": [round(v, 2) for v in bb[:6]],
                         })
 
+        # 4. Check printer Z-height limit (gantry clearance)
+        if max_z is not None and z1 > max_z + 0.05:
+            over_z = round(z1 - max_z, 2)
+            model_prefix = ("%s " % str(printer_model).strip()) if printer_model else ""
+            violations.append({
+                "id": "viol_z_%s" % pid,
+                "severity": "error",
+                "blocking": True,
+                "kind": "z_overflow",
+                "autofix": False,
+                "autofix_kind": None,
+                "part_id": pid,
+                "part_ids": [pid],
+                "object_id": p.get("object_id"),
+                "part_name": name,
+                "overlap_mm": over_z,
+                "part_z_mm": round(z1, 2),
+                "max_z_mm": round(max_z, 2),
+                "title": "%s · Exceeds Z height" % name,
+                "detail": "Part exceeds %sZ height limit (%.1fmm > %.1fmm)" % (model_prefix, z1, max_z),
+                "clip_bbox": [round(x0, 2), round(y0, 2), round(max_z, 2),
+                              round(x1, 2), round(y1, 2), round(z1, 2)],
+                "part_bbox": [round(v, 2) for v in bb[:6]],
+            })
+
     # Deduplicate violations belonging to sub-parts of the same rigid object_id
     deduped = []
     by_obj_kind = {}
@@ -1522,6 +1555,8 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
             if float(v.get("overlap_mm") or 0.0) > float(prev.get("overlap_mm") or 0.0):
                 prev["overlap_mm"] = v["overlap_mm"]
                 prev["detail"] = v["detail"]
+            if v.get("part_id") and isinstance(prev.get("part_ids"), list) and v["part_id"] not in prev["part_ids"]:
+                prev["part_ids"].append(v["part_id"])
             for bk in ("clip_bbox", "part_bbox"):
                 a, b = prev.get(bk), v.get(bk)
                 if a and b and len(a) == 6 and len(b) == 6:

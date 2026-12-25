@@ -212,7 +212,7 @@ def fast_slice_filaments(parsed, result_json=None, source_path=None, plate_num=1
 
 def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None, plate_num=1,
                     bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM,
-                    lint_report=None):
+                    lint_report=None, max_z_mm=None, printer_model=None):
     """Build the complete Print Drawer breakdown & severity-tiered error/warning payload."""
     hdr = parsed.get("header") or {}
     cfg = parsed.get("config") or {}
@@ -385,7 +385,11 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
     if plate_parts:
         blocking_errors.extend(
             layout.detect_plate_violations(
-                plate_parts, bed_mm=bed_mm, exclude_mm=layout.resolve_exclude_mm(exclude_mm)
+                plate_parts,
+                bed_mm=bed_mm,
+                exclude_mm=layout.resolve_exclude_mm(exclude_mm),
+                max_z_mm=max_z_mm,
+                printer_model=printer_model,
             )
         )
 

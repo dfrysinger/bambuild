@@ -148,6 +148,7 @@ class WorkspaceHub:
         self.plate_sessions = {}        # source_file -> PlateWorkingSession
         self.plate_source_map = {}      # working_file -> source_file
         self.project_names = {}         # project_id -> display name
+        self.project_printers = {}      # project_id -> remembered printer_id
         self.recent_projects = []       # [{path, name, dir, last_opened, plate_count}] (max 20)
         self.favorite_folders = []      # [{path, label}] (max 10)
         self.last_browse_dir = None
@@ -208,11 +209,13 @@ class WorkspaceHub:
                         "file": pl["file"],
                         "source_file": self._plate_source_file_locked(pl),
                         "plate_num": pl["plate_num"],
+                        "printer_id": pl.get("printer_id"),
                         "view_state": pl.get("view_state"),
                     }
                     for pl in self.plates
                 ],
                 "project_names": dict(self.project_names),
+                "project_printers": dict(self.project_printers),
                 "recent_projects": list(self.recent_projects[:20]),
                 "favorite_folders": list(self.favorite_folders[:10]),
                 "last_browse_dir": self.last_browse_dir,
@@ -266,6 +269,8 @@ class WorkspaceHub:
             with self.lock:
                 if isinstance(data.get("project_names"), dict):
                     self.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
+                if isinstance(data.get("project_printers"), dict):
+                    self.project_printers = {str(k): str(v) for k, v in data["project_printers"].items() if k and v}
                 if isinstance(data.get("recent_projects"), list):
                     self.recent_projects = [dict(r) for r in data["recent_projects"][:20] if isinstance(r, dict) and r.get("path")]
                 if isinstance(data.get("favorite_folders"), list):
@@ -314,6 +319,8 @@ class WorkspaceHub:
                                     old_plate_id_map[saved_id] = match_p["id"]
                                     if saved_id != match_p["id"]:
                                         migrated_plate_ids = True
+                                if pl.get("printer_id"):
+                                    match_p["printer_id"] = str(pl["printer_id"])
                                 if isinstance(pl.get("view_state"), dict):
                                     vs_clean = json.loads(json.dumps(pl["view_state"]))
                                     if not match_p.get("has_gcode"):
@@ -417,6 +424,9 @@ class WorkspaceHub:
                 self.orchestrator.recover_orphaned_jobs(data["orchestrator"])
             except Exception:
                 pass
+        act_pid = self.state.get("active_plate_id")
+        if act_pid:
+            self._sync_remembered_printer_for_plate(act_pid)
         return True
 
     def get_catalog(self, refresh=False):
@@ -769,6 +779,7 @@ class WorkspaceHub:
             out.append({
                 "id": proj_id,
                 "name": self._project_display_name_locked(proj_id, src_file, fallback_plate_name=first_pl.get("name") or ""),
+                "printer_id": self.project_printers.get(proj_id) or None,
                 "source_file": src_file,
                 "working_file": work_file,
                 "has_working_edits": has_working,
@@ -842,24 +853,123 @@ class WorkspaceHub:
             return []
         return list(rec_viols or ())
 
-    def _get_slice_blocking_errors_locked(self, pl):
-        """Return post-slice blocking errors (e.g. OUTSIDE_BUILD_PLATE) when a completed slice exists."""
+    @staticmethod
+    def _printer_max_z_mm(pr):
+        val = (pr or {}).get("max_z_mm")
+        if val is None:
+            val = printers.printer_capabilities_for_model((pr or {}).get("model")).get("max_z_mm")
+        try:
+            f = float(val)
+            return f if f > 0.0 else 250.0
+        except (TypeError, ValueError):
+            return 250.0
+
+    def _get_slice_summary_for_printer_locked(self, file_path, plate_num, printer_model=None, printer_id=None):
+        """Return cached slice summary ONLY if it belongs to the target printer model/id (never leak across printers)."""
+        if not file_path:
+            return None
+        s_sum = self.slice_summaries.get((file_path, plate_num))
+        if not isinstance(s_sum, dict):
+            return None
+        cur_model = str(printer_model or "").strip().upper()
+        cur_pid = printer_id
+        if not cur_model and hasattr(self, "printer_mgr") and hasattr(self, "orchestrator"):
+            pr_sel = self.printer_mgr.get(cur_pid or self.orchestrator.selected_printer_id)
+            cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
+            if not cur_pid:
+                cur_pid = (pr_sel or {}).get("id")
+        sum_model = str(s_sum.get("printer_model") or "").strip().upper()
+        sum_pid = s_sum.get("printer_id")
+        if sum_model and cur_model and sum_model != cur_model:
+            return None
+        if not sum_model and sum_pid and cur_pid and str(sum_pid) != str(cur_pid):
+            return None
+        return s_sum
+
+    def _resolve_remembered_printer_locked(self, pl):
+        if not pl:
+            return None
+        proj_id = self._plate_project_id_locked(pl)
+        target_pid = pl.get("printer_id") or (self.project_printers.get(proj_id) if proj_id else None)
+        if not target_pid:
+            return None
+        if not hasattr(self, "printer_mgr") or target_pid not in self.printer_mgr.by_id:
+            return None
+        return str(target_pid)
+
+    def _sync_remembered_printer_for_plate(self, plate_id):
+        """Switch active workspace printer to plate/project's remembered printer if valid and different."""
+        if not plate_id or not hasattr(self, "printer_mgr") or not hasattr(self, "orchestrator"):
+            return False
+        with self.lock:
+            pl = next((x for x in self.plates if x["id"] == plate_id), None)
+            target_pid = self._resolve_remembered_printer_locked(pl)
+        if not target_pid or target_pid == self.orchestrator.selected_printer_id:
+            return False
+        try:
+            prev_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
+            self.orchestrator.select_printer(target_pid, wake_new=False)
+            new_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            new_model = str((new_pr or {}).get("model") or "").strip().upper()
+            with self.lock:
+                if new_model and new_model != prev_model:
+                    self.invalidate_slices_for_printer_change_locked(new_model)
+                self._sync_active_world_fields()
+                self._bump_state_rev_locked()
+            return True
+        except Exception as exc:
+            print(f"[workspace] remembered printer switch to {target_pid!r} skipped: {exc}", file=sys.stderr)
+            return False
+
+    def select_printer(self, pr_id, wake_new=True):
+        """Select active printer, record it on the active plate & project, and invalidate mismatched slices."""
+        prev_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+        prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
+        res = self.orchestrator.select_printer(pr_id, wake_new=wake_new)
+        new_pid = self.orchestrator.selected_printer_id
+        new_pr = self.printer_mgr.get(new_pid)
+        new_model = str((new_pr or {}).get("model") or "").strip().upper()
+        with self.lock:
+            act_pl = self._active_plate_record_locked()
+            if act_pl is not None:
+                act_pl["printer_id"] = new_pid
+                proj_id = self._plate_project_id_locked(act_pl)
+                if proj_id:
+                    self.project_printers[proj_id] = new_pid
+            if new_model and new_model != prev_model:
+                self.invalidate_slices_for_printer_change_locked(new_model)
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+        snap = self.snapshot_state()
+        self.broadcast("state", snap)
+        self._schedule_save_session(immediate=True)
+        if isinstance(res, dict):
+            res = dict(res)
+            res["state"] = snap
+        return res
+
+    def _get_slice_blocking_errors_locked(self, pl, printer_model=None):
+        """Return post-slice blocking errors (e.g. OUTSIDE_BUILD_PLATE) when a matching completed slice exists."""
         if not pl or not pl.get("has_gcode"):
             return []
-        s_sum = self.slice_summaries.get((pl.get("file"), pl.get("plate_num")))
+        s_sum = self._get_slice_summary_for_printer_locked(
+            pl.get("file"), pl.get("plate_num"), printer_model=printer_model,
+        )
         if not isinstance(s_sum, dict):
             return []
         return [dict(e) for e in (s_sum.get("blocking_errors") or ()) if isinstance(e, dict) and e.get("blocking", True)]
 
-    def _plate_violations_cached_locked(self, pl, bed_mm, excl_mm):
+    def _plate_violations_cached_locked(self, pl, bed_mm, excl_mm, max_z_mm=None):
         """Return blocking layout + persisted CLI + post-slice blocking violations (<0.2ms)."""
         mesh = pl.get("_loaded_mesh")
         if not isinstance(mesh, dict) and pl.get("id") == self.state.get("active_plate_id"):
             mesh = self.print_loaded_mesh
         pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
         cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
+        eff_max_z = self._printer_max_z_mm(pr_sel) if max_z_mm is None else max_z_mm
         cli_viols = self._get_cli_violations_locked(pl, cur_model)
-        slice_viols = self._get_slice_blocking_errors_locked(pl)
+        slice_viols = self._get_slice_blocking_errors_locked(pl, printer_model=cur_model)
         extra_viols = list(cli_viols)
         extra_seen = {v.get("id") for v in extra_viols}
         for sv in slice_viols:
@@ -879,13 +989,21 @@ class WorkspaceHub:
             tuple(pt_info.get("brim_rect_mm") or ()),
         ) if isinstance(pt_info, dict) else None
         extra_sig = tuple(v.get("id") for v in extra_viols)
-        cache_key = (id(mesh), self._plate_layout_rev_locked(pl), tuple(bed_mm), tuple(excl_mm), pt_key, extra_sig)
+        cache_key = (
+            id(mesh), self._plate_layout_rev_locked(pl),
+            tuple(bed_mm), tuple(excl_mm), eff_max_z, cur_model, pt_key, extra_sig,
+        )
         cached = pl.get("_viol_cache")
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
             return cached[1]
         try:
             viols = layout.detect_plate_violations(
-                parts, bed_mm=tuple(bed_mm), exclude_mm=tuple(excl_mm), prime_tower=pt_info,
+                parts,
+                bed_mm=tuple(bed_mm),
+                exclude_mm=tuple(excl_mm),
+                prime_tower=pt_info,
+                max_z_mm=eff_max_z,
+                printer_model=cur_model,
             )
             blocking = [v for v in (viols or []) if v.get("blocking", True)]
         except Exception:
@@ -907,6 +1025,7 @@ class WorkspaceHub:
         pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
         bed_mm = tuple((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
         excl_mm = layout.resolve_exclude_mm((pr_sel or {}).get("exclude_mm"))
+        max_z_mm = self._printer_max_z_mm(pr_sel)
         sev_rank = {"error": 3, "warn": 2, "warning": 2, "info": 1, "clean": 0}
         out = []
         for pl in self.plates:
@@ -930,11 +1049,12 @@ class WorkspaceHub:
                         worst_sev = fsev
             lint_count = len(pl_findings)
             lint_sev = worst_sev if pl_findings else ("clean" if pl.get("has_gcode") else "unsliced")
-            pl_viols = self._plate_violations_cached_locked(pl, bed_mm, excl_mm)
+            pl_viols = self._plate_violations_cached_locked(pl, bed_mm, excl_mm, max_z_mm=max_z_mm)
             out.append({
                 "id": pl["id"],
                 "project_id": proj_id,
                 "project_name": self._project_display_name_locked(proj_id, src_file, fallback_plate_name=pl.get("name") or ""),
+                "printer_id": pl.get("printer_id") or self.project_printers.get(proj_id) or None,
                 "source_file": src_file,
                 "file": pl["file"],
                 "plate_num": pl.get("plate_num", 1),
@@ -1054,8 +1174,14 @@ class WorkspaceHub:
                             bed_mm=summary_ctx.get("bed_mm") or layout.DEFAULT_BED_MM,
                             exclude_mm=layout.resolve_exclude_mm(summary_ctx.get("exclude_mm")),
                             lint_report=rep,
+                            max_z_mm=summary_ctx.get("max_z_mm"),
+                            printer_model=summary_ctx.get("printer_model"),
                         )
                         updated_sum["lint_status"] = rep.get("status", "ready")
+                        if summary_ctx.get("printer_model"):
+                            updated_sum["printer_model"] = summary_ctx["printer_model"]
+                        if summary_ctx.get("printer_id"):
+                            updated_sum["printer_id"] = summary_ctx["printer_id"]
                         self.slice_summaries[(cur_pl["file"], cur_pl["plate_num"])] = updated_sum
                     except Exception:
                         pass
@@ -1326,6 +1452,9 @@ class WorkspaceHub:
         return pl
 
     def select_plate(self, plate_id):
+        # Honor this plate's (or its project's) remembered printer BEFORE disk slice-cache lookup
+        # so the active printer & slice cache match the selected plate automatically.
+        self._sync_remembered_printer_for_plate(plate_id)
         # Pre-load uncached mesh / G-code OUTSIDE self.lock so heavy 3MF/G-code parses never stall other endpoints!
         with self.lock:
             self._select_seq += 1
@@ -1466,9 +1595,11 @@ class WorkspaceHub:
             for sess in touched_sessions:
                 self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
 
+            fallback_pid = None
             if was_active_removed or (self.state.get("active_plate_id") and not any(x["id"] == self.state.get("active_plate_id") for x in self.plates)):
                 if self.plates:
-                    self._activate_plate_locked(self.plates[0]["id"])
+                    fallback_pid = self.plates[0]["id"]
+                    self._activate_plate_locked(fallback_pid)
                 else:
                     self.print_loaded_mesh = None
                     self.parsed_slice = None
@@ -1483,6 +1614,8 @@ class WorkspaceHub:
                         self.state["world"] = "assembly"
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        if fallback_pid and self._sync_remembered_printer_for_plate(fallback_pid):
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -1727,6 +1860,8 @@ class WorkspaceHub:
                     for p in self.print_loaded_mesh["parts"]
                 }
             self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        if self._sync_remembered_printer_for_plate(target_id):
             st = self.snapshot_state()
         self.broadcast("loaded", st)
         self._schedule_save_session(immediate=True)
@@ -2086,6 +2221,8 @@ class WorkspaceHub:
                         self.state["plate_view"] = "2d"
                         self._sync_active_world_fields()
                 self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        if plate_switched and self._sync_remembered_printer_for_plate(req_plate):
             st = self.snapshot_state()
         if changed:
             self._schedule_save_session(immediate=False)
@@ -3495,6 +3632,7 @@ class WorkspaceHub:
                     pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
                     known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
                     prime_tower=pt_autofix, repack=bool(body.get("repack", False)),
+                    max_z_mm=self._printer_max_z_mm(pr),
                 )
                 pl["_cli_violations"] = None
                 pl["_viol_cache"] = None
@@ -3630,6 +3768,7 @@ class WorkspaceHub:
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
             excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+            max_z_mm = self._printer_max_z_mm(pr)
             cur_model = str((pr or {}).get("model") or "").strip().upper()
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             viols = layout.detect_plate_violations(
@@ -3637,9 +3776,11 @@ class WorkspaceHub:
                 bed_mm=bed_mm,
                 exclude_mm=excl_mm,
                 prime_tower=pt_info,
+                max_z_mm=max_z_mm,
+                printer_model=cur_model,
             )
             cli_viols = self._get_cli_violations_locked(pl, cur_model)
-            slice_viols = self._get_slice_blocking_errors_locked(pl)
+            slice_viols = self._get_slice_blocking_errors_locked(pl, printer_model=cur_model)
             seen_ids = {v.get("id") for v in viols}
             for ev in (*cli_viols, *slice_viols):
                 if ev.get("id") not in seen_ids:
@@ -3884,9 +4025,12 @@ class WorkspaceHub:
         with self.lock:
             pl = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
             mesh = pl.get("_loaded_mesh") if pl else None
-            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            pr_id_for_slice = slice_req.get("printer_id") or self.orchestrator.selected_printer_id
+            pr = self.printer_mgr.get(pr_id_for_slice)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
             excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+            max_z_mm = self._printer_max_z_mm(pr)
+            pr_model_for_slice = str((pr or {}).get("model") or "").strip().upper()
         # Never borrow an unrelated currently-selected plate's mesh if pl wasn't loaded; read from pinned snapshot!
         if mesh is None:
             try:
@@ -3899,8 +4043,11 @@ class WorkspaceHub:
             parsed, result_json=cli_res, plate_parts=plate_parts,
             source_path=out_path, plate_num=plate_num,
             bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
+            max_z_mm=max_z_mm, printer_model=pr_model_for_slice,
         )
         summary["lint_status"] = lint_rep.get("status", "ready")
+        summary["printer_model"] = pr_model_for_slice
+        summary["printer_id"] = pr.get("id")
 
         # Publish to active plate/workspace ONLY if geometry sig AND active slice_key still match (§5.3 / §6)!
         result_pkg = {"file": out_path, "cli": cli_res, "summary": summary, "_parsed": parsed, "_lint": lint_rep}
@@ -3920,6 +4067,9 @@ class WorkspaceHub:
                         "out_path": out_path,
                         "bed_mm": bed_mm,
                         "exclude_mm": excl_mm,
+                        "max_z_mm": max_z_mm,
+                        "printer_model": pr_model_for_slice,
+                        "printer_id": pr.get("id"),
                     },
                 )
         return result_pkg
@@ -4150,6 +4300,8 @@ class WorkspaceHub:
     def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None, fresh=False):
         """Return complete bootstrap payload for the Unified Print Drawer (non-blocking unless fresh=True)."""
         pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
+        pr_model = str((pr or {}).get("model") or "").strip().upper()
+        max_z_mm = self._printer_max_z_mm(pr)
         status = self.printer_mgr.get_status(pr, include_plug=True) if fresh else self.printer_mgr.get_status_cached(pr)
         with self.lock:
             pl = self._active_plate_record_locked(plate_id)
@@ -4160,7 +4312,7 @@ class WorkspaceHub:
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
             bed_type = sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
-            cached_sum = self.slice_summaries.get((f, pn)) if f else None
+            cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=pr.get("id")) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
             cached_gcode = pl.get("_cached_gcode_path") if pl else None
@@ -4173,7 +4325,10 @@ class WorkspaceHub:
         excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
         with self.lock:
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
-        viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm, prime_tower=pt_info)
+        viols = layout.detect_plate_violations(
+            parts, bed_mm=bed_mm, exclude_mm=excl_mm, prime_tower=pt_info,
+            max_z_mm=max_z_mm, printer_model=pr_model,
+        )
 
         if cached_sum is None and parsed is not None:
             # Compute small slice summaries inline; run giant (>250k seg) summaries asynchronously so the drawer stays instant.
@@ -4182,12 +4337,15 @@ class WorkspaceHub:
                 cached_sum = slice_summary.summarize_slice(
                     parsed, result_json=cached_cli, plate_parts=parts, source_path=cached_gcode or f, plate_num=pn,
                     bed_mm=bed_mm, exclude_mm=excl_mm, lint_report=lint_rep,
+                    max_z_mm=max_z_mm, printer_model=pr_model,
                 )
+                cached_sum["printer_model"] = pr_model
+                cached_sum["printer_id"] = pr.get("id")
                 if f:
                     with self.lock:
                         self.slice_summaries[(f, pn)] = cached_sum
             elif f:
-                sum_key = (f, pn)
+                sum_key = (f, pn, pr_model)
                 if not hasattr(self, "_summarizing_keys"):
                     self._summarizing_keys = set()
                 should_spawn = False
@@ -4196,12 +4354,15 @@ class WorkspaceHub:
                         self._summarizing_keys.add(sum_key)
                         should_spawn = True
                 if should_spawn:
-                    def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep, sk=sum_key):
+                    def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep, sk=sum_key, mz=max_z_mm, pm=pr_model, pid=pr.get("id")):
                         try:
                             s_out = slice_summary.summarize_slice(
                                 p_obj, result_json=cli_obj, plate_parts=pts, source_path=sp, plate_num=pnum,
                                 bed_mm=bm, exclude_mm=em, lint_report=lr,
+                                max_z_mm=mz, printer_model=pm,
                             )
+                            s_out["printer_model"] = pm
+                            s_out["printer_id"] = pid
                             with self.lock:
                                 self.slice_summaries[(fp, pnum)] = s_out
                         except Exception:
@@ -4607,14 +4768,18 @@ class WorkspaceHub:
             pr = self.printer_mgr.get(printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
             excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+            max_z_mm = self._printer_max_z_mm(pr)
+            pr_model = str((pr or {}).get("model") or "").strip().upper()
             pt_print = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             viols = layout.detect_plate_violations(
                 parts,
                 bed_mm=bed_mm,
                 exclude_mm=excl_mm,
                 prime_tower=pt_print,
+                max_z_mm=max_z_mm,
+                printer_model=pr_model,
             )
-            cached_sum = self.slice_summaries.get((f, pn))
+            cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=printer_id)
             known_blocking = list(viols)
             if cached_sum:
                 known_blocking.extend(e for e in (cached_sum.get("blocking_errors") or ()) if e["id"] not in {v["id"] for v in viols})

@@ -116,10 +116,19 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
 
   // ==================== 3D LIVE VIEWER MANAGEMENT ====================
 
+  function syncDash3DBed(view = dashView) {
+    if (!view || !dash?.printer) return;
+    const pr = dash.printer;
+    view.setBedDimensions?.(pr.bed_mm, pr.exclude_mm, pr.plate_family);
+    const bt = dash?.active_3d?.bed_type;
+    if (bt) view.setBedType?.(bt);
+  }
+
   function mountDash3D() {
     const host = $('db-3d-host');
     if (!host) return null;
     if (dashView && dashView.host === host) {
+      syncDash3DBed(dashView);
       dashView.resize();
       return dashView;
     }
@@ -132,7 +141,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
       onSelectPart: () => {},
       onDropPin: () => {},
       onSelectPin: () => {},
-    });
+    }, { buildPlateMode: true });
+    syncDash3DBed(dashView);
     dashView.resize();
     return dashView;
   }
@@ -206,8 +216,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
     if (heroMode === 'camera') return;
     const view = mountDash3D();
     if (!view) return;
+    syncDash3DBed(view);
 
-    const needReload = loaded3dSig !== a3.sig;
+    const targetSig = `${printerId || ''}|${a3.sig || ''}`;
+    const needReload = loaded3dSig !== targetSig;
     if (needReload && !loading3d) {
       loading3d = true;
       loaded3dHasSlice = false;
@@ -219,12 +231,19 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
           const metaRes = await fetch(a3.mesh_url, { cache: 'no-store' });
           if (metaRes.ok) {
             const meta = await metaRes.json();
+            const pr = dash?.printer;
+            if (pr) {
+              if (Array.isArray(pr.bed_mm) && pr.bed_mm.length >= 2) meta.bed_mm = pr.bed_mm;
+              if (Array.isArray(pr.exclude_mm)) meta.exclude_mm = pr.exclude_mm;
+              if (pr.plate_family) meta.plate_family = pr.plate_family;
+            }
             const fetchPart = async (partId) => {
               const r = await fetch(`${a3.mesh_part_base}/${encodeURIComponent(partId)}`, { cache: 'no-store' });
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
               return r.arrayBuffer();
             };
             await view.loadAssembly(meta, null, null, fetchPart);
+            syncDash3DBed(view);
             loaded3dHasMesh = true;
             if (heroMode === '3d_model') {
               view.setView3DMode('model');
@@ -237,11 +256,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
           const sRes = await fetch(a3.slice_url, { cache: 'no-store' });
           if (sRes.ok) {
             const sBuf = await sRes.arrayBuffer();
+            syncDash3DBed(view);
             view.loadSlice3D(sBuf);
             loaded3dHasSlice = true;
           }
         }
-        loaded3dSig = a3.sig;
+        loaded3dSig = targetSig;
         view.fitCamera('iso', false);
       } catch (e) {
         toast(`3D preview load error: ${e.message}`, 3000);
@@ -251,6 +271,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
     }
 
     if (view) {
+      syncDash3DBed(view);
       const mode = (heroMode === '3d_sliced' && loaded3dHasSlice) ? 'sliced' : 'model';
       view.setView3DMode(mode);
       if (mode === 'sliced') sync3DToLiveProgress();
@@ -547,6 +568,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
       onStatusChange?.(data?.status);
       // Avoid clobbering active search/profile focus while the shared AMS slot editor subsheet is open
       if (!amsEditState) render();
+      if (dashView) syncDash3DBed(dashView);
       if (heroMode !== 'camera') {
         ensureActive3DLoaded();
         if (heroMode === '3d_sliced' && loaded3dHasSlice) sync3DToLiveProgress();
@@ -587,6 +609,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
   }
 
   async function open(prId = null) {
+    if (prId && prId !== printerId) {
+      loaded3dSig = null;
+      loaded3dHasSlice = false;
+      loaded3dHasMesh = false;
+    }
     if (prId) printerId = prId;
     isOpen = true;
     confirmAction = null;

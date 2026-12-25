@@ -31,6 +31,7 @@ const $ = (id) => document.getElementById(id);
 
 let state = null;
 const stateRevTracker = { bootId: null, rev: -1 };
+let lastActivePrinterId = null;
 let sliceMeta = null;
 let asmMeta = null;
 let printMeta = null;
@@ -2086,7 +2087,12 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const loadSig = loadAc ? loadAc.signal : null;
     const sig = st.print_sig || '';
     const geoSig = st.geometry_sig || sig;
-    const sliceSig = st.slice_cache_key || `${sig}:${st.slice_version || 0}`;
+    const prTag = st.selected_printer_id || '';
+    const bedTag = Array.isArray(st.bed_mm) && st.bed_mm.length >= 2
+      ? `${Math.round(Number(st.bed_mm[0]) || 0)}x${Math.round(Number(st.bed_mm[1]) || 0)}`
+      : '';
+    const baseSliceSig = st.slice_cache_key || `${sig}:${st.slice_version || 0}`;
+    const sliceSig = baseSliceSig ? `${baseSliceSig}:${prTag}:${bedTag}` : '';
     const wantSlicedTab = Boolean(st.has_slice && (forceSlice || st.plate_view === '3d_sliced'));
     const wantMeshNow = Boolean(forceMesh || !wantSlicedTab || st.plate_view === '3d_model');
     const wantSliceNow = Boolean(st.has_slice && (forceSlice || st.plate_view !== '3d_model'));
@@ -2148,6 +2154,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         if (Array.isArray(st.exclude_mm)) {
           pm.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : pm.exclude_mm);
         }
+        if (st.max_z_mm != null) pm.max_z_mm = st.max_z_mm;
         if (st.selected_printer_model) pm.printer_model = st.selected_printer_model;
         if (st.plate_family) pm.plate_family = st.plate_family;
         if (st.prime_tower !== undefined) pm.prime_tower = st.prime_tower;
@@ -2340,6 +2347,38 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
   }
 }
 
+function onActivePrinterChanged(st) {
+  if (!st?.selected_printer_id) return false;
+  const prevId = lastActivePrinterId;
+  lastActivePrinterId = st.selected_printer_id;
+  if (!prevId || prevId === st.selected_printer_id) return false;
+  if (st.bed_mm || st.exclude_mm || st.plate_family) {
+    printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
+    if (printMeta) {
+      if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) printMeta.bed_mm = st.bed_mm;
+      if (Array.isArray(st.exclude_mm)) {
+        printMeta.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : printMeta.exclude_mm);
+      }
+      if (st.max_z_mm != null) printMeta.max_z_mm = st.max_z_mm;
+      if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
+      if (st.plate_family) printMeta.plate_family = st.plate_family;
+    }
+  }
+  printUI?.onActivePrinterChanged?.({
+    id: st.selected_printer_id,
+    model: st.selected_printer_model,
+    bed_mm: st.bed_mm,
+    max_z_mm: st.max_z_mm,
+    exclude_mm: st.exclude_mm,
+    plate_family: st.plate_family,
+  });
+  if (filamentStudio?.loadFilaments) {
+    filamentStudio.loadFilaments().catch(() => {});
+  }
+  refreshSidebarPrinters();
+  return true;
+}
+
 async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   if (!st) return;
   const prevBootId = stateRevTracker.bootId;
@@ -2416,13 +2455,21 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   try {
     filamentStudio.closePopover();
     closeColorMenu();
+    const prevPrinterId = state?.selected_printer_id;
     state = st;
+    const printerChanged = onActivePrinterChanged(st) || (Boolean(prevPrinterId) && prevPrinterId !== st.selected_printer_id);
     optimisticPlateCanUndo = false;
     updateUndoRedoBtns();
     renderSaveStatusBar();
     closePinPopover({ skipRender: true });
     // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
     renderPlateList();
+    if (printerChanged && st.world === 'print') {
+      if (st.plate_view === '3d_model' && printView.partMeshes.size > 0) {
+        platesUI?.evaluateLiveViolations?.();
+      }
+      refreshActivePlateViolations(st.active_plate_id);
+    }
 
     const needAsm = st.has_assembly_world && st.assembly_file !== loadedAsmFile;
     const plateKey = buildPlateKey(st);
@@ -2650,8 +2697,9 @@ async function applyRemoteState(st) {
     const prevPv = state.plate_view;
     const prevSliceQueue = state?.slice_queue;
     const prevPrinterId = state?.selected_printer_id;
-    const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm]);
+    const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm, state?.max_z_mm]);
     state = st;
+    const printerChanged = onActivePrinterChanged(st);
     if (st.bed_mm || st.exclude_mm || st.plate_family) {
       printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       if (printMeta) {
@@ -2659,6 +2707,7 @@ async function applyRemoteState(st) {
         if (Array.isArray(st.exclude_mm)) {
           printMeta.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : printMeta.exclude_mm);
         }
+        if (st.max_z_mm != null) printMeta.max_z_mm = st.max_z_mm;
         if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
         if (st.plate_family) printMeta.plate_family = st.plate_family;
       }
@@ -2667,8 +2716,8 @@ async function applyRemoteState(st) {
       if (printMeta) printMeta.prime_tower = st.prime_tower;
       printView.setPrimeTower?.(st.prime_tower);
     }
-    const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm]);
-    if ((prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {
+    const nextBedKey = JSON.stringify([st?.bed_mm, st?.exclude_mm, st?.max_z_mm]);
+    if ((printerChanged || prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
         platesUI?.evaluateLiveViolations?.();
@@ -2676,7 +2725,7 @@ async function applyRemoteState(st) {
         bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
       }
       refreshActivePlateViolations(state.active_plate_id);
-      refreshSidebarPrinters();
+      if (!printerChanged) refreshSidebarPrinters();
     }
     if (st.slice_queue && printUI) {
       const accepted = printUI.onSliceQueueEvent(st.slice_queue) !== false;

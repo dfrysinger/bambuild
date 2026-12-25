@@ -867,3 +867,261 @@ class Slice1SingleSpecAmsStrideTest(unittest.TestCase):
                     self.assertAlmostEqual(pt["center"][1], cy, places=2)
 
 
+class Slice2OriginZHeightCacheRememberedPrinterTest(unittest.TestCase):
+    """Slice 2: 3D origin, Z-height overflow, GPU LRU, printer-scoped caches, & remembered printer."""
+
+    @staticmethod
+    def _make_box(x0, y0, z0, x1, y1, z1):
+        v = [
+            (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+        ]
+        t = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+            (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+            (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+        ]
+        return v, t
+
+    def _make_two_plate_3mf(self, path, tall_z_p1=200.0):
+        import zipfile
+        from workspace import assembly
+
+        v1, t1 = self._make_box(-10, -10, 0, 10, 10, tall_z_p1)
+        v2, t2 = self._make_box(-10, -10, 0, 10, 10, 40.0)
+        assembly.write_assembly_3mf([
+            {"name": "TallTower", "vertices": v1, "triangles": t1},
+            {"name": "ShortBlock", "vertices": v2, "triangles": t2},
+        ], path)
+        with zipfile.ZipFile(path, "r") as zin:
+            entries = {n: zin.read(n) for n in zin.namelist()}
+        root_xml = entries["3D/3dmodel.model"].decode("utf-8")
+        root_xml = root_xml.replace(
+            '<item objectid="1001" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+            '<item objectid="1001" transform="1 0 0 0 1 0 0 0 1 90.000 90.000 0"/>',
+        ).replace(
+            '<item objectid="1002" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>',
+            '<item objectid="1002" transform="1 0 0 0 1 0 0 0 1 397.200 90.000 0"/>',
+        )
+        entries["3D/3dmodel.model"] = root_xml.encode("utf-8")
+        ms_xml = entries["Metadata/model_settings.config"].decode("utf-8").replace(
+            "</config>",
+            '<plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Plate 1"/>'
+            '<model_instance><metadata key="object_id" value="1001"/><metadata key="instance_id" value="0"/></model_instance></plate>'
+            '<plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value="Plate 2"/>'
+            '<model_instance><metadata key="object_id" value="1002"/><metadata key="instance_id" value="0"/></model_instance></plate>'
+            "</config>",
+        )
+        entries["Metadata/model_settings.config"] = ms_xml.encode("utf-8")
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for k, data in entries.items():
+                zout.writestr(k, data)
+
+    def _make_multi_printer_hub(self, tmp_dir, persist_path=None):
+        from workspace import server as ws_server
+
+        http = _RecordingHttpClient(status_by_pnum={
+            1: {"connected": False},
+            2: {"connected": False},
+            3: {"connected": False},
+        }, plug_state="OFF")
+        cfg_path = os.path.join(tmp_dir, "printers.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"printers": [
+                {"id": "p1s", "name": "Studio P1S", "model": "P1S", "printer_num": 1},
+                {"id": "a1mini", "name": "Desk A1 mini", "model": "A1 mini", "printer_num": 2},
+                {"id": "h2d", "name": "Lab H2D", "model": "H2D", "printer_num": 3},
+            ]}, fh)
+        pr_list = printers.load_printers(cfg_path)
+        hub = ws_server.WorkspaceHub(persist_path=persist_path)
+        hub.printer_mgr = printers.PrinterManager(printers=pr_list, http_client=http)
+        hub.orchestrator = print_pipeline.PrintOrchestrator(
+            hub.printer_mgr,
+            slice_runner=hub._execute_slice_request,
+            persist_cb=lambda _snap: hub.save_session(strict=True),
+            emit_cb=hub.broadcast,
+        )
+        return hub
+
+    def test_z_overflow_python_and_js_client(self):
+        import shutil
+        import subprocess
+        from workspace import layout
+
+        tall_part = {
+            "id": "p_tall",
+            "object_id": "1001",
+            "name": "TallTower",
+            "bbox": [70.0, 70.0, 0.0, 110.0, 110.0, 200.0],
+            "hull_2d": [[70.0, 70.0], [110.0, 70.0], [110.0, 110.0], [70.0, 110.0]],
+        }
+        # 200mm part on A1 mini (180mm Z limit) -> blocking z_overflow
+        a1_viols = layout.detect_plate_violations(
+            [tall_part], bed_mm=(180.0, 180.0), exclude_mm=(), max_z_mm=180.0, printer_model="A1 mini",
+        )
+        z_viols = [v for v in a1_viols if v.get("kind") == "z_overflow"]
+        self.assertEqual(len(z_viols), 1)
+        self.assertTrue(z_viols[0]["blocking"])
+        self.assertFalse(z_viols[0]["autofix"])
+        self.assertEqual(z_viols[0]["part_ids"], ["p_tall"])
+        self.assertIn("180.0mm", z_viols[0]["detail"])
+        self.assertIn("200.0mm", z_viols[0]["detail"])
+        self.assertIn("A1 mini", z_viols[0]["detail"])
+
+        # Same 200mm part on P1S (250mm Z limit) -> clean
+        p1s_viols = layout.detect_plate_violations(
+            [tall_part], bed_mm=(256.0, 256.0), exclude_mm=(0, 0, 18, 28), max_z_mm=250.0, printer_model="P1S",
+        )
+        self.assertEqual([v for v in p1s_viols if v.get("kind") == "z_overflow"], [])
+
+        # JS client detector + buildPlateKey parity check via node or deno
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        pv_url = (repo / "workspace/web/shared/plate_violations.js").as_uri()
+        bc_url = (repo / "workspace/web/blob_cache.js").as_uri()
+        js_script = (
+            f"import {{ detectPlateViolationsClient }} from {json.dumps(pv_url)};\n"
+            f"import {{ buildPlateKey }} from {json.dumps(bc_url)};\n"
+            "const part = { id: 'p_tall', object_id: '1001', name: 'TallTower', "
+            "bbox: [70, 70, 0, 110, 110, 200], hull_2d: [[70,70],[110,70],[110,110],[70,110]] };\n"
+            "const vA1 = detectPlateViolationsClient([part], { bedMm: [180, 180], excludeMm: [], maxZMm: 180, printerModel: 'A1 mini' });\n"
+            "const vP1 = detectPlateViolationsClient([part], { bedMm: [256, 256], excludeMm: [0,0,18,28], maxZMm: 250, printerModel: 'P1S' });\n"
+            "const kP1 = buildPlateKey({ has_print_world: true, active_plate_id: 'pl1', plate: 1, print_file: 'a.3mf', print_sig: 's1', has_slice: true, slice_cache_key: 'ck', slice_version: 1, selected_printer_id: 'p1s', bed_mm: [256, 256] });\n"
+            "const kA1 = buildPlateKey({ has_print_world: true, active_plate_id: 'pl1', plate: 1, print_file: 'a.3mf', print_sig: 's1', has_slice: true, slice_cache_key: 'ck', slice_version: 1, selected_printer_id: 'a1mini', bed_mm: [180, 180] });\n"
+            "console.log(JSON.stringify({ vA1, vP1, kP1, kA1 }));\n"
+        )
+        runner = None
+        if shutil.which("node"):
+            runner = ["node", "--input-type=module", "-e", js_script]
+        elif shutil.which("deno"):
+            runner = ["deno", "eval", js_script]
+        if runner:
+            cp = subprocess.run(runner, capture_output=True, text=True, check=True)
+            out = json.loads(cp.stdout.strip())
+            self.assertEqual(len(out["vA1"]), 1)
+            self.assertEqual(out["vA1"][0]["kind"], "z_overflow")
+            self.assertTrue(out["vA1"][0]["blocking"])
+            self.assertIn("180.0mm", out["vA1"][0]["detail"])
+            self.assertEqual(out["vP1"], [])
+            self.assertNotEqual(out["kP1"], out["kA1"])
+            self.assertIn("a1mini", out["kA1"])
+            self.assertIn("180x180", out["kA1"])
+
+    def test_printer_scoped_slice_summaries_do_not_leak(self):
+        with tempfile.TemporaryDirectory() as td:
+            p3mf = os.path.join(td, "two_plate.3mf")
+            self._make_two_plate_3mf(p3mf, tall_z_p1=40.0)
+            hub = self._make_multi_printer_hub(td)
+            st = hub.open_file(p3mf, world="print")
+            p1_id = st["active_plate_id"]
+            with hub.lock:
+                pl = next(x for x in hub.plates if x["id"] == p1_id)
+                pl["has_gcode"] = True
+                hub.slice_summaries[(pl["file"], pl["plate_num"])] = {
+                    "printer_model": "P1S",
+                    "printer_id": "p1s",
+                    "blocking_errors": [{
+                        "id": "lint_1_OUTSIDE_BUILD_PLATE",
+                        "kind": "OUTSIDE_BUILD_PLATE",
+                        "blocking": True,
+                        "title": "Stale P1S error",
+                    }],
+                }
+                # On P1S, blocking error is visible
+                p1s_errs = hub._get_slice_blocking_errors_locked(pl, printer_model="P1S")
+                self.assertEqual(len(p1s_errs), 1)
+                self.assertEqual(p1s_errs[0]["id"], "lint_1_OUTSIDE_BUILD_PLATE")
+                # On A1 mini, stale P1S error MUST NOT leak even if summary dict is still present!
+                a1_errs = hub._get_slice_blocking_errors_locked(pl, printer_model="A1 MINI")
+                self.assertEqual(a1_errs, [])
+                self.assertIsNone(hub._get_slice_summary_for_printer_locked(
+                    pl["file"], pl["plate_num"], printer_model="A1 MINI", printer_id="a1mini",
+                ))
+
+    def test_remembered_printer_per_plate_project_persistence_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            p3mf = os.path.join(td, "remember_printer.3mf")
+            persist = os.path.join(td, "session.json")
+            self._make_two_plate_3mf(p3mf, tall_z_p1=200.0)
+
+            hub = self._make_multi_printer_hub(td, persist_path=persist)
+            st0 = hub.open_file(p3mf, world="print")
+            self.assertEqual(len(st0["plates"]), 2)
+            p1_id = st0["plates"][0]["id"]
+            p2_id = st0["plates"][1]["id"]
+
+            # On Plate 1 (200mm tall): default P1S has 0 z_overflow; selecting A1 mini triggers z_overflow & remembers a1mini
+            self.assertEqual([v for v in hub.get_plate_violations(p1_id) if v["kind"] == "z_overflow"], [])
+            res_a1 = hub.select_printer("a1mini", wake_new=False)
+            self.assertEqual(res_a1["state"]["selected_printer_id"], "a1mini")
+            self.assertEqual(res_a1["state"]["max_z_mm"], 180.0)
+            p1_snap = next(p for p in res_a1["state"]["plates"] if p["id"] == p1_id)
+            self.assertEqual(p1_snap["printer_id"], "a1mini")
+            self.assertEqual(res_a1["state"]["projects"][0]["printer_id"], "a1mini")
+            self.assertEqual(len([v for v in p1_snap["violations"] if v["kind"] == "z_overflow"]), 1)
+
+            # Switch to Plate 2, select H2D -> Plate 2 remembers h2d while Plate 1 keeps a1mini
+            hub.select_plate(p2_id)
+            res_h2d = hub.select_printer("h2d", wake_new=False)
+            self.assertEqual(res_h2d["state"]["selected_printer_id"], "h2d")
+            self.assertEqual(res_h2d["state"]["bed_mm"], [350.0, 320.0])
+
+            # Switch back to Plate 1 -> automatically switches workspace printer back to A1 mini!
+            st_back_p1 = hub.select_plate(p1_id)
+            self.assertEqual(st_back_p1["selected_printer_id"], "a1mini")
+            self.assertEqual(st_back_p1["bed_mm"], [180.0, 180.0])
+            self.assertEqual(st_back_p1["max_z_mm"], 180.0)
+
+            # Switch back to Plate 2 -> automatically switches workspace printer back to H2D!
+            st_back_p2 = hub.select_plate(p2_id)
+            self.assertEqual(st_back_p2["selected_printer_id"], "h2d")
+            self.assertEqual(st_back_p2["bed_mm"], [350.0, 320.0])
+
+            # Persistence across session restart
+            hub.save_session(strict=True)
+            hub2 = self._make_multi_printer_hub(td, persist_path=persist)
+            self.assertTrue(hub2.restore_session())
+            st_restored = hub2.snapshot_state()
+            self.assertEqual(st_restored["selected_printer_id"], "h2d")
+            st_restored_p1 = hub2.select_plate(p1_id)
+            self.assertEqual(st_restored_p1["selected_printer_id"], "a1mini")
+
+            # Fallback when remembered printer ID no longer exists in printer_mgr
+            with hub2.lock:
+                pl2 = next(x for x in hub2.plates if x["id"] == p2_id)
+                pl2["printer_id"] = "deleted-printer-999"
+                proj_id = hub2._plate_project_id_locked(pl2)
+                hub2.project_printers[proj_id] = "deleted-printer-999"
+            st_missing = hub2.select_plate(p2_id)
+            self.assertEqual(st_missing["selected_printer_id"], "a1mini")
+
+            # Graceful handling if orchestrator.select_printer raises (e.g. active hardware lock)
+            with hub2.lock:
+                pl1 = next(x for x in hub2.plates if x["id"] == p1_id)
+                pl1["printer_id"] = "h2d"
+            orig_sel = hub2.orchestrator.select_printer
+            hub2.orchestrator.select_printer = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("active hardware print lock"))
+            try:
+                st_locked = hub2.select_plate(p1_id)
+                self.assertEqual(st_locked["active_plate_id"], p1_id)
+                self.assertEqual(st_locked["selected_printer_id"], "a1mini")
+            finally:
+                hub2.orchestrator.select_printer = orig_sel
+
+    def test_frontend_slice2_static_invariants(self):
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        se = (repo / "workspace/web/three/slice_engine.js").read_text(encoding="utf-8")
+        self.assertNotIn("this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 }", se)
+        self.assertNotIn("pyMm >= 245", se)
+
+        bp = (repo / "workspace/web/three/bambu_plate.js").read_text(encoding="utf-8")
+        self.assertIn("_TEX_CACHE_MAX = 4", bp)
+        self.assertIn("entry.map?.dispose()", bp)
+        self.assertIn("entry.normalMap?.dispose()", bp)
+
+        du = (repo / "workspace/web/dashboard_ui.js").read_text(encoding="utf-8")
+        self.assertIn("buildPlateMode: true", du)
+        self.assertIn("setBedDimensions", du)
+        self.assertIn("setBedType", du)
+
+
+

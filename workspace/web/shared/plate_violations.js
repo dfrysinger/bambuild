@@ -100,10 +100,15 @@ export function detectPlateViolationsClient(parts, {
   excludeMm = DEFAULT_EXCLUDE_MM,
   marginMm = 0.0,
   primeTower = null,
+  maxZMm = null,
+  printerModel = '',
 } = {}) {
   const bw = Number(bedMm?.[0] ?? 256.0);
   const bh = Number(bedMm?.[1] ?? 256.0);
   const [ex0, ey0, ex1, ey1] = resolveExcludeMm(excludeMm);
+  const maxZ = (maxZMm != null && Number.isFinite(Number(maxZMm)) && Number(maxZMm) > 0)
+    ? Number(maxZMm)
+    : null;
 
   let ptRect = null;
   let ptH = 10.0;
@@ -251,6 +256,31 @@ export function detectPlateViolationsClient(parts, {
         }
       }
     }
+
+    // 4. Printer Z-height limit (gantry clearance)
+    if (maxZ !== null && z1 > maxZ + 0.05) {
+      const overZ = r2(z1 - maxZ);
+      const modelPrefix = printerModel ? `${String(printerModel).trim()} ` : '';
+      violations.push({
+        id: `viol_z_${pid}`,
+        severity: 'error',
+        blocking: true,
+        kind: 'z_overflow',
+        autofix: false,
+        autofix_kind: null,
+        part_id: pid,
+        part_ids: [pid],
+        object_id: p.object_id,
+        part_name: name,
+        overlap_mm: overZ,
+        part_z_mm: r2(z1),
+        max_z_mm: r2(maxZ),
+        title: `${name} · Exceeds Z height`,
+        detail: `Part exceeds ${modelPrefix}Z height limit (${z1.toFixed(1)}mm > ${maxZ.toFixed(1)}mm)`,
+        clip_bbox: [r2(x0), r2(y0), r2(maxZ), r2(x1), r2(y1), r2(z1)],
+        part_bbox: [r2(x0), r2(y0), r2(z0), r2(x1), r2(y1), r2(z1)],
+      });
+    }
   }
 
   // Deduplicate sub-parts sharing the same rigid object_id
@@ -271,6 +301,9 @@ export function detectPlateViolationsClient(parts, {
       if ((v.overlap_mm || 0) > (prev.overlap_mm || 0)) {
         prev.overlap_mm = v.overlap_mm;
         prev.detail = v.detail;
+      }
+      if (v.part_id && Array.isArray(prev.part_ids) && !prev.part_ids.includes(v.part_id)) {
+        prev.part_ids.push(v.part_id);
       }
       for (const bk of ['clip_bbox', 'part_bbox']) {
         const a = prev[bk], b = v[bk];
