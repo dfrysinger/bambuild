@@ -1858,14 +1858,20 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertAlmostEqual(meta0["parts"][0]["center"][0], 200.0, places=1)
 
             # 3. Bidirectional write: edit Assembly pose -> updates <assemble_item>, NEVER mutates print plate build item!
+            # Also verifies assembly_geo_sig stays invariant and cached buffers are reused in-place (0ms reload!).
+            geo_asm_before = st0["assembly_geo_sig"]
+            cached_bufs_before = hub._project_assembly_cache[1]["buffers"]
             res = hub.assembly_edit("transform", {
                 "transforms": [{"object_id": "5", "instance_id": 0, "dx_mm": 15.0, "dy_mm": -10.0}],
             })
             self.assertTrue(res["ok"])
             self.assertEqual(res["updated"], 1)
-            meta1 = hub.assembly_meta()
+            self.assertEqual(res["state"]["assembly_geo_sig"], geo_asm_before)
+            self.assertIs(hub._project_assembly_cache[1]["buffers"], cached_bufs_before)
+            meta1 = res.get("assembly_meta") or hub.assembly_meta()
             self.assertAlmostEqual(meta1["parts"][0]["center"][0], 215.0, places=1)
             self.assertAlmostEqual(meta1["parts"][0]["center"][1], 40.0, places=1)
+            self.assertNotEqual(meta1["parts"][0]["asm_mat"], meta1["parts"][0]["buf_mat"])
 
             # Flush working.3mf to disk and verify BambuStudio-compatible <assemble_item> + untouched 3D/3dmodel.model
             sess = next(iter(hub.plate_sessions.values()))

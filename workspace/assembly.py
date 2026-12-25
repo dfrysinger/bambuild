@@ -802,7 +802,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
 
         def emit_mesh(part_key, name, verts, idxs, mat, extruder, default_hex, obj_id, sub_part_id, printed=None,
                       hidden=False, parked=False, paint_exts=None, instance_id=0, volume_id=0,
-                      part_plate_num=None, assemble_offset=None):
+                      part_plate_num=None, assemble_offset=None, inst_mat=None):
             t_verts, bbox = _apply_mat(mat, verts)
             # Determine initial color & finish
             hx = default_hex
@@ -886,6 +886,11 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
             if use_assemble:
                 part_rec["instance_id"] = int(instance_id)
                 part_rec["volume_id"] = int(volume_id)
+                part_rec["buf_mat"] = [round(float(v), 6) for v in mat]
+                part_rec["asm_mat"] = [round(float(v), 6) for v in mat]
+                part_rec["buf_bbox"] = list(bbox)
+                if inst_mat is not None:
+                    part_rec["buf_inst_mat"] = [round(float(v), 6) for v in inst_mat]
                 if part_plate_num is not None:
                     part_rec["plate_num"] = int(part_plate_num)
                 if assemble_offset is not None:
@@ -898,7 +903,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
         counter = 0
 
         def walk(mpath, oid, mat, top_oid, top_meta, inherited_ext, instance_id=0, volume_id=0,
-                 part_plate_num=None, assemble_offset=None):
+                 part_plate_num=None, assemble_offset=None, inst_mat=None):
             nonlocal counter
             objs, _, bcols = get_model(mpath)
             obj = objs.get(oid)
@@ -944,7 +949,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
                 emit_mesh(pkey, name, obj["mesh"][0], obj["mesh"][1], eff_mat, ext, def_hex, top_oid or oid, oid,
                           printed=pr_flag, hidden=hid_flag, parked=prk_flag, paint_exts=obj["mesh"][2],
                           instance_id=instance_id, volume_id=volume_id,
-                          part_plate_num=part_plate_num, assemble_offset=assemble_offset)
+                          part_plate_num=part_plate_num, assemble_offset=assemble_offset, inst_mat=inst_mat)
 
             for c_idx, comp in enumerate(obj["components"]):
                 cpath = comp["path"] or mpath
@@ -957,7 +962,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
                 cmat = _mat_mul(mat, vol_mat)
                 walk(cpath, comp["objectid"], cmat, top_oid, top_meta, inherited_ext,
                      instance_id=instance_id, volume_id=child_vol_id,
-                     part_plate_num=part_plate_num, assemble_offset=assemble_offset)
+                     part_plate_num=part_plate_num, assemble_offset=assemble_offset, inst_mat=inst_mat)
 
         inst_counts = {}
         for item in build_items:
@@ -977,7 +982,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
                  ms_meta.get(oid), (ms_meta.get(oid) or {}).get("extruder"),
                  instance_id=inst_idx, volume_id=0,
                  part_plate_num=oid_to_plate.get(oid) if use_assemble else None,
-                 assemble_offset=asm_ofs)
+                 assemble_offset=asm_ofs, inst_mat=inst_mat)
 
     if not parts and not allow_empty_plate:
         raise ValueError("no renderable meshes found in %s (note: --min-save .gcode.3mf files strip 3D meshes)" % path)

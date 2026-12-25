@@ -560,9 +560,13 @@ class WorkspaceHub:
             geo_rev = int(sess.geometry_rev) if sess else 1
             layout_rev = int(sess.layout_rev) if sess else 0
             if st.get("assembly_is_project") and base_sig:
-                st["assembly_sig"] = f"{base_sig}:asm:g{geo_rev}:l{layout_rev}"
+                asm_geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
+                st["assembly_geo_sig"] = f"{base_sig}:asm{asm_geo_suffix}"
+                st["assembly_sig"] = f"{st['assembly_geo_sig']}:l{layout_rev}"
             else:
-                st["assembly_sig"] = self._file_sig(st.get("assembly_file"))
+                fsig = self._file_sig(st.get("assembly_file"))
+                st["assembly_geo_sig"] = fsig
+                st["assembly_sig"] = fsig
             if base_sig:
                 geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
@@ -2782,6 +2786,97 @@ class WorkspaceHub:
             return None
         return a["buffers"].get(part_id)
 
+    def _sync_project_assembly_from_xml_locked(self, sess):
+        """Sync cached project assembly poses & colors directly from in-memory session XML in <1ms.
+
+        Keeps binary mesh `buffers` & `buf_mat` frozen so Assembly moves, rotates, snaps, color
+        changes, and XML Undo/Redo NEVER re-parse the 3MF ZIP or trigger a mesh reload!
+        Returns True if cache was updated in place, False if cache was absent or geometry_rev changed.
+        """
+        import xml.etree.ElementTree as ET
+        if sess is None or self._project_assembly_cache is None:
+            return False
+        ck, cached_asm = self._project_assembly_cache
+        valid_paths = {sess.working_path, getattr(sess, "source_path", None)}
+        if ck[0] not in valid_paths or ck[1] != int(sess.geometry_rev):
+            self._project_assembly_cache = None
+            return False
+        try:
+            _, _, build_el, ms_root, cfg = sess._read_xml_state()
+        except Exception:
+            self._project_assembly_cache = None
+            return False
+        # Build (oid, inst_idx) -> baseline build transform
+        build_inst_mat = {}
+        ic = {}
+        if build_el is not None:
+            for it in build_el:
+                if threemf.local_tag(it.tag) != "item":
+                    continue
+                oid = str(it.get("objectid") or "").strip()
+                if not oid:
+                    continue
+                iid = ic.get(oid, 0)
+                ic[oid] = iid + 1
+                build_inst_mat[(oid, iid)] = threemf.parse_transform(it.get("transform"))
+
+        ms_bytes = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
+        asm_inst_map, _ = assembly._parse_model_settings_assemble(ms_bytes)
+        ms_parts = assembly._parse_model_settings_parts(ms_bytes)
+        fil_cols = list((cfg or {}).get("filament_colour") or [])
+        fil_types = list((cfg or {}).get("filament_type") or [])
+        fil_ids = list((cfg or {}).get("filament_settings_id") or [])
+
+        for p in (cached_asm.get("parts") or []):
+            oid = str(p.get("object_id") or "")
+            iid = int(p.get("instance_id") or 0)
+            key = (oid, iid)
+            ai = asm_inst_map.get(key)
+            new_inst = ai["transform"] if ai is not None else build_inst_mat.get(key)
+            buf_inst = p.get("buf_inst_mat")
+            buf_mat = p.get("buf_mat")
+            buf_bb = p.get("buf_bbox")
+            if new_inst is not None and buf_inst and buf_mat:
+                delta = threemf.mat_mul(new_inst, threemf.mat_inv(buf_inst))
+                p["asm_mat"] = [round(float(v), 6) for v in threemf.mat_mul(delta, buf_mat)]
+                if buf_bb and len(buf_bb) >= 6:
+                    xs, ys, zs = [], [], []
+                    for bx in (buf_bb[0], buf_bb[3]):
+                        for by in (buf_bb[1], buf_bb[4]):
+                            for bz in (buf_bb[2], buf_bb[5]):
+                                xs.append(delta[0] * bx + delta[1] * by + delta[2] * bz + delta[3])
+                                ys.append(delta[4] * bx + delta[5] * by + delta[6] * bz + delta[7])
+                                zs.append(delta[8] * bx + delta[9] * by + delta[10] * bz + delta[11])
+                    p["bbox"] = [round(min(xs), 3), round(min(ys), 3), round(min(zs), 3),
+                                 round(max(xs), 3), round(max(ys), 3), round(max(zs), 3)]
+                    p["center"] = [
+                        round((p["bbox"][0] + p["bbox"][3]) * 0.5, 3),
+                        round((p["bbox"][1] + p["bbox"][4]) * 0.5, 3),
+                        round((p["bbox"][2] + p["bbox"][5]) * 0.5, 3),
+                    ]
+            if ai is not None and ai.get("offset") is not None:
+                p["assemble_offset"] = [round(float(v), 3) for v in ai["offset"][:3]]
+
+            # Also sync per-part filament/color from XML so Undo/Redo of color changes stays instant
+            om = ms_parts.get(oid) or {}
+            spid = str(p.get("part_id") or "")
+            sm = (om.get("parts") or {}).get(spid) or {}
+            ext = sm.get("extruder") if sm.get("extruder") is not None else om.get("extruder")
+            if ext is not None and 1 <= int(ext) <= len(fil_cols):
+                idx = int(ext) - 1
+                p["extruder"] = int(ext)
+                p["color_hex"] = filaments.normalize_hex(fil_cols[idx], p.get("color_hex") or "#DCDCDC")
+                if idx < len(fil_types):
+                    p["material"] = str(fil_types[idx] or "PLA")
+                if idx < len(fil_ids):
+                    p["filament"] = str(fil_ids[idx] or "")
+                p["finish"] = filaments.infer_finish(p.get("filament") or "", p.get("material") or "", "")
+
+        cached_asm["has_bambu_assemble"] = bool(asm_inst_map)
+        new_ck = (sess.working_path, int(sess.geometry_rev), int(sess.layout_rev), "")
+        self._project_assembly_cache = (new_ck, cached_asm)
+        return True
+
     def assembly_edit(self, op, body):
         """Mutate Bambu Studio `<assemble>` poses in the active project's working .3mf non-destructively."""
         if op != "transform":
@@ -2792,15 +2887,32 @@ class WorkspaceHub:
         asm_cur = self._ensure_project_assembly()
         known_parts = list((asm_cur or {}).get("parts") or [])
         with self.lock:
+            import copy as _copy
+            pins_before = _copy.deepcopy(self.state.get("pins") or [])
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            pn = int(body.get("plate_num") or pl["plate_num"])
+            prev_mesh = pl.get("_loaded_mesh") or (
+                self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+            )
+            if prev_mesh is not None:
+                self._ensure_mesh_poses(prev_mesh)
+            prev_snap = (
+                {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before, "plate_num": pn}
+                if prev_mesh is not None else None
+            )
+            rev_before = sess.revision
             res = sess.transform_assemble(
                 transforms, known_parts=known_parts, defer_disk=True, reset_all=reset_all,
             )
-            self._project_assembly_cache = None
+            if prev_snap is not None and sess.revision != rev_before:
+                sess.attach_top_undo_meta(prev_snap)
+            if not self._sync_project_assembly_from_xml_locked(sess):
+                self._project_assembly_cache = None
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
             st = self.snapshot_state()
         res["state"] = st
+        res["assembly_meta"] = self.assembly_meta()
         self.broadcast("state", st)
         self._schedule_save_session()
         return res
@@ -4075,7 +4187,10 @@ class WorkspaceHub:
                 raise ValueError("unknown plate op: %s" % op)
 
             # Recompute plate-id map for target sess (may differ from initial sess on cross-file merge/move)
-            self._project_assembly_cache = None
+            if fast_xml_mode:
+                self._sync_project_assembly_from_xml_locked(sess)
+            elif not self._sync_project_assembly_from_xml_locked(sess):
+                self._project_assembly_cache = None
             cur_old_map = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path} or old_plate_id_by_pnum
             if fast_xml_mode:
                 st = self._apply_fast_xml_plate_state_locked(pl, fast_xml_mesh, sess, invalidate_all_plates=fast_xml_all_plates)

@@ -2027,7 +2027,14 @@ export class AssemblyView {
           assembleOffsetVec = new THREE.Vector3(ox, oz, -oy);
         }
       }
-      this.partMeshes.set(p.id, { mesh, basePos: mesh.position.clone(), dir, assembleOffsetVec, meta: p, edgesGeo, hasVertexColors, loadPose });
+      const bufMat = (!this.buildPlateMode && Array.isArray(p.buf_mat) && p.buf_mat.length >= 16)
+        ? p.buf_mat.slice(0, 16) : null;
+      const recObj = { mesh, basePos: mesh.position.clone(), dir, assembleOffsetVec, meta: p, edgesGeo, hasVertexColors, loadPose, bufMat };
+      if (!this.buildPlateMode && bufMat && Array.isArray(p.asm_mat) && p.asm_mat.length >= 16) {
+        this._applyAssembleMatrixToMesh(recObj, p.asm_mat);
+        recObj.basePos.copy(mesh.position);
+      }
+      this.partMeshes.set(p.id, recObj);
     };
 
     // Bounded concurrency pool (6 in-flight) avoids HTTP/2 burst overflows over Tailscale & speeds mobile decode
@@ -3501,6 +3508,43 @@ export class AssemblyView {
     return out;
   }
 
+  _applyAssembleMatrixToMesh(rec, asmMat16) {
+    if (!rec?.mesh || !Array.isArray(rec.bufMat) || rec.bufMat.length < 16 || !Array.isArray(asmMat16) || asmMat16.length < 16) {
+      return false;
+    }
+    // Check fast identity case (asm_mat == buf_mat)
+    let diff = 0;
+    for (let i = 0; i < 12; i += 1) diff = Math.max(diff, Math.abs(asmMat16[i] - rec.bufMat[i]));
+    if (diff < 1e-6) {
+      rec.mesh.position.set(0, 0, 0);
+      rec.mesh.quaternion.identity();
+      rec.mesh.scale.set(1, 1, 1);
+      return true;
+    }
+    // Compute D_cad = M_cur * inv(M_buf), then conjugate into Three.js Y-up centered at originOffset:
+    //   T_cad_to_three: (x, y, z) -> (x - cx, z - cz, -(y - cy))
+    //   M_three = T_cad_to_three * D_cad * inv(T_cad_to_three)
+    const mCur = new THREE.Matrix4().set(...asmMat16);
+    const mBuf = new THREE.Matrix4().set(...rec.bufMat);
+    const dCad = mCur.clone().multiply(mBuf.clone().invert());
+    const { cx, cy, cz } = this.originOffset;
+    const tC2T = new THREE.Matrix4().set(
+      1, 0, 0, -cx,
+      0, 0, 1, -cz,
+      0, -1, 0, cy,
+      0, 0, 0, 1,
+    );
+    const tT2C = new THREE.Matrix4().set(
+      1, 0, 0, cx,
+      0, 0, -1, cy,
+      0, 1, 0, cz,
+      0, 0, 0, 1,
+    );
+    const mThree = tC2T.multiply(dCad).multiply(tT2C);
+    mThree.decompose(rec.mesh.position, rec.mesh.quaternion, rec.mesh.scale);
+    return true;
+  }
+
   syncPartMetadata(meta) {
     if (!meta) return;
     this.meta = meta;
@@ -3533,6 +3577,8 @@ export class AssemblyView {
           (rec.loadPose.meshScaleY || 1.0) * relSz,
           (rec.loadPose.meshScaleZ || 1.0) * relSy,
         );
+      } else if (!this.buildPlateMode && Array.isArray(p.asm_mat) && p.asm_mat.length >= 16) {
+        this._applyAssembleMatrixToMesh(rec, p.asm_mat);
       }
       rec.mesh.visible = !p.hidden;
       rec.basePos = rec.mesh.position.clone();

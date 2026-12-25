@@ -199,6 +199,38 @@ def mat_from_quat(qx, qy, qz, qw):
     ]
 
 
+def mat_inv(m):
+    """Return inverse of an invertible 4x4 affine matrix (row-major list[16])."""
+    a, b, c, tx = m[0], m[1], m[2], m[3]
+    d, e, f, ty = m[4], m[5], m[6], m[7]
+    g, h, i, tz = m[8], m[9], m[10], m[11]
+    c00 = e * i - f * h
+    c01 = -(d * i - f * g)
+    c02 = d * h - e * g
+    det = a * c00 + b * c01 + c * c02
+    if abs(det) < 1e-12:
+        return mat_identity()
+    inv_d = 1.0 / det
+    r00 = c00 * inv_d
+    r01 = -(b * i - c * h) * inv_d
+    r02 = (b * f - c * e) * inv_d
+    r10 = c01 * inv_d
+    r11 = (a * i - c * g) * inv_d
+    r12 = -(a * f - c * d) * inv_d
+    r20 = c02 * inv_d
+    r21 = -(a * h - b * g) * inv_d
+    r22 = (a * e - b * d) * inv_d
+    ntx = -(r00 * tx + r01 * ty + r02 * tz)
+    nty = -(r10 * tx + r11 * ty + r12 * tz)
+    ntz = -(r20 * tx + r21 * ty + r22 * tz)
+    return [
+        r00, r01, r02, ntx,
+        r10, r11, r12, nty,
+        r20, r21, r22, ntz,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
 def set_meta(elem, key, value):
     """Set or insert a `<metadata key="..." value="..."/>` child on `elem`."""
     for m in elem.findall("metadata"):

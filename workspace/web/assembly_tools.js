@@ -10,7 +10,7 @@ export function createAssemblyTools(opts) {
   const {
     $, getState, getAsmMeta, asmView, printView, toast,
     onStateUpdated, onReloadAssembly, onOpenColorPicker, onJumpToPlate,
-    renderContextChip, onRenderAssemblyPanels,
+    renderContextChip, onRenderAssemblyPanels, enqueueAsmEdit,
   } = opts;
 
   let poseDockOpen = false;
@@ -213,21 +213,24 @@ export function createAssemblyTools(opts) {
   async function commitAssembleTransforms(transforms, successMsg = null, { resetAll = false } = {}) {
     const st = getState();
     if (!st?.assembly_is_project) return null;
-    try {
-      const res = await apiPost('/api/assembly/transform', {
-        plate_id: st.active_plate_id || null,
-        transforms,
-        reset_all: resetAll,
-      });
-      if (res.state) {
-        await onReloadAssembly?.(res.state);
+    const run = async () => {
+      try {
+        const res = await apiPost('/api/assembly/transform', {
+          plate_id: st.active_plate_id || null,
+          transforms,
+          reset_all: resetAll,
+        });
+        if (res.state) {
+          await onReloadAssembly?.(res.state, res.assembly_meta || null);
+        }
+        if (successMsg) toast(successMsg, 1800);
+        return res;
+      } catch (err) {
+        toast(`Assembly update failed: ${err.message}`, 2800);
+        return null;
       }
-      if (successMsg) toast(successMsg, 1800);
-      return res;
-    } catch (err) {
-      toast(`Assembly update failed: ${err.message}`, 2800);
-      return null;
-    }
+    };
+    return typeof enqueueAsmEdit === 'function' ? enqueueAsmEdit(run) : run();
   }
 
   // ==================== TIER 1: 3D POSE DOCK (MOVE X/Y/Z + ROTATE RX/RY/RZ) ====================

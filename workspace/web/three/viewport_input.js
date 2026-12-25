@@ -113,6 +113,24 @@ export function bindViewportInput() {
     setGestureBadge('Move Pin — drag & release');
   };
 
+  const collectRigidDragIds = (selSet) => {
+    const out = new Set(selSet || []);
+    const keys = new Set();
+    for (const sid of out) {
+      const m = this.partMeshes.get(sid)?.meta;
+      if (m?.object_id != null) keys.add(`${m.object_id}:${m.instance_id ?? 0}`);
+    }
+    if (keys.size) {
+      for (const [pid, rec] of this.partMeshes) {
+        const m = rec?.meta;
+        if (m?.object_id != null && keys.has(`${m.object_id}:${m.instance_id ?? 0}`)) {
+          out.add(pid);
+        }
+      }
+    }
+    return out;
+  };
+
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
     if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) return;
     const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
@@ -281,12 +299,13 @@ export function bindViewportInput() {
         this._holdPartId = hitSelTouch;
         this._holdPointerId = null;
         const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+        const dragIds = collectRigidDragIds(this.selectedIds);
         const startPositions = new Map();
-        for (const sid of this.selectedIds) {
+        for (const sid of dragIds) {
           const rec = this.partMeshes.get(sid);
           if (rec) startPositions.set(sid, rec.mesh.position.clone());
         }
-        const startPins = this._attachedPinsForPartIds(this.selectedIds);
+        const startPins = this._attachedPinsForPartIds(dragIds);
         this._nav = {
           mode: 'part_drag',
           pointerId: e.pointerId,
@@ -390,12 +409,13 @@ export function bindViewportInput() {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
         const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
+        const dragIds = collectRigidDragIds(this.selectedIds);
         const startPositions = new Map();
-        for (const sid of this.selectedIds) {
+        for (const sid of dragIds) {
           const rec = this.partMeshes.get(sid);
           if (rec) startPositions.set(sid, rec.mesh.position.clone());
         }
-        const startPins = this._attachedPinsForPartIds(this.selectedIds);
+        const startPins = this._attachedPinsForPartIds(dragIds);
         this._nav = {
           mode: 'part_drag',
           pointerId: e.pointerId,

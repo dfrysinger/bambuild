@@ -39,6 +39,9 @@ let asmMeta = null;
 let printMeta = null;
 let loadedAsmFile = null;
 let loadedAsmKey = null;
+let loadedAsmGeoKey = null;
+let asmEditQueue = Promise.resolve();
+let pendingAsmEditCount = 0;
 let loadedPlateKey = null;
 let loadedPrintSig = null;
 let loadedGeometrySig = null;
@@ -51,7 +54,24 @@ let worldThumbSigs = { assembly: null, print: null };
 
 function buildAsmKey(st) {
   if (!st || !st.has_assembly_world) return '';
+  if (st.assembly_is_project && st.assembly_sig) return st.assembly_sig;
   return `${st.assembly_file || ''}|${st.assembly_sig || ''}`;
+}
+
+function buildAsmGeoKey(st) {
+  if (!st || !st.has_assembly_world) return '';
+  if (st.assembly_is_project && st.assembly_geo_sig) return st.assembly_geo_sig;
+  return `${st.assembly_file || ''}|${st.assembly_geo_sig || st.assembly_sig || ''}`;
+}
+
+function enqueueAsmEdit(fn) {
+  pendingAsmEditCount += 1;
+  const run = async () => fn();
+  const next = asmEditQueue.then(run, run).finally(() => {
+    pendingAsmEditCount = Math.max(0, pendingAsmEditCount - 1);
+  });
+  asmEditQueue = next;
+  return next;
 }
 let loadingProgressTimer = null;
 let loadingHideSeq = 0;
@@ -354,10 +374,15 @@ function updateUndoRedoBtns() {
   const inPrintModel = Boolean(state?.world === 'print' && state?.has_print_world && state?.plate_view === '3d_model');
   if (pill) pill.classList.toggle('hidden', !(inAsm || inPrintModel));
   if (inAsm) {
-    const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
-    const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
-    if (u) u.disabled = !(undoStack.length > 0 || canSessionUndo);
-    if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
+    if (platesUI?.isUndoRedoBusy?.()) {
+      if (u) u.disabled = true;
+      if (r) r.disabled = true;
+    } else {
+      const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
+      const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
+      if (u) u.disabled = !(undoStack.length > 0 || canSessionUndo);
+      if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
+    }
   } else if (inPrintModel) {
     if (platesUI?.isUndoRedoBusy?.()) {
       if (u) u.disabled = true;
@@ -414,12 +439,29 @@ const asmView = new AssemblyView($('assembly-host'), {
     filamentStudio.closePopover();
     if (!pid) {
       asmView.selectParts([]);
-    } else if (additive) {
-      const next = new Set(asmView.selectedIds);
-      if (next.has(pid)) next.delete(pid); else next.add(pid);
-      asmView.selectParts([...next]);
     } else {
-      asmView.selectParts([pid]);
+      // On 3D canvas taps in a .3mf project, expand selection across sibling sub-parts of the same
+      // rigid (object_id, instance_id) so multi-color objects select & drag as one solid piece!
+      let pickIds = [pid];
+      if (state?.assembly_is_project && asmMeta?.parts) {
+        const hitP = asmMeta.parts.find((p) => p.id === pid);
+        if (hitP?.object_id != null) {
+          const oid = String(hitP.object_id);
+          const iid = hitP.instance_id ?? 0;
+          const sibs = asmMeta.parts
+            .filter((p) => p.object_id != null && String(p.object_id) === oid && (p.instance_id ?? 0) === iid)
+            .map((p) => p.id);
+          if (sibs.length) pickIds = sibs;
+        }
+      }
+      if (additive) {
+        const next = new Set(asmView.selectedIds);
+        const allIn = pickIds.every((id) => next.has(id));
+        for (const id of pickIds) { if (allIn) next.delete(id); else next.add(id); }
+        asmView.selectParts([...next]);
+      } else {
+        asmView.selectParts(pickIds);
+      }
     }
     filamentStudio.renderAll();
     pushState({ selection: { part_id: asmView.selectedPartId } });
@@ -436,33 +478,41 @@ const asmView = new AssemblyView($('assembly-host'), {
     pushState({ palette: pal });
   },
   onDropPin: (pin) => dropAndCreatePin(asmView, { ...pin, mode: 'assembly', camera: asmView.getCameraState() }),
-  onPartTransformCommit: async (transforms, rollbackFn) => {
+  onPartTransformCommit: (transforms, rollbackFn) => {
     if (!state?.assembly_is_project || !Array.isArray(transforms) || !transforms.length) {
       if (typeof rollbackFn === 'function') rollbackFn();
       return;
     }
-    try {
-      const r = await fetch('/api/assembly/transform', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate_id: state.active_plate_id || null, transforms }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
-      for (const rec of asmView.partMeshes.values()) {
-        if (rec?.mesh && rec.basePos) rec.basePos.copy(rec.mesh.position);
-      }
-      if (d.state) {
-        state = { ...(state || {}), ...d.state };
-        loadedAsmKey = buildAsmKey(state);
-        advanceContiguousStateRev(d.state);
+    enqueueAsmEdit(async () => {
+      try {
+        const r = await fetch('/api/assembly/transform', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plate_id: state.active_plate_id || null, transforms }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d.ok === false) throw new Error(d.error || `HTTP ${r.status}`);
+        if (d.state) {
+          state = { ...(state || {}), ...d.state };
+          loadedAsmKey = buildAsmKey(state);
+          loadedAsmGeoKey = buildAsmGeoKey(state);
+          advanceContiguousStateRev(d.state);
+        }
+        if (d.assembly_meta) {
+          asmMeta = d.assembly_meta;
+          asmView.syncPartMetadata(asmMeta);
+        } else {
+          for (const rec of asmView.partMeshes.values()) {
+            if (rec?.mesh && rec.basePos) rec.basePos.copy(rec.mesh.position);
+          }
+        }
         renderSaveStatusBar();
         updateUndoRedoBtns();
+      } catch (err) {
+        if (typeof rollbackFn === 'function') rollbackFn();
+        toast(`Assembly move failed: ${err.message}`, 2800);
       }
-    } catch (err) {
-      if (typeof rollbackFn === 'function') rollbackFn();
-      toast(`Assembly move failed: ${err.message}`, 2800);
-    }
+    });
   },
   onSelectPin: (pin, sx, sy) => openPinPopover({ ...pin, screenX: sx, screenY: sy }),
   onStartMovePin: (pin) => beginPinMoveFromView(pin),
@@ -2056,10 +2106,12 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   // Golden Rule: navigation flips the target canvas & chrome IMMEDIATELY on frame 1,
   // showing a clean skeleton + canvas loading indicator while meshes stream in!
   const targetAsmKey = buildAsmKey(state);
+  const targetAsmGeoKey = buildAsmGeoKey(state);
+  const needAsmGeoReload = !skipLoad && inAsm && state.has_assembly_world && targetAsmGeoKey !== loadedAsmGeoKey;
   const needAsmLoad = !skipLoad && inAsm && state.has_assembly_world && targetAsmKey !== loadedAsmKey;
   const targetPlateKey = buildPlateKey(state);
   const needPrintLoad = !skipLoad && inPrint && state.has_print_world && targetPlateKey !== loadedPlateKey;
-  if (needAsmLoad) {
+  if (needAsmGeoReload) {
     asmView.clearModel();
     asmView.selectParts([]);
   }
@@ -2121,11 +2173,11 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
       try { await bgWorldPromise; } catch (_) {}
       hideLoading();
     } else if (needAsmLoad) {
-      showLoading('Loading Assembly…', 10, 'Building assembled model');
+      if (needAsmGeoReload) showLoading('Loading Assembly…', 10, 'Building assembled model');
       try {
-        await loadAssemblyWorld(state, { showUi: true });
+        await loadAssemblyWorld(state, { showUi: needAsmGeoReload });
       } finally {
-        hideLoading();
+        if (needAsmGeoReload) hideLoading();
       }
       updateWorldPip();
       renderPins();
@@ -2142,21 +2194,42 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   }
 }
 
-async function loadAssemblyWorld(st, { showUi = true } = {}) {
+async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {}) {
+  const sig = st.assembly_sig || '';
+  const geoSig = st.assembly_geo_sig || sig;
+  const targetKey = buildAsmKey(st);
+  const targetGeoKey = buildAsmGeoKey(st);
+  const sameGeo = Boolean(asmMeta && loadedAsmGeoKey && targetGeoKey === loadedAsmGeoKey && asmView.partMeshes.size > 0);
+  const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
+  const data = preloadedMeta || await cachedJson(metaKey, '/api/assembly/meta', sig);
+  if (!data) return;
+
+  // Fast 0ms in-place pose & color sync when geometry is unchanged (drag, 3D pose, snap, color, Undo/Redo)!
+  if (sameGeo && Array.isArray(data.parts) && data.parts.length === asmView.partMeshes.size
+      && data.parts.every((p) => asmView.partMeshes.has(p.id))) {
+    asmMeta = data;
+    loadedAsmFile = st.assembly_file;
+    loadedAsmKey = targetKey;
+    loadedAsmGeoKey = targetGeoKey;
+    asmView.syncPartMetadata(asmMeta);
+    filamentStudio.renderColorGroups();
+    filamentStudio.renderPartList();
+    filamentStudio.renderSelectedPartControls();
+    asmTools?.syncHudToolButtons?.();
+    updateUndoRedoBtns();
+    return;
+  }
+
   undoStack = [];
   redoStack = [];
   updateUndoRedoBtns();
-  const sig = st.assembly_sig || '';
-  const targetKey = buildAsmKey(st);
-  const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${sig}` : '';
-  const data = await cachedJson(metaKey, '/api/assembly/meta', sig);
-  if (!data) return;
   asmMeta = data;
   loadedAsmFile = st.assembly_file;
   loadedAsmKey = targetKey;
+  loadedAsmGeoKey = targetGeoKey;
   const fetchPart = (pid) => {
-    const pk = sig ? `asm_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, sig);
+    const pk = geoSig ? `asm_mesh:${CACHE_SCHEMA_VER}:${geoSig}:${pid}` : '';
+    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, geoSig);
   };
   await asmView.loadAssembly(asmMeta, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
@@ -2672,6 +2745,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       asmMeta = null;
       loadedAsmFile = null;
       loadedAsmKey = null;
+      loadedAsmGeoKey = null;
     }
     if (!st.has_print_world) {
       loadedPlateKey = null;
@@ -2751,14 +2825,16 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
         await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
       } else if (loadAsmFirst) {
-        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Building assembled model');
-        await loadAssemblyWorld(st, { showUi: !hideOverlay });
+        const fastAsmSync = Boolean(asmMeta && loadedAsmGeoKey && buildAsmGeoKey(st) === loadedAsmGeoKey && asmView.partMeshes.size > 0);
+        if (!hideOverlay && !fastAsmSync) showLoading('Loading Assembly…', 8, 'Building assembled model');
+        await loadAssemblyWorld(st, { showUi: !hideOverlay && !fastAsmSync });
       } else if (targetWorld === 'print' && needPrint) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
         await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
       } else if (targetWorld === 'assembly' && needAsm) {
-        if (!hideOverlay) showLoading('Loading Assembly…', 8, 'Building assembled model');
-        await loadAssemblyWorld(st, { showUi: !hideOverlay });
+        const fastAsmSync = Boolean(asmMeta && loadedAsmGeoKey && buildAsmGeoKey(st) === loadedAsmGeoKey && asmView.partMeshes.size > 0);
+        if (!hideOverlay && !fastAsmSync) showLoading('Loading Assembly…', 8, 'Building assembled model');
+        await loadAssemblyWorld(st, { showUi: !hideOverlay && !fastAsmSync });
       }
 
       renderPlateList();
@@ -2870,10 +2946,15 @@ async function applyRemoteState(st) {
   }
   const plateKey = buildPlateKey(st);
   const asmKey = buildAsmKey(st);
-  const needAsmReload = Boolean(st.world === 'assembly' && st.has_assembly_world && asmKey !== loadedAsmKey);
-  if (!state || needAsmReload || plateKey !== loadedPlateKey) {
+  const asmGeoKey = buildAsmGeoKey(st);
+  const needAsmGeoReload = Boolean(st.world === 'assembly' && st.has_assembly_world && asmGeoKey !== loadedAsmGeoKey);
+  const needAsmMetaSync = Boolean(!needAsmGeoReload && st.world === 'assembly' && st.has_assembly_world && asmKey !== loadedAsmKey);
+  if (!state || needAsmGeoReload || plateKey !== loadedPlateKey) {
     await handleLoaded(st);
     return;
+  }
+  if (needAsmMetaSync && pendingAsmEditCount === 0 && !asmView.isInteractingWithParts?.()) {
+    loadAssemblyWorld(st, { showUi: false }).catch(() => {});
   }
   suppressPushDepth += 1;
   try {
@@ -3192,7 +3273,7 @@ $('btn-undo').onclick = () => {
   } else if (undoStack.length > 0) {
     doUndo();
   } else if (state?.assembly_is_project && state?.can_undo) {
-    platesUI?.doPlateUndo?.();
+    platesUI?.doPlateUndo?.(asmEditQueue);
   }
 };
 $('btn-redo').onclick = () => {
@@ -3201,7 +3282,7 @@ $('btn-redo').onclick = () => {
   } else if (redoStack.length > 0) {
     doRedo();
   } else if (state?.assembly_is_project && state?.can_redo) {
-    platesUI?.doPlateRedo?.();
+    platesUI?.doPlateRedo?.(asmEditQueue);
   }
 };
 $('btn-save-retry')?.addEventListener('click', async () => {
@@ -3547,14 +3628,15 @@ asmTools = createAssemblyTools({
   printView,
   toast,
   onStateUpdated: (nextSt) => handleLoaded(nextSt, { silent: true }),
-  onReloadAssembly: async (nextSt) => {
+  onReloadAssembly: async (nextSt, preloadedMeta = null) => {
     state = { ...(state || {}), ...nextSt };
     advanceContiguousStateRev(nextSt);
-    await loadAssemblyWorld(state, { showUi: false });
+    await loadAssemblyWorld(state, { showUi: false, preloadedMeta });
     updateUndoRedoBtns();
     renderSaveStatusBar();
     updateWorldPip();
   },
+  enqueueAsmEdit,
   onOpenColorPicker: (ids, anchorEl) => {
     const first = filamentStudio.describePartFilament(ids[0], 'assembly');
     const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);
