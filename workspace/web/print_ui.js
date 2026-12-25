@@ -863,7 +863,8 @@ export function createPrintUI(ctx) {
 
     const blockingErrors = (sum?.blocking_errors?.length ? sum.blocking_errors : (printCtx.violations || []));
     const lintWarnings = [...(sum?.warnings || [])];
-    // Include AMS mismatch / low-weight items inside collapsible warnings count for visibility
+    // Include low-filament warnings in collapsible warnings; color mismatches are shown inline
+    // via the ! warning badge directly on each AMS / color picker row.
     for (const m of (printCtx.mappings || [])) {
       const mKey = filamentSlotKey(m);
       if (m.low_weight_warn) {
@@ -872,15 +873,6 @@ export function createPrintUI(ctx) {
           kind: 'LOW_FILAMENT',
           title: `${m.slot} ${m.tray?.name || ''} low`,
           detail: `~${m.tray?.remain_g}g left · needs ${m.needed_g}g`,
-          swapKey: mKey,
-        });
-      }
-      if (m.color_mismatch_warn) {
-        lintWarnings.push({
-          id: `ams_col_${mKey}`,
-          kind: 'COLOR_MATCH',
-          title: `${m.model_name} → ${m.tray?.name || m.slot}`,
-          detail: `Auto-picked closest ${m.model_material}`,
           swapKey: mKey,
         });
       }
@@ -1368,7 +1360,7 @@ export function createPrintUI(ctx) {
             ${m.color_mismatch_warn ? `<span class="pd-warn-sm" title="Auto-matched color differs">!</span>` : ''}
           </span>
           <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${safeCssColor(m.model_hex, '#5a6578')}"></span></span>
-          <span class="pd-name-mat"><span>${esc(m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
+          <span class="pd-name-mat"><span title="${esc(m.model_name)}">${esc(String(m.model_name || '').replace(/\([^()]*\.3mf\)\s*$/i, '').trim() || m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
           <span class="pd-grams-col">${m.needed_g > 0 ? `${m.needed_g}g` : ''}</span>
           <span class="ui-chev-spacer"></span>
         </div>

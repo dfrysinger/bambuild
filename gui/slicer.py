@@ -682,6 +682,106 @@ def _clamp_tower_coord_list(raw, plate_idx, target_val, lo, hi):
     return None
 
 
+def _retarget_multiplate_model_xml(model_bytes, ms_bytes, old_bed, new_bed):
+    """Adjust non-origin multi-plate `<build><item>` world XY translations when bed size changes.
+
+    BambuStudio places multi-plate projects on a grid with stride `(1.2 * bed_w, 1.2 * bed_h)`.
+    When retargeting a `.3mf` to a different bed size (e.g. P1S 256x256 -> H2D 350x320 or
+    A1 mini 180x180), Plate 2+ objects must shift by `(col * (new_sx - old_sx), row * (new_sy - old_sy))`
+    so their local build-plate coordinates remain bit-exact on the target printer.
+    """
+    if not model_bytes or not ms_bytes or not old_bed or not new_bed:
+        return None
+    old_bw, old_bh = float(old_bed[0]), float(old_bed[1])
+    new_bw, new_bh = float(new_bed[0]), float(new_bed[1])
+    if abs(new_bw - old_bw) <= 1.0 and abs(new_bh - old_bh) <= 1.0:
+        return None
+    old_sx, old_sy = old_bw * 1.2, old_bh * 1.2
+    new_sx, new_sy = new_bw * 1.2, new_bh * 1.2
+    if old_sx <= 1.0 or old_sy <= 1.0:
+        return None
+
+    try:
+        ms_root = ET.fromstring(ms_bytes)
+        # Preserve default 3MF namespace cleanly when serializing back
+        m_root = ET.fromstring(model_bytes)
+    except ET.ParseError:
+        return None
+
+    # Map each object_id -> plate_num from model_settings.config
+    plate_oids = {}
+    for idx, pl in enumerate(ms_root.findall("plate"), 1):
+        pnum_el = next((m for m in pl.findall("metadata") if m.get("key") == "plater_id"), None)
+        try:
+            pnum = int(pnum_el.get("value")) if pnum_el is not None and pnum_el.get("value") else idx
+        except ValueError:
+            pnum = idx
+        oids = []
+        for mi in pl.findall("model_instance"):
+            oe = next((m for m in mi.findall("metadata") if m.get("key") == "object_id"), None)
+            if oe is not None and oe.get("value"):
+                oids.append(str(oe.get("value")))
+        if oids:
+            plate_oids[pnum] = oids
+    if len(plate_oids) <= 1:
+        return None
+
+    build_el = next((el for el in m_root if el.tag.endswith("}build") or el.tag == "build"), None)
+    if build_el is None:
+        return None
+
+    # Group <item> elements by objectid
+    items_by_oid = {}
+    for it in build_el:
+        if not (it.tag.endswith("}item") or it.tag == "item"):
+            continue
+        oid = str(it.get("objectid") or "")
+        if oid:
+            items_by_oid.setdefault(oid, []).append(it)
+
+    changed = False
+    for pnum, oids in plate_oids.items():
+        if pnum == 1:
+            continue
+        xs, ys = [], []
+        plate_items = []
+        for oid in oids:
+            for it in items_by_oid.get(oid, ()):
+                toks = (it.get("transform") or "").split()
+                if len(toks) == 12:
+                    try:
+                        xs.append(float(toks[9]))
+                        ys.append(float(toks[10]))
+                        plate_items.append((it, toks))
+                    except ValueError:
+                        pass
+        if not xs or not ys:
+            continue
+        avg_x = sum(xs) / len(xs)
+        avg_y = sum(ys) / len(ys)
+        col = int(round((avg_x - old_bw * 0.5) / old_sx))
+        row = int(round((avg_y - old_bh * 0.5) / old_sy))
+        if col == 0 and row == 0:
+            continue
+        dx = col * (new_sx - old_sx)
+        dy = row * (new_sy - old_sy)
+        if abs(dx) < 1e-4 and abs(dy) < 1e-4:
+            continue
+        for it, toks in plate_items:
+            toks[9] = "%.6g" % (float(toks[9]) + dx)
+            toks[10] = "%.6g" % (float(toks[10]) + dy)
+            it.set("transform", " ".join(toks))
+            changed = True
+
+    if not changed:
+        return None
+    # Register primary 3MF namespaces so serialized XML stays clean for BambuStudio
+    ET.register_namespace("", "http://schemas.microsoft.com/3dmanufacturing/core/2015/02")
+    ET.register_namespace("p", "http://schemas.microsoft.com/3dmanufacturing/production/2015/06")
+    ET.register_namespace("BambuStudio", "http://schemas.bambulab.com/package/2021")
+    return ET.tostring(m_root, encoding="utf-8", xml_declaration=True)
+
+
 def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, bed_mm=None,
                                   exclude_mm=None, prime_tower=None, load_settings=None):
     """Retarget a temp copy of a .3mf to the selected printer's bed/exclusion/machine profile.
@@ -823,6 +923,19 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                 )
                 new_fil_ids.append(fnm or orig_fid)
             new_cfg["filament_settings_id"] = new_fil_ids
+            # Older BambuStudio 1.x .3mfs omit filament_extruder_variant and filament_self_index,
+            # causing 2.x multi-nozzle printers (H2D/H3C/P3C/X2D) to fail parsing with RC 250!
+            # Ensure both arrays exist, match filament count, and use valid target extruder variants.
+            n_fils = len(new_fil_ids)
+            valid_variants = [str(v) for v in (mchain.get("printer_extruder_variant") or ()) if v]
+            def_variant = valid_variants[0] if valid_variants else "Direct Drive Standard"
+            cur_fev = new_cfg.get("filament_extruder_variant")
+            if (not isinstance(cur_fev, list) or len(cur_fev) != n_fils
+                    or (valid_variants and any(str(v) not in valid_variants for v in cur_fev))):
+                new_cfg["filament_extruder_variant"] = [def_variant] * n_fils
+            cur_fsi = new_cfg.get("filament_self_index")
+            if not isinstance(cur_fsi, list) or len(cur_fsi) < n_fils:
+                new_cfg["filament_self_index"] = [str(i) for i in range(1, n_fils + 1)]
 
     if mchain.get("printable_area"):
         new_cfg["printable_area"] = list(mchain["printable_area"])
@@ -853,7 +966,18 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         tx_val = pt_active_rect[0] if pt_active_rect else None
         ty_val = pt_active_rect[1] if pt_active_rect else None
     pt_brim = float((prime_tower or {}).get("brim_mm") or 3.0) if isinstance(prime_tower, dict) else 3.0
-    tw_w = max(12.0, (pt_active_rect[2] - pt_active_rect[0]) if pt_active_rect else 35.0)
+    proc_pt_w = 0.0
+    if proc_name and sys_dir:
+        try:
+            pchain = _load_bambu_preset_chain(sys_dir, "process", proc_name)
+            pw = pchain.get("prime_tower_width")
+            if isinstance(pw, list) and pw:
+                pw = pw[0]
+            if pw is not None:
+                proc_pt_w = float(pw)
+        except Exception:
+            pass
+    tw_w = max(12.0, proc_pt_w, (pt_active_rect[2] - pt_active_rect[0]) if pt_active_rect else 35.0)
     tw_d = max(12.0, (pt_active_rect[3] - pt_active_rect[1]) if pt_active_rect else 35.0)
     tw_margin = 2.0 + pt_brim
     new_wx = _clamp_tower_coord_list(new_cfg.get("wipe_tower_x"), plate_idx, tx_val, tw_margin, max(tw_margin, bw - tw_w - tw_margin))
@@ -865,17 +989,33 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
 
     retargeted_path = os.path.join(out_dir, "_cli_target_printer.3mf")
     cfg_bytes = json.dumps(new_cfg, indent=2).encode("utf-8")
+    overrides = {"Metadata/project_settings.config": cfg_bytes}
+    if bed_differs and embedded_bed and target_bed:
+        try:
+            with zipfile.ZipFile(path, "r") as zin:
+                znames = set(zin.namelist())
+                if "3D/3dmodel.model" in znames and "Metadata/model_settings.config" in znames:
+                    new_mxml = _retarget_multiplate_model_xml(
+                        zin.read("3D/3dmodel.model"),
+                        zin.read("Metadata/model_settings.config"),
+                        embedded_bed,
+                        target_bed,
+                    )
+                    if new_mxml is not None:
+                        overrides["3D/3dmodel.model"] = new_mxml
+        except Exception:
+            pass
     _, plate_ops = _import_workspace_modules()
     try:
         if plate_ops is not None and hasattr(plate_ops, "_atomic_rewrite_3mf"):
-            plate_ops._atomic_rewrite_3mf(path, retargeted_path, {"Metadata/project_settings.config": cfg_bytes})
+            plate_ops._atomic_rewrite_3mf(path, retargeted_path, overrides)
         else:
             with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(
                 retargeted_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
             ) as zout:
                 for info in zin.infolist():
-                    if info.filename == "Metadata/project_settings.config":
-                        zout.writestr(info.filename, cfg_bytes, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+                    if info.filename in overrides:
+                        zout.writestr(info.filename, overrides[info.filename], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
                     else:
                         zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
     except Exception:

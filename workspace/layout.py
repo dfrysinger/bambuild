@@ -484,7 +484,19 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
             return out
 
     # Pre-slice estimate matching BambuStudio PartPlate::estimate_wipe_tower_size()
-    use_rib_wall = _parse_bool_cfg(cfg.get("prime_tower_rib_wall"), default=True)
+    # Multi-nozzle printers (H2D/H2C/H3C/P3C/X2D) use classic 60mm rectangular prime towers by default.
+    target_multi_nozzle = False
+    if target_printer_model:
+        try:
+            from workspace import printers as _printers_pt
+            t_caps = _printers_pt.printer_capabilities_for_model(target_printer_model)
+            target_multi_nozzle = int(t_caps.get("nozzle_count") or 1) >= 2
+        except Exception:
+            target_multi_nozzle = False
+    if target_multi_nozzle and cfg.get("prime_tower_rib_wall") is None:
+        use_rib_wall = False
+    else:
+        use_rib_wall = _parse_bool_cfg(cfg.get("prime_tower_rib_wall"), default=True)
     prime_mode = str(cfg.get("prime_volume_mode") or "Default").strip().lower()
     if prime_mode == "saving":
         wipe_vol = SAVING_PRIME_VOLUME_MM3
@@ -515,6 +527,8 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     min_depth = _prime_tower_limit_depth_by_height(height_mm)
 
     cfg_width = _pick_plate_float(cfg.get("prime_tower_width"), plate_num, DEFAULT_PRIME_TOWER_WIDTH_MM)
+    if target_multi_nozzle:
+        cfg_width = max(60.0, float(cfg_width or 60.0))
     cfg_width = max(12.0, min(bw * 0.4, float(cfg_width or DEFAULT_PRIME_TOWER_WIDTH_MM)))
     use_fillet_wall = _parse_bool_cfg(cfg.get("prime_tower_fillet_wall"), False)
 
@@ -583,13 +597,13 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         wx, wy = def_pos if def_pos is not None else DEFAULT_PRIME_TOWER_XY
 
     # Clamp inside build volume margin WITH brim clearance so the tower brim stays >= 2mm inside the bed
+    # (and extra front-Y clearance when prime_tower_fillet_wall extends the front base skirt ~2.5mm below wipe_tower_y).
+    fillet_front_pad = 2.5 if (use_rib_wall and use_fillet_wall) else 0.0
     margin = WIPE_TOWER_MARGIN_MM + brim
     wx = max(margin, min(bw - width - margin, wx))
-    wy = max(margin, min(bh - depth - margin, wy))
+    wy = max(margin + fillet_front_pad, min(bh - depth - margin, wy))
 
     rot_deg = float(_parse_float_val(cfg.get("wipe_tower_rotation_angle"), 0.0) or 0.0)
-    # BambuStudio prime_tower_fillet_wall extends the front base skirt ~2.5mm below wipe_tower_y
-    fillet_front_pad = 2.5 if (use_rib_wall and use_fillet_wall) else 0.0
     rect_mm = [round(wx, 2), round(wy, 2), round(wx + width, 2), round(wy + depth, 2)]
     brim_rect_mm = [
         round(max(0.0, wx - brim), 2),

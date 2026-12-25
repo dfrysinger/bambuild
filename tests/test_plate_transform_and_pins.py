@@ -1695,6 +1695,88 @@ class PlateTransformAndPinTests(unittest.TestCase):
         self.assertLess(pt_a1m["rect_mm"][0], 20.0)
         self.assertLessEqual(pt_a1m["brim_rect_mm"][3], 180.0)
 
+        # Multi-nozzle H3C without prime_tower_rib_wall uses classic 60mm tower width and stays strictly inside 330x320
+        cfg_classic = dict(cfg)
+        cfg_classic.pop("prime_tower_rib_wall", None)
+        pt_h3c_classic = layout.compute_prime_tower(
+            parts, cfg=cfg_classic, plate_num=1, bed_mm=(330.0, 320.0),
+            target_printer_model="H3C",
+            target_default_pos=ws_printers.printer_capabilities_for_model("H3C")["default_wipe_tower_pos"],
+        )
+        self.assertGreaterEqual(pt_h3c_classic["width_mm"], 60.0)
+        self.assertGreaterEqual(pt_h3c_classic["brim_rect_mm"][0], 0.0)
+        self.assertGreaterEqual(pt_h3c_classic["brim_rect_mm"][1], 0.0)
+        self.assertLessEqual(pt_h3c_classic["brim_rect_mm"][2], 330.0)
+        self.assertLessEqual(pt_h3c_classic["brim_rect_mm"][3], 320.0)
+
+    def test_cli_retarget_1x_filament_arrays_and_multiplate_stride(self):
+        from gui import slicer as gui_slicer
+
+        # 1. Legacy BambuStudio 1.x .3mf omitting filament_extruder_variant & filament_self_index
+        # must synthesize both arrays sized to filament count when retargeted to H2D (prevents RC 250).
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "legacy_1x.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            legacy_cfg = {
+                "printer_model": "Bambu Lab X1 Carbon",
+                "printer_settings_id": "Bambu Lab X1 Carbon 0.4 nozzle",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "filament_colour": ["#FFFFFF", "#000000", "#FF0000", "#0000FF"],
+                "filament_type": ["PLA", "PLA", "PLA", "PLA"],
+                "filament_settings_id": ["Generic PLA", "Generic PLA", "Generic PLA", "Generic PLA"],
+            }
+            plate_ops._atomic_rewrite_3mf(
+                src, src, {"Metadata/project_settings.config": json.dumps(legacy_cfg).encode("utf-8")}
+            )
+            out_path, _ = gui_slicer._apply_target_printer_for_cli(
+                src, 1, td,
+                printer_model="H2D",
+                bed_mm=(350.0, 320.0),
+                exclude_mm=(0.0, 0.0, 0.0, 0.0),
+            )
+            with zipfile.ZipFile(out_path, "r") as z:
+                rcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            self.assertEqual(len(rcfg.get("filament_extruder_variant") or []), 4)
+            self.assertEqual(rcfg.get("filament_self_index"), ["1", "2", "3", "4"])
+
+        # 2. Multi-plate .3mf bed resize shifts Plate 2+ <build><item transform> world XY
+        # by (col * (new_sx - old_sx), row * (new_sy - old_sy)) while keeping Plate 1 unchanged.
+        model_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            b'<resources><object id="1" type="model"/><object id="2" type="model"/></resources>'
+            b'<build>'
+            b'<item objectid="1" transform="1 0 0 0 1 0 0 0 1 128.0 128.0 10.0"/>'
+            b'<item objectid="2" transform="1 0 0 0 1 0 0 0 1 435.2 128.0 10.0"/>'
+            b'</build></model>'
+        )
+        ms_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<config>'
+            b'<plate><metadata key="plater_id" value="1"/><model_instance>'
+            b'<metadata key="object_id" value="1"/><metadata key="identify_id" value="1"/>'
+            b'</model_instance></plate>'
+            b'<plate><metadata key="plater_id" value="2"/><model_instance>'
+            b'<metadata key="object_id" value="2"/><metadata key="identify_id" value="2"/>'
+            b'</model_instance></plate>'
+            b'</config>'
+        )
+        shifted = gui_slicer._retarget_multiplate_model_xml(
+            model_xml, ms_xml, old_bed=(256.0, 256.0), new_bed=(350.0, 320.0)
+        )
+        self.assertIsNotNone(shifted)
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(shifted)
+        items = {it.attrib["objectid"]: [float(v) for v in it.attrib["transform"].split()]
+                 for it in root.iter() if it.tag.endswith("}item") or it.tag == "item"}
+        # Plate 1 object untouched
+        self.assertAlmostEqual(items["1"][9], 128.0, places=3)
+        self.assertAlmostEqual(items["1"][10], 128.0, places=3)
+        # Plate 2 object shifted by +(350*1.2 - 256*1.2) = +112.8mm so local plate X stays 128.0mm
+        self.assertAlmostEqual(items["2"][9], 435.2 + 112.8, places=3)
+        self.assertAlmostEqual(items["2"][10], 128.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

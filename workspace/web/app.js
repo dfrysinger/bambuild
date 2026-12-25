@@ -652,6 +652,7 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   pendingSwitchTargetId = pid || null;
   slicedIntentPlateId = null;
   loadedPlateKey = null;
+  platesUI?.clearViolation?.();
   platesUI?.setPendingPlateId?.(pid);
   if (state) {
     state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
