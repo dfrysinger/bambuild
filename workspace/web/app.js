@@ -32,6 +32,7 @@ const $ = (id) => document.getElementById(id);
 let state = null;
 const stateRevTracker = { bootId: null, rev: -1 };
 let lastActivePrinterId = null;
+let sidebarPrintersOverview = [];
 let sliceMeta = null;
 let asmMeta = null;
 let printMeta = null;
@@ -2375,6 +2376,7 @@ function onActivePrinterChanged(st) {
   if (filamentStudio?.loadFilaments) {
     filamentStudio.loadFilaments().catch(() => {});
   }
+  renderSidebarPrinters();
   refreshSidebarPrinters();
   return true;
 }
@@ -2458,6 +2460,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     const prevPrinterId = state?.selected_printer_id;
     state = st;
     const printerChanged = onActivePrinterChanged(st) || (Boolean(prevPrinterId) && prevPrinterId !== st.selected_printer_id);
+    if (!printerChanged) renderSidebarPrinters();
     optimisticPlateCanUndo = false;
     updateUndoRedoBtns();
     renderSaveStatusBar();
@@ -2700,6 +2703,7 @@ async function applyRemoteState(st) {
     const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm, state?.max_z_mm]);
     state = st;
     const printerChanged = onActivePrinterChanged(st);
+    if (!printerChanged) renderSidebarPrinters();
     if (st.bed_mm || st.exclude_mm || st.plate_family) {
       printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       if (printMeta) {
@@ -3704,6 +3708,7 @@ const dashboardUI = createDashboardUI({
   $,
   toast,
   onOpenHistory: (opts) => historyUI.open(opts),
+  onOpenPrintersList: () => printUI?.openPrintersList?.({ mode: 'dashboard' }),
   onStatusChange: () => { refreshSidebarPrinters(); },
   onAmsUpdated: () => {
     if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
@@ -3727,73 +3732,82 @@ function sidebarPrinterStatusMeta(p) {
   return { cls: 'idle', label: 'Ready' };
 }
 
-function sidebarMultiPrinterSummary(prs) {
-  const total = prs.length;
-  let online = 0;
-  let printing = 0;
-  let paused = 0;
-  let failed = 0;
-  for (const p of prs) {
-    if (!p.connected) continue;
-    online += 1;
-    const ps = String(p.state || '').toUpperCase();
-    if (ps === 'RUNNING' || ps === 'PREPARE' || ps === 'SLICING') printing += 1;
-    else if (ps === 'PAUSE' || ps === 'PAUSED') paused += 1;
-    else if (ps === 'FAILED') failed += 1;
+function renderSidebarPrinters() {
+  const listEl = $('sb-printers-list');
+  if (!listEl) return;
+  const prs = Array.isArray(sidebarPrintersOverview) ? sidebarPrintersOverview : [];
+  if (prs.length === 0) {
+    if (state?.selected_printer_id) {
+      const model = state.selected_printer_model || '';
+      const bed = Array.isArray(state.bed_mm) && state.bed_mm.length >= 2
+        ? `${Math.round(Number(state.bed_mm[0]))}×${Math.round(Number(state.bed_mm[1]))}`
+        : '';
+      const sub = [model, bed].filter(Boolean).join(' · ');
+      listEl.innerHTML = `<div class="sb-printer-picker">`
+        + `<button type="button" class="sb-printer-pick-btn" id="btn-sb-printer-picker" title="Switch active printer">`
+        + `<span class="sb-pr-left"><span class="db-status-dot off"></span><span class="sb-pr-stack"><span class="sb-pr-name">${escHtml(model || state.selected_printer_id)}</span>${sub ? `<span class="sb-pr-sub">${escHtml(sub)}</span>` : ''}</span></span>`
+        + `<span class="sb-pr-right"><span class="sb-chev-dd" aria-hidden="true">▾</span></span>`
+        + `</button>`
+        + `<button type="button" class="sb-pr-dash-btn" id="btn-sb-printer-dash" title="Open Printer Dashboard" aria-label="Open Printer Dashboard">`
+        + `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>`
+        + `</button>`
+        + `</div>`;
+      listEl.querySelector('#btn-sb-printer-picker').onclick = () => {
+        setMobDrawer(null);
+        printUI?.openPrintersList?.({ mode: 'select' });
+      };
+      listEl.querySelector('#btn-sb-printer-dash').onclick = () => {
+        setMobDrawer(null);
+        dashboardUI.open(state.selected_printer_id);
+      };
+      return;
+    }
+    listEl.innerHTML = '<div class="muted" style="padding:6px 4px;font-size:12px">No printers configured</div>';
+    return;
   }
-  const cls = printing > 0 ? 'printing'
-    : (failed > 0 ? 'error'
-      : (paused > 0 ? 'paused'
-        : (online > 0 ? 'idle' : 'off')));
-  let label = '';
-  if (online === 0) label = 'All off';
-  else if (printing > 0) label = `${printing} printing · ${online}/${total} on`;
-  else if (failed > 0) label = `${failed} error · ${online}/${total} on`;
-  else if (paused > 0) label = `${paused} paused · ${online}/${total} on`;
-  else if (online === total) label = `All ${total} ready`;
-  else label = `${online} of ${total} on`;
-  return { cls, label, total };
+
+  const selId = state?.selected_printer_id || null;
+  const activePr = (selId && prs.find((p) => p.id === selId)) || prs[0];
+  const sm = sidebarPrinterStatusMeta(activePr);
+  const safeName = escHtml(activePr.name || activePr.id);
+  const safeCls = safeClassToken(sm.cls);
+  const bed = Array.isArray(activePr.bed_mm) && activePr.bed_mm.length >= 2
+    ? `${Math.round(Number(activePr.bed_mm[0]))}×${Math.round(Number(activePr.bed_mm[1]))}`
+    : '';
+  const modelBed = [activePr.model || '', bed].filter(Boolean).join(' · ');
+  const subParts = [modelBed, sm.label].filter(Boolean).join(' · ');
+  const countBadge = prs.length > 1
+    ? `<span class="sb-pr-count" title="${prs.length} printers configured">${prs.length}</span>`
+    : '';
+
+  listEl.innerHTML = `<div class="sb-printer-picker">`
+    + `<button type="button" class="sb-printer-pick-btn" id="btn-sb-printer-picker" title="Switch active printer (${safeName})">`
+    + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-stack"><span class="sb-pr-name">${safeName}</span>${subParts ? `<span class="sb-pr-sub">${escHtml(subParts)}</span>` : ''}</span></span>`
+    + `<span class="sb-pr-right">${countBadge}<span class="sb-chev-dd" aria-hidden="true">▾</span></span>`
+    + `</button>`
+    + `<button type="button" class="sb-pr-dash-btn" id="btn-sb-printer-dash" data-dash-printer="${encodeURIComponent(activePr.id)}" title="Open ${safeName} Dashboard" aria-label="Open ${safeName} Dashboard">`
+    + `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>`
+    + `</button>`
+    + `</div>`;
+
+  listEl.querySelector('#btn-sb-printer-picker').onclick = () => {
+    setMobDrawer(null);
+    printUI?.openPrintersList?.({ mode: 'select' });
+  };
+  listEl.querySelector('#btn-sb-printer-dash').onclick = () => {
+    setMobDrawer(null);
+    dashboardUI.open(activePr.id);
+  };
 }
 
 async function refreshSidebarPrinters() {
   try {
     const data = await apiGet('/api/printers/overview');
     if (Array.isArray(data?.printers)) {
+      sidebarPrintersOverview = data.printers;
       printUI?.setPrintersOverview?.(data.printers);
     }
-    const listEl = $('sb-printers-list');
-    if (listEl) {
-      const prs = data.printers || [];
-      if (prs.length === 0) {
-        listEl.innerHTML = '<div class="muted" style="padding:6px 4px;font-size:12px">No printers configured</div>';
-      } else if (prs.length === 1) {
-        const p = prs[0];
-        const sm = sidebarPrinterStatusMeta(p);
-        const safeName = escHtml(p.name || p.id);
-        const safeLbl = escHtml(sm.label);
-        const safeCls = safeClassToken(sm.cls);
-        listEl.innerHTML = `<button class="sb-printer-row" data-sb-printer="${encodeURIComponent(p.id)}">`
-          + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-name">${safeName}</span></span>`
-          + `<span class="sb-pr-right"><span class="sb-pr-state ${safeCls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
-          + `</button>`;
-        listEl.querySelector('[data-sb-printer]').onclick = () => {
-          setMobDrawer(null);
-          dashboardUI.open(p.id);
-        };
-      } else {
-        const sum = sidebarMultiPrinterSummary(prs);
-        const safeCls = safeClassToken(sum.cls);
-        const safeLbl = escHtml(sum.label);
-        listEl.innerHTML = `<button class="sb-printer-row" id="btn-sb-printers-all">`
-          + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-name">${sum.total} Printers</span></span>`
-          + `<span class="sb-pr-right"><span class="sb-pr-state ${safeCls}">${safeLbl}</span><span class="sb-chev">›</span></span>`
-          + `</button>`;
-        listEl.querySelector('#btn-sb-printers-all').onclick = () => {
-          setMobDrawer(null);
-          printUI?.openPrintersList?.({ mode: 'dashboard' });
-        };
-      }
-    }
+    renderSidebarPrinters();
     const hb = $('sb-history-badge');
     if (hb) hb.textContent = String(data.history_count || 0);
   } catch (_) {}

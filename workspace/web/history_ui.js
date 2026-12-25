@@ -3,6 +3,7 @@
 
 import { openSheet, closeSheet } from './ui_motion.js';
 import { escHtml as esc, fmtDuration, fmtBytes as _fmtBytes, fmtDateTime as fmtDate } from './shared/utils.js';
+import { formatActiveToolheadLabel } from './shared/printer_ui_helpers.js';
 import { apiGet } from './shared/api.js';
 
 const fmtBytes = (b) => _fmtBytes(b, { emptyZero: true });
@@ -281,7 +282,14 @@ export function createHistoryUI({ $, toast, onOpenDashboard }) {
       if (s.fa != null) chips.push(`<span class="ph-ro-chip"><b>Aux</b> ${Math.round(s.fa)}%</span>`);
       if (s.fc != null) chips.push(`<span class="ph-ro-chip"><b>Ch Fan</b> ${Math.round(s.fc)}%</span>`);
       if (s.sl) chips.push(`<span class="ph-ro-chip"><b>Slot</b> ${esc(s.sl)}</span>`);
-      if (s.an != null && s.n2 != null) chips.push(`<span class="ph-ro-chip"><b>Active</b> ${s.an === 1 ? 'Right' : 'Left'}</span>`);
+      const detailNozzleCount = Number(
+        activeDetail?.nozzle_count
+        || activeDetail?.capabilities?.nozzle_count
+        || printers.find((p) => p.id === activeDetail?.printer_id)?.capabilities?.nozzle_count
+        || (samples.some((pt) => Number(pt.an) > 1) ? 7 : 0)
+      );
+      const activeToolLbl = formatActiveToolheadLabel(s, detailNozzleCount || null);
+      if (activeToolLbl) chips.push(`<span class="ph-ro-chip"><b>Active</b> ${esc(activeToolLbl)}</span>`);
       if (s.sp != null) chips.push(`<span class="ph-ro-chip"><b>Speed</b> ${Math.round(s.sp)}%</span>`);
       if (Array.isArray(s.ev) && s.ev.length) {
         s.ev.forEach((ev) => {

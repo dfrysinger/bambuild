@@ -2,6 +2,7 @@
 // family-grouped part list, and universal filament picker popover.
 
 import { escHtml, safeCssColor } from './shared/utils.js';
+import { isAmsSlotLabel } from './shared/printer_ui_helpers.js';
 
 export const FINISH_LABELS = {
   matte: 'Matte', satin: 'PLA', gloss: 'Gloss', silk: 'Silk',
@@ -92,7 +93,7 @@ export function createFilamentStudio(ctx) {
 
     if (!colorName) {
       const raw = (pal.filament || part?.filament || '').trim();
-      const isGeneric = !raw || /^A\d+:/i.test(raw) || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(raw)
+      const isGeneric = !raw || isAmsSlotLabel(raw) || /^PLA(\s+Basic|\s+Matte|\s+Silk|\s+Metal)?$/i.test(raw)
         || /^PETG(\s+HF)?$/i.test(raw) || /^TPU/i.test(raw) || raw.includes('@BBL') || raw === 'Custom';
       if (!isGeneric && raw.includes('—')) {
         const [left, right] = raw.split('—').map((x) => x.trim());
@@ -102,7 +103,7 @@ export function createFilamentStudio(ctx) {
         const m = resolveColorName(hx, fin, '');
         colorName = m.color;
         if (!typeLabel) {
-          typeLabel = (raw && !raw.includes('@BBL') && !/^A\d+:/i.test(raw) && raw !== 'Custom')
+          typeLabel = (raw && !raw.includes('@BBL') && !isAmsSlotLabel(raw) && raw !== 'Custom')
             ? raw : (m.filament || finLabel);
         }
       }

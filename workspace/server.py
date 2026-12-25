@@ -4747,7 +4747,25 @@ class WorkspaceHub:
         elif action == "temp_bed":
             res = self.printer_mgr.set_bed_temp(pr, float(body.get("target", 0)))
         elif action == "temp_nozzle":
-            res = self.printer_mgr.set_nozzle_temp(pr, float(body.get("target", 0)))
+            noz = body.get("nozzle")
+            res = self.printer_mgr.set_nozzle_temp(pr, float(body.get("target", 0)), nozzle=noz)
+        elif action == "temp_nozzle_right":
+            res = self.printer_mgr.set_nozzle_temp(pr, float(body.get("target", 0)), nozzle="right")
+        elif action == "temp_chamber":
+            res = self.printer_mgr.set_chamber_temp(pr, float(body.get("target", 0)))
+        elif action == "set_temp":
+            which = str(body.get("which") or "").strip().lower()
+            tgt = float(body.get("target", 0))
+            if which in ("nozzle", "nozzle_left"):
+                res = self.printer_mgr.set_nozzle_temp(pr, tgt, nozzle=("left" if which == "nozzle_left" else None))
+            elif which == "nozzle_right":
+                res = self.printer_mgr.set_nozzle_temp(pr, tgt, nozzle="right")
+            elif which == "bed":
+                res = self.printer_mgr.set_bed_temp(pr, tgt)
+            elif which == "chamber":
+                res = self.printer_mgr.set_chamber_temp(pr, tgt)
+            else:
+                raise ValueError("unsupported temperature target: %r" % which)
         elif action == "plug":
             res = self.printer_mgr.set_plug(pr, bool(body.get("on")))
         else:

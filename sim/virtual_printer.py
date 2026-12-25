@@ -535,11 +535,17 @@ class VirtualPrinterState:
                 elif cmd == "gcode_line":
                     param = str(p.get("param") or "")
                     m_bed = re.search(r"M140\s+S(\d+(?:\.\d+)?)", param)
-                    m_noz = re.search(r"M104\s+S(\d+(?:\.\d+)?)", param)
+                    m_noz_r = re.search(r"M104\s+T1\s+S(\d+(?:\.\d+)?)", param)
+                    m_noz = re.search(r"M104\s+(?:T0\s+)?S(\d+(?:\.\d+)?)", param)
+                    m_chm = re.search(r"M1[49]1\s+S(\d+(?:\.\d+)?)", param)
                     if m_bed:
                         self.bed_target_temper = float(m_bed.group(1))
-                    if m_noz:
+                    if m_noz_r and self.nozzle_right_temper is not None:
+                        self.nozzle_right_target_temper = float(m_noz_r.group(1))
+                    elif m_noz:
                         self.nozzle_target_temper = float(m_noz.group(1))
+                    if m_chm:
+                        self.chamber_target_temper = float(m_chm.group(1))
                 elif cmd == "ams_filament_setting":
                     u_id = str(p.get("ams_id", "0"))
                     t_id = str(p.get("tray_id", "0"))
@@ -1217,14 +1223,25 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
                 state.chamber_light = bool(body.get("on"))
             elif p == "/api/v1/printers/1/temperature/nozzle":
                 t = float(body.get("target") or 0)
-                state.nozzle_target_temper = t
-                if t > 0:
-                    state.nozzle_temper = round(max(state.nozzle_temper, min(t, state.nozzle_temper + 35.0)), 1)
+                noz = str(body.get("nozzle") or "").strip().lower()
+                if noz in ("right", "1", "r") and state.nozzle_right_temper is not None:
+                    state.nozzle_right_target_temper = t
+                    if t > 0:
+                        state.nozzle_right_temper = round(max(state.nozzle_right_temper, min(t, state.nozzle_right_temper + 35.0)), 1)
+                else:
+                    state.nozzle_target_temper = t
+                    if t > 0:
+                        state.nozzle_temper = round(max(state.nozzle_temper, min(t, state.nozzle_temper + 35.0)), 1)
             elif p == "/api/v1/printers/1/temperature/bed":
                 t = float(body.get("target") or 0)
                 state.bed_target_temper = t
                 if t > 0:
                     state.bed_temper = round(max(state.bed_temper, min(t, state.bed_temper + 20.0)), 1)
+            elif p == "/api/v1/printers/1/temperature/chamber":
+                t = float(body.get("target") or 0)
+                state.chamber_target_temper = t
+                if t > 0:
+                    state.chamber_temper = round(max(state.chamber_temper, min(t, state.chamber_temper + 15.0)), 1)
             elif p == "/api/v1/printers/1/print/pause":
                 if state.gcode_state in ("RUNNING", "PREPARE"):
                     state.gcode_state = "PAUSE"

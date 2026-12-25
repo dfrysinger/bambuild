@@ -4,7 +4,7 @@ import { escHtml as esc, safeCssColor } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 
 export const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
-export const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU'];
+export const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU', 'PA', 'PC', 'Support'];
 
 const _profilesByMat = new Map(); // material -> profiles[]
 
@@ -25,7 +25,7 @@ export async function loadFilamentProfiles(material = 'ALL', { force = false } =
 export function createAmsEditState(tray, slot) {
   const tr = tray || { slot, material: 'PLA', color_hex: '#5A6578', name: slot };
   const rawMat = String(tr.material || 'ALL').toUpperCase();
-  const mat = MATERIAL_FILTERS.includes(rawMat) ? rawMat : 'ALL';
+  const mat = MATERIAL_FILTERS.find((m) => m.toUpperCase() === rawMat) || 'ALL';
   return {
     slot: String(slot || tr.slot || 'A1'),
     material: mat,

@@ -21,6 +21,11 @@ import {
   renderAmsSlotEditorHtml,
   bindAmsSlotEditorEvents,
 } from './ams_editor.js';
+import {
+  dashboardTempPresets,
+  groupAmsTraysByUnit,
+  shouldGroupAmsTrays,
+} from './shared/printer_ui_helpers.js';
 
 function fmtMinutes(mins) {
   const m = Math.max(0, Math.round(Number(mins) || 0));
@@ -42,7 +47,7 @@ function fmtEtaClock(remMin) {
   return eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onAmsUpdated, onClose }) {
+export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
   let printerId = 'p1s-default';
   let dash = null;
@@ -647,6 +652,18 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
 
   function enterCamFullscreen() {
     if (!dash?.camera?.available) return;
+    const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
+    // Multi-camera printers use the overlay so angle-switcher pills remain accessible in fullscreen
+    if (camAngles.length > 1) {
+      camFullscreen = true;
+      camFsChromeHidden = false;
+      render();
+      const ov = $('db-cam-fs-overlay');
+      if (ov && ov.requestFullscreen) {
+        ov.requestFullscreen().catch(() => {});
+      }
+      return;
+    }
     const vid = ensureNativeFullscreenVideo();
     // 1. iOS Safari native AVPlayerViewController fullscreen (hides Safari chrome, adds pinch-to-zoom, swipe-dismiss & PiP!)
     if (vid && typeof vid.webkitEnterFullscreen === 'function') {
@@ -887,6 +904,52 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
       { level: 4, label: 'Ludicrous', pct: 166 },
     ];
     const multiPrinter = (dash?.printers || []).length > 1;
+    const hasNozzleR = temps.nozzle_right != null;
+    const tempTileCount = hasNozzleR ? 4 : 3;
+    const chamberControllable = Boolean(
+      pr.capabilities?.chamber_heater && Number(pr.capabilities?.chamber_temp_max_c || pr.capabilities?.max_chamber_temp_c || 0) > 0
+    );
+    const tempEditorLabel = {
+      nozzle: hasNozzleR ? 'Nozzle L target' : 'Nozzle target',
+      nozzle_right: 'Nozzle R target',
+      bed: 'Bed target',
+      chamber: 'Chamber target',
+    }[tempEditor] || 'Target';
+    const tempEditorPresets = tempEditor ? dashboardTempPresets(tempEditor, pr.capabilities) : [];
+    const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
+    const renderTrayBtnHtml = (tr) => {
+      const isAct = st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase();
+      const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
+      const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
+      const spoolTitle = amsSpoolLabel(tr, tr.material || 'PLA');
+      const subParts = [tr.material || 'Unset'];
+      if (isExt) subParts.push('External');
+      else if (rem != null) subParts.push(`${rem}%`);
+      else if (tr.remain_g != null) subParts.push(`~${tr.remain_g}g`);
+      return `
+        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
+          <div class="db-tray-top">
+            <span class="db-swatch" style="background:${esc(tr.color_hex || '#888')}"></span>
+            <span class="db-tray-slot">${esc(tr.slot)}</span>
+            ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
+            ${isAct ? '<span class="db-tray-live">●</span>' : ''}
+          </div>
+          <div class="db-tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
+          <div class="db-tray-sub">${esc(subParts.join(' · '))}</div>
+        </button>
+      `;
+    };
+    const groupedAms = shouldGroupAmsTrays(trays);
+    const amsUnitsHtml = !trays.length
+      ? '<div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div>'
+      : (groupedAms
+        ? `<div class="db-ams-groups">${groupAmsTraysByUnit(trays).map((grp) => `
+            <div class="db-ams-unit">
+              <div class="db-ams-unit-hdr">${esc(grp.label)}</div>
+              <div class="db-ams-grid">${grp.trays.map(renderTrayBtnHtml).join('')}</div>
+            </div>
+          `).join('')}</div>`
+        : `<div class="db-ams-grid">${trays.map(renderTrayBtnHtml).join('')}</div>`);
 
     const renderWifiMeterHtml = (wifiSignal) => {
       if (!wifiSignal) return '';
@@ -907,13 +970,23 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
     el.innerHTML = `
       <div class="db-shell">
         <header class="db-header">
-          <div class="db-head-left">
-            <span class="db-status-dot ${sm.cls}"></span>
-            <div class="db-head-titles">
-              <div class="db-head-name">${esc(pr.name)}${multiPrinter ? ' ▾' : ''}</div>
-              <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
+          ${multiPrinter ? `
+            <button type="button" class="db-head-left db-head-switch" data-act="switch-printer" title="Switch printer dashboard" aria-label="Switch printer dashboard">
+              <span class="db-status-dot ${sm.cls}"></span>
+              <div class="db-head-titles">
+                <div class="db-head-name">${esc(pr.name)} <span class="db-head-chev" aria-hidden="true">▾</span></div>
+                <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
+              </div>
+            </button>
+          ` : `
+            <div class="db-head-left">
+              <span class="db-status-dot ${sm.cls}"></span>
+              <div class="db-head-titles">
+                <div class="db-head-name">${esc(pr.name)}</div>
+                <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
+              </div>
             </div>
-          </div>
+          `}
           <div class="db-head-right">
             <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
           </div>
@@ -1012,38 +1085,46 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
             <section class="db-card">
               <div class="db-card-head">
                 <span class="db-sec-title">Temperatures${(pr.capabilities?.nozzle_count || 1) > 2 ? ` · ${pr.capabilities.nozzle_count}-Tool Rack` : ''}</span>
-                ${st?.connected && (!active || paused) ? '<span class="db-sec-hint">Tap Nozzle or Bed to set</span>' : ''}
+                ${st?.connected && (!active || paused) ? '<span class="db-sec-hint">Tap a tile to set</span>' : ''}
               </div>
-              <div class="db-temp-grid">
-                <button class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
-                  <span class="db-temp-lbl">${temps.nozzle_right != null ? 'Nozzle L' : 'Nozzle'}</span>
+              <div class="db-temp-grid" data-count="${tempTileCount}">
+                <button type="button" class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
+                  <span class="db-temp-lbl">${hasNozzleR ? 'Nozzle L' : 'Nozzle'}</span>
                   <span class="db-temp-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
                   <span class="db-temp-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
                 </button>
-                ${temps.nozzle_right != null ? `
-                  <div class="db-temp-tile static">
+                ${hasNozzleR ? `
+                  <button type="button" class="db-temp-tile ${tempEditor === 'nozzle_right' ? 'active' : ''}" data-temp-edit="nozzle_right" ${st?.connected ? '' : 'disabled'}>
                     <span class="db-temp-lbl">Nozzle R</span>
                     <span class="db-temp-now">${Math.round(temps.nozzle_right)}°</span>
                     <span class="db-temp-tgt">${temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off'}</span>
-                  </div>
+                  </button>
                 ` : ''}
-                <button class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
+                <button type="button" class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
                   <span class="db-temp-lbl">Bed</span>
                   <span class="db-temp-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
                   <span class="db-temp-tgt">${temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off'}</span>
                 </button>
-                <div class="db-temp-tile static">
-                  <span class="db-temp-lbl">Chamber</span>
-                  <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                  <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : (pr.capabilities?.chamber_heater ? 'Heater Off' : 'Ambient')}</span>
-                </div>
+                ${chamberControllable ? `
+                  <button type="button" class="db-temp-tile ${tempEditor === 'chamber' ? 'active' : ''}" data-temp-edit="chamber" ${st?.connected ? '' : 'disabled'}>
+                    <span class="db-temp-lbl">Chamber</span>
+                    <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
+                    <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Heater Off'}</span>
+                  </button>
+                ` : `
+                  <div class="db-temp-tile static">
+                    <span class="db-temp-lbl">Chamber</span>
+                    <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
+                    <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Ambient'}</span>
+                  </div>
+                `}
               </div>
               ${tempEditor ? `
                 <div class="db-temp-editor">
-                  <span class="db-row-lbl">${tempEditor === 'nozzle' ? 'Nozzle target' : 'Bed target'}</span>
+                  <span class="db-row-lbl">${esc(tempEditorLabel)}</span>
                   <div class="db-preset-pills">
-                    ${(tempEditor === 'nozzle' ? [0, 140, 200, 220, 250] : [0, 55, 65, 80, 100]).map((c) => `
-                      <button class="db-pill-btn" data-set-temp="${tempEditor}:${c}">${c === 0 ? 'Off' : `${c}°C`}</button>
+                    ${tempEditorPresets.map((c) => `
+                      <button type="button" class="db-pill-btn" data-set-temp="${tempEditor}:${c}">${c === 0 ? 'Off' : `${c}°C`}</button>
                     `).join('')}
                   </div>
                 </div>
@@ -1063,31 +1144,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
                   ${trays.length ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
                 </div>
               </div>
-              <div class="db-ams-grid">
-                ${trays.map((tr) => {
-                  const isAct = st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase();
-                  const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
-                  const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
-                  const spoolTitle = amsSpoolLabel(tr, tr.material || 'PLA');
-                  const subParts = [tr.material || 'Unset'];
-                  if (isExt) subParts.push('External');
-                  else if (rem != null) subParts.push(`${rem}%`);
-                  else if (tr.remain_g != null) subParts.push(`~${tr.remain_g}g`);
-                  return `
-                    <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
-                      <div class="db-tray-top">
-                        <span class="db-swatch" style="background:${esc(tr.color_hex || '#888')}"></span>
-                        <span class="db-tray-slot">${esc(tr.slot)}</span>
-                        ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
-                        ${isAct ? '<span class="db-tray-live">●</span>' : ''}
-                      </div>
-                      <div class="db-tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
-                      <div class="db-tray-sub">${esc(subParts.join(' · '))}</div>
-                    </button>
-                  `;
-                }).join('')}
-                ${!trays.length ? '<div class="db-muted">No AMS slots reported</div>' : ''}
-              </div>
+              ${amsUnitsHtml}
             </section>
 
             <!-- Shared Per-Printer Automation & Power Card (same animated options grid as Print Drawer!) -->
@@ -1228,6 +1285,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
           <div class="db-cam-fs-stage" data-act="toggle-fs-chrome">
             <div id="db-cam-slot" class="db-cam-fs-img"></div>
           </div>
+          ${camAngles.length > 1 ? `
+            <div class="db-cam-fs-angles" role="tablist" aria-label="Fullscreen camera angle">
+              ${camAngles.map((c) => `
+                <button type="button" class="db-cam-ang-btn ${selectedCameraEntry().id === c.id ? 'active' : ''}" data-cam-angle="${esc(c.id)}">${esc(c.label || c.id)}</button>
+              `).join('')}
+            </div>
+          ` : ''}
         </div>
       ` : ''}
     `;
@@ -1321,8 +1385,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
         const [which, val] = btn.dataset.setTemp.split(':');
         const c = Number(val);
         tempEditor = null;
-        runControl(which === 'nozzle' ? 'temp_nozzle' : 'temp_bed', { target: c },
-          `${which === 'nozzle' ? 'Nozzle' : 'Bed'} ${c === 0 ? 'turned off' : `set to ${c}°C`}`);
+        const meta = {
+          nozzle: { action: 'temp_nozzle', label: 'Nozzle' },
+          nozzle_right: { action: 'temp_nozzle_right', label: 'Nozzle R' },
+          bed: { action: 'temp_bed', label: 'Bed' },
+          chamber: { action: 'temp_chamber', label: 'Chamber' },
+        }[which] || { action: 'temp_bed', label: 'Bed' };
+        runControl(meta.action, { target: c }, `${meta.label} ${c === 0 ? 'turned off' : `set to ${c}°C`}`);
       });
     });
 
@@ -1391,8 +1460,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
     el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const slot = btn.dataset.dbEditSlot;
-        const tr = (dash?.status?.trays || []).find((x) => String(x.slot) === String(slot))
-          || { slot, material: 'PLA', color_hex: '#5A6578', name: slot };
+        const slotUp = String(slot || '').toUpperCase();
+        const tr = (slotUp === 'EXT' && dash?.status?.ext_tray)
+          ? dash.status.ext_tray
+          : ((dash?.status?.trays || []).find((x) => String(x.slot || '').toUpperCase() === slotUp)
+            || { slot, material: 'PLA', color_hex: '#5A6578', name: slot });
         amsEditState = createAmsEditState(tr, slot);
         amsProfilesLoading = true;
         render();
@@ -1438,7 +1510,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onStatusChange, onA
       btn.addEventListener('click', () => {
         const a = btn.dataset.act;
         if (a === 'close') close();
-        else if (a === 'open-history') {
+        else if (a === 'switch-printer') {
+          if (onOpenPrintersList) {
+            close();
+            onOpenPrintersList();
+          }
+        } else if (a === 'open-history') {
           close();
           onOpenHistory?.({ printerId });
         } else if (a === 'cam-fullscreen') {

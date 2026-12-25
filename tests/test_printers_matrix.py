@@ -1566,5 +1566,198 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
             self.assertEqual(rep["tray_now"], (32 << 8) | 6)
 
 
+class Slice4PrinterUxMatrixTest(unittest.TestCase):
+    """Slice 4: Dual-nozzle / chamber temp controls, dynamic thermal presets, multi-AMS grouping, and toolhead labels."""
+
+    def test_backend_set_temp_nozzle_right_and_chamber_bounds(self):
+        class _TempHttp(_RecordingHttpClient):
+            def __init__(self):
+                super().__init__()
+                self.chamber_targets = []
+                self.nozzle_bodies = []
+
+            def request_json(self, method, url, body=None, timeout=15.0):
+                self.calls.append((method, url, body))
+                if "/temperature/nozzle" in url:
+                    self.nozzle_bodies.append(dict(body or {}))
+                    return 200, {"ok": True, "target": (body or {}).get("target")}
+                if "/temperature/chamber" in url:
+                    self.chamber_targets.append((body or {}).get("target"))
+                    return 200, {"ok": True, "target": (body or {}).get("target")}
+                return super().request_json(method, url, body=body, timeout=timeout)
+
+        http = _TempHttp()
+        p1s = {**printers.default_printer_config(), "id": "p1s", "model": "P1S"}
+        x1e = {**printers.default_printer_config(), "id": "x1e", "model": "X1E"}
+        h2d = {**printers.default_printer_config(), "id": "h2d", "model": "H2D"}
+        with tempfile.TemporaryDirectory() as td:
+            pm = printers.PrinterManager(
+                printers=[p1s, x1e, h2d],
+                ams_cache_path=os.path.join(td, "ams.json"),
+                http_client=http,
+            )
+
+            # Single-nozzle / passive-chamber printer fails closed on right nozzle and chamber heater
+            with self.assertRaises(ValueError):
+                pm.set_nozzle_temp(p1s, 220, nozzle="right")
+            with self.assertRaises(ValueError):
+                pm.set_chamber_temp(p1s, 55)
+
+            # Dual-nozzle H2D (max 350C nozzle, max 65C chamber) clamps safely
+            r_noz = pm.set_nozzle_temp(h2d, 400, nozzle="right")
+            self.assertEqual(r_noz["target"], 350)
+            self.assertEqual(r_noz["nozzle"], "right")
+            self.assertEqual(http.nozzle_bodies[-1], {"target": 350, "nozzle": "right"})
+
+            r_off = pm.set_nozzle_temp(h2d, 0, nozzle="right")
+            self.assertEqual(r_off["target"], 0)
+            self.assertEqual(http.nozzle_bodies[-1], {"target": 0, "nozzle": "right"})
+
+            # X1E chamber heater (max 60C) clamps 80 -> 60 and allows 0 (off)
+            r_x1e = pm.set_chamber_temp(x1e, 80)
+            self.assertEqual(r_x1e["target"], 60)
+            self.assertEqual(http.chamber_targets[-1], 60)
+
+            r_h2d_ch = pm.set_chamber_temp(h2d, 75)
+            self.assertEqual(r_h2d_ch["target"], 65)
+            self.assertEqual(http.chamber_targets[-1], 65)
+
+            r_ch_off = pm.set_chamber_temp(h2d, 0)
+            self.assertEqual(r_ch_off["target"], 0)
+            self.assertEqual(http.chamber_targets[-1], 0)
+
+    def test_virtual_printer_dual_nozzle_and_chamber_temp_control(self):
+        import urllib.request
+
+        st = vp.VirtualPrinterState(model="H2D", ams_preset="ams_2pro_ht")
+        self.assertIsNotNone(st.nozzle_right_temper)
+
+        # gcode_line updates right nozzle and chamber targets cleanly
+        st.handle_command({"print": {"command": "gcode_line", "param": "M104 T1 S240\nM141 S60\n"}})
+        self.assertEqual(st.nozzle_right_target_temper, 240.0)
+        self.assertEqual(st.chamber_target_temper, 60.0)
+
+        # HTTP gateway endpoints update right nozzle and chamber targets
+        ctl = vp.start_control_http(st, None, None, host="127.0.0.1", port=0)
+        port = ctl.server_address[1]
+        try:
+            def _post(path, payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.getcode(), json.loads(resp.read().decode("utf-8"))
+
+            code1, _ = _post("/api/v1/printers/1/temperature/nozzle", {"target": 265, "nozzle": "right"})
+            code2, _ = _post("/api/v1/printers/1/temperature/chamber", {"target": 55})
+            self.assertEqual(code1, 200)
+            self.assertEqual(code2, 200)
+            self.assertEqual(st.nozzle_right_target_temper, 265.0)
+            self.assertEqual(st.chamber_target_temper, 55.0)
+        finally:
+            ctl.shutdown()
+            ctl.server_close()
+
+    def test_frontend_slice4_pure_js_helpers(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node binary required for frontend helper tests")
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        helpers_uri = (repo_root / "workspace" / "web" / "shared" / "printer_ui_helpers.js").as_uri()
+        ams_ed_uri = (repo_root / "workspace" / "web" / "ams_editor.js").as_uri()
+
+        script = f"""
+import assert from 'node:assert/strict';
+import {{
+  bedPreheatPresets,
+  dashboardTempPresets,
+  isAmsSlotLabel,
+  groupAmsTraysByUnit,
+  shouldGroupAmsTrays,
+  formatActiveToolheadLabel,
+}} from {json.dumps(helpers_uri)};
+import {{ MATERIAL_FILTERS, createAmsEditState }} from {json.dumps(ams_ed_uri)};
+
+// 1. Bed preheat presets NEVER exceed max_bed_temp_c
+for (const cap of [65, 80, 100, 110, 120]) {{
+  const chips = bedPreheatPresets(cap);
+  assert.ok(chips.length > 0, `expected chips for cap=${{cap}}`);
+  for (const t of chips) {{
+    assert.ok(t <= cap, `chip ${{t}} exceeded cap ${{cap}}`);
+  }}
+}}
+assert.deepEqual(bedPreheatPresets(80), [60, 70, 80]);
+assert.deepEqual(bedPreheatPresets(100), [80, 90, 100]);
+assert.deepEqual(bedPreheatPresets(110), [80, 95, 105, 110]);
+assert.deepEqual(bedPreheatPresets(120), [80, 100, 110, 120]);
+
+// 2. Dashboard thermal presets respect nozzle / bed / chamber bounds
+assert.ok(dashboardTempPresets('nozzle', {{ max_nozzle_temp_c: 350 }}).includes(350));
+assert.ok(dashboardTempPresets('nozzle_right', {{ max_nozzle_temp_c: 300 }}).every((t) => t <= 300));
+assert.ok(dashboardTempPresets('bed', {{ max_bed_temp_c: 80 }}).every((t) => t <= 80));
+assert.deepEqual(dashboardTempPresets('chamber', {{ chamber_heater: false, chamber_temp_max_c: 0 }}), [0]);
+assert.deepEqual(dashboardTempPresets('chamber', {{ chamber_heater: true, chamber_temp_max_c: 60 }}), [0, 45, 55, 60]);
+assert.deepEqual(dashboardTempPresets('chamber', {{ chamber_heater: true, chamber_temp_max_c: 65 }}), [0, 45, 55, 60, 65]);
+
+// 3. Canonical AMS slot label matcher (filament_studio.js)
+for (const s of ['A1', 'A1: PLA', 'A9', 'B3', 'D4: PETG', 'R7', 'HT2', 'HT1: PA', 'EXT', 'EXT: TPU']) {{
+  assert.equal(isAmsSlotLabel(s), true, `expected ${{s}} to match`);
+}}
+for (const s of ['PLA Basic', 'PETG HF', 'Extended Matte Black', 'Bambu Lab', '']) {{
+  assert.equal(isAmsSlotLabel(s), false, `expected ${{s}} NOT to match`);
+}}
+
+// 4. Multi-AMS grouping handles 17-tray 4xAMS+EXT, P3C 7-slot, H3C 9-slot+HT
+const single = ['A1', 'A2', 'A3', 'A4', 'EXT'].map((slot) => ({{ slot }}));
+assert.equal(shouldGroupAmsTrays(single), false);
+
+const full17 = [
+  'A1','A2','A3','A4','B1','B2','B3','B4','C1','C2','C3','C4','D1','D2','D3','D4','EXT'
+].map((slot) => ({{ slot }}));
+assert.equal(shouldGroupAmsTrays(full17), true);
+assert.deepEqual(
+  groupAmsTraysByUnit(full17).map((g) => g.label),
+  ['AMS A', 'AMS B', 'AMS C', 'AMS D', 'External Spool']
+);
+
+const h3cMix = [
+  ...['A1','A2','A3','A4','A5','A6','A7','A8','A9'].map((slot) => ({{ slot, ams_type: 'ams_3h', unit_id: 32 }})),
+  {{ slot: 'HT1', ams_type: 'ams_ht', unit_id: 128 }},
+  {{ slot: 'EXT' }},
+];
+assert.equal(shouldGroupAmsTrays(h3cMix), true);
+assert.deepEqual(
+  groupAmsTraysByUnit(h3cMix).map((g) => g.label),
+  ['AMS 3H Rack', 'AMS HT', 'External Spool']
+);
+
+// 5. History multi-toolhead replay labels (2-nozzle vs 7/9-tool)
+assert.equal(formatActiveToolheadLabel({{ an: 0, n2: 210 }}, 2), 'Left');
+assert.equal(formatActiveToolheadLabel({{ an: 1, n2: 210 }}, 2), 'Right');
+assert.equal(formatActiveToolheadLabel({{ an: 0 }}, 7), 'T0');
+assert.equal(formatActiveToolheadLabel({{ an: 6 }}, 7), 'T6');
+assert.equal(formatActiveToolheadLabel({{ an: 8 }}, 9), 'T8');
+assert.equal(formatActiveToolheadLabel({{ an: 4 }}, null), 'T4');
+assert.equal(formatActiveToolheadLabel({{ an: 0 }}, 1), null);
+
+// 6. AMS editor material presets include PA, PC, Support (case-insensitive hydration)
+for (const m of ['PA', 'PC', 'Support']) {{
+  assert.ok(MATERIAL_FILTERS.includes(m), `MATERIAL_FILTERS missing ${{m}}`);
+}}
+assert.equal(createAmsEditState({{ material: 'support' }}, 'A1').material, 'Support');
+assert.equal(createAmsEditState({{ material: 'pa' }}, 'HT1').material, 'PA');
+console.log('SLICE4_JS_OK');
+"""
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"node helper tests failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("SLICE4_JS_OK", proc.stdout)
+
+
+
 
 

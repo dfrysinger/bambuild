@@ -21,6 +21,11 @@ import {
   renderAmsSlotEditorHtml,
   bindAmsSlotEditorEvents,
 } from './ams_editor.js';
+import {
+  bedPreheatPresets,
+  groupAmsTraysByUnit,
+  shouldGroupAmsTrays,
+} from './shared/printer_ui_helpers.js';
 
 function fmtTime(sec) {
   return fmtDuration(sec, { empty: '—', minMinutes: true });
@@ -43,7 +48,8 @@ export function createPrintUI(ctx) {
 
   let drawerOpen = false;
   let subView = 'main'; // 'main' | 'ams_list' | 'ams_edit' | 'printers'
-  let printersListMode = 'select'; // 'select' (from Print Dialog) | 'dashboard' (from Hamburger menu)
+  let printersListMode = 'select'; // 'select' (picker) | 'dashboard' (switch dashboard printer)
+  let printersListFromDrawer = false; // true when entered from Print Drawer's printer card
   let printersOverview = null; // cached /api/printers/overview list for rich live status in multi-printer list
   let editState = null;
   let profilesCache = [];
@@ -308,7 +314,7 @@ export function createPrintUI(ctx) {
     if (!caps.chamber_heater) {
       opts.preheat.chamber_temp_c = 0;
     } else {
-      const maxChm = Number(caps.max_chamber_temp_c);
+      const maxChm = Number(caps.chamber_temp_max_c ?? caps.max_chamber_temp_c);
       if (Number.isFinite(maxChm) && maxChm > 0 && opts.preheat.chamber_temp_c > maxChm) {
         opts.preheat.chamber_temp_c = maxChm;
       }
@@ -540,9 +546,10 @@ export function createPrintUI(ctx) {
     }
   }
 
-  async function openPrintersList({ mode = 'dashboard' } = {}) {
+  async function openPrintersList({ mode = 'dashboard', fromDrawer = false } = {}) {
     drawerOpen = true;
     printersListMode = mode === 'select' ? 'select' : 'dashboard';
+    printersListFromDrawer = Boolean(fromDrawer);
     subView = 'printers';
     openAmsDropdownKey = null;
     openOptPop = null;
@@ -1328,8 +1335,20 @@ export function createPrintUI(ctx) {
     const trayLabel = amsOffline ? 'External Spool' : amsSpoolLabel(tray, slot);
     const isOpen = openAmsDropdownKey === skey;
     const remTxt = (!amsOffline && tray.remain_g != null) ? `${m.low_weight_warn ? '⚠ ' : ''}~${tray.remain_g}g` : '';
-    const compatOpts = (m.options || []).filter((o) => o.compatible);
-    const otherOpts = (m.options || []).filter((o) => !o.compatible);
+    const allOpts = m.options || [];
+    const compatOpts = allOpts.filter((o) => o.compatible);
+    const otherOpts = allOpts.filter((o) => !o.compatible);
+    const groupByUnit = shouldGroupAmsTrays(allOpts);
+    const renderOptionBucket = (list, dimmed) => {
+      if (!list.length) return '';
+      if (!groupByUnit) {
+        return list.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, dimmed)).join('');
+      }
+      return groupAmsTraysByUnit(list).map((grp) => `
+        <div class="pd-dd-unit">${esc(grp.label)}</div>
+        ${grp.trays.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, dimmed)).join('')}
+      `).join('');
+    };
 
     return `
       <div class="pd-ams-card ${isOpen ? 'open' : ''}">
@@ -1358,9 +1377,9 @@ export function createPrintUI(ctx) {
             <div class="ui-acc-inner">
               <div class="pd-ams-dd">
                 ${compatOpts.length ? `<div class="pd-dd-sec">Matching ${esc(m.model_material)}</div>` : ''}
-                ${compatOpts.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, false)).join('')}
+                ${renderOptionBucket(compatOpts, false)}
                 ${otherOpts.length ? `<div class="pd-dd-sec">Other Materials (Requires Re-Slice)</div>` : ''}
-                ${otherOpts.map((o) => renderAmsDropdownItemHtml(m, o, o.slot === slot, true)).join('')}
+                ${renderOptionBucket(otherOpts, true)}
                 <button class="pd-dd-foot" data-open-ams-edit="1"><span>Edit AMS Spools &amp; Profiles…</span>${chevronHtml(false, 'ui-chev-right')}</button>
               </div>
             </div>
@@ -1437,8 +1456,11 @@ export function createPrintUI(ctx) {
   function renderPreheatPopoverHtml() {
     const caps = printCtx?.printer?.capabilities || {};
     const chmCap = Boolean(caps.chamber_heater);
-    const chmMax = Number(caps.chamber_temp_max_c || 65);
+    const chmMax = Number(caps.chamber_temp_max_c || caps.max_chamber_temp_c || 65);
     const chmChoices = [0, 45, 55, 60, 65].filter((t) => t <= chmMax);
+    const maxBed = Number(caps.max_bed_temp_c || 100);
+    const bedChoices = bedPreheatPresets(maxBed);
+    const curBedTemp = Math.min(Number(opts.preheat.temp_c || bedChoices[bedChoices.length - 1]), maxBed);
     return `
       <div class="pd-chk-pop heat">
         ${chmCap ? `
@@ -1454,9 +1476,9 @@ export function createPrintUI(ctx) {
           <button class="pg-tog heat ${opts.preheat.enabled ? 'on' : ''}" id="pd-heat-tog"></button>
         </div>
         <div class="pd-heat-sec">
-          <div class="pd-sec-title">Bed Temperature</div>
+          <div class="pd-sec-title">Bed Temperature (max ${maxBed}°C)</div>
           <div class="pg-chips">
-            ${[90, 100, 105, 110].map((t) => `<button class="pg-chip ${opts.preheat.temp_c === t ? 'on' : ''}" data-htemp="${t}">${t}°C</button>`).join('')}
+            ${bedChoices.map((t) => `<button class="pg-chip ${curBedTemp === t ? 'on' : ''}" data-htemp="${t}">${t}°C</button>`).join('')}
           </div>
         </div>
         <div class="pd-heat-sec">
@@ -1465,7 +1487,7 @@ export function createPrintUI(ctx) {
             ${[15, 30, 45, 60].map((m) => `<button class="pg-chip ${opts.preheat.duration_min === m ? 'on' : ''}" data-hmin="${m}">${m}m</button>`).join('')}
           </div>
         </div>
-        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${opts.preheat.temp_c}°C for ${opts.preheat.duration_min}m</strong> before printing.` : (chmCap && opts.preheat.chamber_temp_c > 0 ? `Active chamber heater set to <strong>${opts.preheat.chamber_temp_c}°C</strong>.` : 'Bed preheat soak disabled.')}</div>
+        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${curBedTemp}°C for ${opts.preheat.duration_min}m</strong> before printing.` : (chmCap && opts.preheat.chamber_temp_c > 0 ? `Active chamber heater set to <strong>${opts.preheat.chamber_temp_c}°C</strong>.` : 'Bed preheat soak disabled.')}</div>
       </div>
     `;
   }
@@ -1603,6 +1625,7 @@ export function createPrintUI(ctx) {
     el.querySelector('#pd-printer-card').onclick = () => {
       if (multiPrinter) {
         printersListMode = 'select';
+        printersListFromDrawer = true;
         subView = 'printers';
         renderDrawer();
         refreshPrintersOverview();
@@ -1888,7 +1911,10 @@ export function createPrintUI(ctx) {
     const curId = getState()?.selected_printer_id || printCtx?.printer?.id || null;
     const headLeft = isDashMode
       ? '<h3>Printers</h3>'
-      : '<button class="pd-back-title" id="pr-back">‹ Select Printer</button>';
+      : (printersListFromDrawer
+        ? '<button class="pd-back-title" id="pr-back">‹ Select Printer</button>'
+        : '<h3>Select Printer</h3>');
+    const dashIconSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>';
 
     const html = `
       <div class="pd-head">
@@ -1920,14 +1946,14 @@ export function createPrintUI(ctx) {
                   <div class="pd-pr-acts">
                     ${isDashMode
                       ? '<span class="pd-card-chev">›</span>'
-                      : (isSelected ? '<span class="pd-rfid">Selected</span>' : '')}
+                      : `${isSelected ? '<span class="pd-rfid">Active</span>' : ''}<button type="button" class="pd-edit-btn pd-dash-btn" data-open-dash="${esc(p.id)}" title="Open ${esc(p.name)} Dashboard" aria-label="Open ${esc(p.name)} Dashboard">${dashIconSvg}</button>`}
                   </div>
                 </div>
               `;
             }).join('')}
       </div>
     `;
-    if (!commitDrawerHtml(el, `printers:${printersListMode}`, html)) return;
+    if (!commitDrawerHtml(el, `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}`, html)) return;
     el.querySelector('#pr-back')?.addEventListener('click', () => { subView = 'main'; renderDrawer(); });
     el.querySelector('#pr-close').onclick = closeDrawer;
 
@@ -1938,13 +1964,19 @@ export function createPrintUI(ctx) {
         onOpenDashboard?.(pid);
         return;
       }
+      const picked = list.find((x) => x.id === pid);
       try {
         const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/select`, { wake: true });
-        subView = 'main';
         if (res?.state && onStateUpdated) {
           await onStateUpdated(res.state, { silent: true });
         }
-        await refreshContext(pid);
+        if (printersListFromDrawer) {
+          subView = 'main';
+          await refreshContext(pid);
+        } else {
+          closeDrawer();
+          toast(`Active printer: ${picked?.name || pid}`, 2000);
+        }
       } catch (e) {
         toast(e.message, 2800);
       }
@@ -1966,6 +1998,7 @@ export function createPrintUI(ctx) {
       b.onclick = (e) => {
         e.stopPropagation();
         const pid = b.dataset.openDash;
+        closeDrawer();
         onOpenDashboard?.(pid);
       };
     });

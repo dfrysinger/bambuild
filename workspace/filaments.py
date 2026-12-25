@@ -796,6 +796,8 @@ def auto_match_filaments(model_filaments, trays, manual_picks=None):
                     "profile_path": t.get("profile_path"),
                     "detected_profile": t.get("detected_profile"),
                     "display_profile": t.get("display_profile"),
+                    "ams_type": t.get("ams_type"),
+                    "unit_id": t.get("unit_id"),
                 }
                 for _, _, _, t, mm in ranked
             ],

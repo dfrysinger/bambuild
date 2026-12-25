@@ -1336,25 +1336,59 @@ class PrinterManager:
             raise AdapterError("set_light failed (%s): %s" % (code, data))
         return {"ok": True, "on": bool(on), "response": data}
 
-    def set_nozzle_temp(self, printer, target_c):
-        caps = (printer or {}).get("capabilities") or {}
-        max_c = int(
-            caps.get("max_nozzle_temp_c")
-            or printer_capabilities_for_model((printer or {}).get("model")).get("max_nozzle_temp_c")
-            or 300
-        )
+    def set_nozzle_temp(self, printer, target_c, nozzle=None):
+        model_caps = printer_capabilities_for_model((printer or {}).get("model"))
+        caps = {**model_caps, **((printer or {}).get("capabilities") or {})}
+        max_c = int(caps.get("max_nozzle_temp_c") or 300)
+        noz_key = None
+        if nozzle is not None:
+            raw_noz = str(nozzle).strip().lower()
+            if raw_noz in ("right", "1", "r"):
+                if int(caps.get("nozzle_count") or 1) < 2:
+                    raise ValueError("printer does not have a right nozzle")
+                noz_key = "right"
+            elif raw_noz in ("left", "0", "l"):
+                noz_key = "left"
+            else:
+                raise ValueError("invalid nozzle selector: %r" % (nozzle,))
         t = int(round(float(target_c)))
         if t != 0:
             t = max(40, min(max_c, t))
         pnum = int(printer.get("printer_num") or 1)
+        body = {"target": t}
+        if noz_key is not None:
+            body["nozzle"] = noz_key
         code, data = self.http.request_json(
             "POST",
             "%s/api/v1/printers/%d/temperature/nozzle" % (printer["gateway_url"], pnum),
-            body={"target": t},
+            body=body,
             timeout=30.0,
         )
         if not (200 <= code < 300):
             raise AdapterError("set_nozzle_temp(%d) failed (%s): %s" % (t, code, data))
+        res = {"ok": True, "target": t, "response": data}
+        if noz_key is not None:
+            res["nozzle"] = noz_key
+        return res
+
+    def set_chamber_temp(self, printer, target_c):
+        model_caps = printer_capabilities_for_model((printer or {}).get("model"))
+        caps = {**model_caps, **((printer or {}).get("capabilities") or {})}
+        max_c = int(caps.get("chamber_temp_max_c") or 0)
+        if not caps.get("chamber_heater") or max_c <= 0:
+            raise ValueError("printer does not have an active chamber heater")
+        t = int(round(float(target_c)))
+        if t != 0:
+            t = max(30, min(max_c, t))
+        pnum = int(printer.get("printer_num") or 1)
+        code, data = self.http.request_json(
+            "POST",
+            "%s/api/v1/printers/%d/temperature/chamber" % (printer["gateway_url"], pnum),
+            body={"target": t},
+            timeout=30.0,
+        )
+        if not (200 <= code < 300):
+            raise AdapterError("set_chamber_temp(%d) failed (%s): %s" % (t, code, data))
         return {"ok": True, "target": t, "response": data}
 
     def set_speed(self, printer, level):
