@@ -1523,6 +1523,49 @@ class PlateTransformAndPinTests(unittest.TestCase):
             if settings:
                 self.assertTrue(any("A1 mini" in os.path.basename(p) for p in settings))
 
+    def test_persisted_cli_violations_survive_poll_and_clear_on_edit(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "cli_viol_test.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            hub = server.WorkspaceHub()
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.orchestrator.cancel_slice = lambda **kw: None
+            hub.open_file(src, world="print")
+            pid = hub.plates[0]["id"]
+            pl = hub.plates[0]
+            pr = hub.printer_mgr.get(hub.orchestrator.selected_printer_id)
+            cur_model = str((pr or {}).get("model") or "").strip().upper()
+            cur_rev = hub._plate_layout_rev_locked(pl)
+
+            cli_v = {
+                "id": "viol_cli_part_collision_p1",
+                "severity": "error",
+                "blocking": True,
+                "kind": "part_collision",
+                "autofix_kind": "move_inside",
+                "part_id": "p1_2_1",
+                "other_part_id": "p2_3_1",
+                "part_ids": ["p1_2_1", "p2_3_1"],
+                "part_name": "Gear",
+                "title": "Gear · Support/brim overlap",
+                "detail": "Parts are too close — support or brim paths overlap",
+            }
+            with hub.lock:
+                pl["_cli_violations"] = (cur_rev, cur_model, [cli_v])
+                pl["_viol_cache"] = None
+
+            # Persists across BOTH /api/plates/violations and snapshot_state().plates[].violations
+            v_api = hub.get_plate_violations(pid)
+            self.assertEqual([v["id"] for v in v_api], ["viol_cli_part_collision_p1"])
+            st_viols = hub.snapshot_state()["plates"][0]["violations"]
+            self.assertEqual([v["id"] for v in st_viols], ["viol_cli_part_collision_p1"])
+
+            # Moving any part bumps layout_rev and automatically invalidates stale CLI violation
+            part_id = hub.print_meta(pid)["parts"][0]["id"]
+            hub.plate_edit("transform", {"plate_id": pid, "transforms": [{"part_id": part_id, "dx_mm": 5.0}]})
+            self.assertEqual(hub.get_plate_violations(pid), [])
+
 
 if __name__ == "__main__":
     unittest.main()

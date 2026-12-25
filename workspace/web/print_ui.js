@@ -2127,12 +2127,14 @@ export function createPrintUI(ctx) {
         progMgr.clear(skey);
         updateAutoSlicePill();
         if (isActivePlate) {
-          toast(`Slice error: ${ev.error || 'failed'}`, 3500);
           if (drawerOpen) renderDrawer();
           if (ev.violation && onShowViolation3D) {
             onShowViolation3D(ev.violation);
-          } else if (getState()?.plate_view === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
-            onSwitchToModel();
+          } else {
+            toast(`Slice error: ${ev.error || 'failed'}`, 3500);
+            if (getState()?.plate_view === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
+              onSwitchToModel();
+            }
           }
         }
       }

@@ -2782,6 +2782,45 @@ export class AssemblyView {
     return this._violSurfaceMat;
   }
 
+  _ensureViolFullSurfaceMat() {
+    if (this._violFullSurfaceMat) return this._violFullSurfaceMat;
+    this._violFullSurfaceMat = new THREE.ShaderMaterial({
+      vertexShader: `
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNorm;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vWorldNorm = normalize(mat3(modelMatrix) * normal);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNorm;
+        void main() {
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 N = normalize(vWorldNorm);
+          float ndv = abs(dot(N, V));
+          float fresnel = pow(1.0 - ndv, 1.6);
+          vec3 baseCol = vec3(1.0, 0.19, 0.21);
+          vec3 rimCol = vec3(1.0, 0.68, 0.68);
+          vec3 col = mix(baseCol, rimCol, clamp(fresnel * 0.55, 0.0, 1.0));
+          float alpha = clamp(0.42 + fresnel * 0.38, 0.0, 0.85);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    return this._violFullSurfaceMat;
+  }
+
   _syncViolationOverlayTransforms() {
     if (!this._violOverlayMeshes || !this._violOverlayMeshes.length) return;
     for (const item of this._violOverlayMeshes) {
@@ -2838,32 +2877,44 @@ export class AssemblyView {
     let hasCutter = false;
     let hasTower = false;
     let towerClip = null;
-    const targetSidSet = new Set();
+    const clipSidSet = new Set();
+    const fullSidSet = new Set();
 
-    for (const v of list) {
-      const k = v.kind || 'out_of_bounds';
-      if (k === 'cutter_zone') hasCutter = true;
-      else if (k === 'prime_tower_collision') {
-        hasTower = true;
-        if (!towerClip && Array.isArray(v.clip_bbox)) towerClip = v.clip_bbox;
-      } else {
-        hasBed = true;
-      }
-
-      const refRec = v.part_id ? this.partMeshes.get(v.part_id) : null;
-      const oidStr = v.object_id != null
-        ? String(v.object_id)
+    const addPartToSet = (dstSet, pid, oid) => {
+      const refRec = pid ? this.partMeshes.get(pid) : null;
+      const oidStr = oid != null
+        ? String(oid)
         : (refRec?.meta?.object_id != null ? String(refRec.meta.object_id) : null);
       let matchedAny = false;
-      if (oidStr != null) {
+      if (oidStr != null && oidStr !== '') {
         for (const [sid, rec] of this.partMeshes) {
           if (String(rec.meta?.object_id ?? '') === oidStr) {
-            targetSidSet.add(sid);
+            dstSet.add(sid);
             matchedAny = true;
           }
         }
       }
-      if (!matchedAny && refRec) targetSidSet.add(v.part_id);
+      if (!matchedAny && refRec) dstSet.add(pid);
+    };
+
+    for (const v of list) {
+      const k = v.kind || 'out_of_bounds';
+      const isFullPart = (k === 'part_collision' || k === 'slice_error');
+      if (k === 'cutter_zone') hasCutter = true;
+      else if (k === 'prime_tower_collision') {
+        hasTower = true;
+        if (!towerClip && Array.isArray(v.clip_bbox)) towerClip = v.clip_bbox;
+      } else if (!isFullPart) {
+        hasBed = true;
+      }
+      const dst = isFullPart ? fullSidSet : clipSidSet;
+      addPartToSet(dst, v.part_id, v.object_id);
+      if (v.other_part_id || v.other_object_id) {
+        addPartToSet(dst, v.other_part_id, v.other_object_id);
+      }
+      if (Array.isArray(v.part_ids)) {
+        for (const extraPid of v.part_ids) addPartToSet(dst, extraPid, null);
+      }
     }
 
     this.setCutterZoneAlert(hasCutter);
@@ -2874,6 +2925,7 @@ export class AssemblyView {
     const bedW = Number(this._bedMm?.[0] ?? this.meta?.bed_mm?.[0] ?? 256.0);
     const bedH = Number(this._bedMm?.[1] ?? this.meta?.bed_mm?.[1] ?? 256.0);
     const mat = this._ensureViolSurfaceMat();
+    const fullMat = fullSidSet.size ? this._ensureViolFullSurfaceMat() : null;
     mat.uniforms.uOrigin.value.set(cx, cy, cz);
     mat.uniforms.uBed.value.set(bedW, bedH);
     mat.uniforms.uCheckBed.value = hasBed ? 1.0 : 0.0;
@@ -2889,17 +2941,18 @@ export class AssemblyView {
     mat.uniforms.uTowerMaxZ.value = Number(pt?.height_mm || towerClip?.[5] || 256.0) + 0.5;
 
     // Reuse existing surface overlay meshes when the offending set hasn't changed (zero GPU alloc at 60 FPS!)
-    const targetSids = [...targetSidSet].sort();
-    const nextKey = targetSids.join('|');
+    const allSids = [...new Set([...clipSidSet, ...fullSidSet])].sort();
+    const nextKey = allSids.map((s) => `${fullSidSet.has(s) ? 'F' : 'C'}:${s}`).join('|');
     if (nextKey !== this._violTargetKey) {
       for (const item of (this._violOverlayMeshes || [])) {
         this.violationGroup.remove(item.mesh);
       }
       this._violOverlayMeshes = [];
-      for (const sid of targetSids) {
+      for (const sid of allSids) {
         const rec = this.partMeshes.get(sid);
         if (!rec?.mesh?.geometry) continue;
-        const ov = new THREE.Mesh(rec.mesh.geometry, mat);
+        const useMat = fullSidSet.has(sid) ? fullMat : mat;
+        const ov = new THREE.Mesh(rec.mesh.geometry, useMat);
         ov.renderOrder = 220;
         ov.raycast = () => {}; // never intercept pointer picking/dragging
         this.violationGroup.add(ov);
@@ -2948,8 +3001,25 @@ export class AssemblyView {
 
     const focusItem = focusViolation || list[0];
     if (focus && focusItem?.part_id && this.partMeshes.has(focusItem.part_id)) {
-      this.selectParts([focusItem.part_id]);
-      this.frameSelection(true);
+      if (focusItem.kind === 'part_collision') {
+        // Keep selection clear so blue selection tint doesn't obscure the crimson collision highlight
+        // on both colliding parts, while framing their union bounding box smoothly.
+        this.selectParts([]);
+        const box = new THREE.Box3();
+        const r1 = this.partMeshes.get(focusItem.part_id);
+        if (r1?.mesh) box.expandByObject(r1.mesh);
+        const r2 = focusItem.other_part_id ? this.partMeshes.get(focusItem.other_part_id) : null;
+        if (r2?.mesh) box.expandByObject(r2.mesh);
+        if (!box.isEmpty()) {
+          const center = box.getCenter(new THREE.Vector3());
+          const sz = box.getSize(new THREE.Vector3());
+          const spanMm = Math.max(sz.x, sz.y, sz.z, 24) * 1.45;
+          this.framePoint(center, { spanMm, dur: 280, animate: true, showPivot: true });
+        }
+      } else {
+        this.selectParts([focusItem.part_id]);
+        this.frameSelection(true);
+      }
     }
     this.markDirty(2);
   }

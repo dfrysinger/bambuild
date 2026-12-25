@@ -84,7 +84,7 @@ export function createPlatesUI(ctx) {
     return blocking;
   }
 
-  function evaluateLiveViolations() {
+  function evaluateLiveViolations({ clearCli = false } = {}) {
     const st = getState();
     if (!st || st.world !== 'print' || st.plate_view !== '3d_model') return [];
     const meta = getPrintMeta();
@@ -94,6 +94,16 @@ export function createPlatesUI(ctx) {
       excludeMm: st.exclude_mm || meta?.exclude_mm || [0, 0, 18, 28],
       primeTower: meta?.prime_tower || null,
     });
+    if (!clearCli) {
+      const existing = canvasTools?.getActiveViolations?.() || [];
+      const seen = new Set(viols.map((v) => v.id));
+      for (const ev of existing) {
+        if (String(ev?.id || '').startsWith('viol_cli_') && !seen.has(ev.id)) {
+          viols.push(ev);
+          seen.add(ev.id);
+        }
+      }
+    }
     return syncPlateViolations(viols, { focus: false });
   }
 
@@ -102,8 +112,8 @@ export function createPlatesUI(ctx) {
     const myEpoch = ++transformEpoch;
     pendingTransformCount += 1;
 
-    // Immediate 0ms client-side violation update so stale pre-move errors vanish instantly!
-    evaluateLiveViolations();
+    // Immediate 0ms client-side violation update so stale pre-move & CLI errors vanish instantly!
+    evaluateLiveViolations({ clearCli: true });
 
     // Show a subtle "Checking layout…" indicator only if server verification takes >220ms
     clearCheckingTimer();

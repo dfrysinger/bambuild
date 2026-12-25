@@ -2247,22 +2247,22 @@ class PlateWorkingSession:
 
     def autofix_plate(self, plate_num, issue_part_ids=None, bed_mm=layout.DEFAULT_BED_MM,
                       exclude_mm=layout.DEFAULT_EXCLUDE_MM, known_parts=None, refresh_thumbs=None,
-                      defer_disk=False, prime_tower=None):
+                      defer_disk=False, prime_tower=None, repack=False):
         parts = list(known_parts) if known_parts is not None else self.get_plate_parts(plate_num)
         pt_cfg = self.get_prime_tower_cfg()
         pt_info = prime_tower if isinstance(prime_tower, dict) else layout.compute_prime_tower(
             parts, cfg=pt_cfg, plate_num=plate_num, bed_mm=bed_mm,
         )
         spacing_mm = layout.recommended_autofix_spacing_mm(pt_cfg)
-        fixes = layout.compute_autofix_transforms(
+        fixes = [] if repack else layout.compute_autofix_transforms(
             parts, issue_part_ids=issue_part_ids, bed_mm=bed_mm, exclude_mm=exclude_mm,
             spacing_mm=spacing_mm, prime_tower=pt_info,
         )
-        if not fixes and pt_info.get("active"):
-            # Crowded plate fallback: try repacking all visible parts around the prime tower at
-            # comfortable spacing first (e.g. 6mm with supports/brims) before falling back to 2.5mm.
+        if not fixes and (repack or pt_info.get("active") or issue_part_ids):
+            # Full-plate clean repack fallback (used for CLI support/brim path conflicts, crowded
+            # plates around prime tower, or explicit repack requests).
             pt_pad = max(0.0, float(spacing_mm) - 4.0)
-            pr = pt_info.get("brim_rect_mm") or pt_info.get("rect_mm")
+            pr = (pt_info.get("brim_rect_mm") or pt_info.get("rect_mm")) if pt_info.get("active") else None
             excl_pt = [(
                 max(0.0, float(pr[0]) - pt_pad),
                 max(0.0, float(pr[1]) - pt_pad),

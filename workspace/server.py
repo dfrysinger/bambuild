@@ -810,16 +810,61 @@ class WorkspaceHub:
         pl["_bed_type"] = bt
         return bt
 
+    def _plate_layout_rev_locked(self, pl):
+        if not pl:
+            return 0
+        sess = self._session_for_file_locked(pl.get("file"))
+        if sess is not None:
+            return int(getattr(sess, "layout_rev", 0) or 0)
+        return int(pl.get("layout_rev") or 0)
+
+    def _get_cli_violations_locked(self, pl, printer_model=None):
+        """Return persisted CLI slice violations for `pl` if layout_rev & printer_model still match."""
+        if not pl:
+            return []
+        rec = pl.get("_cli_violations")
+        if not isinstance(rec, tuple) or len(rec) != 3:
+            return []
+        rec_rev, rec_model, rec_viols = rec
+        cur_rev = self._plate_layout_rev_locked(pl)
+        cur_model = str(printer_model or "").strip().upper()
+        if not cur_model and hasattr(self, "printer_mgr") and hasattr(self, "orchestrator"):
+            pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
+        if rec_rev != cur_rev or (rec_model and cur_model and rec_model != cur_model):
+            pl["_cli_violations"] = None
+            return []
+        return list(rec_viols or ())
+
+    def _get_slice_blocking_errors_locked(self, pl):
+        """Return post-slice blocking errors (e.g. OUTSIDE_BUILD_PLATE) when a completed slice exists."""
+        if not pl or not pl.get("has_gcode"):
+            return []
+        s_sum = self.slice_summaries.get((pl.get("file"), pl.get("plate_num")))
+        if not isinstance(s_sum, dict):
+            return []
+        return [dict(e) for e in (s_sum.get("blocking_errors") or ()) if isinstance(e, dict) and e.get("blocking", True)]
+
     def _plate_violations_cached_locked(self, pl, bed_mm, excl_mm):
-        """Return blocking layout violations for a plate using cached loaded mesh metadata (<0.2ms)."""
+        """Return blocking layout + persisted CLI + post-slice blocking violations (<0.2ms)."""
         mesh = pl.get("_loaded_mesh")
         if not isinstance(mesh, dict) and pl.get("id") == self.state.get("active_plate_id"):
             mesh = self.print_loaded_mesh
+        pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
+        cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
+        cli_viols = self._get_cli_violations_locked(pl, cur_model)
+        slice_viols = self._get_slice_blocking_errors_locked(pl)
+        extra_viols = list(cli_viols)
+        extra_seen = {v.get("id") for v in extra_viols}
+        for sv in slice_viols:
+            if sv.get("id") not in extra_seen:
+                extra_viols.append(sv)
+                extra_seen.add(sv.get("id"))
         if not isinstance(mesh, dict):
-            return []
+            return extra_viols
         parts = mesh.get("parts") or []
         if not parts:
-            return []
+            return extra_viols
         pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
         pt_key = (
             bool(pt_info.get("active")),
@@ -827,7 +872,8 @@ class WorkspaceHub:
             tuple(pt_info.get("rect_mm") or ()),
             tuple(pt_info.get("brim_rect_mm") or ()),
         ) if isinstance(pt_info, dict) else None
-        cache_key = (id(mesh), pl.get("layout_rev"), tuple(bed_mm), tuple(excl_mm), pt_key)
+        extra_sig = tuple(v.get("id") for v in extra_viols)
+        cache_key = (id(mesh), self._plate_layout_rev_locked(pl), tuple(bed_mm), tuple(excl_mm), pt_key, extra_sig)
         cached = pl.get("_viol_cache")
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
             return cached[1]
@@ -838,6 +884,11 @@ class WorkspaceHub:
             blocking = [v for v in (viols or []) if v.get("blocking", True)]
         except Exception:
             blocking = []
+        seen_ids = {v.get("id") for v in blocking}
+        for ev in extra_viols:
+            if ev.get("id") not in seen_ids:
+                blocking.append(ev)
+                seen_ids.add(ev.get("id"))
         pl["_viol_cache"] = (cache_key, blocking)
         return blocking
 
@@ -3436,8 +3487,10 @@ class WorkspaceHub:
                 res = sess.autofix_plate(
                     pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
                     known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
-                    prime_tower=pt_autofix,
+                    prime_tower=pt_autofix, repack=bool(body.get("repack", False)),
                 )
+                pl["_cli_violations"] = None
+                pl["_viol_cache"] = None
                 if prev_snap is not None and sess.revision != rev_before:
                     sess.attach_top_undo_meta(prev_snap)
                 fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
@@ -3570,13 +3623,22 @@ class WorkspaceHub:
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
             excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            cur_model = str((pr or {}).get("model") or "").strip().upper()
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
-            return layout.detect_plate_violations(
+            viols = layout.detect_plate_violations(
                 parts,
                 bed_mm=bed_mm,
                 exclude_mm=excl_mm,
                 prime_tower=pt_info,
             )
+            cli_viols = self._get_cli_violations_locked(pl, cur_model)
+            slice_viols = self._get_slice_blocking_errors_locked(pl)
+            seen_ids = {v.get("id") for v in viols}
+            for ev in (*cli_viols, *slice_viols):
+                if ev.get("id") not in seen_ids:
+                    viols.append(ev)
+                    seen_ids.add(ev.get("id"))
+            return viols
 
     def _resolve_profile_paths_for_mapping(self, mapping, printer_id):
         """Resolve ordered filament JSON paths for CLI --load-filaments from active mapping + overrides."""
@@ -3675,13 +3737,14 @@ class WorkspaceHub:
                 )
             except gui_slicer.SlicerError as exc:
                 conflict = getattr(exc, "conflict", None)
+                with self.lock:
+                    pl_c = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
+                    mesh_c = pl_c.get("_loaded_mesh") if pl_c else None
+                    pr_c = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+                    bed_c = tuple(pr_c.get("bed_mm") or layout.DEFAULT_BED_MM)
+                    model_c = str(slice_req.get("printer_model") or (pr_c or {}).get("model") or "").strip().upper()
+                    pt_c = self._prime_tower_for_plate_locked(pl_c, mesh_c, bed_mm=bed_c) if pl_c else None
                 if isinstance(conflict, dict):
-                    with self.lock:
-                        pl_c = next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
-                        mesh_c = pl_c.get("_loaded_mesh") if pl_c else None
-                        pr_c = self.printer_mgr.get(self.orchestrator.selected_printer_id)
-                        bed_c = tuple(pr_c.get("bed_mm") or layout.DEFAULT_BED_MM)
-                        pt_c = self._prime_tower_for_plate_locked(pl_c, mesh_c, bed_mm=bed_c) if pl_c else None
                     c_parts = [p for p in ((mesh_c or {}).get("parts") or []) if not p.get("hidden") and not p.get("parked")]
                     pname = str(conflict.get("part_name") or "").strip()
                     oname = str(conflict.get("other_name") or "").strip()
@@ -3689,12 +3752,16 @@ class WorkspaceHub:
                     if not exact_a and pname:
                         exact_a = [p for p in c_parts if pname.lower() in str(p.get("name") or "").lower()]
                     hit = exact_a[0] if exact_a else None
+                    hit_other = None
                     # When multiple parts share the same model name (e.g. duplicated gears), pick the closest colliding pair
-                    if conflict.get("kind") == "part_collision" and len(exact_a) > 1:
+                    if conflict.get("kind") == "part_collision":
                         exact_b = [p for p in c_parts if oname and str(p.get("name") or "").strip().lower() == oname.lower()]
-                        pool_b = exact_b or exact_a
+                        if not exact_b and oname:
+                            exact_b = [p for p in c_parts if oname.lower() in str(p.get("name") or "").lower()]
+                        pool_a = exact_a or c_parts
+                        pool_b = exact_b or pool_a
                         best_d = 1e9
-                        for pa_cand in exact_a:
+                        for pa_cand in pool_a:
                             ca = pa_cand.get("center") or [0.0, 0.0]
                             for pb_cand in pool_b:
                                 if pa_cand.get("id") == pb_cand.get("id"):
@@ -3704,6 +3771,7 @@ class WorkspaceHub:
                                 if d < best_d:
                                     best_d = d
                                     hit = pa_cand
+                                    hit_other = pb_cand
                     elif conflict.get("kind") == "prime_tower_collision" and len(exact_a) > 1 and isinstance(pt_c, dict):
                         pr_rect = pt_c.get("brim_rect_mm") or pt_c.get("rect_mm")
                         if pr_rect and len(pr_rect) >= 4:
@@ -3715,8 +3783,14 @@ class WorkspaceHub:
                                                + (float((p.get("center") or [0.0, 0.0])[1]) - tcy) ** 2),
                             )
                     pbb = hit.get("bbox") if hit else None
+                    obb = hit_other.get("bbox") if hit_other else None
                     clip_bb = pbb
-                    if conflict.get("kind") == "prime_tower_collision" and isinstance(pt_c, dict) and pt_c.get("brim_rect_mm"):
+                    if pbb and obb and len(pbb) >= 6 and len(obb) >= 6:
+                        clip_bb = [
+                            min(pbb[0], obb[0]), min(pbb[1], obb[1]), min(pbb[2], obb[2]),
+                            max(pbb[3], obb[3]), max(pbb[4], obb[4]), max(pbb[5], obb[5]),
+                        ]
+                    elif conflict.get("kind") == "prime_tower_collision" and isinstance(pt_c, dict) and pt_c.get("brim_rect_mm"):
                         r = pt_c["brim_rect_mm"]
                         ph = float(pt_c.get("height_mm") or 10.0)
                         if pbb and len(pbb) >= 6:
@@ -3727,20 +3801,61 @@ class WorkspaceHub:
                                            round(ix1, 2), round(iy1, 2), round(max(pbb[2] + 2.0, min(pbb[5], ph)), 2)]
                         else:
                             clip_bb = [r[0], r[1], 0.0, r[2], r[3], ph]
+                    ckind = conflict.get("kind") or "part_collision"
+                    disp_name = (hit or {}).get("name") or pname or "Part"
+                    if ckind == "part_collision":
+                        same_nm = bool(oname and oname.lower() == disp_name.lower())
+                        v_title = ("%s · Support/brim overlap" % disp_name) if same_nm else ("%s · Collides with %s" % (disp_name, oname or "neighbor"))
+                        v_detail = "Parts are too close — support or brim paths overlap"
+                    else:
+                        v_title = conflict.get("title") or ("%s · Slicer conflict" % disp_name)
+                        v_detail = conflict.get("detail") or "G-code path conflict"
+                    part_ids_list = [x["id"] for x in (hit, hit_other) if x and x.get("id")]
                     exc.violation = {
-                        "id": "viol_cli_%s_%s" % (conflict.get("kind") or "conflict", (hit or {}).get("id") or pname or "part"),
+                        "id": "viol_cli_%s_%s" % (ckind, (hit or {}).get("id") or pname or "part"),
                         "severity": "error",
                         "blocking": True,
-                        "kind": conflict.get("kind") or "part_collision",
+                        "kind": ckind,
                         "autofix_kind": "move_inside",
                         "part_id": (hit or {}).get("id"),
                         "object_id": (hit or {}).get("object_id"),
-                        "part_name": (hit or {}).get("name") or pname or "Part",
-                        "title": conflict.get("title") or ("%s · Slicer conflict" % (pname or "Part")),
-                        "detail": conflict.get("detail") or "G-code path conflict",
+                        "other_part_id": (hit_other or {}).get("id"),
+                        "other_object_id": (hit_other or {}).get("object_id"),
+                        "part_ids": part_ids_list,
+                        "part_name": disp_name,
+                        "title": v_title,
+                        "detail": v_detail,
                         "clip_bbox": clip_bb,
                         "part_bbox": pbb,
+                        "other_part_bbox": obb,
                     }
+                elif not isinstance(exc, gui_slicer.SliceCancelledError):
+                    raw_msg = str(exc or "Slicing failed").strip()
+                    clean_msg = re.sub(r"^CLI slice failed:\s*", "", raw_msg, flags=re.I)[:180]
+                    lo_msg = clean_msg.lower()
+                    can_repack = any(tok in lo_msg for tok in ("outside", "printable", "wipe tower", "brim", "support", "conflict", "exclusion", "too close"))
+                    exc.violation = {
+                        "id": "viol_cli_slice_error_%s" % (pl_c["id"] if pl_c else plate_num),
+                        "severity": "error",
+                        "blocking": True,
+                        "kind": "slice_error",
+                        "autofix_kind": "move_inside" if can_repack else None,
+                        "part_id": None,
+                        "object_id": None,
+                        "part_name": "Plate %d" % plate_num,
+                        "title": "Slicer could not finish",
+                        "detail": clean_msg,
+                        "clip_bbox": None,
+                        "part_bbox": None,
+                    }
+                if getattr(exc, "violation", None) and pl_c is not None:
+                    with self.lock:
+                        cur_rev = self._plate_layout_rev_locked(pl_c)
+                        pl_c["_cli_violations"] = (cur_rev, model_c, [exc.violation])
+                        pl_c["_viol_cache"] = None
+                        self.state["plates"] = self._public_plates()
+                        self._bump_state_rev_locked()
+                    self.broadcast("state", self.snapshot_state())
                 raise
             gui_slicer.verify_sliced_bed_type(out_path, want_bed, plate_num=plate_num)
             saved_g = self._save_disk_slice_cache(req_key, out_path, cli_res, plate_num)
@@ -3826,6 +3941,8 @@ class WorkspaceHub:
                 self.slice_summaries[(live_src, plate_num)] = summary
                 if pl is not None:
                     was_unsliced = not bool(pl.get("has_gcode"))
+                    pl["_cli_violations"] = None
+                    pl["_viol_cache"] = None
                     pl["_parsed_slice"] = parsed
                     pl["_lint_report"] = lint_rep
                     pl["_cached_gcode_path"] = result_pkg.get("file") or pl.get("_cached_gcode_path")

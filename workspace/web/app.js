@@ -1777,7 +1777,7 @@ async function refreshActivePlateViolations(plateId = null) {
     if (state?.active_plate_id !== pid || state?.world !== 'print') return;
     if (printView.isInteractingWithParts?.() || platesUI?.hasPendingTransforms?.()) return;
     const viols = vd.violations || [];
-    if (state.plate_view === '3d_sliced') {
+    if (state.plate_view === '3d_sliced' && !state.has_slice) {
       const bumped = await bumpToModelOnBlockingViolations(viols, { sync: true, focus: false });
       if (bumped) return;
     }
@@ -1815,7 +1815,7 @@ async function setPlateView(pv, sync = true) {
 
     if (!needWork) {
       const curPl = (state.plates || []).find((p) => p.id === state.active_plate_id);
-      if (Array.isArray(curPl?.violations) && curPl.violations.some((v) => v && v.blocking !== false)) {
+      if (!state.has_slice && Array.isArray(curPl?.violations) && curPl.violations.some((v) => v && v.blocking !== false)) {
         const bumped = await bumpToModelOnBlockingViolations(curPl.violations, { sync, focus: true, toastPrefix: 'Can’t view sliced' });
         if (bumped) return;
       }
@@ -1837,21 +1837,8 @@ async function setPlateView(pv, sync = true) {
     }
 
     if (state.has_slice) {
-      // Even if a prior slice exists (e.g. from a larger bed like P1S), never enter Sliced view
-      // when the plate violates the currently selected printer's bed/cutter/prime tower!
-      try {
-        const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
-        const vr = await fetch(`/api/plates/violations${q}`);
-        if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
-        if (vr.ok) {
-          const vd = await vr.json();
-          if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
-          const bumped = await bumpToModelOnBlockingViolations(vd.violations || [], { sync, focus: true, toastPrefix: 'Can’t view sliced' });
-          if (bumped) return;
-        }
-      } catch (_) {
-        if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
-      }
+      // Slicing completed for this layout & printer — stay in Sliced view so the user can
+      // inspect actual brims/supports/beads, and surface any remaining errors in #violation-bar.
       const pk = buildPlateKey(state, true);
       await loadPrintWorld(state, pk, { showUi: true, forceSlice: true });
       if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
@@ -1863,6 +1850,7 @@ async function setPlateView(pv, sync = true) {
       }
       updatePlateViewControls();
       renderPins();
+      refreshActivePlateViolations(state.active_plate_id);
       if (sync) pushState({ world: state.world, plate_view: '3d_sliced' });
       return;
     }
@@ -2323,7 +2311,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     if (!canSyncLayoutOnly && st.active_plate_id) {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (Array.isArray(actPl?.violations) && actPl.violations.length > 0) {
-        if (st.plate_view === '3d_sliced') {
+        if (st.plate_view === '3d_sliced' && !st.has_slice) {
           bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
         } else {
           platesUI?.syncViolations?.(actPl.violations, { focus: false });
@@ -2678,7 +2666,7 @@ async function applyRemoteState(st) {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
         platesUI?.evaluateLiveViolations?.();
-      } else if (state.plate_view === '3d_sliced' && Array.isArray(actPl?.violations) && actPl.violations.some((v) => v && v.blocking !== false)) {
+      } else if (state.plate_view === '3d_sliced' && !st.has_slice && Array.isArray(actPl?.violations) && actPl.violations.some((v) => v && v.blocking !== false)) {
         bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
       }
       refreshActivePlateViolations(state.active_plate_id);

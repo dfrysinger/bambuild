@@ -37,6 +37,11 @@ export function createPlateCanvasTools(opts) {
   let autofixFn = null;
   let zRotState = null;
 
+  function inPrintView() {
+    const st = getState();
+    return Boolean(st && st.world === 'print' && (st.plate_view === '3d_model' || st.plate_view === '3d_sliced'));
+  }
+
   function inPrintModelView() {
     const st = getState();
     return Boolean(st && st.world === 'print' && st.plate_view === '3d_model');
@@ -56,16 +61,20 @@ export function createPlateCanvasTools(opts) {
   }
 
   function summarizeViolations(list) {
-    let nBed = 0, nCut = 0, nTow = 0;
+    let nBed = 0, nCut = 0, nTow = 0, nCol = 0, nSlice = 0;
     for (const v of list) {
       if (v.kind === 'prime_tower_collision') nTow += 1;
       else if (v.kind === 'cutter_zone') nCut += 1;
+      else if (v.kind === 'part_collision') nCol += 1;
+      else if (v.kind === 'slice_error') nSlice += 1;
       else nBed += 1;
     }
     const parts = [];
     if (nBed) parts.push(`${nBed} off plate`);
     if (nCut) parts.push(`${nCut} in cutter zone`);
     if (nTow) parts.push(`${nTow} hitting prime tower`);
+    if (nCol) parts.push(`${nCol} path overlap${nCol === 1 ? '' : 's'}`);
+    if (nSlice) parts.push(`${nSlice} slicer error${nSlice === 1 ? '' : 's'}`);
     return parts.join(' · ') || 'Layout errors on plate';
   }
 
@@ -108,7 +117,8 @@ export function createPlateCanvasTools(opts) {
       btn.onclick = (e) => {
         e.stopPropagation();
         const v = activeViolations[Number(btn.dataset.vFix)];
-        if (v?.part_id) autofixFn?.([v.part_id]);
+        const ids = Array.isArray(v?.part_ids) && v.part_ids.length ? v.part_ids : (v?.part_id ? [v.part_id] : null);
+        if (ids) autofixFn?.(ids);
       };
     });
   }
@@ -122,8 +132,8 @@ export function createPlateCanvasTools(opts) {
     const bulkChip = $('print-bulk-chip');
 
     const hasViols = activeViolations.length > 0;
-    const showRevisit = inPrintModelView() && hasViols && violBarCollapsed && !autofixRunning;
-    const showBar = inPrintModelView() && ((hasViols && !violBarCollapsed) || violationChecking || autofixRunning);
+    const showRevisit = inPrintView() && hasViols && violBarCollapsed && !autofixRunning;
+    const showBar = inPrintView() && ((hasViols && !violBarCollapsed) || violationChecking || autofixRunning);
 
     if (revisitPill) {
       revisitPill.classList.toggle('hidden', !showRevisit);
@@ -172,12 +182,13 @@ export function createPlateCanvasTools(opts) {
           $('viol-bar-sub').textContent = v0?.detail || 'Outside build plate';
         }
         const hasTowerCol = activeViolations.some((v) => v.kind === 'prime_tower_collision');
+        const canAutofix = activeViolations.some((v) => v.autofix_kind !== null);
         const busy = autofixRunning || violationChecking;
         $('btn-viol-disable-tower')?.classList.toggle('hidden', !hasTowerCol || busy);
         const fixBtn = $('btn-viol-autofix');
         if (fixBtn) {
           fixBtn.textContent = total > 1 ? 'Fix All' : 'Auto-Fix';
-          fixBtn.classList.toggle('hidden', busy);
+          fixBtn.classList.toggle('hidden', busy || !canAutofix);
         }
         const stEl = $('viol-bar-status');
         if (stEl) {
@@ -963,13 +974,24 @@ export function createPlateCanvasTools(opts) {
       if (!activeViolations.length || autofixAbort) return;
       const pid = activePlateId();
       // Default to fixing ALL violating parts on the plate (unless a specific single-part Fix button was clicked).
-      // When violations include CLI-detected slicer conflicts (e.g. tree-support/brim path overlap),
-      // forward those part_ids explicitly since geometric bounds checks alone don't list them.
+      // When violations include CLI-detected slicer conflicts (e.g. tree-support/brim path overlap or
+      // plate-level slice_error), forward those part_ids and request full-plate repack if needed.
       let targetPartIds = Array.isArray(overridePartIds) && overridePartIds.length ? overridePartIds : undefined;
-      if (!targetPartIds && activeViolations.some((v) => String(v?.id || '').startsWith('viol_cli_') || v?.kind === 'part_collision')) {
-        const cliIds = [...new Set(activeViolations.map((v) => v?.part_id).filter(Boolean))];
+      const hasCliConflict = activeViolations.some(
+        (v) => String(v?.id || '').startsWith('viol_cli_') || v?.kind === 'part_collision' || v?.kind === 'slice_error'
+      );
+      if (!targetPartIds && hasCliConflict) {
+        const cliIds = [...new Set(activeViolations.flatMap((v) => [
+          v?.part_id,
+          v?.other_part_id,
+          ...(Array.isArray(v?.part_ids) ? v.part_ids : []),
+        ]).filter(Boolean))];
         if (cliIds.length) targetPartIds = cliIds;
       }
+      const needRepack = Boolean(
+        hasCliConflict && !targetPartIds
+        || activeViolations.some((v) => v?.kind === 'part_collision' || v?.kind === 'slice_error')
+      );
       const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
       autofixAbort = ac;
       violListOpen = false;
@@ -978,7 +1000,7 @@ export function createPlateCanvasTools(opts) {
         const r = await fetch('/api/plates/autofix', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ plate_id: pid, part_ids: targetPartIds }),
+          body: JSON.stringify({ plate_id: pid, part_ids: targetPartIds, repack: needRepack }),
           signal: ac?.signal,
         });
         const res = await r.json().catch(() => ({}));
@@ -1133,6 +1155,7 @@ export function createPlateCanvasTools(opts) {
     openScaleDock,
     closeScaleDock,
     isScaleDockOpen: () => scaleBarOpen,
+    getActiveViolations: () => activeViolations,
     hasActiveViolation: () => Boolean(activeViolation),
     setViolationChecking,
     showViolationOn3D,
