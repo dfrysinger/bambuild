@@ -1967,15 +1967,16 @@ export function createPrintUI(ctx) {
       const picked = list.find((x) => x.id === pid);
       try {
         const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/select`, { wake: true });
+        if (!printersListFromDrawer) {
+          closeDrawer();
+          toast(`Active printer: ${picked?.name || pid}`, 2000);
+        }
         if (res?.state && onStateUpdated) {
-          await onStateUpdated(res.state, { silent: true });
+          await onStateUpdated(res.state, { silent: true, nonBlocking: true });
         }
         if (printersListFromDrawer) {
           subView = 'main';
           await refreshContext(pid);
-        } else {
-          closeDrawer();
-          toast(`Active printer: ${picked?.name || pid}`, 2000);
         }
       } catch (e) {
         toast(e.message, 2800);

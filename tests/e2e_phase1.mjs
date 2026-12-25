@@ -245,6 +245,9 @@ try {
   assert((await page.locator('.pl-part-row.checked').count()) === 0, 'Expected 0 selected rows after second tap deselect');
   await page.locator('.pl-part-nm').first().click();
   await page.waitForFunction(() => !document.getElementById('left-panel').classList.contains('mob-open'), { timeout: 3000 });
+  if (await page.locator('#violation-bar:not(.hidden)').count()) {
+    await page.click('#btn-viol-close');
+  }
   await page.waitForSelector('#sel-float-chip:not(.hidden)', { timeout: 4000 });
   await page.waitForSelector('#z-rot-handle:not(.hidden)', { timeout: 4000 });
   // Verify #topbar sits at the very bottom on mobile, below selection chip & ViewCube!

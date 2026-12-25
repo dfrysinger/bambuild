@@ -1079,11 +1079,13 @@ export function createPlateCanvasTools(opts) {
       violBarCollapsed = true;
       violListOpen = false;
       renderSelectionUI();
+      renderContextChip?.();
     });
     $('viol-revisit-pill')?.addEventListener('click', () => {
       violBarCollapsed = false;
       if (activeViolations.length > 1) violListOpen = true;
       renderSelectionUI();
+      renderContextChip?.();
     });
   }
 
@@ -1156,7 +1158,7 @@ export function createPlateCanvasTools(opts) {
     closeScaleDock,
     isScaleDockOpen: () => scaleBarOpen,
     getActiveViolations: () => activeViolations,
-    hasActiveViolation: () => Boolean(activeViolation),
+    hasActiveViolation: () => Boolean((activeViolations.length > 0 && !violBarCollapsed) || violationChecking || autofixRunning),
     setViolationChecking,
     showViolationOn3D,
     clearViolation,
