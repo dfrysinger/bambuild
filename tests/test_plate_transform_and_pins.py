@@ -1740,6 +1740,35 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertEqual(len(rcfg.get("filament_extruder_variant") or []), 4)
             self.assertEqual(rcfg.get("filament_self_index"), ["1", "2", "3", "4"])
 
+            # 1b. Newer BambuStudio 2.x multi-variant .3mf (e.g. P3C -> H2D with 2 variants per filament:
+            # Standard + High Flow, len == 2 * n_fils) must PRESERVE equal-length variant arrays!
+            mv_cfg = dict(legacy_cfg, **{
+                "printer_model": "Bambu Lab P3C",
+                "printer_settings_id": "Bambu Lab P3C 0.4 nozzle",
+                "filament_extruder_variant": [
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                    "Direct Drive Standard", "Direct Drive High Flow",
+                ],
+                "filament_self_index": ["1", "1", "2", "2", "3", "3", "4", "4"],
+            })
+            src_mv = os.path.join(td, "p3c_multivariant.3mf")
+            _make_multi_subpart_3mf(src_mv, plate1_xy=(128.0, 128.0))
+            plate_ops._atomic_rewrite_3mf(
+                src_mv, src_mv, {"Metadata/project_settings.config": json.dumps(mv_cfg).encode("utf-8")}
+            )
+            out_mv, _ = gui_slicer._apply_target_printer_for_cli(
+                src_mv, 1, td,
+                printer_model="H2D",
+                bed_mm=(350.0, 320.0),
+                exclude_mm=(0.0, 0.0, 0.0, 0.0),
+            )
+            with zipfile.ZipFile(out_mv, "r") as z:
+                mv_rcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            self.assertEqual(len(mv_rcfg.get("filament_extruder_variant") or []), 8)
+            self.assertEqual(mv_rcfg.get("filament_self_index"), ["1", "1", "2", "2", "3", "3", "4", "4"])
+
         # 2. Multi-plate .3mf bed resize shifts Plate 2+ <build><item transform> world XY
         # by (col * (new_sx - old_sx), row * (new_sy - old_sy)) while keeping Plate 1 unchanged.
         model_xml = (

@@ -924,17 +924,22 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                 new_fil_ids.append(fnm or orig_fid)
             new_cfg["filament_settings_id"] = new_fil_ids
             # Older BambuStudio 1.x .3mfs omit filament_extruder_variant and filament_self_index,
-            # causing 2.x multi-nozzle printers (H2D/H3C/P3C/X2D) to fail parsing with RC 250!
-            # Ensure both arrays exist, match filament count, and use valid target extruder variants.
+            # causing 2.x multi-nozzle printers (H2D/H3C/P3C/X2D) to fail parsing with RC 250.
+            # Newer 2.x multi-variant .3mfs store K entries per filament (e.g. Standard + High Flow)
+            # aligned with 40+ variant-indexed filament_* arrays, so preserve equal-length >= n_fils pairs!
             n_fils = len(new_fil_ids)
             valid_variants = [str(v) for v in (mchain.get("printer_extruder_variant") or ()) if v]
             def_variant = valid_variants[0] if valid_variants else "Direct Drive Standard"
             cur_fev = new_cfg.get("filament_extruder_variant")
-            if (not isinstance(cur_fev, list) or len(cur_fev) != n_fils
-                    or (valid_variants and any(str(v) not in valid_variants for v in cur_fev))):
-                new_cfg["filament_extruder_variant"] = [def_variant] * n_fils
             cur_fsi = new_cfg.get("filament_self_index")
-            if not isinstance(cur_fsi, list) or len(cur_fsi) < n_fils:
+            if (isinstance(cur_fev, list) and isinstance(cur_fsi, list)
+                    and len(cur_fev) == len(cur_fsi) and len(cur_fev) >= n_fils):
+                if valid_variants and any(str(v) not in valid_variants for v in cur_fev):
+                    new_cfg["filament_extruder_variant"] = [
+                        v if str(v) in valid_variants else def_variant for v in cur_fev
+                    ]
+            else:
+                new_cfg["filament_extruder_variant"] = [def_variant] * n_fils
                 new_cfg["filament_self_index"] = [str(i) for i in range(1, n_fils + 1)]
 
     if mchain.get("printable_area"):
