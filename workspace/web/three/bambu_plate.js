@@ -11,14 +11,12 @@ const CORNER_R = 4.2;
 const PLATE_TOP_Y = -0.16;      // cleanly below y=0 so first-layer beads never compete with plate depth
 const PLATE_THICK = 0.55;       // authentic thin flexible spring-steel sheet
 
-export function normalizePlateProfile(model, bedMm = null) {
-  const raw = String(model || '').trim().toUpperCase().replace(/^BAMBU LAB\s+/, '').replace(/[\s-]+/g, '_');
-  if (raw === 'A1_MINI' || raw === 'A1MINI' || raw === 'N1') return 'a1_mini';
-  if (raw === 'P2S' || raw === 'N7') return 'p2s';
-  if (raw === 'H2D' || raw === 'H2S' || raw === 'H2C' || raw === 'H3C'
-      || raw === 'O1D' || raw === 'O1S' || raw === 'O1C' || raw === 'O1E' || raw === 'O1C2' || raw === 'N10') {
-    return 'h_series';
-  }
+const PLATE_FAMILIES = new Set(['a1_mini', 'p_series', 'p2s', 'h_series']);
+
+export function normalizePlateProfile(plateFamily = null, bedMm = null) {
+  const raw = String(plateFamily || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (PLATE_FAMILIES.has(raw)) return raw;
+  if (raw === 'p1_x1') return 'p_series';
   const bw = Number(bedMm?.[0]) || 0;
   if (bw > 0 && bw <= 200) return 'a1_mini';
   if (bw >= 300) return 'h_series';
@@ -921,13 +919,13 @@ function buildPlateGeometries(profile, m) {
   return { topGeo, bodyGeo, ghostGeo, innerGeo };
 }
 
-export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', initialBedMm = [256, 256], initialModel = 'P1S') {
+export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', initialBedMm = [256, 256], initialPlateFamily = 'p_series') {
   const group = new THREE.Group();
   group.name = 'BambuBuildPlate';
 
   let currentBedType = normalizeBedType(initialBedType);
   let currentBedMm = [Math.max(60, Number(initialBedMm?.[0]) || 256), Math.max(60, Number(initialBedMm?.[1]) || 256)];
-  let currentProfile = normalizePlateProfile(initialModel, currentBedMm);
+  let currentProfile = normalizePlateProfile(initialPlateFamily, currentBedMm);
   let currentMetrics = getProfileMetrics(currentProfile, currentBedMm[0], currentBedMm[1]);
   let geos = buildPlateGeometries(currentProfile, currentMetrics);
 
@@ -1023,10 +1021,10 @@ export function createBambuBuildPlate(initialBedType = 'Textured PEI Plate', ini
     appliedKey = `${key}|${currentProfile}|${Math.round(currentBedMm[0])}x${Math.round(currentBedMm[1])}`;
   }
 
-  function setBedSize(bedMm, printerModel = null) {
+  function setBedSize(bedMm, plateFamily = null) {
     const bw = Math.max(60, Number(bedMm?.[0]) || currentBedMm[0] || 256.0);
     const bh = Math.max(60, Number(bedMm?.[1]) || currentBedMm[1] || 256.0);
-    const nextProfile = normalizePlateProfile(printerModel, [bw, bh]);
+    const nextProfile = normalizePlateProfile(plateFamily, [bw, bh]);
     const sizeChanged = Math.abs(bw - currentBedMm[0]) > 0.01 || Math.abs(bh - currentBedMm[1]) > 0.01;
     const profChanged = nextProfile !== currentProfile;
     if (!sizeChanged && !profChanged) {

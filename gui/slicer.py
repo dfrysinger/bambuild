@@ -382,46 +382,26 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     return cfg, n_slots
 
 
-_PRINTER_MODEL_ALIASES = {
-    "C12": "P1S", "C11": "P1P", "N7": "P2S", "BL-P001": "X1C", "BL-P002": "X1C", "C13": "X1E",
-    "N2S": "A1", "N1": "A1_MINI", "A1MINI": "A1_MINI", "O1S": "H2S", "O1D": "H2D", "O1E": "H2D",
-    "O1C": "H2C", "O1C2": "H2C", "N11": "P3C", "N10": "H3C",
-    "X1_CARBON": "X1C", "X1CARBON": "X1C", "X1": "X1C",
-}
-
-MODEL_TO_MACHINE_PREFIX = {
-    "A1_MINI": "Bambu Lab A1 mini",
-    "A1": "Bambu Lab A1",
-    "P1S": "Bambu Lab P1S",
-    "P1P": "Bambu Lab P1P",
-    "P2S": "Bambu Lab P2S",
-    "P3C": "Bambu Lab P3C",
-    "X1C": "Bambu Lab X1 Carbon",
-    "X1E": "Bambu Lab X1E",
-    "H2S": "Bambu Lab H2S",
-    "H2D": "Bambu Lab H2D",
-    "H2C": "Bambu Lab H2C",
-    "H3C": "Bambu Lab H3C",
-}
+def _import_printers_module():
+    """Import canonical workspace.printers SSOT (with repo-relative fallback when run directly)."""
+    try:
+        from workspace import printers as ws_printers
+        return ws_printers
+    except ImportError:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from workspace import printers as ws_printers
+        return ws_printers
 
 
-def normalize_printer_model(model):
-    """Normalize a Bambu printer model string or model_id into a canonical key (e.g. 'A1_MINI', 'P1S')."""
-    if not model:
-        return ""
-    s = str(model).strip().upper()
-    s = re.sub(r"^BAMBU\s+LAB\s+", "", s)
-    s = re.sub(r"\s+\d+(?:\.\d+)?\s+NOZZLE.*$", "", s)
-    s = re.sub(r"[^A-Z0-9_-]+", "_", s).strip("_")
-    if not s:
-        return ""
-    return _PRINTER_MODEL_ALIASES.get(s) or _PRINTER_MODEL_ALIASES.get(s.replace("_", "")) or s
+_ws_printers = _import_printers_module()
+normalize_printer_model = _ws_printers.normalize_printer_model
 
 
 def resolve_machine_preset_for_model(printer_model, nozzle_mm="0.4", sys_dir=None):
     """Resolve `(preset_name, json_path)` in Bambu Studio's bundled system machine profiles."""
-    key = normalize_printer_model(printer_model)
-    prefix = MODEL_TO_MACHINE_PREFIX.get(key)
+    prefix = _ws_printers.slicer_machine_name_for_model(printer_model)
     if not prefix:
         return None, None
     sdir = sys_dir or _bambu_system_profile_dir()
@@ -574,8 +554,8 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
 
     if "bed_exclude_area" in mchain:
         new_cfg["bed_exclude_area"] = list(mchain["bed_exclude_area"])
-    elif exclude_mm and len(exclude_mm) >= 4:
-        ex0, ey0, ex1, ey1 = [float(v) for v in exclude_mm[:4]]
+    elif exclude_mm is not None:
+        ex0, ey0, ex1, ey1 = _ws_printers.resolve_exclude_mm(exclude_mm)
         if ex1 > ex0 + 0.1 and ey1 > ey0 + 0.1:
             sx0, sy0 = _format_num_str(ex0), _format_num_str(ey0)
             sx1, sy1 = _format_num_str(ex1), _format_num_str(ey1)

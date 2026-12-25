@@ -13,6 +13,45 @@ from gcode_inspect.parser import SEG_FEAT, SEG_X0, SEG_X1, SEG_Y0, SEG_Y1
 DEFAULT_BED_MM = (256.0, 256.0)
 DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
 DEFAULT_PRIME_TOWER_XY = (15.0, 220.0)       # BambuStudio CLI default P1S/X1C wipe_tower_x/y when unset
+
+
+def resolve_exclude_mm(val, default=DEFAULT_EXCLUDE_MM):
+    """Normalize a printer's `exclude_mm` rect without falling into Python's `[]` truthiness trap.
+
+    - `val is None` -> return `tuple(default)` (4 floats).
+    - empty sequence (`[]` / `()`) -> explicit NO exclusion zone `(0.0, 0.0, 0.0, 0.0)`.
+    - sequence with >= 4 numbers -> `(float(v0), float(v1), float(v2), float(v3))`.
+    """
+    if val is None:
+        if default is None:
+            return (0.0, 0.0, 0.0, 0.0)
+        return tuple(float(v) for v in default[:4])
+    if isinstance(val, (list, tuple)):
+        if len(val) == 0:
+            return (0.0, 0.0, 0.0, 0.0)
+        if len(val) >= 4:
+            return (float(val[0]), float(val[1]), float(val[2]), float(val[3]))
+    return (0.0, 0.0, 0.0, 0.0)
+
+
+def plate_stride_x(bed_mm=DEFAULT_BED_MM):
+    """Bambu Studio multi-plate horizontal stride (`bed_w * 1.2`; 307.2 mm on 256 mm beds)."""
+    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
+    return round(bw * 1.2, 6)
+
+
+def plate_stride_xy(bed_mm=DEFAULT_BED_MM):
+    """Bambu Studio multi-plate `(stride_x, stride_y)` (`bed_w * 1.2, bed_h * 1.2`)."""
+    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
+    bh = float(bed_mm[1]) if bed_mm and len(bed_mm) >= 2 else bw
+    return (round(bw * 1.2, 6), round(bh * 1.2, 6))
+
+
+def bed_center_xy(bed_mm=DEFAULT_BED_MM):
+    """Build-plate center `(bed_w / 2.0, bed_h / 2.0)` (`(128.0, 128.0)` on 256×256 beds)."""
+    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
+    bh = float(bed_mm[1]) if bed_mm and len(bed_mm) >= 2 else bw
+    return (bw / 2.0, bh / 2.0)
 DEFAULT_PRIME_TOWER_WIDTH_MM = 35.0
 DEFAULT_PRIME_TOWER_DEPTH_MM = 26.0
 DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM = 20.0
@@ -718,8 +757,9 @@ def _build_blocked_grid(bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM, ma
     side_mask = left_mask | right_mask
 
     excl_boxes = []
-    if exclude_mm and len(exclude_mm) >= 4:
-        excl_boxes.append(exclude_mm)
+    excl_rect = resolve_exclude_mm(exclude_mm)
+    if excl_rect[2] > excl_rect[0] and excl_rect[3] > excl_rect[1]:
+        excl_boxes.append(excl_rect)
     for eb in (extra_excludes or ()):
         if eb and len(eb) >= 4:
             excl_boxes.append(eb)
@@ -1108,6 +1148,7 @@ def pack_parts(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXCLUDE_MM,
                split_by_material=True, split_by_color=False,
                margin_mm=DEFAULT_MARGIN_MM, res_mm=GRID_RES_MM, extra_excludes=None):
     """Pack parts into minimum plates honoring split_by_material and split_by_color."""
+    exclude_mm = resolve_exclude_mm(exclude_mm)
     printable = [p for p in parts if not p.get("hidden") and not p.get("parked")]
     if not printable:
         return []
@@ -1328,7 +1369,7 @@ def detect_plate_violations(parts, bed_mm=DEFAULT_BED_MM, exclude_mm=DEFAULT_EXC
     Returns list of structured blocking error dicts with exact 3D clip_bbox.
     """
     bw, bh = float(bed_mm[0]), float(bed_mm[1])
-    ex0, ey0, ex1, ey1 = [float(v) for v in exclude_mm]
+    ex0, ey0, ex1, ey1 = resolve_exclude_mm(exclude_mm)
     pt_rect = None
     pt_h = 0.0
     if isinstance(prime_tower, dict) and prime_tower.get("active"):
@@ -1548,6 +1589,7 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
       2. Tight-fit fallback (0.5mm bed margin, 1mm scan step, 360° sweep in 15° then 5° steps) with
          exact 2D polygon violation verification when a large/asymmetric part can't fit comfortably.
     """
+    exclude_mm = resolve_exclude_mm(exclude_mm)
     violations = detect_plate_violations(
         parts, bed_mm=bed_mm, exclude_mm=exclude_mm, prime_tower=prime_tower,
     )

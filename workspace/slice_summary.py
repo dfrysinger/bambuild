@@ -383,7 +383,11 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
     blocking_errors = []
     warnings = []
     if plate_parts:
-        blocking_errors.extend(layout.detect_plate_violations(plate_parts, bed_mm=bed_mm, exclude_mm=exclude_mm))
+        blocking_errors.extend(
+            layout.detect_plate_violations(
+                plate_parts, bed_mm=bed_mm, exclude_mm=layout.resolve_exclude_mm(exclude_mm)
+            )
+        )
 
     rep = lint_report if lint_report is not None else gc_lint.lint(parsed)
     for idx, f in enumerate(rep.get("findings") or (), 1):

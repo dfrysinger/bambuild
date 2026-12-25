@@ -399,7 +399,7 @@ class Device:
             "ams": self.read_ams(),
         }
 
-    _AMS_BADGE_RE = re.compile(r"^(HT[\s-]?[1-8]|[A-D][1-9])$")
+    _AMS_BADGE_RE = re.compile(r"^(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4])$")
     _BLOCKING_MODAL_RE = re.compile(
         r"(firmware|update\s+available|hms|error|warning|disconnect|offline|sign\s*in|log\s*in|bambu\s+studio\s*-\s*save)",
         re.I,
@@ -959,18 +959,55 @@ class Device:
         cy, cx = candidates[-1]
         return (cx, cy)
 
+    def _resolve_slot_entry(self, slot, slots=None):
+        """Resolve an AMS slot spec (canonical label like 'A1'/'B2'/'HT1'/'R5' OR legacy 0-based int) -> (entry, idx, label)."""
+        if slots is None:
+            slots = self.read_ams()["slots"]
+        if isinstance(slot, int) and not isinstance(slot, bool):
+            idx = slot
+            if 0 <= idx < len(slots):
+                entry = slots[idx]
+                lbl = str(entry.get("slot") or ("A%d" % (idx + 1))).upper()
+                return entry, idx, lbl
+            for i, entry in enumerate(slots):
+                if entry.get("id") == idx:
+                    lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
+                    return entry, i, lbl
+            raise bsapp.GuiError("AMS slot index %r not found (have %d slots)" % (slot, len(slots)), exit_code=4)
+
+        raw = str(slot or "").strip().upper()
+        if raw.isdigit():
+            return self._resolve_slot_entry(int(raw), slots=slots)
+        for i, entry in enumerate(slots):
+            lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
+            if lbl == raw:
+                return entry, i, lbl
+        visible = [str(s.get("slot") or ("A%d" % (i + 1))) for i, s in enumerate(slots)]
+        raise bsapp.GuiError("AMS slot %r not found on screen (visible: %s)" % (slot, visible), exit_code=4)
+
+    @staticmethod
+    def _cloud_tray_for_slot(report, slot_idx, slot_label):
+        if not isinstance(report, dict):
+            return None
+        trays = report.get("ams_trays") or {}
+        if slot_label in trays:
+            return trays.get(slot_label)
+        if slot_idx in trays:
+            return trays.get(slot_idx)
+        return None
+
     def _open_slot_dialog(self, slot):
         self.show_device_tab()
-        s = self.read_ams()["slots"][slot]
+        s, slot_idx, slot_label = self._resolve_slot_entry(slot)
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(s["xy"][0], s["xy"][1] + 21)
         w = self.dialog("Materials Setting")
         if not w:
-            raise bsapp.GuiError("Materials Setting did not open for A%d" % (slot + 1), exit_code=3,
+            raise bsapp.GuiError("Materials Setting did not open for %s" % slot_label, exit_code=3,
                                  shot=bsapp.save_shot(bsapp.capture(self.wid), "matdlg"))
         time.sleep(0.8)
-        return w
+        return w, slot_idx, slot_label
 
     def _read_slot_dialog(self, w):
         im = bsapp.capture(w["id"])
@@ -1026,13 +1063,13 @@ class Device:
             time.sleep(0.3)
 
     def ams_get(self, slot):
-        w = self._open_slot_dialog(slot)
+        w, _, slot_label = self._open_slot_dialog(slot)
         try:
             r = self._read_slot_dialog(w)
         finally:
             self._close_dialog(w)
         r["slot"] = slot
-        evidence.claim("read slot A%d from its Materials Setting dialog" % (slot + 1), **r)
+        evidence.claim("read slot %s from its Materials Setting dialog" % slot_label, **r)
         return r
 
     def _pick_filament(self, w, vendor, preset):
@@ -1100,7 +1137,7 @@ class Device:
                 raise bsapp.GuiError("colour must be RRGGBB", exit_code=64)
         if bool(vendor) != bool(preset):
             raise bsapp.GuiError("give both --vendor and --preset", exit_code=64)
-        w = self._open_slot_dialog(slot)
+        w, slot_idx, slot_label = self._open_slot_dialog(slot)
         before = self._read_slot_dialog(w)
         dlg_open = bsapp.capture(w["id"])
         plus_xy = self._find_plus_button(dlg_open) if colour else None
@@ -1136,24 +1173,28 @@ class Device:
             raise
         if dry_run:
             self._close_dialog(w)
-            return {"dry_run": True, "slot": slot, "before": before, "would_set": staged}
+            return {"dry_run": True, "slot": slot, "slot_label": slot_label, "before": before, "would_set": staged}
         self._close_dialog(w, "confirm")
         use_cloud = cloud.read() is not None
         c_after = None
         if use_cloud:
             if colour:
-                c_ok, c_after = cloud.wait(lambda r: (r["ams_trays"].get(slot) or {}).get("colour") == colour, 15)
+                c_ok, c_after = cloud.wait(
+                    lambda r: (self._cloud_tray_for_slot(r, slot_idx, slot_label) or {}).get("colour") == colour, 15
+                )
                 self._expect_cloud(
-                    True, c_ok, "cloud report confirms slot A%d colour %s within 15 s" % (slot + 1, colour),
+                    True, c_ok, "cloud report confirms slot %s colour %s within 15 s" % (slot_label, colour),
                     expected=colour,
-                    observed=(c_after["ams_trays"].get(slot) or {}).get("colour") if c_after else None,
+                    observed=(self._cloud_tray_for_slot(c_after, slot_idx, slot_label) or {}).get("colour"),
                 )
             else:
-                c_ok, c_after = cloud.wait(lambda r: (r["ams_trays"].get(slot) or {}).get("exists"), 10)
+                c_ok, c_after = cloud.wait(
+                    lambda r: (self._cloud_tray_for_slot(r, slot_idx, slot_label) or {}).get("exists"), 10
+                )
                 self._expect_cloud(
-                    True, c_ok, "cloud report confirms slot A%d populated after preset change" % (slot + 1),
+                    True, c_ok, "cloud report confirms slot %s populated after preset change" % slot_label,
                     expected="exists",
-                    observed=c_after["ams_trays"].get(slot) if c_after else None,
+                    observed=self._cloud_tray_for_slot(c_after, slot_idx, slot_label),
                 )
         else:
             evidence.step("cloud report unavailable; verifying ams-set via slot dialog only")
@@ -1162,9 +1203,10 @@ class Device:
         ok = (not colour or after["colour"] == colour) and (not preset or after["filament"].lower() == preset.lower())
         evidence.expect(ok, "re-opened slot dialog reads back the new settings",
                         expected={"colour": colour, "filament": preset}, observed=after)
-        evidence.claim("slot A%d set%s%s (re-read after Confirm)" % (slot + 1, " colour " + colour if colour else "",
-                                                                   " preset " + preset if preset else ""),
+        evidence.claim("slot %s set%s%s (re-read after Confirm)" % (slot_label, " colour " + colour if colour else "",
+                                                                    " preset " + preset if preset else ""),
                        before=before, after=after, cloud_verified=use_cloud,
-                       cloud_tray=(c_after["ams_trays"].get(slot) if c_after else None))
-        return {"changed": True, "slot": slot, "before": before, "after": after, "cloud_verified": use_cloud}
+                       cloud_tray=self._cloud_tray_for_slot(c_after, slot_idx, slot_label))
+        return {"changed": True, "slot": slot, "slot_label": slot_label, "before": before, "after": after,
+                "cloud_verified": use_cloud}
 

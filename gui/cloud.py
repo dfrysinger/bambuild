@@ -44,21 +44,35 @@ def read(now=None):
     ams = p.get("ams") if isinstance(p.get("ams"), dict) else {}
     tn = _num(ams.get("tray_now"))
     trays = {}
-    for u in (ams.get("ams") or [])[:1]:
+    units = ams.get("ams") or []
+    try:
+        from workspace import printers as _printers
+    except ImportError:
+        _printers = None
+    has_regular_unit0 = _printers._ams_topology(units)[0] if _printers else False
+    for u_idx, u in enumerate(units):
         if not isinstance(u, dict):
             continue
+        uid = _num(u.get("id"))
+        uid_int = uid if uid is not None else u_idx
+        atype = _printers.parse_ams_type(u) if _printers else None
         for tr in u.get("tray") or []:
             if not isinstance(tr, dict):
                 continue
             tid = _num(tr.get("id"))
             if tid is not None:
-                trays[tid] = {
+                entry = {
                     "exists": bool(tr.get("tray_type")),
                     "type": tr.get("tray_type") or "",
                     "colour": (tr.get("tray_color") or "")[:6].upper(),
                     "brand": tr.get("tray_sub_brands") or "",
                     "info_idx": tr.get("tray_info_idx") or "",
                 }
+                if u_idx == 0:
+                    trays[tid] = entry
+                if _printers is not None:
+                    lbl = _printers.format_ams_slot(uid_int, tid, ams_type=atype, has_regular_unit0=has_regular_unit0)
+                    trays[lbl] = entry
     exp = c.get("token_expires_at")
     return {
         "at": at,

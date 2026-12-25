@@ -13,7 +13,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from workspace import filaments
+from workspace import filaments, layout
+
+resolve_exclude_mm = layout.resolve_exclude_mm
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bam-agent/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bam-agent/ams_cache.json")
@@ -83,7 +85,7 @@ AMS3H_UNIT_ID = 32
 AMS3P_UNIT_ID = 33
 AMS_HT_UNIT_IDS = range(128, 136)
 RACK_SLOT_COUNTS = {6: 9, 7: 7}
-_SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|[A-D][1-9])$")
+_SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|R[1-9]|A[1-9]|[B-D][1-4])$")
 _SAFE_CAM_ID_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 CAMERA_LABELS = {
     "liveview": "Chamber",
@@ -95,6 +97,7 @@ CAMERA_LABELS = {
 # (SSOT derived from BambuStudio.app Resources/profiles/BBL/machine/*.json & Resources/printers/*.json).
 PRINTER_MODEL_CAPABILITIES = {
     "P1S": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab P1S", "plate_family": "p_series",
             "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": False,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -102,6 +105,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": False, "timelapse_slow_down": False,
             "print_without_sd": False, "cameras": ["liveview"]},
     "P1P": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab P1P", "plate_family": "p_series",
             "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 0, "bed_leveling_mode": 1, "flow_calibration": False,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -109,6 +113,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": False, "timelapse_slow_down": False,
             "print_without_sd": False, "cameras": ["liveview"]},
     "P2S": {"bed_mm": [256.0, 256.0], "max_z_mm": 256.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab P2S", "plate_family": "p2s",
             "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -116,6 +121,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "X1": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+           "slicer_machine_name": "Bambu Lab X1", "plate_family": "p_series",
            "max_bed_temp_c": 120, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -123,6 +129,7 @@ PRINTER_MODEL_CAPABILITIES = {
            "motor_noise_cali": False, "ai_monitoring": False, "timelapse_slow_down": False,
            "print_without_sd": True, "cameras": ["liveview"]},
     "X1C": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab X1 Carbon", "plate_family": "p_series",
             "max_bed_temp_c": 120, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -130,6 +137,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview"]},
     "X1E": {"bed_mm": [256.0, 256.0], "max_z_mm": 250.0, "exclude_mm": [0.0, 0.0, 18.0, 28.0], "max_nozzle_temp_c": 320,
+            "slicer_machine_name": "Bambu Lab X1E", "plate_family": "p_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 60, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
             "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -137,6 +145,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview"]},
     "X2D": {"bed_mm": [256.0, 256.0], "max_z_mm": 261.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab X2D", "plate_family": "p_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": False,
@@ -144,6 +153,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "A1": {"bed_mm": [256.0, 256.0], "max_z_mm": 256.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+           "slicer_machine_name": "Bambu Lab A1", "plate_family": "p_series",
            "max_bed_temp_c": 100, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
            "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
            "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -151,6 +161,7 @@ PRINTER_MODEL_CAPABILITIES = {
            "motor_noise_cali": True, "ai_monitoring": False, "timelapse_slow_down": True,
            "print_without_sd": False, "cameras": ["liveview"]},
     "A1_MINI": {"bed_mm": [180.0, 180.0], "max_z_mm": 180.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+                "slicer_machine_name": "Bambu Lab A1 mini", "plate_family": "a1_mini",
                 "max_bed_temp_c": 80, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
                 "default_ams_slots": 4, "bed_leveling_mode": 1, "flow_calibration": True,
                 "auto_flow_calibration": False, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -158,6 +169,7 @@ PRINTER_MODEL_CAPABILITIES = {
                 "motor_noise_cali": True, "ai_monitoring": False, "timelapse_slow_down": True,
                 "print_without_sd": False, "cameras": ["liveview"]},
     "A2L": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab A2L", "plate_family": "h_series",
             "max_bed_temp_c": 80, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -165,6 +177,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": True, "ai_monitoring": False, "timelapse_slow_down": True,
             "print_without_sd": False, "cameras": ["liveview"]},
     "H2S": {"bed_mm": [340.0, 320.0], "max_z_mm": 340.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "slicer_machine_name": "Bambu Lab H2S", "plate_family": "h_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 1,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": False, "multi_diameter_calibration": False,
@@ -172,6 +185,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H2D": {"bed_mm": [350.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "slicer_machine_name": "Bambu Lab H2D", "plate_family": "h_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -179,6 +193,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2D_PRO": {"bed_mm": [350.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+                "slicer_machine_name": "Bambu Lab H2D Pro", "plate_family": "h_series",
                 "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
                 "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
                 "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -186,6 +201,7 @@ PRINTER_MODEL_CAPABILITIES = {
                 "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
                 "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "H2C": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "slicer_machine_name": "Bambu Lab H2C", "plate_family": "h_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 2,
             "default_ams_slots": 4, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": False,
@@ -193,6 +209,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle", "birdseye"]},
     "P3C": {"bed_mm": [256.0, 256.0], "max_z_mm": 260.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 300,
+            "slicer_machine_name": "Bambu Lab P3C", "plate_family": "p_series",
             "max_bed_temp_c": 110, "chamber_heater": False, "chamber_temp_max_c": 0, "nozzle_count": 7,
             "default_ams_slots": 7, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -200,6 +217,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
             "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
     "H3C": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
+            "slicer_machine_name": "Bambu Lab H3C", "plate_family": "h_series",
             "max_bed_temp_c": 120, "chamber_heater": True, "chamber_temp_max_c": 65, "nozzle_count": 9,
             "default_ams_slots": 9, "bed_leveling_mode": 2, "flow_calibration": True,
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
@@ -216,6 +234,31 @@ _MODEL_ID_ALIASES = {
     "O1S": "H2S", "O1D": "H2D", "O1E": "H2D_PRO", "H2DPRO": "H2D_PRO",
     "O1C": "H2C", "O1C2": "H2C", "N11": "P3C", "N10": "H3C",
 }
+
+
+def normalize_printer_model(model):
+    """Normalize a Bambu printer model string, preset name, or model_id into a canonical PRINTER_SPECS key."""
+    if not model:
+        return ""
+    s = str(model).strip().upper()
+    s = re.sub(r"^BAMBU\s+LAB\s+", "", s)
+    s = re.sub(r"\s+\d+(?:\.\d+)?\s+NOZZLE.*$", "", s)
+    s = re.sub(r"[^A-Z0-9_-]+", "_", s).strip("_")
+    if not s:
+        return ""
+    return _MODEL_ID_ALIASES.get(s) or _MODEL_ID_ALIASES.get(s.replace("_", "")) or s
+
+
+def slicer_machine_name_for_model(model):
+    """Return Bambu Studio bundled machine preset prefix (e.g. 'Bambu Lab A1 mini') for a printer model, or None."""
+    key = normalize_printer_model(model)
+    spec = PRINTER_SPECS.get(key)
+    return spec["slicer_machine_name"] if spec else None
+
+
+def plate_family_for_model(model):
+    """Return canonical 3D build-plate silhouette family ('a1_mini'|'p_series'|'p2s'|'h_series')."""
+    return printer_capabilities_for_model(model).get("plate_family") or "p_series"
 
 
 def _opt_temp_float(val):
@@ -291,8 +334,7 @@ def is_printer_thermally_safe(temps, spec=None, safe_nozzle_c=50.0, safe_chamber
 
 def printer_capabilities_for_model(model):
     """Return canonical bed/thermal/nozzle/calibration/camera defaults for a Bambu model name or model_id."""
-    raw = str(model or "P1S").strip().upper().replace("BAMBU LAB ", "").replace(" ", "_")
-    key = _MODEL_ID_ALIASES.get(raw) or _MODEL_ID_ALIASES.get(raw.replace("_", "")) or raw
+    key = normalize_printer_model(model or "P1S")
     caps = dict(PRINTER_MODEL_CAPABILITIES.get(key, PRINTER_MODEL_CAPABILITIES["P1S"]))
     caps["cameras"] = list(caps.get("cameras") or ["liveview"])
     return caps
@@ -347,11 +389,38 @@ def parse_ams_type(unit):
     return 1
 
 
+def _ams_topology(ams_units=None):
+    """Inspect a list of raw AMS unit dicts -> (has_regular_unit0, has_multi_4slot, rack_unit_id, rack_type)."""
+    has_regular_unit0 = False
+    has_multi_4slot = False
+    rack_unit_id = None
+    rack_type = None
+    for u in (ams_units or ()):
+        if not isinstance(u, dict):
+            continue
+        try:
+            uid = int(u.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        atype = parse_ams_type(u)
+        if atype in (6, 7) or uid in (AMS3H_UNIT_ID, AMS3P_UNIT_ID):
+            if rack_unit_id is None:
+                rack_unit_id = uid
+                rack_type = atype if atype in (6, 7) else (6 if uid == AMS3H_UNIT_ID else 7)
+        elif uid == 0:
+            has_regular_unit0 = True
+        elif 1 <= uid <= 3:
+            has_multi_4slot = True
+    return has_regular_unit0, has_multi_4slot, rack_unit_id, rack_type
+
+
 def format_ams_slot(unit_id, tray_id, ams_type=None, has_regular_unit0=False):
     """Format canonical slot label across 4-slot multi-AMS (A1..D4), AMS-HT (HT1..HT8),
-    P3C 7-slot AMS 3P (A1..A7), and H3C 9-slot AMS 3H (A1..A9)."""
+    P3C 7-slot AMS 3P (A1..A7 / R1..R7), H3C 9-slot AMS 3H (A1..A9 / R1..R9), and EXT."""
     uid = int(unit_id)
     tid = int(tray_id)
+    if uid == 254 or tid == 254 or ams_type == 0:
+        return "EXT"
     atype = ams_type if ams_type is not None else parse_ams_type({"id": uid})
     if atype == 4 or uid in AMS_HT_UNIT_IDS:
         ht_idx = (uid - 127) if uid >= 128 else (uid + 1)
@@ -362,6 +431,66 @@ def format_ams_slot(unit_id, tray_id, ams_type=None, has_regular_unit0=False):
     if 0 <= uid <= 3:
         return "%s%d" % (chr(ord("A") + uid), tid + 1)
     return "U%d-%d" % (uid, tid + 1)
+
+
+def parse_ams_slot(slot, ams_units=None):
+    """Parse canonical slot label ('A1'..'D4', 'A1'..'A9', 'R1'..'R9', 'HT1'..'HT8', 'EXT') -> (unit_id, tray_id).
+
+    Guarantees zero collision between standalone rack slots (A5..A9 -> rack_unit_id) and
+    multi-AMS units (B1..D4 -> units 1..3), and maps coexisting rack slots (R1..R9 -> rack_unit_id).
+    """
+    su = str(slot or "").strip().upper()
+    if su == "EXT":
+        return (254, 0)
+    if not _SLOT_LABEL_RE.fullmatch(su):
+        raise ValueError("invalid AMS slot label: %r" % slot)
+    if su.startswith("HT"):
+        return (127 + int(su[2:]), 0)
+    has_regular_unit0, _, rack_uid, _ = _ams_topology(ams_units)
+    letter, num = su[0], int(su[1:])
+    if letter == "R":
+        return (rack_uid if rack_uid is not None else AMS3H_UNIT_ID, num - 1)
+    if letter in ("B", "C", "D"):
+        return (ord(letter) - ord("A"), num - 1)
+    # letter == "A"
+    if num >= 5:
+        return (rack_uid if rack_uid is not None else AMS3H_UNIT_ID, num - 1)
+    if rack_uid is not None and not has_regular_unit0:
+        return (rack_uid, num - 1)
+    return (0, num - 1)
+
+
+def format_tray_now(tray_now, ams_units=None):
+    """Format Bambu `tray_now` integer or label into canonical slot label using live unit topology."""
+    if tray_now is None:
+        return None
+    if isinstance(tray_now, str):
+        su = tray_now.strip().upper()
+        if _SLOT_LABEL_RE.fullmatch(su):
+            return su
+    try:
+        tn = int(tray_now)
+    except (TypeError, ValueError):
+        return None
+    if tn == 254:
+        return "EXT"
+    if tn == 255 or tn < 0:
+        return None
+    has_regular_unit0, has_multi_4slot, rack_uid, rack_type = _ams_topology(ams_units)
+    if tn in AMS_HT_UNIT_IDS:
+        return format_ams_slot(tn, 0, ams_type=4)
+    if tn >= 256:
+        uid = tn >> 8
+        tid = tn & 0xFF
+        return format_ams_slot(uid, tid, has_regular_unit0=has_regular_unit0)
+    if 0 <= tn < 16:
+        if rack_uid is not None and not has_regular_unit0 and not has_multi_4slot:
+            max_rack = RACK_SLOT_COUNTS.get(rack_type, 9)
+            if tn < max_rack:
+                return format_ams_slot(rack_uid, tn, ams_type=rack_type, has_regular_unit0=False)
+        uid, tid = divmod(tn, 4)
+        return format_ams_slot(uid, tid)
+    return None
 
 
 class PrinterConfigError(ValueError):
@@ -447,6 +576,7 @@ def load_printers(config_path=None):
         })
         merged = dict(base)
         merged.update(item or {})
+        merged["exclude_mm"] = list(resolve_exclude_mm(merged.get("exclude_mm"), default=model_caps["exclude_mm"]))
         caps = dict(base["capabilities"])
         caps.update((item or {}).get("capabilities") or {})
         merged["capabilities"] = caps
@@ -460,34 +590,38 @@ def load_printers(config_path=None):
 
 
 def normalize_bsgui_slot(slot):
-    """Normalize UI/API slot names ('EXT' -> 'Ext', 'A1'..'D4', 'A1'..'A9', 'HT1'..'HT8') for gui/printjob.py."""
+    """Normalize UI/API slot names ('EXT' -> 'Ext', 'A1'..'D4', 'A1'..'A9', 'R1'..'R9', 'HT1'..'HT8') for gui/printjob.py."""
     s = str(slot or "").strip()
     su = s.upper()
     if su == "EXT":
         return "Ext"
     if _SLOT_LABEL_RE.fullmatch(su):
-        if su[0] in ("B", "C", "D") and int(su[1]) > 4:
-            raise ValueError("invalid printer mapping slot: %r" % slot)
         return su
     raise ValueError("invalid printer mapping slot: %r" % slot)
 
 
-def slot_to_gateway_index(slot):
-    """Map slot label ('A1'..'A4' -> 0..3, 'B1'..'D4' -> 4..15, 'A5'..'A9' -> 4..8,
-    'HT1'..'HT8' -> 128..135, 'EXT'/'Ext' -> 254) for printer_gateway /api/v1/queue."""
-    s = str(slot or "").strip().upper()
-    if s == "EXT":
+def slot_to_gateway_index(slot, ams_units=None):
+    """Map slot label ('A1'..'A4' -> 0..3, 'B1'..'D4' -> 4..15, standalone rack 'A5'..'A9' -> 4..8,
+    coexisting rack 'R1'..'R9' -> (rack_uid << 8) | tid, 'HT1'..'HT8' -> 128..135, 'EXT' -> 254)
+    for printer_gateway /api/v1/queue."""
+    su = str(slot or "").strip().upper()
+    if su == "EXT":
         return 254
-    if s.startswith("HT") and s[2:].isdigit():
-        ht = int(s[2:])
-        if 1 <= ht <= 8:
-            return 127 + ht
-    if len(s) == 2 and s[0] in ("A", "B", "C", "D") and s[1].isdigit():
-        num = int(s[1])
-        if s[0] == "A" and 1 <= num <= 9:
-            return num - 1
-        if 1 <= num <= 4:
-            return (ord(s[0]) - ord("A")) * 4 + (num - 1)
+    try:
+        uid, tid = parse_ams_slot(su, ams_units=ams_units)
+    except ValueError:
+        return 254
+    if uid == 254:
+        return 254
+    if uid in AMS_HT_UNIT_IDS:
+        return uid
+    if 0 <= uid <= 3:
+        return uid * 4 + tid
+    if uid in (AMS3H_UNIT_ID, AMS3P_UNIT_ID):
+        has_regular_unit0, has_multi_4slot, _, _ = _ams_topology(ams_units)
+        if su.startswith("R") or has_regular_unit0 or has_multi_4slot:
+            return (uid << 8) | tid
+        return tid
     return 254
 
 
@@ -695,6 +829,7 @@ class PrinterManager:
                 "id": p["id"],
                 "name": p["name"],
                 "model": p.get("model") or "P1S",
+                "plate_family": plate_family_for_model(p.get("model")),
                 "asset": p.get("asset") or "printer-p1s.png",
                 "bed_mm": p.get("bed_mm") or [256.0, 256.0],
                 "max_z_mm": float(
@@ -702,7 +837,7 @@ class PrinterManager:
                     or printer_capabilities_for_model(p.get("model")).get("max_z_mm")
                     or 250.0
                 ),
-                "exclude_mm": p.get("exclude_mm") if p.get("exclude_mm") is not None else [0.0, 0.0, 18.0, 28.0],
+                "exclude_mm": list(resolve_exclude_mm(p.get("exclude_mm"))),
                 "has_smart_plug": p.get("smart_plug_id") is not None,
                 "capabilities": caps,
             })
@@ -993,16 +1128,7 @@ class PrinterManager:
             stage_label = "Failed"
 
         tray_now = (live or {}).get("tray_now") if connected else None
-        active_slot = None
-        if tray_now is not None:
-            try:
-                tn = int(tray_now)
-                if 0 <= tn < 16:
-                    active_slot = "A%d" % (tn + 1)
-                elif tn == 254:
-                    active_slot = "EXT"
-            except (TypeError, ValueError):
-                pass
+        active_slot = format_tray_now(tray_now, ams_units=ams_units_raw)
 
         res = {
             "printer_id": printer["id"],

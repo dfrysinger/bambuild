@@ -558,8 +558,9 @@ class WorkspaceHub:
             or printers.printer_capabilities_for_model((pr_sel or {}).get("model")).get("max_z_mm")
             or 250.0
         )
-        st["exclude_mm"] = [float(x) for x in ((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)]
+        st["exclude_mm"] = list(layout.resolve_exclude_mm((pr_sel or {}).get("exclude_mm")))
         st["selected_printer_model"] = (pr_sel or {}).get("model") or ""
+        st["plate_family"] = printers.plate_family_for_model((pr_sel or {}).get("model"))
         st["selected_printer_name"] = (pr_sel or {}).get("name") or ""
         return st
 
@@ -905,7 +906,7 @@ class WorkspaceHub:
                 pin_counts[pin["plate_id"]] = pin_counts.get(pin["plate_id"], 0) + 1
         pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
         bed_mm = tuple((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
-        excl_mm = tuple((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+        excl_mm = layout.resolve_exclude_mm((pr_sel or {}).get("exclude_mm"))
         sev_rank = {"error": 3, "warn": 2, "warning": 2, "info": 1, "clean": 0}
         out = []
         for pl in self.plates:
@@ -1051,7 +1052,7 @@ class WorkspaceHub:
                             source_path=summary_ctx.get("out_path") or cur_pl["file"],
                             plate_num=cur_pl["plate_num"],
                             bed_mm=summary_ctx.get("bed_mm") or layout.DEFAULT_BED_MM,
-                            exclude_mm=summary_ctx.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM,
+                            exclude_mm=layout.resolve_exclude_mm(summary_ctx.get("exclude_mm")),
                             lint_report=rep,
                         )
                         updated_sum["lint_status"] = rep.get("status", "ready")
@@ -2520,10 +2521,11 @@ class WorkspaceHub:
             extra = {"plate_id": pl["id"], "plate_num": pl["plate_num"], "plate_name": pl["name"]} if pl else {}
             pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id) if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator") else None
             bed_mm = [float(x) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)]
-            excl_mm = [float(x) for x in ((pr_sel or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)]
+            excl_mm = list(layout.resolve_exclude_mm((pr_sel or {}).get("exclude_mm")))
             extra["bed_mm"] = bed_mm
             extra["exclude_mm"] = excl_mm
             extra["printer_model"] = (pr_sel or {}).get("model") or ""
+            extra["plate_family"] = printers.plate_family_for_model((pr_sel or {}).get("model"))
             pt_info = self._prime_tower_for_plate_locked(pl, a, bed_mm=tuple(bed_mm))
             if pt_info is not None:
                 extra["prime_tower"] = pt_info
@@ -3238,7 +3240,7 @@ class WorkspaceHub:
             pn = int(body.get("plate_num") or pl["plate_num"])
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
             old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
 
             preloaded_meshes = None
@@ -3331,7 +3333,7 @@ class WorkspaceHub:
                     res["moved"] = res.get("imported", len(part_ids))
                     res["target_plate_num"] = tgt_pl["plate_num"]
                 else:
-                    res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn)
+                    res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn, bed_mm=bed_mm)
                     pref_pn = res.get("target_plate_num") or pn
             elif op == "visibility":
                 known_parts = self._known_parts_from_mesh(prev_mesh)
@@ -3627,7 +3629,7 @@ class WorkspaceHub:
             parts = (mesh or {}).get("parts") or []
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
             cur_model = str((pr or {}).get("model") or "").strip().upper()
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             viols = layout.detect_plate_violations(
@@ -3884,7 +3886,7 @@ class WorkspaceHub:
             mesh = pl.get("_loaded_mesh") if pl else None
             pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
         # Never borrow an unrelated currently-selected plate's mesh if pl wasn't loaded; read from pinned snapshot!
         if mesh is None:
             try:
@@ -4104,7 +4106,7 @@ class WorkspaceHub:
             pr = self.printer_mgr.get(printer_id)
             printer_model = str((pr or {}).get("model") or "").strip().upper()
             bed_mm = list((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = list((pr or {}).get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            excl_mm = list(layout.resolve_exclude_mm((pr or {}).get("exclude_mm")))
             timelapse = bool(body.get("timelapse", False))
             mesh = pl.get("_loaded_mesh") or (self.print_loaded_mesh if self.state.get("active_plate_id") == pl_id else None)
             parts = (mesh or {}).get("parts") or []
@@ -4168,7 +4170,7 @@ class WorkspaceHub:
             picks = manual_picks if manual_picks is not None else (self._manual_ams_picks.get(pl["id"] if pl else "") or {})
 
         bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-        excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+        excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
         with self.lock:
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
         viols = layout.detect_plate_violations(parts, bed_mm=bed_mm, exclude_mm=excl_mm, prime_tower=pt_info)
@@ -4604,7 +4606,7 @@ class WorkspaceHub:
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
             pr = self.printer_mgr.get(printer_id)
             bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = tuple(pr.get("exclude_mm") or layout.DEFAULT_EXCLUDE_MM)
+            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
             pt_print = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
             viols = layout.detect_plate_violations(
                 parts,

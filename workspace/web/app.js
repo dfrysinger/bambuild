@@ -2145,13 +2145,16 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       }
       if (pm) {
         if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) pm.bed_mm = st.bed_mm;
-        if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) pm.exclude_mm = st.exclude_mm;
+        if (Array.isArray(st.exclude_mm)) {
+          pm.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : pm.exclude_mm);
+        }
         if (st.selected_printer_model) pm.printer_model = st.selected_printer_model;
+        if (st.plate_family) pm.plate_family = st.plate_family;
         if (st.prime_tower !== undefined) pm.prime_tower = st.prime_tower;
         printMeta = pm;
         if (pm.bed_type) printView.setBedType?.(pm.bed_type);
-        if (pm.bed_mm || pm.exclude_mm || pm.printer_model) {
-          printView.setBedDimensions?.(pm.bed_mm, pm.exclude_mm, pm.printer_model);
+        if (pm.bed_mm || pm.exclude_mm || pm.plate_family) {
+          printView.setBedDimensions?.(pm.bed_mm, pm.exclude_mm, pm.plate_family);
         }
         platesUI?.renderPlatesDrawer();
         const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
@@ -2457,8 +2460,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     // Fast boot: as soon as initial state metadata arrives, mount the workspace chrome & live 3D build plate
     // in the last known world/perspective and dismiss the launch curtain — heavy 3D meshes & layers load in-canvas!
     if (!workspaceBooted && (st.has_print_world || st.has_assembly_world)) {
-      if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
-        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+      if (st.bed_mm || st.exclude_mm || st.plate_family) {
+        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       }
       if (st.bed_type) printView.setBedType?.(st.bed_type);
       const bootCam = targetWorld === 'print'
@@ -2470,8 +2473,8 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       await switchWorld(targetWorld, false, { skipLoad: true });
       dismissLaunchCurtain();
     } else if (targetWorld === 'print') {
-      if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
-        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+      if (st.bed_mm || st.exclude_mm || st.plate_family) {
+        printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       }
       if (st.bed_type) printView.setBedType?.(st.bed_type);
     }
@@ -2649,12 +2652,15 @@ async function applyRemoteState(st) {
     const prevPrinterId = state?.selected_printer_id;
     const prevBedKey = JSON.stringify([state?.bed_mm, state?.exclude_mm]);
     state = st;
-    if (st.bed_mm || st.exclude_mm || st.selected_printer_model) {
-      printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.selected_printer_model);
+    if (st.bed_mm || st.exclude_mm || st.plate_family) {
+      printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       if (printMeta) {
         if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) printMeta.bed_mm = st.bed_mm;
-        if (Array.isArray(st.exclude_mm) && st.exclude_mm.length >= 4) printMeta.exclude_mm = st.exclude_mm;
+        if (Array.isArray(st.exclude_mm)) {
+          printMeta.exclude_mm = st.exclude_mm.length >= 4 ? st.exclude_mm : (st.exclude_mm.length === 0 ? [0, 0, 0, 0] : printMeta.exclude_mm);
+        }
         if (st.selected_printer_model) printMeta.printer_model = st.selected_printer_model;
+        if (st.plate_family) printMeta.plate_family = st.plate_family;
       }
     }
     if (st.prime_tower !== undefined) {

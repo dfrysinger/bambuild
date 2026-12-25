@@ -30,7 +30,9 @@ MAX_ZIP_UNCOMPRESSED_BYTES = threemf.MAX_ZIP_UNCOMPRESSED_BYTES
 MAX_ZIP_ENTRY_RATIO = threemf.MAX_ZIP_ENTRY_RATIO
 ZIP_RATIO_CHECK_MIN_BYTES = threemf.ZIP_RATIO_CHECK_MIN_BYTES
 MAX_UNDO_DEPTH = 20
-PLATE_STRIDE_MM = 307.2  # 256 mm bed * 1.2 Bambu Studio plate spacing
+PLATE_STRIDE_MM = layout.plate_stride_x(layout.DEFAULT_BED_MM)  # 307.2 mm default (256 mm bed * 1.2)
+plate_stride_x = layout.plate_stride_x
+bed_center_xy = layout.bed_center_xy
 
 # Keys MUST match Bambu Studio's exact internal C++ BedType enum serialization strings
 # ("Textured PEI Plate", "High Temp Plate", "Supertack Plate", "Engineering Plate").
@@ -64,19 +66,20 @@ render_plate_thumb_from_file = plate_thumbs.render_plate_thumb_from_file
 _transform_obj_2d_for_thumb = plate_thumbs.transform_obj_2d_for_thumb
 
 
-def _plate_grid_origin(plate_num):
-    """Bambu Studio multi-plate grid origin (plate 1 at (0,0), plate 2 at (307.2, 0), etc.)."""
+def _plate_grid_origin(plate_num, bed_mm=layout.DEFAULT_BED_MM):
+    """Bambu Studio multi-plate grid origin (plate 1 at (0,0), plate 2 at (stride_x, 0), etc.)."""
     idx = max(0, int(plate_num) - 1)
     col = idx % 3
     row = idx // 3
-    return (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
+    sx, sy = layout.plate_stride_xy(bed_mm)
+    return (col * sx, row * sy)
 
 
-def _resolve_plate_origin(plate_num, plate_el, plate_items, ms_objs=None, persist=False):
+def _resolve_plate_origin(plate_num, plate_el, plate_items, ms_objs=None, persist=False, bed_mm=layout.DEFAULT_BED_MM):
     """Return the stable (po_x, po_y) world origin for `plate_num`.
 
     Plate 1 is ALWAYS anchored at (0.0, 0.0) so dragging a part off the bed never triggers a
-    spurious ±307.2 mm grid-cell jump. Higher plates honor persisted `bam_origin_x`/`bam_origin_y`
+    spurious ±stride grid-cell jump. Higher plates honor persisted `bam_origin_x`/`bam_origin_y`
     or infer their Bambu Studio cell once from non-parked items and optionally persist it.
     """
     if plate_el is not None:
@@ -100,11 +103,13 @@ def _resolve_plate_origin(plate_num, plate_el, plate_items, ms_objs=None, persis
                 active = non_parked
         xs = [threemf.parse_transform(it.get("transform"))[3] for it in active]
         ys = [threemf.parse_transform(it.get("transform"))[7] for it in active]
-        col = round(((sum(xs) / len(xs)) - 128.0) / PLATE_STRIDE_MM)
-        row = round(((sum(ys) / len(ys)) - 128.0) / PLATE_STRIDE_MM)
-        ox, oy = (col * PLATE_STRIDE_MM, row * PLATE_STRIDE_MM)
+        sx, sy = layout.plate_stride_xy(bed_mm)
+        cx_bed, cy_bed = layout.bed_center_xy(bed_mm)
+        col = round(((sum(xs) / len(xs)) - cx_bed) / sx)
+        row = round(((sum(ys) / len(ys)) - cy_bed) / sy)
+        ox, oy = (col * sx, row * sy)
     else:
-        ox, oy = _plate_grid_origin(plate_num)
+        ox, oy = _plate_grid_origin(plate_num, bed_mm=bed_mm)
     if persist and plate_el is not None:
         _set_meta(plate_el, "bam_origin_x", "%.3f" % ox)
         _set_meta(plate_el, "bam_origin_y", "%.3f" % oy)
@@ -244,9 +249,9 @@ def _next_numeric_id(used_ids):
     return str((max(nums) if nums else 100) + 1)
 
 
-def _read_3mf_parts_for_layout(path, plate_num):
+def _read_3mf_parts_for_layout(path, plate_num, bed_mm=None):
     """Load a plate's parts with compact 2D triangle projections for layout.py."""
-    asm = assembly.load(path, plate_num=plate_num)
+    asm = assembly.load(path, plate_num=plate_num, bed_mm=bed_mm)
     with zipfile.ZipFile(path, "r") as z:
         names = set(z.namelist())
         cfg = {}
@@ -1240,9 +1245,9 @@ class PlateWorkingSession:
                 self.geometry_rev += 1
             return self.revision
 
-    def get_plate_parts(self, plate_num):
+    def get_plate_parts(self, plate_num, bed_mm=None):
         self.flush_to_disk(wait=True)
-        return _read_3mf_parts_for_layout(self.working_path, plate_num)
+        return _read_3mf_parts_for_layout(self.working_path, plate_num, bed_mm=bed_mm)
 
     def get_skip_object_ids(self, plate_num):
         """Return object IDs that are hidden OR overflow-parked on `plate_num` (fast XML-only check)."""
@@ -1339,7 +1344,9 @@ class PlateWorkingSession:
 
         ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
         plate_items = [it for it in build_el if not target_oids or str(it.get("objectid")) in target_oids]
-        po_x, po_y = _resolve_plate_origin(plate_num, target_plate_el, plate_items, ms_objs=ms_objs, persist=True)
+        po_x, po_y = _resolve_plate_origin(
+            plate_num, target_plate_el, plate_items, ms_objs=ms_objs, persist=True, bed_mm=bed_mm
+        )
 
         updated = 0
         moved_objects = []
@@ -1527,8 +1534,8 @@ class PlateWorkingSession:
                                invalidate_plates=deleted_pnums)
         return {"ok": True, "deleted_plates": deleted_pnums, "revision": rev}
 
-    def move_parts_to_plate(self, source_plate_num, part_ids, target_plate_num):
-        parts = self.get_plate_parts(source_plate_num)
+    def move_parts_to_plate(self, source_plate_num, part_ids, target_plate_num, bed_mm=layout.DEFAULT_BED_MM):
+        parts = self.get_plate_parts(source_plate_num, bed_mm=bed_mm)
         want = set(part_ids)
         oids = {str(p.get("object_id") or "") for p in parts if _part_matches_ids(p, want)}
         if not oids:
@@ -1548,8 +1555,8 @@ class PlateWorkingSession:
                 _set_meta(tpl, "plater_id", str(target_plate_num))
                 _set_meta(tpl, "plater_name", "Plate %d" % target_plate_num)
 
-        src_ox, src_oy = _plate_grid_origin(source_plate_num)
-        dst_ox, dst_oy = _plate_grid_origin(target_plate_num)
+        src_ox, src_oy = _plate_grid_origin(source_plate_num, bed_mm=bed_mm)
+        dst_ox, dst_oy = _plate_grid_origin(target_plate_num, bed_mm=bed_mm)
         dx, dy = dst_ox - src_ox, dst_oy - src_oy
 
         for pl in ms_root.findall("plate"):
@@ -1578,7 +1585,8 @@ class PlateWorkingSession:
                         split_by_material=True, split_by_color=False,
                         bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM):
         """Duplicate selected parts to `count` total copies, placing collision-free."""
-        parts = self.get_plate_parts(plate_num)
+        exclude_mm = layout.resolve_exclude_mm(exclude_mm)
+        parts = self.get_plate_parts(plate_num, bed_mm=bed_mm)
         want = set(part_ids)
         sel = [p for p in parts if _part_matches_ids(p, want)]
         if not sel:
@@ -1624,7 +1632,7 @@ class PlateWorkingSession:
                 plate_els[pn] = pl
             return plate_els[pn]
 
-        src_po_x, src_po_y = _plate_grid_origin(plate_num)
+        src_po_x, src_po_y = _plate_grid_origin(plate_num, bed_mm=bed_mm)
         created_oids = []
 
         # Resolve packed group indices (1..k) -> actual destination plate numbers ONCE:
@@ -1658,7 +1666,7 @@ class PlateWorkingSession:
             new_it = copy.deepcopy(build_by_oid[src_oid])
             new_it.set("objectid", new_oid)
             tgt_pn = plate_num if not auto_pack else group_to_dest_pn.get(int(np_item["plate_num"]), plate_num)
-            dst_ox, dst_oy = _plate_grid_origin(tgt_pn)
+            dst_ox, dst_oy = _plate_grid_origin(tgt_pn, bed_mm=bed_mm)
             cur_m = threemf.parse_transform(new_it.get("transform"))
             cx, cy = float(src_part["center"][0]) + src_po_x, float(src_part["center"][1]) + src_po_y
             m = threemf.mat_mul(_mat_translate(-cx, -cy, 0.0), cur_m)
@@ -1705,7 +1713,7 @@ class PlateWorkingSession:
             for pi, pl_data in enumerate(plan["plates"], 1):
                 tgt_pn = group_to_dest_pn[pi]
                 tpl = get_or_create_plate(tgt_pn)
-                dst_ox, dst_oy = _plate_grid_origin(tgt_pn)
+                dst_ox, dst_oy = _plate_grid_origin(tgt_pn, bed_mm=bed_mm)
                 touched_plates.add(tgt_pn)
                 for item_pos in pl_data["items"]:
                     pid = item_pos["part_id"]
@@ -1797,7 +1805,10 @@ class PlateWorkingSession:
             # Source plate grid origin from build items being imported
             src_pl_el = next((pl for pl in s_ms.findall("plate") if int(_get_meta(pl, "plater_id", 1)) == int(src_plate_num)), None)
             src_items = [s_build_by_oid[o] for o in top_oids if o in s_build_by_oid]
-            src_ox, src_oy = _resolve_plate_origin(src_plate_num, src_pl_el, src_items, ms_objs=s_ms_by_oid, persist=False)
+            src_bed_mm = assembly._bed_mm_from_project_cfg(s_cfg) or bed_mm
+            src_ox, src_oy = _resolve_plate_origin(
+                src_plate_num, src_pl_el, src_items, ms_objs=s_ms_by_oid, persist=False, bed_mm=src_bed_mm
+            )
 
             # Collect any external sub-model bytes referenced by imported objects
             needed_submodels = {}
@@ -1870,7 +1881,9 @@ class PlateWorkingSession:
         dst_plate_oids = {str(_get_meta(mi, "object_id")) for mi in tpl.findall("model_instance") if _get_meta(mi, "object_id")}
         dst_items = [it for it in build_el if str(it.get("objectid")) in dst_plate_oids]
         dst_ms_objs = {str(o.get("id") or ""): o for o in ms_root.findall("object")}
-        dst_ox, dst_oy = _resolve_plate_origin(target_plate_num, tpl, dst_items, ms_objs=dst_ms_objs, persist=False)
+        dst_ox, dst_oy = _resolve_plate_origin(
+            target_plate_num, tpl, dst_items, ms_objs=dst_ms_objs, persist=False, bed_mm=bed_mm
+        )
 
         # Allocate unique sub-model paths AND globally unique inner <object id>s inside each imported sub-model!
         extra_files = {}
@@ -2078,6 +2091,7 @@ class PlateWorkingSession:
                     auto_rotate=True, split_by_material=True, split_by_color=False,
                     bed_mm=layout.DEFAULT_BED_MM, exclude_mm=layout.DEFAULT_EXCLUDE_MM):
         """Pack parts from specified plates (or all plates) onto the fewest possible plates."""
+        exclude_mm = layout.resolve_exclude_mm(exclude_mm)
         plates_info = assembly.inspect_3mf_plates(self.working_path)
         target_pnums = [int(x) for x in plate_nums] if plate_nums else [p["plate_num"] for p in plates_info]
         if not target_pnums:
@@ -2087,7 +2101,7 @@ class PlateWorkingSession:
         part_src_plate = {}
         want_pids = set(part_ids) if part_ids else None
         for pn in target_pnums:
-            for p in self.get_plate_parts(pn):
+            for p in self.get_plate_parts(pn, bed_mm=bed_mm):
                 if want_pids and not _part_matches_ids(p, want_pids):
                     continue
                 if not p.get("hidden") and not p.get("parked"):
@@ -2147,7 +2161,9 @@ class PlateWorkingSession:
             pl_oids = {str(_get_meta(mi, "object_id")) for mi in pl.findall("model_instance") if _get_meta(mi, "object_id")}
             pl_items = [build_by_oid[o] for o in pl_oids if o in build_by_oid]
             if pl_items:
-                src_origins[pn_i] = _resolve_plate_origin(pn_i, pl, pl_items, ms_objs=c_ms_objs, persist=False)
+                src_origins[pn_i] = _resolve_plate_origin(
+                    pn_i, pl, pl_items, ms_objs=c_ms_objs, persist=False, bed_mm=bed_mm
+                )
 
         # Remove moved objects from their old plates & prune stale empty plates before allocating overflow plates
         for pl in ms_root.findall("plate"):
@@ -2181,7 +2197,7 @@ class PlateWorkingSession:
                 _set_meta(pl, "plater_name", "Plate %d" % pn)
                 plate_els[pn] = pl
             tpl = plate_els[pn]
-            dst_ox, dst_oy = _plate_grid_origin(pn)
+            dst_ox, dst_oy = _plate_grid_origin(pn, bed_mm=bed_mm)
             thumb_objs = []
             for item_pos in pl_data["items"]:
                 p = part_by_pid[item_pos["part_id"]]
@@ -2191,7 +2207,7 @@ class PlateWorkingSession:
                 if oid:
                     seen_placed_oids.add(oid)
                 src_pn = part_src_plate[p["id"]]
-                src_ox, src_oy = src_origins.get(src_pn, _plate_grid_origin(src_pn))
+                src_ox, src_oy = src_origins.get(src_pn, _plate_grid_origin(src_pn, bed_mm=bed_mm))
                 if oid in build_by_oid:
                     cur_m = threemf.parse_transform(build_by_oid[oid].get("transform"))
                     cx = float(p["center"][0]) + src_ox

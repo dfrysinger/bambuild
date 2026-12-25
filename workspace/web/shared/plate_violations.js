@@ -82,6 +82,19 @@ function r2(v) {
   return Math.round(v * 100) / 100;
 }
 
+export function resolveExcludeMm(excludeMm, fallback = DEFAULT_EXCLUDE_MM) {
+  if (excludeMm == null) {
+    return [Number(fallback[0]) || 0.0, Number(fallback[1]) || 0.0, Number(fallback[2]) || 0.0, Number(fallback[3]) || 0.0];
+  }
+  if (Array.isArray(excludeMm)) {
+    if (excludeMm.length === 0) return [0.0, 0.0, 0.0, 0.0];
+    if (excludeMm.length >= 4) {
+      return [Number(excludeMm[0]) || 0.0, Number(excludeMm[1]) || 0.0, Number(excludeMm[2]) || 0.0, Number(excludeMm[3]) || 0.0];
+    }
+  }
+  return [0.0, 0.0, 0.0, 0.0];
+}
+
 export function detectPlateViolationsClient(parts, {
   bedMm = DEFAULT_BED_MM,
   excludeMm = DEFAULT_EXCLUDE_MM,
@@ -90,10 +103,7 @@ export function detectPlateViolationsClient(parts, {
 } = {}) {
   const bw = Number(bedMm?.[0] ?? 256.0);
   const bh = Number(bedMm?.[1] ?? 256.0);
-  const ex0 = Number(excludeMm?.[0] ?? 0.0);
-  const ey0 = Number(excludeMm?.[1] ?? 0.0);
-  const ex1 = Number(excludeMm?.[2] ?? 18.0);
-  const ey1 = Number(excludeMm?.[3] ?? 28.0);
+  const [ex0, ey0, ex1, ey1] = resolveExcludeMm(excludeMm);
 
   let ptRect = null;
   let ptH = 10.0;

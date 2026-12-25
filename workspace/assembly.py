@@ -468,12 +468,36 @@ def read_3mf_entry(path, entry_name):
     return None
 
 
-def _load_3mf(path, plate_num=None):
+def _bed_mm_from_project_cfg(cfg):
+    """Extract `(bed_w, bed_h)` from Bambu Studio `project_settings.config` `printable_area`, or None."""
+    if not isinstance(cfg, dict):
+        return None
+    area = cfg.get("printable_area")
+    if isinstance(area, list) and len(area) >= 3:
+        xs, ys = [], []
+        for pt in area:
+            parts = str(pt or "").lower().split("x")
+            if len(parts) != 2:
+                continue
+            try:
+                xs.append(float(parts[0]))
+                ys.append(float(parts[1]))
+            except ValueError:
+                return None
+        if xs and ys:
+            w, h = max(xs) - min(xs), max(ys) - min(ys)
+            if w > 0.0 and h > 0.0:
+                return (w, h)
+    return None
+
+
+def _load_3mf(path, plate_num=None, bed_mm=None):
     """Load a multi-object .3mf into normalized assembly dict + binary mesh buffers.
 
     When `plate_num` is given on a multi-plate Bambu Studio .3mf, loads only the objects
-    assigned to that plate and shifts the plate's Bambu grid offset (307.2 mm steps) back
-    to [0..256, 0..256] build-plate coordinates so it aligns 1:1 with Metadata/plate_N.gcode.
+    assigned to that plate and shifts the plate's Bambu grid offset (`bed_mm * 1.2` steps)
+    back to `[0..bed_w, 0..bed_h]` build-plate coordinates so it aligns 1:1 with
+    `Metadata/plate_N.gcode`.
     """
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
@@ -509,7 +533,9 @@ def _load_3mf(path, plate_num=None):
         if not build_items:
             build_items = [{"objectid": oid, "transform": _mat_identity()} for oid in root_objs]
 
-        # Optional per-plate filtering + Bambu multi-plate grid normalization (307.2 mm plate step)
+        # Optional per-plate filtering + Bambu multi-plate grid normalization (bed_mm * 1.2 plate step)
+        from workspace import layout as _layout
+        eff_bed_mm = bed_mm if bed_mm is not None else (_bed_mm_from_project_cfg(cfg) or _layout.DEFAULT_BED_MM)
         plate_offset = (0.0, 0.0)
         allow_empty_plate = False
         if plate_num is not None:
@@ -539,10 +565,11 @@ def _load_3mf(path, plate_num=None):
                         ys = [it["transform"][7] for it in active_items]
                         mx = sum(xs) / len(xs)
                         my = sum(ys) / len(ys)
-                        step = 307.2  # 256 mm P1S/X1C bed * 1.2 Bambu Studio plate spacing
-                        col = round((mx - 128.0) / step)
-                        row = round((my - 128.0) / step)
-                        po_x, po_y = (col * step, row * step)
+                        step_x, step_y = _layout.plate_stride_xy(eff_bed_mm)
+                        cx_bed, cy_bed = _layout.bed_center_xy(eff_bed_mm)
+                        col = round((mx - cx_bed) / step_x)
+                        row = round((my - cy_bed) / step_y)
+                        po_x, po_y = (col * step_x, row * step_y)
                     if po_x != 0.0 or po_y != 0.0:
                         plate_offset = (po_x, po_y)
                         shifted = []
@@ -882,11 +909,11 @@ def _finalize_assembly(path, fmt, parts, buffers, extra=None):
     return out
 
 
-def load(path, plate_num=None):
+def load(path, plate_num=None, bed_mm=None):
     """Load an assembly (.3mf, .stl, directory of .stl, .obj, or .glb/.gltf).
 
     On multi-plate Bambu Studio .3mf files, pass `plate_num` (1-based) to load only that
-    plate's objects normalized to [0..256, 0..256] build-plate coordinates.
+    plate's objects normalized to `[0..bed_w, 0..bed_h]` build-plate coordinates.
     """
     ap = os.path.abspath(os.path.expanduser(path))
     if not os.path.exists(ap):
@@ -895,7 +922,7 @@ def load(path, plate_num=None):
         return _load_stl_or_dir(ap)
     low = ap.lower()
     if low.endswith(".3mf"):
-        return _load_3mf(ap, plate_num=plate_num)
+        return _load_3mf(ap, plate_num=plate_num, bed_mm=bed_mm)
     if low.endswith(".stl"):
         return _load_stl_or_dir(ap)
     if low.endswith(".obj"):

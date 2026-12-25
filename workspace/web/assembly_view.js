@@ -210,7 +210,7 @@ export class AssemblyView {
     if (this.buildPlateMode) {
       this._bedMm = [256.0, 256.0];
       this._excludeMm = [0.0, 0.0, 18.0, 28.0];
-      this._printerModel = 'P1S';
+      this._plateFamily = 'p_series';
       this._hasCutterZone = true;
       this.originOffset = { cx: 128.0, cy: 128.0, cz: 0.0 };
 
@@ -1554,7 +1554,7 @@ export class AssemblyView {
     const px = bedW * 0.5 - cx;
     const pz = -(bedH * 0.5 - cy);
     if (this.bambuPlate) {
-      this.bambuPlate.setBedSize([bedW, bedH], this._printerModel);
+      this.bambuPlate.setBedSize([bedW, bedH], this._plateFamily);
       this.bambuPlate.group.position.set(px, 0, pz);
     }
     if (this.grid) {
@@ -1636,22 +1636,24 @@ export class AssemblyView {
     this.setCutterZoneAlert(this._cutterAlert);
   }
 
-  setBedDimensions(bedMm, excludeMm, printerModel = null) {
+  setBedDimensions(bedMm, excludeMm, plateFamily = null) {
     if (!this.buildPlateMode) return;
     const nextBed = (Array.isArray(bedMm) && bedMm.length >= 2)
       ? [Math.max(60, Number(bedMm[0]) || 256), Math.max(60, Number(bedMm[1]) || 256)]
       : this._bedMm;
-    const nextEx = (Array.isArray(excludeMm) && excludeMm.length >= 4)
-      ? [Number(excludeMm[0]) || 0, Number(excludeMm[1]) || 0, Number(excludeMm[2]) || 0, Number(excludeMm[3]) || 0]
+    const nextEx = Array.isArray(excludeMm)
+      ? (excludeMm.length >= 4
+        ? [Number(excludeMm[0]) || 0, Number(excludeMm[1]) || 0, Number(excludeMm[2]) || 0, Number(excludeMm[3]) || 0]
+        : (excludeMm.length === 0 ? [0, 0, 0, 0] : this._excludeMm))
       : this._excludeMm;
-    const nextModel = printerModel ? String(printerModel) : this._printerModel;
+    const nextFamily = plateFamily ? String(plateFamily) : this._plateFamily;
     const bedChanged = Math.abs(nextBed[0] - this._bedMm[0]) > 0.01 || Math.abs(nextBed[1] - this._bedMm[1]) > 0.01;
     const exChanged = nextEx.some((v, i) => Math.abs(v - (this._excludeMm[i] ?? 0)) > 0.01);
-    const modelChanged = nextModel !== this._printerModel;
-    if (!bedChanged && !exChanged && !modelChanged) return;
+    const familyChanged = nextFamily !== this._plateFamily;
+    if (!bedChanged && !exChanged && !familyChanged) return;
     this._bedMm = nextBed;
     this._excludeMm = nextEx;
-    this._printerModel = nextModel;
+    this._plateFamily = nextFamily;
     if (this.partMeshes.size === 0 && !this.slice3d) {
       this.originOffset = { cx: nextBed[0] * 0.5, cy: nextBed[1] * 0.5, cz: 0.0 };
     }
@@ -1726,11 +1728,15 @@ export class AssemblyView {
       if (Array.isArray(meta?.bed_mm) && meta.bed_mm.length >= 2) {
         this._bedMm = [Math.max(60, Number(meta.bed_mm[0]) || 256), Math.max(60, Number(meta.bed_mm[1]) || 256)];
       }
-      if (Array.isArray(meta?.exclude_mm) && meta.exclude_mm.length >= 4) {
-        this._excludeMm = meta.exclude_mm.slice(0, 4).map((v) => Number(v) || 0);
+      if (Array.isArray(meta?.exclude_mm)) {
+        if (meta.exclude_mm.length >= 4) {
+          this._excludeMm = meta.exclude_mm.slice(0, 4).map((v) => Number(v) || 0);
+        } else if (meta.exclude_mm.length === 0) {
+          this._excludeMm = [0, 0, 0, 0];
+        }
       }
-      if (meta?.printer_model) {
-        this._printerModel = String(meta.printer_model);
+      if (meta?.plate_family) {
+        this._plateFamily = String(meta.plate_family);
       }
     }
     const [minx, miny, minz, maxx, maxy, maxz] = meta.bbox;
@@ -2931,7 +2937,7 @@ export class AssemblyView {
     mat.uniforms.uCheckBed.value = hasBed ? 1.0 : 0.0;
     mat.uniforms.uCheckCutter.value = hasCutter ? 1.0 : 0.0;
     mat.uniforms.uCheckTower.value = hasTower ? 1.0 : 0.0;
-    const ex = this._excludeMm || this.meta?.exclude_mm || [0, 0, 0, 0];
+    const ex = this._excludeMm ?? this.meta?.exclude_mm ?? [0, 0, 0, 0];
     mat.uniforms.uCutterZone.value.set(Number(ex[0]) || 0, Number(ex[1]) || 0, Number(ex[2]) || 0, Number(ex[3]) || 0);
     const pt = this._primeTowerData;
     const tr = (pt?.brim_rect_mm && pt.brim_rect_mm.length >= 4)

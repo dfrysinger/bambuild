@@ -281,7 +281,7 @@ def save_my_spools(spools, path=None):
 
 
 def load_ams_spools(status_path=None):
-    """Read live AMS slots A1..A4 from cloud-status.json (best effort; returns [] when offline)."""
+    """Read live AMS slots (A1..D4, A1..A9/R1..R9, HT1..HT8) from cloud-status.json (best effort; [] when offline)."""
     p = status_path or (
         CLOUD_STATUS_PATH if CLOUD_STATUS_PATH != _DEFAULT_CLOUD_STATUS_PATH else status_store.status_file()
     )
@@ -291,10 +291,22 @@ def load_ams_spools(status_path=None):
     pr = c.get("print") if isinstance(c, dict) else None
     if not isinstance(pr, dict):
         return []
+    from workspace import printers as _printers
     ams = pr.get("ams") or {}
+    units = ams.get("ams") or []
+    has_regular_unit0, _, _, _ = _printers._ams_topology(units)
     out = []
-    for unit in ams.get("ams") or []:
+    for unit in units:
+        if not isinstance(unit, dict):
+            continue
+        try:
+            unit_id = int(unit.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        ams_type = _printers.parse_ams_type(unit)
         for tr in unit.get("tray") or []:
+            if not isinstance(tr, dict):
+                continue
             tid = tr.get("id")
             try:
                 slot_i = int(tid)
@@ -304,14 +316,19 @@ def load_ams_spools(status_path=None):
             tcol = tr.get("tray_color") or ""
             if not ttype and not tcol:
                 continue
+            slot_label = _printers.format_ams_slot(
+                unit_id, slot_i, ams_type=ams_type, has_regular_unit0=has_regular_unit0,
+            )
             sub = tr.get("tray_sub_brands") or ttype
             out.append({
-                "id": "ams-A%d" % (slot_i + 1),
-                "ams_slot": "A%d" % (slot_i + 1),
-                "brand": "AMS A%d" % (slot_i + 1),
+                "id": "ams-%s" % slot_label,
+                "ams_slot": slot_label,
+                "unit_id": unit_id,
+                "tray_id": slot_i,
+                "brand": "AMS %s" % slot_label,
                 "material": ttype or "PLA",
                 "filament": sub or ttype or "PLA",
-                "color": sub or ("Slot A%d" % (slot_i + 1)),
+                "color": sub or ("Slot %s" % slot_label),
                 "color_hex": normalize_hex(tcol[:6]),
                 "finish": infer_finish(sub, ttype, ""),
                 "remain_pct": tr.get("remain"),

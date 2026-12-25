@@ -951,6 +951,7 @@ class PrintOrchestrator:
             printer_model=printer_model,
         )
 
+        raw_excl = req.get("exclude_mm") if req.get("exclude_mm") is not None else pr.get("exclude_mm")
         slice_req = {
             "plate_id": req.get("plate_id"),
             "plate_label": req.get("plate_label"),
@@ -960,7 +961,7 @@ class PrintOrchestrator:
             "bed_type": bed_type,
             "printer_model": printer_model,
             "bed_mm": list(req.get("bed_mm") or pr.get("bed_mm") or [256.0, 256.0]),
-            "exclude_mm": list(req.get("exclude_mm") or pr.get("exclude_mm") or [0.0, 0.0, 18.0, 28.0]),
+            "exclude_mm": list(printers.resolve_exclude_mm(raw_excl)),
             "prime_tower": req.get("prime_tower"),
             "timelapse": timelapse,
             "skip_objects": skip_objects,

@@ -586,6 +586,118 @@ class ArchGuardsTest(unittest.TestCase):
             f"Frontend JS must NEVER fetch multipart/x-mixed-replace or /camera/stream (breaks WebKit): {bad_fetches}",
         )
 
+    # ==================== GUARD 6: SINGLE PRINTER SPEC & NO EXCLUDE_MM TRUTHINESS TRAP ====================
+
+    def test_guard6_single_printer_spec_and_no_exclude_mm_truthiness_trap(self):
+        from gui import slicer as gui_slicer
+        from workspace import printers as ws_printers
+
+        # 6a. Single canonical model normalizer (no duplicate alias tables outside workspace/printers.py)
+        self.assertIs(
+            gui_slicer.normalize_printer_model,
+            ws_printers.normalize_printer_model,
+            "gui.slicer.normalize_printer_model must alias workspace.printers.normalize_printer_model",
+        )
+
+        scan_roots = ("workspace", "gui", "cloud", "gcode_inspect")
+        forbidden_table_names = frozenset({
+            "_PRINTER_MODEL_ALIASES",
+            "_MODEL_ID_ALIASES",
+            "_MACHINE_JSON_MAP",
+            "MODEL_TO_MACHINE_PREFIX",
+            "PRINTER_SPECS",
+            "PRINTER_MODEL_CAPABILITIES",
+        })
+        bambu_model_keys = frozenset({
+            "A1_MINI", "A1", "A2L", "P1P", "P1S", "P2S", "P3C",
+            "X1", "X1C", "X1E", "X2D", "H2S", "H2D", "H2D_PRO", "H2C", "H3C",
+            "C12", "C11", "N1", "N7", "N10", "N11", "O1D", "O1S", "O1C",
+        })
+
+        def _is_exclude_mm_expr(node):
+            if isinstance(node, ast.Name) and node.id == "exclude_mm":
+                return True
+            if isinstance(node, ast.Attribute) and node.attr == "exclude_mm":
+                return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "exclude_mm":
+                    return True
+            if isinstance(node, ast.Subscript):
+                sl = node.slice
+                if isinstance(sl, ast.Constant) and sl.value == "exclude_mm":
+                    return True
+            return False
+
+        dup_tables = []
+        excl_or_bugs = []
+        for root_name in scan_roots:
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        src = fh.read()
+                    tree = ast.parse(src, filename=rel)
+                    for node in ast.walk(tree):
+                        # Guard 6a: duplicate Bambu model lookup dicts outside workspace/printers.py
+                        if rel != "workspace/printers.py":
+                            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+                                for tgt in node.targets:
+                                    if isinstance(tgt, ast.Name) and tgt.id in forbidden_table_names:
+                                        dup_tables.append(f"{rel}:{node.lineno}: {tgt.id}")
+                            if isinstance(node, ast.Dict):
+                                ks = {
+                                    k.value for k in node.keys
+                                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                                }
+                                if len(ks & bambu_model_keys) >= 4:
+                                    dup_tables.append(f"{rel}:{node.lineno}: dict with model keys {sorted(ks & bambu_model_keys)[:5]}")
+                        # Guard 6b: `exclude_mm or DEFAULT_EXCLUDE_MM` / `pr.get("exclude_mm") or ...` truthiness trap
+                        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+                            for val in node.values[:-1]:
+                                if _is_exclude_mm_expr(val):
+                                    excl_or_bugs.append(f"{rel}:{node.lineno}")
+                                    break
+
+        self.assertEqual(
+            dup_tables,
+            [],
+            f"Duplicate Bambu printer model lookup table(s) found outside workspace/printers.py: {dup_tables}",
+        )
+        self.assertEqual(
+            excl_or_bugs,
+            [],
+            f"exclude_mm truthiness bug (`exclude_mm or ...` clobbers `[]`) found at: {excl_or_bugs}",
+        )
+
+        # 6c. Frontend JS: no hardcoded Bambu model-ID alias table in bambu_plate.js,
+        # and no `excludeMm?.[2] ?? 18` / `exclude_mm || [` truthiness traps.
+        with open(os.path.join(WEB_DIR, "three", "bambu_plate.js"), "r", encoding="utf-8") as fh:
+            bp_clean = _strip_js_comments(fh.read())
+        self.assertIsNone(
+            re.search(r"""['"](?:N1|N7|O1D|O1S|O1C|O1E|O1C2|N10)['"]""", bp_clean),
+            "workspace/web/three/bambu_plate.js must NOT duplicate Bambu model-ID aliases; use plate_family",
+        )
+
+        js_excl_bugs = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            if re.search(r"excludeMm\?\.\[\s*2\s*\]\s*\?\?|exclude_mm\s*\|\|\s*\[", clean):
+                js_excl_bugs.append(rel)
+        self.assertEqual(
+            js_excl_bugs,
+            [],
+            f"Frontend JS exclude_mm empty-array fallback bug found in: {js_excl_bugs}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
