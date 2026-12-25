@@ -583,20 +583,55 @@ def resolve_filament_preset_for_model(printer_model, orig_fil_id=None, material=
     return None, None
 
 
-_STALE_MACHINE_OVERRIDE_KEYS = (
-    "extruder_nozzle_count", "extruder_nozzle_diameter", "extruder_nozzle_volume_type",
-    "extruder_nozzle_slot", "extruder_nozzle_stats", "extruder_ams_count",
-    "print_extruder_id", "print_extruder_variant",
-    "filament_nozzle_map", "filament_map", "filament_map_2",
-    "ams_nozzle_idx",
-)
-
 _MACHINE_CHAIN_SKIP_KEYS = frozenset({
     "include", "default_filament_profile", "default_print_profile",
     "upward_compatible_machine", "curr_bed_type",
     "enable_prime_tower", "wipe_tower_x", "wipe_tower_y",
     "printer_settings_id", "print_settings_id", "filament_settings_id",
+    "type", "name", "from", "instantiation", "inherits", "setting_id",
+    "compatible_printers", "compatible_prints",
+    "compatible_prints_condition", "compatible_printers_condition",
 })
+
+_ALL_MACHINE_KEYS_CACHE = {}
+
+
+def _all_bambu_machine_keys(sys_dir):
+    """Return cached union of all machine-owned keys across BambuStudio's BBL/machine/*.json presets."""
+    if not sys_dir:
+        return frozenset()
+    cached = _ALL_MACHINE_KEYS_CACHE.get(sys_dir)
+    if cached is not None:
+        return cached
+    mdir = os.path.join(sys_dir, "machine")
+    keys = set()
+    if os.path.isdir(mdir):
+        for fn in os.listdir(mdir):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(mdir, fn), "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    keys.update(d.keys())
+            except Exception:
+                pass
+    res = frozenset(k for k in keys if k not in _MACHINE_CHAIN_SKIP_KEYS)
+    _ALL_MACHINE_KEYS_CACHE[sys_dir] = res
+    return res
+
+
+def _is_stale_runtime_machine_key(key):
+    """True for BambuStudio GUI-persisted runtime nozzle/extruder/hardware-map keys tied to the source printer."""
+    if not isinstance(key, str):
+        return False
+    if key.startswith(("extruder_nozzle_", "extruder_ams_", "print_extruder_")):
+        return True
+    if key.startswith("filament_map") and key != "filament_map_mode":
+        return True
+    if key.startswith("filament_") and key.endswith("_map"):
+        return True
+    return key in ("print_compatible_printers", "nozzle_type", "ams_nozzle_idx")
 
 
 def _parse_printable_area_size(area):
@@ -727,48 +762,31 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
 
     new_cfg = dict(cfg)
     bw, bh = target_bed or embedded_bed or (256.0, 256.0)
-    if mchain.get("printable_area"):
-        new_cfg["printable_area"] = list(mchain["printable_area"])
-    else:
-        sw, sh = _format_num_str(bw), _format_num_str(bh)
-        new_cfg["printable_area"] = ["0x0", "%sx0" % sw, "%sx%s" % (sw, sh), "0x%s" % sh]
-
-    if "bed_exclude_area" in mchain:
-        new_cfg["bed_exclude_area"] = list(mchain["bed_exclude_area"])
-    elif exclude_mm is not None:
-        ex0, ey0, ex1, ey1 = _ws_printers.resolve_exclude_mm(exclude_mm)
-        if ex1 > ex0 + 0.1 and ey1 > ey0 + 0.1:
-            sx0, sy0 = _format_num_str(ex0), _format_num_str(ey0)
-            sx1, sy1 = _format_num_str(ex1), _format_num_str(ey1)
-            new_cfg["bed_exclude_area"] = ["%sx%s" % (sx0, sy0), "%sx%s" % (sx1, sy0), "%sx%s" % (sx1, sy1), "%sx%s" % (sx0, sy1)]
-        else:
-            new_cfg["bed_exclude_area"] = []
-
-    if mchain.get("printable_height"):
-        new_cfg["printable_height"] = mchain["printable_height"]
-    if mchain.get("default_wipe_tower_pos"):
-        new_cfg["default_wipe_tower_pos"] = mchain["default_wipe_tower_pos"]
 
     proc_name = None
     proc_path = None
     if model_differs and target_model:
+        # Schema-driven machine swap:
+        # 1. Remove ALL machine-owned keys from ANY Bambu machine preset (so source-only keys
+        #    like bed_heat_soak_area / aux_fan_independent_control / unprintable_filament_types
+        #    never leak into a target printer that omits them) + all runtime nozzle/map arrays.
+        for ak in _all_bambu_machine_keys(sys_dir):
+            new_cfg.pop(ak, None)
+        for rk in [k for k in new_cfg.keys() if _is_stale_runtime_machine_key(k)]:
+            new_cfg.pop(rk, None)
+
+        # 2. Apply the full resolved target machine preset chain.
+        for mk, mv in mchain.items():
+            if mk in _MACHINE_CHAIN_SKIP_KEYS:
+                continue
+            new_cfg[mk] = list(mv) if isinstance(mv, list) else mv
+
         if mchain.get("printer_model"):
             new_cfg["printer_model"] = mchain["printer_model"]
         elif _ws_printers.slicer_machine_name_for_model(target_model):
             new_cfg["printer_model"] = _ws_printers.slicer_machine_name_for_model(target_model)
         if mach_name:
             new_cfg["printer_settings_id"] = mach_name
-
-        # Sync ALL target machine keys (master_extruder_id, handle_hotend_as_extruder,
-        # hotend_heating/cooling_rate, nozzle_diameter, extruder_max_nozzle_count, etc.)
-        # and clear stale source-machine nozzle/extruder runtime arrays (e.g. 1-nozzle
-        # extruder_nozzle_count=['1'] that causes H2D/H3C/P3C "No valid nozzle found").
-        for mk, mv in mchain.items():
-            if mk in _MACHINE_CHAIN_SKIP_KEYS:
-                continue
-            new_cfg[mk] = list(mv) if isinstance(mv, list) else mv
-        for sk in _STALE_MACHINE_OVERRIDE_KEYS:
-            new_cfg.pop(sk, None)
         if mchain.get("printer_extruder_id"):
             new_cfg["print_extruder_id"] = list(mchain["printer_extruder_id"])
         if mchain.get("printer_extruder_variant"):
@@ -805,6 +823,28 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                 )
                 new_fil_ids.append(fnm or orig_fid)
             new_cfg["filament_settings_id"] = new_fil_ids
+
+    if mchain.get("printable_area"):
+        new_cfg["printable_area"] = list(mchain["printable_area"])
+    else:
+        sw, sh = _format_num_str(bw), _format_num_str(bh)
+        new_cfg["printable_area"] = ["0x0", "%sx0" % sw, "%sx%s" % (sw, sh), "0x%s" % sh]
+
+    if "bed_exclude_area" in mchain:
+        new_cfg["bed_exclude_area"] = list(mchain["bed_exclude_area"])
+    elif exclude_mm is not None:
+        ex0, ey0, ex1, ey1 = _ws_printers.resolve_exclude_mm(exclude_mm)
+        if ex1 > ex0 + 0.1 and ey1 > ey0 + 0.1:
+            sx0, sy0 = _format_num_str(ex0), _format_num_str(ey0)
+            sx1, sy1 = _format_num_str(ex1), _format_num_str(ey1)
+            new_cfg["bed_exclude_area"] = ["%sx%s" % (sx0, sy0), "%sx%s" % (sx1, sy0), "%sx%s" % (sx1, sy1), "%sx%s" % (sx0, sy1)]
+        else:
+            new_cfg["bed_exclude_area"] = []
+
+    if mchain.get("printable_height"):
+        new_cfg["printable_height"] = mchain["printable_height"]
+    if mchain.get("default_wipe_tower_pos"):
+        new_cfg["default_wipe_tower_pos"] = mchain["default_wipe_tower_pos"]
 
     pt_xy = prime_tower.get("wipe_tower_xy") if isinstance(prime_tower, dict) else None
     if isinstance(pt_xy, (list, tuple)) and len(pt_xy) >= 2:

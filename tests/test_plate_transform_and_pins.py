@@ -1523,15 +1523,23 @@ class PlateTransformAndPinTests(unittest.TestCase):
             if settings:
                 self.assertTrue(any("A1 mini" in os.path.basename(p) for p in settings))
 
-            # Retargeting a 1-nozzle P1S project with stale extruder_nozzle_count=['1'] onto
-            # dual-nozzle H2D must strip stale nozzle arrays and sync H2D's master_extruder_id='2'.
+            # Retargeting a 1-nozzle P1S project with stale runtime nozzle/map arrays onto
+            # dual-nozzle H2D must strip all stale keys while preserving user project settings.
             p1s_stale = dict(p1s_cfg, **{
                 "extruder_nozzle_count": ["1"],
                 "extruder_nozzle_diameter": ["0.4"],
                 "extruder_nozzle_volume_type": ["Standard"],
+                "extruder_nozzle_stats_new": ["Standard#1"],
                 "print_extruder_id": ["1", "1"],
                 "master_extruder_id": "1",
                 "filament_nozzle_map": ["1", "1"],
+                "filament_diameter_map": ["0.4", "0.4"],
+                "filament_volume_map": ["0", "0"],
+                "filament_map_mode": "Auto For Flush",
+                "print_compatible_printers": ["Bambu Lab P1S 0.4 nozzle"],
+                "nozzle_type": ["stainless_steel", "stainless_steel"],
+                "sparse_infill_density": "25%",
+                "curr_bed_type": "Textured PEI Plate",
             })
             src_h2d = os.path.join(td, "p1s_stale.3mf")
             _make_multi_subpart_3mf(src_h2d, plate1_xy=(90.0, 90.0))
@@ -1546,11 +1554,51 @@ class PlateTransformAndPinTests(unittest.TestCase):
             )
             with zipfile.ZipFile(out_h2d, "r") as z:
                 hcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
-            self.assertNotIn("extruder_nozzle_count", hcfg)
-            self.assertNotIn("extruder_nozzle_diameter", hcfg)
-            self.assertNotIn("filament_nozzle_map", hcfg)
+            for removed_k in (
+                "extruder_nozzle_count", "extruder_nozzle_diameter", "extruder_nozzle_stats_new",
+                "filament_nozzle_map", "filament_diameter_map", "filament_volume_map",
+                "print_compatible_printers", "nozzle_type",
+            ):
+                self.assertNotIn(removed_k, hcfg)
+            self.assertEqual(hcfg.get("filament_map_mode"), "Auto For Flush")
+            self.assertEqual(hcfg.get("sparse_infill_density"), "25%")
+            self.assertEqual(hcfg.get("curr_bed_type"), "Textured PEI Plate")
             self.assertEqual(hcfg.get("nozzle_diameter"), ["0.4", "0.4"])
             self.assertEqual(str(hcfg.get("master_extruder_id")), "2")
+
+            # Reverse cross-architecture swap (H3C -> A1_MINI): source-only machine keys
+            # absent in A1_MINI (aux_fan_independent_control, bed_heat_soak_area,
+            # unprintable_filament_types, etc.) must be stripped cleanly with zero bleed.
+            h3c_cfg = {
+                "printer_model": "Bambu Lab H3C",
+                "printer_settings_id": "Bambu Lab H3C 0.4 nozzle",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "330x0", "330x320", "0x320"],
+                "bed_exclude_area": [],
+                "printable_height": "325",
+                "handle_hotend_as_extruder": "1",
+                "aux_fan_independent_control": "1",
+                "bed_heat_soak_area": ["0x0", "100x0", "100x100", "0x100"],
+                "unprintable_filament_types": ["TPU"],
+                "sparse_infill_density": "18%",
+            }
+            src_h3c = os.path.join(td, "h3c_src.3mf")
+            _make_multi_subpart_3mf(src_h3c, plate1_xy=(90.0, 90.0))
+            plate_ops._atomic_rewrite_3mf(
+                src_h3c, src_h3c, {"Metadata/project_settings.config": json.dumps(h3c_cfg).encode("utf-8")}
+            )
+            out_a1m, _ = gui_slicer._apply_target_printer_for_cli(
+                src_h3c, 1, td,
+                printer_model="A1_MINI",
+                bed_mm=(180.0, 180.0),
+                exclude_mm=(0.0, 0.0, 0.0, 0.0),
+            )
+            with zipfile.ZipFile(out_a1m, "r") as z:
+                acfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            for src_only_k in ("aux_fan_independent_control", "bed_heat_soak_area", "unprintable_filament_types"):
+                self.assertNotIn(src_only_k, acfg)
+            self.assertEqual(acfg.get("printable_area"), ["0x0", "180x0", "180x180", "0x180"])
+            self.assertEqual(acfg.get("sparse_infill_density"), "18%")
 
     def test_persisted_cli_violations_survive_poll_and_clear_on_edit(self):
         with tempfile.TemporaryDirectory() as td:
