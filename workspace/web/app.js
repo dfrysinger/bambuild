@@ -79,6 +79,7 @@ function isMobileViewport() {
 function setHudHidden(hidden) {
   hudHidden = !!hidden;
   if (hudHidden) {
+    if (mobDrawer) setMobDrawer(null);
     $('color-menu-pop')?.classList.add('hidden');
     $('btn-color-menu')?.classList.remove('active');
   }
@@ -86,6 +87,10 @@ function setHudHidden(hidden) {
 }
 
 function toggleHud() {
+  if (mobDrawer) {
+    setMobDrawer(null);
+    return;
+  }
   const cmPop = $('color-menu-pop');
   if (cmPop && !cmPop.classList.contains('hidden')) {
     closeColorMenu();
