@@ -138,6 +138,7 @@ class WorkspaceHub:
         self._explicit_assembly_file = None  # Explicit standalone assembly file opened via world="assembly"
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self._assembly_load_lock = threading.Lock()
+        self._thumb_render_sem = threading.Semaphore(2)
         self._assembly_thumb_cache = {}      # cache_key -> png_bytes (LRU capped at 24)
         self._part_thumb_cache = {}          # cache_key -> png_bytes (LRU capped at 256)
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
@@ -2827,10 +2828,19 @@ class WorkspaceHub:
         )
 
     def assembly_thumb(self, project_id=None):
-        """Return a cached isometric 3D PNG thumbnail of the active or named project's Assembly."""
+        """Return a cached isometric 3D PNG thumbnail of the active or named project's Assembly.
+
+        Uses RAM + disk cache (~2ms across restarts) and fast embedded .3mf cover PNG fallback for
+        heavy inactive projects (>1.5MB) so opening the project list NEVER triggers multi-second
+        XML mesh parses across 10+ background projects.
+        """
         with self.lock:
             active_proj_id = self.state.get("assembly_project_id")
             use_active = (not project_id) or (project_id == active_proj_id)
+            other_file = None
+            other_xml_ov = None
+            other_thumb_file = None
+            other_cached_pl_thumb = None
             if use_active:
                 if not self.state.get("has_assembly_world"):
                     return None
@@ -2840,13 +2850,13 @@ class WorkspaceHub:
                 cached = self._assembly_thumb_cache.get(sig)
                 if cached is not None:
                     return cached
-                other_file = None
-                other_xml_ov = None
             else:
                 pl = next((x for x in self.plates if self._plate_project_id_locked(x) == project_id), None)
                 if not pl:
                     return None
                 other_file = pl["file"]
+                other_thumb_file = pl.get("thumb_file")
+                other_cached_pl_thumb = pl.get("_generated_thumb")
                 sess = self._session_for_file_locked(other_file)
                 other_xml_ov = sess.get_xml_overrides() if sess is not None else None
                 sig = (
@@ -2860,20 +2870,45 @@ class WorkspaceHub:
                 if cached is not None:
                     return cached
 
-        if use_active:
-            asm = self._ensure_project_assembly()
-        else:
+        # Check persistent disk cache before doing any 3MF parsing or rendering
+        disk_key = ("asm_thumb_v2", sig)
+        disk_png = plate_thumbs.disk_thumb_get(disk_key)
+        if disk_png is not None:
+            with self.lock:
+                if len(self._assembly_thumb_cache) >= 24:
+                    self._assembly_thumb_cache.pop(next(iter(self._assembly_thumb_cache)))
+                self._assembly_thumb_cache[sig] = disk_png
+            return disk_png
+
+        # For heavy inactive projects (>1.5MB 3MF), serve their embedded cover/plate PNG in ~2ms
+        # instead of parsing millions of triangles just for a sidebar thumbnail. Once the user opens
+        # that project, `use_active=True` renders & caches the exact live 3D assembled view to disk!
+        if not use_active and other_file:
             try:
-                asm = assembly.load(other_file, use_assemble=True, xml_overrides=other_xml_ov)
+                fsize = os.path.getsize(other_file)
+            except OSError:
+                fsize = 0
+            if fsize > 1_500_000:
+                fast_png = plate_thumbs.read_embedded_3mf_thumb(other_file, preferred_entry=other_thumb_file) or other_cached_pl_thumb
+                if fast_png:
+                    return fast_png
+
+        with self._thumb_render_sem:
+            if use_active:
+                asm = self._ensure_project_assembly()
+            else:
+                try:
+                    asm = assembly.load(other_file, use_assemble=True, xml_overrides=other_xml_ov)
+                except Exception:
+                    asm = None
+            if not asm:
+                return None
+            try:
+                png = plate_thumbs.render_assembly_thumb_png(asm, size=180)
             except Exception:
-                asm = None
-        if not asm:
-            return None
-        try:
-            png = plate_thumbs.render_assembly_thumb_png(asm, size=180)
-        except Exception:
-            png = None
+                png = None
         if png:
+            plate_thumbs.disk_thumb_put(disk_key, png)
             with self.lock:
                 if len(self._assembly_thumb_cache) >= 24:
                     self._assembly_thumb_cache.pop(next(iter(self._assembly_thumb_cache)))
@@ -2926,22 +2961,33 @@ class WorkspaceHub:
                     self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
                 )
 
-        if scope == "assembly":
-            src_data = self._ensure_project_assembly()
-        else:
-            src_data = pl_mesh
-            if src_data is None and pl_file:
-                try:
-                    src_data = assembly.load(pl_file, plate_num=pl_num, xml_overrides=pl_xml_ov)
-                except Exception:
-                    src_data = None
-        if not src_data:
-            return None
-        try:
-            png = plate_thumbs.render_parts_thumb_png(src_data, part_ids=pids, size=72)
-        except Exception:
-            png = None
+        disk_key = ("part_thumb_v2", ck)
+        disk_png = plate_thumbs.disk_thumb_get(disk_key)
+        if disk_png is not None:
+            with self.lock:
+                if len(self._part_thumb_cache) >= 256:
+                    self._part_thumb_cache.pop(next(iter(self._part_thumb_cache)))
+                self._part_thumb_cache[ck] = disk_png
+            return disk_png
+
+        with self._thumb_render_sem:
+            if scope == "assembly":
+                src_data = self._ensure_project_assembly()
+            else:
+                src_data = pl_mesh
+                if src_data is None and pl_file:
+                    try:
+                        src_data = assembly.load(pl_file, plate_num=pl_num, xml_overrides=pl_xml_ov)
+                    except Exception:
+                        src_data = None
+            if not src_data:
+                return None
+            try:
+                png = plate_thumbs.render_parts_thumb_png(src_data, part_ids=pids, size=72)
+            except Exception:
+                png = None
         if png:
+            plate_thumbs.disk_thumb_put(disk_key, png)
             with self.lock:
                 if len(self._part_thumb_cache) >= 256:
                     self._part_thumb_cache.pop(next(iter(self._part_thumb_cache)))

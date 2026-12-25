@@ -1442,6 +1442,7 @@ export function createPlatesUI(ctx) {
           if (!img) {
             img = document.createElement('img');
             img.alt = '';
+            img.loading = 'lazy';
             img.decoding = 'async';
             img.src = thumbUrl;
             thumbImgCache.set(thumbUrl, img);
@@ -1950,6 +1951,7 @@ export function createPlatesUI(ctx) {
             if (!img) {
               img = document.createElement('img');
               img.alt = '';
+              img.loading = 'lazy';
               img.decoding = 'async';
               img.src = asmThumbUrl;
               thumbImgCache.set(asmThumbUrl, img);
