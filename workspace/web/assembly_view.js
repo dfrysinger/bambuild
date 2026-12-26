@@ -12,6 +12,7 @@ import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.j
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
 import { analyzeMeshSnapFace } from './three/snap_geometry.js';
+import { pickSubRegionAtTri } from './three/mesh_subparts.js';
 
 const DEFAULT_FINISHES = {
   matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
@@ -1762,6 +1763,7 @@ export class AssemblyView {
 
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
+    this.setSubRegionHighlight?.(null);
     this.clearViolationHighlight();
     this._modelBox = null;
     this._liveRotOrigin = null;
@@ -3710,6 +3712,201 @@ export class AssemblyView {
     }
     if (!meshes.length) return null;
     return analyzeMeshSnapFace(meshes, pointWorld, normalWorld, this.originOffset);
+  }
+
+  pickSubRegionAtClient(clientX, clientY) {
+    if (!this.modelRoot.visible) return null;
+    this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+    const hits = this._raycastPartsFast();
+    if (!hits || !hits.length) return null;
+    const h = hits[0];
+    const partId = h.object?.userData?.partId || null;
+    const rec = partId ? this.partMeshes.get(partId) : null;
+    if (!rec?.mesh?.geometry || h.faceIndex == null) return null;
+    const geom = rec.mesh.geometry;
+    const origTri = geom.index
+      ? Math.floor(geom.index.getX(h.faceIndex * 3) / 3)
+      : h.faceIndex;
+    const region = pickSubRegionAtTri(geom, origTri, rec.hiddenTriMask || null);
+    if (!region) return null;
+    return {
+      partId,
+      partName: rec.meta?.name || partId,
+      ...region,
+    };
+  }
+
+  pickSubRegionBySeed(partId, seedTri) {
+    const rec = partId ? this.partMeshes.get(partId) : null;
+    if (!rec?.mesh?.geometry) return null;
+    const region = pickSubRegionAtTri(rec.mesh.geometry, seedTri, rec.hiddenTriMask || null);
+    if (!region) return null;
+    return {
+      partId,
+      partName: rec.meta?.name || partId,
+      ...region,
+    };
+  }
+
+  setSubRegionHighlight(partId, triIndices) {
+    if (this._subRegionOverlay) {
+      this._subRegionOverlay.parent?.remove(this._subRegionOverlay);
+      this._disposeObject3D(this._subRegionOverlay, { disposeGeos: true });
+      this._subRegionOverlay = null;
+    }
+    if (!partId || !triIndices?.length) {
+      this.markDirty(2);
+      return;
+    }
+    const rec = this.partMeshes.get(partId);
+    const srcPos = rec?.mesh?.geometry?.attributes?.position;
+    if (!rec || !srcPos) return;
+    const srcNorm = rec.mesh.geometry.attributes.normal;
+    const n = triIndices.length;
+    const posOut = new Float32Array(n * 9);
+    const normOut = srcNorm ? new Float32Array(n * 9) : null;
+    const pArr = srcPos.array;
+    const nArr = srcNorm ? srcNorm.array : null;
+    for (let i = 0; i < n; i++) {
+      const t = triIndices[i];
+      const so = t * 9;
+      const doff = i * 9;
+      for (let k = 0; k < 9; k++) {
+        posOut[doff + k] = pArr[so + k];
+        if (normOut) normOut[doff + k] = nArr[so + k];
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(posOut, 3));
+    if (normOut) geo.setAttribute('normal', new THREE.BufferAttribute(normOut, 3));
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.52,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const ov = new THREE.Mesh(geo, mat);
+    ov.renderOrder = 320;
+    ov.userData.isSubRegionOverlay = true;
+    rec.mesh.add(ov);
+    this._subRegionOverlay = ov;
+    this.markDirty(2);
+  }
+
+  _applyHiddenTriMask(partId) {
+    const rec = this.partMeshes.get(partId);
+    const geom = rec?.mesh?.geometry;
+    if (!rec || !geom?.attributes?.position) return;
+    const pos = geom.attributes.position;
+    const pArr = pos.array;
+    const nTris = Math.floor(pos.count / 3);
+    const mask = rec.hiddenTriMask;
+    let hiddenCount = 0;
+    if (mask) {
+      for (let t = 0; t < nTris; t++) {
+        if (mask[t]) hiddenCount += 1;
+      }
+    }
+    if (!hiddenCount) {
+      geom.setIndex(null);
+      geom.computeBoundingBox();
+      geom.computeBoundingSphere();
+      rec.hiddenTriCount = 0;
+    } else {
+      const visTris = nTris - hiddenCount;
+      const idx = new Uint32Array(visTris * 3);
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      let w = 0;
+      for (let t = 0; t < nTris; t++) {
+        if (mask[t]) continue;
+        const v0 = t * 3;
+        idx[w++] = v0;
+        idx[w++] = v0 + 1;
+        idx[w++] = v0 + 2;
+        const o = t * 9;
+        for (let c = 0; c < 3; c++) {
+          const x = pArr[o + c * 3], y = pArr[o + c * 3 + 1], z = pArr[o + c * 3 + 2];
+          if (x < minX) minX = x; if (x > maxX) maxX = x;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+          if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        }
+      }
+      geom.setIndex(new THREE.BufferAttribute(idx, 1));
+      if (!geom.boundingBox) geom.boundingBox = new THREE.Box3();
+      if (Number.isFinite(minX)) {
+        geom.boundingBox.min.set(minX, minY, minZ);
+        geom.boundingBox.max.set(maxX, maxY, maxZ);
+        if (!geom.boundingSphere) geom.boundingSphere = new THREE.Sphere();
+        geom.boundingBox.getBoundingSphere(geom.boundingSphere);
+      }
+      rec.hiddenTriCount = hiddenCount;
+    }
+    this._updateModelBounds();
+    this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  hideSubRegionTriangles(partId, triIndices) {
+    const rec = this.partMeshes.get(partId);
+    const pos = rec?.mesh?.geometry?.attributes?.position;
+    if (!rec || !pos || !triIndices?.length) return false;
+    const nTris = Math.floor(pos.count / 3);
+    if (!rec.hiddenTriMask || rec.hiddenTriMask.length !== nTris) {
+      rec.hiddenTriMask = new Uint8Array(nTris);
+    }
+    let changed = false;
+    for (let i = 0; i < triIndices.length; i++) {
+      const t = triIndices[i];
+      if (t >= 0 && t < nTris && !rec.hiddenTriMask[t]) {
+        rec.hiddenTriMask[t] = 1;
+        changed = true;
+      }
+    }
+    if (changed) this._applyHiddenTriMask(partId);
+    return changed;
+  }
+
+  unhideSubRegionTriangles(partId, triIndices) {
+    const rec = this.partMeshes.get(partId);
+    if (!rec?.hiddenTriMask || !triIndices?.length) return false;
+    let changed = false;
+    for (let i = 0; i < triIndices.length; i++) {
+      const t = triIndices[i];
+      if (t >= 0 && t < rec.hiddenTriMask.length && rec.hiddenTriMask[t]) {
+        rec.hiddenTriMask[t] = 0;
+        changed = true;
+      }
+    }
+    if (changed) this._applyHiddenTriMask(partId);
+    return changed;
+  }
+
+  restoreAllHiddenSubRegions(partId = null) {
+    let any = false;
+    for (const [pid, rec] of this.partMeshes) {
+      if (partId && pid !== partId) continue;
+      if (rec?.hiddenTriCount > 0 && rec.hiddenTriMask) {
+        rec.hiddenTriMask.fill(0);
+        this._applyHiddenTriMask(pid);
+        any = true;
+      }
+    }
+    return any;
+  }
+
+  getPartHiddenTriCount(partId) {
+    return this.partMeshes.get(partId)?.hiddenTriCount || 0;
+  }
+
+  getPartTriCount(partId) {
+    const pos = this.partMeshes.get(partId)?.mesh?.geometry?.attributes?.position;
+    return pos ? Math.floor(pos.count / 3) : 0;
   }
 
   clearToolOverlay() {

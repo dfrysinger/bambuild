@@ -410,6 +410,22 @@ export function bindViewportInput() {
       return;
     }
 
+    // Sub-part drill-in mode: single tap jumps between sub-regions or exits on empty canvas,
+    // while keeping 1-Hand Pan / Zoom (Tap + Tap-Hold-Drag) working cleanly on touch!
+    if (this.view3dMode === 'model' && this.cb.isSubPartMode?.() && this.cb.onSubPartTap) {
+      if (isTouch) {
+        this._lastTap = { t: performance.now(), x: cx, y: cy };
+        clearSingleTap();
+        this._singleTapTimer = setTimeout(() => {
+          this._singleTapTimer = null;
+          this.cb.onSubPartTap(cx, cy);
+        }, 260);
+        return;
+      }
+      this.cb.onSubPartTap(cx, cy);
+      return;
+    }
+
     // One-handed Apple Multi-Select Mode: every tap on a part immediately toggles it (zero 270ms wait!),
     // while tapping empty canvas records _lastTap (for 1-Hand Pan/Zoom) and NEVER clears selection or hides HUD!
     if (this.view3dMode === 'model' && this.cb.isMultiSelectMode?.()) {
@@ -650,10 +666,11 @@ export function bindViewportInput() {
       }
 
       // Direct XY drag OR hold-anchor for 2-finger multi-select on any part (selected OR unselected!)
-      // In one-handed Multi-Select Mode, skip part_drag so 1-finger drag always orbits freely around the model!
+      // In one-handed Multi-Select Mode or Sub-Part Drill-In, skip part_drag so 1-finger drag always orbits freely!
       const pickActive = Boolean(this.cb.isPickModeActive?.());
       const multiMode = Boolean(this.cb.isMultiSelectMode?.());
-      const hitTouchPart = (!pickActive && this.view3dMode === 'model')
+      const subPartMode = Boolean(this.cb.isSubPartMode?.());
+      const hitTouchPart = (!pickActive && !subPartMode && this.view3dMode === 'model')
         ? pickAssemblyPartAt(e.clientX, e.clientY)
         : null;
       if (!multiMode && hitTouchPart && this.selectedIds.has(hitTouchPart)) {
@@ -761,7 +778,7 @@ export function bindViewportInput() {
     }
 
     // Desktop mouse: Direct XY drag on already-selected part in Print Model or Project Assembly view (plain Left drag)
-    const pickActiveMouse = Boolean(this.cb.isPickModeActive?.());
+    const pickActiveMouse = Boolean(this.cb.isPickModeActive?.()) || Boolean(this.cb.isSubPartMode?.());
     if (!pickActiveMouse && e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
@@ -1191,10 +1208,19 @@ export function bindViewportInput() {
         this.cb.onCameraChange(this.getCameraState());
         return;
       }
-      // Quick second tap without drag = Double-Tap -> zoom into pin or tapped 3D point
+      // Quick second tap without drag = Double-Tap -> zoom into pin, drill into part sub-region, or zoom to 3D point
       const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 28);
       if (pinHit && this.cb.onDoubleClickPin) {
         this.cb.onDoubleClickPin(pinHit.pin);
+        return;
+      }
+      if (
+        this.view3dMode === 'model'
+        && !this.cb.isPickModeActive?.()
+        && !this.cb.isMultiSelectMode?.()
+        && this.cb.onDoubleTapPart
+        && this.cb.onDoubleTapPart(e.clientX, e.clientY)
+      ) {
         return;
       }
       const pt = this._smartPivotPoint(e);
@@ -1237,11 +1263,20 @@ export function bindViewportInput() {
   this._onWindowBlur = resetNav;
   window.addEventListener('blur', this._onWindowBlur);
 
-  // Double-click any pin to zoom into it (+ jump to its layer/timeline!), or double-click a part to frame it
+  // Double-click any pin to zoom into it, double-click a part to drill into sub-parts (or frame), or empty canvas to fit
   dom.addEventListener('dblclick', (e) => {
     const pinHit = this._hitPinAtClient(e.clientX, e.clientY, 24);
     if (pinHit && this.cb.onDoubleClickPin) {
       this.cb.onDoubleClickPin(pinHit.pin);
+      return;
+    }
+    if (
+      this.view3dMode === 'model'
+      && !this.cb.isPickModeActive?.()
+      && !this.cb.isMultiSelectMode?.()
+      && this.cb.onDoubleTapPart
+      && this.cb.onDoubleTapPart(e.clientX, e.clientY)
+    ) {
       return;
     }
     this._raycaster.setFromCamera(this._ndcFromEvent(e), this.camera);

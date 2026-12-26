@@ -19,7 +19,7 @@ export function createAssemblyTools(opts) {
   const {
     $, getState, getAsmMeta, asmView, printView, toast,
     onStateUpdated, onReloadAssembly, onOpenColorPicker, onJumpToPlate,
-    renderContextChip, onRenderAssemblyPanels, enqueueAsmEdit,
+    renderContextChip, onRenderAssemblyPanels, enqueueAsmEdit, onSnapChanged,
   } = opts;
 
   let poseDockOpen = false;
@@ -463,6 +463,32 @@ export function createAssemblyTools(opts) {
     $('z-rot-rings')?.classList.add('hidden');
     $('z-rot-hud')?.classList.add('hidden');
     renderContextChip?.();
+    onSnapChanged?.();
+  }
+
+  async function commitSnapAndClose() {
+    if (!snapMode || !snapPickB) {
+      closeSnapMode({ revert: true });
+      return;
+    }
+    const isFace = snapMode === 'face';
+    const tf = computeSnapTransform();
+    if (!tf) {
+      closeSnapMode({ revert: true });
+      return;
+    }
+    const tgts = buildObjectTargets(snapMovingIds);
+    const payload = tgts.map((t) => ({
+      ...t,
+      quat: tf.quatCad,
+      pivot: tf.pivotCad,
+      dx_mm: Number(tf.dx.toFixed(4)),
+      dy_mm: Number(tf.dy.toFixed(4)),
+      dz_mm: Number(tf.dz.toFixed(4)),
+    }));
+    asmView.commitAssemblePreview();
+    closeSnapMode({ revert: false });
+    await commitAssembleTransforms(payload, isFace ? 'Snapped face-to-face' : 'Snapped point-to-point');
   }
 
   function computeFaceTangentBasisCad(nB) {
@@ -738,6 +764,11 @@ export function createAssemblyTools(opts) {
 
   function handleSnapPick(hit) {
     if (!hit || !hit.partId) {
+      if (snapPickB) {
+        // Auto-commit when tapping empty canvas after mating (matching direct manipulation!)
+        commitSnapAndClose();
+        return;
+      }
       toast('Tap directly on a part surface', 1400);
       return;
     }
@@ -784,6 +815,7 @@ export function createAssemblyTools(opts) {
     updateSnapPreview();
     renderSnapBar();
     updateSnapRotHandle();
+    onSnapChanged?.();
   }
 
   function renderSnapBar() {
@@ -802,63 +834,39 @@ export function createAssemblyTools(opts) {
       ? (holeAlns[0].count >= 2 ? `Align ${holeAlns[0].count} Holes` : 'Align Hole')
       : '';
     const stepText = !snapPickA
-      ? (isFace ? '1/2 · Tap face on part to move' : '1/2 · Tap point on part to move')
+      ? (isFace ? '1/2 · Tap face to move' : '1/2 · Tap point to move')
       : (!snapPickB
-        ? (isFace ? `2/2 · Tap target face to mate "${snapPickA.partName}"` : `2/2 · Tap target point for "${snapPickA.partName}"`)
-        : (isFace ? 'Drag part to slide · ↻ to rotate' : `${snapPickA.partName} → ${snapPickB.partName}`));
+        ? (isFace ? `2/2 · Tap target face for "${snapPickA.partName}"` : `2/2 · Tap target point for "${snapPickA.partName}"`)
+        : (isFace ? 'Drag to slide · ↻ to rotate' : `${snapPickA.partName} → ${snapPickB.partName}`));
 
     bar.innerHTML = `
       <div class="dup-head">
         <strong>${isFace ? 'Face Snap' : 'Point Snap'}</strong>
         <span class="muted" style="font-size:11px;margin-left:auto">${escapeHtml(stepText)}</span>
-        <button class="dup-ico-btn" id="snap-close" title="Cancel (Esc)" aria-label="Close">×</button>
+        ${snapPickB
+          ? '<button class="dup-cta" id="snap-done" type="button" style="padding:4px 11px;font-size:12px">Done</button>'
+          : '<button class="dup-ico-btn" id="snap-close" title="Cancel (Esc)" aria-label="Close">×</button>'}
       </div>
       ${snapPickB ? `
-        ${isFace ? `
-          <div class="snap-ctrl-row">
-            <label class="ap-field"><i>X</i><input id="snap-sx" type="number" step="0.5" value="${Number(snapSlideX.toFixed(1))}" /></label>
-            <label class="ap-field"><i>Y</i><input id="snap-sy" type="number" step="0.5" value="${Number(snapSlideY.toFixed(1))}" /></label>
-            <label class="ap-field"><i>↻</i><input id="snap-spin" type="number" step="15" value="${Math.round(snapSpinDeg)}" /><span class="muted">°</span></label>
-            <button class="dup-qchip" id="snap-rot90" type="button" title="Rotate +90° on mated face">+90°</button>
-          </div>
-        ` : ''}
         <div class="snap-ctrl-row">
           ${isFace && holeBtnLabel ? `<button class="dup-qchip on" id="snap-holes" type="button" title="Align matching pins/holes (${holeAlns.length} fit${holeAlns.length > 1 ? 's' : ''})">${escapeHtml(holeBtnLabel)}</button>` : ''}
           ${isFace ? `<button class="dup-qchip" id="snap-center" type="button" title="Center mated faces">Center</button>` : ''}
           ${isFace ? `<button class="dup-qchip ${snapFlip ? 'on' : ''}" id="snap-flip" type="button">Flip</button>` : ''}
-          ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset slide & rotation to 0">Reset</button>` : ''}
-          <label class="ap-field"><i>Gap</i><input id="snap-gap" type="number" step="0.5" value="${snapGapMm}" /><span class="muted">mm</span></label>
-          <button class="pbc-btn" id="snap-repick" type="button">Repick</button>
-          <button class="dup-cta" id="snap-apply" type="button">Apply Snap</button>
+          <label class="ap-field" style="margin-left:auto"><i>Gap</i><input id="snap-gap" type="number" step="0.5" value="${snapGapMm}" /><span class="muted">mm</span></label>
         </div>
       ` : `
         <div class="snap-ctrl-row">
           <span class="muted" style="font-size:11.5px">Orbit, pan &amp; zoom freely · tap 3D surface</span>
-          ${snapPickA ? `<button class="pbc-btn" id="snap-repick" type="button" style="margin-left:auto">Repick</button>` : ''}
         </div>
       `}
     `;
     bar.classList.remove('hidden');
 
-    bar.querySelector('#snap-close').onclick = () => closeSnapMode({ revert: true });
-    const rp = bar.querySelector('#snap-repick');
-    if (rp) {
-      rp.onclick = () => {
-        asmView.revertAssemblePreview();
-        asmView.clearDragSnapGuides?.();
-        snapPickA = null;
-        snapPickB = null;
-        snapProfileA = null;
-        snapProfileB = null;
-        snapSlideX = 0;
-        snapSlideY = 0;
-        snapSpinDeg = 0;
-        snapHoleCycleIdx = 0;
-        updateSnapPreview();
-        renderSnapBar();
-        updateSnapRotHandle();
-      };
-    }
+    const cls = bar.querySelector('#snap-close');
+    if (cls) cls.onclick = () => closeSnapMode({ revert: true });
+    const dn = bar.querySelector('#snap-done');
+    if (dn) dn.onclick = () => commitSnapAndClose();
+
     const hlBtn = bar.querySelector('#snap-holes');
     if (hlBtn) {
       hlBtn.onclick = () => {
@@ -872,10 +880,8 @@ export function createAssemblyTools(opts) {
         snapSpinDeg = pick.spinDeg;
         snapSlideX = pick.x;
         snapSlideY = pick.y;
-        syncSnapBarReadouts();
         updateSnapPreview();
         updateSnapRotHandle();
-        // Highlight the locked holes right on the mated plane!
         const sp = getActiveSnapPlane();
         if (sp && pick.rings?.length) {
           const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
@@ -898,7 +904,6 @@ export function createAssemblyTools(opts) {
         if (mB && tB) {
           snapSlideX = Number((tB.midU - mB.midU).toFixed(2));
           snapSlideY = Number((tB.midV - mB.midV).toFixed(2));
-          syncSnapBarReadouts();
           updateSnapPreview();
           updateSnapRotHandle();
           toast('Centered on target face', 1200);
@@ -916,40 +921,6 @@ export function createAssemblyTools(opts) {
         updateSnapRotHandle();
       };
     }
-    const zxy = bar.querySelector('#snap-zero-xy');
-    if (zxy) {
-      zxy.onclick = () => {
-        snapSlideX = 0;
-        snapSlideY = 0;
-        snapSpinDeg = 0;
-        syncSnapBarReadouts();
-        updateSnapPreview();
-        updateSnapRotHandle();
-      };
-    }
-    const rot90 = bar.querySelector('#snap-rot90');
-    if (rot90) {
-      rot90.onclick = () => {
-        snapSpinDeg = ((snapSpinDeg + 90 + 180) % 360 + 360) % 360 - 180;
-        syncSnapBarReadouts();
-        updateSnapPreview();
-        updateSnapRotHandle();
-      };
-    }
-    const bindField = (id, setter) => {
-      const num = bar.querySelector(id);
-      if (!num) return;
-      num.oninput = () => {
-        const v = Number(num.value);
-        if (!Number.isFinite(v)) return;
-        setter(v);
-        updateSnapPreview();
-        updateSnapRotHandle();
-      };
-    };
-    bindField('#snap-sx', (v) => { snapSlideX = v; });
-    bindField('#snap-sy', (v) => { snapSlideY = v; });
-    bindField('#snap-spin', (v) => { snapSpinDeg = v; });
     const gp = bar.querySelector('#snap-gap');
     if (gp) {
       gp.oninput = () => {
@@ -958,25 +929,6 @@ export function createAssemblyTools(opts) {
           snapGapMm = v;
           updateSnapPreview();
         }
-      };
-    }
-    const ap = bar.querySelector('#snap-apply');
-    if (ap) {
-      ap.onclick = async () => {
-        const tf = computeSnapTransform();
-        if (!tf) return;
-        const tgts = buildObjectTargets(snapMovingIds);
-        const payload = tgts.map((t) => ({
-          ...t,
-          quat: tf.quatCad,
-          pivot: tf.pivotCad,
-          dx_mm: Number(tf.dx.toFixed(4)),
-          dy_mm: Number(tf.dy.toFixed(4)),
-          dz_mm: Number(tf.dz.toFixed(4)),
-        }));
-        asmView.commitAssemblePreview();
-        closeSnapMode({ revert: false });
-        await commitAssembleTransforms(payload, isFace ? 'Snapped face-to-face' : 'Snapped point-to-point');
       };
     }
   }
@@ -1202,6 +1154,12 @@ export function createAssemblyTools(opts) {
     isPickModeActive,
     isPoseDockOpen: () => poseDockOpen,
     isSnapModeOpen: () => Boolean(snapMode),
+    hasActiveSnapPreview: () => Boolean(snapMode && snapPickB),
+    cancelSnapPreview: () => {
+      closeSnapMode({ revert: true });
+      toast('Reverted snap', 1300);
+    },
+    commitSnapAndClose,
     getActiveSnapPlane,
     updateSnapRotHandle,
     isMeasureOpen: () => measureOpen,

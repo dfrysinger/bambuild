@@ -394,7 +394,9 @@ function updateUndoRedoBtns() {
     } else {
       const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
-      if (u) u.disabled = !(undoStack.length > 0 || canSessionUndo);
+      const canSnapUndo = Boolean(asmTools?.hasActiveSnapPreview?.());
+      const canSubUndo = subPartUndoStack.length > 0;
+      if (u) u.disabled = !(canSnapUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
       if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
     }
   } else if (inPrintModel) {
@@ -447,10 +449,150 @@ function doRedo() {
   toast('Redid color change', 1500);
 }
 
+// ==================== UNIVERSAL DOUBLE-TAP SUB-PART DRILL-IN (ASSEMBLY VIEW) ====================
+// Shared sub-region selection primitive (topological shells, thin bed tabs, sharp-crease face regions)
+// powering built-in brim/support hiding today and sub-part coloring / support painting in the future.
+const HIDDEN_SUBREGIONS_KEY = 'bam_hidden_subregions_v1';
+let subPartSel = null; // { partId, partName, kind, label, tris, canHide, seedTri } | null
+let subPartDrillActive = false;
+let subPartUndoStack = []; // [{ partId, seedTri, tris, label }]
+
+function subRegionStorageKey() {
+  const f = state?.assembly_file || '';
+  const sig = state?.assembly_geo_sig || state?.assembly_sig || '';
+  return f ? `${f}|${sig}` : '';
+}
+
+function loadSavedSubRegionSeeds() {
+  const key = subRegionStorageKey();
+  if (!key) return [];
+  try {
+    const all = JSON.parse(localStorage.getItem(HIDDEN_SUBREGIONS_KEY) || '{}');
+    return Array.isArray(all[key]) ? all[key] : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveSubRegionSeeds(entries) {
+  const key = subRegionStorageKey();
+  if (!key) return;
+  try {
+    const all = JSON.parse(localStorage.getItem(HIDDEN_SUBREGIONS_KEY) || '{}');
+    if (entries.length) all[key] = entries;
+    else delete all[key];
+    // Cap stored projects at 25 most recent
+    const keys = Object.keys(all);
+    while (keys.length > 25) {
+      delete all[keys.shift()];
+    }
+    localStorage.setItem(HIDDEN_SUBREGIONS_KEY, JSON.stringify(all));
+  } catch (_) {}
+}
+
+function applySavedHiddenSubRegions() {
+  subPartSel = null;
+  subPartDrillActive = false;
+  subPartUndoStack = [];
+  asmView.setSubRegionHighlight?.(null);
+  const saved = loadSavedSubRegionSeeds();
+  for (const item of saved) {
+    if (!item?.partId || item.seedTri == null) continue;
+    if (item.nTris && asmView.getPartTriCount?.(item.partId) !== item.nTris) continue;
+    const reg = asmView.pickSubRegionBySeed?.(item.partId, item.seedTri);
+    if (reg?.tris?.length && reg.canHide) {
+      asmView.hideSubRegionTriangles?.(item.partId, reg.tris);
+    }
+  }
+}
+
+function exitSubPartDrill() {
+  if (!subPartDrillActive && !subPartSel) return;
+  subPartDrillActive = false;
+  subPartSel = null;
+  asmView.setSubRegionHighlight?.(null);
+  renderContextChip();
+}
+
+function enterSubPartAt(cx, cy) {
+  if (state?.world !== 'assembly') return false;
+  const reg = asmView.pickSubRegionAtClient?.(cx, cy);
+  if (!reg) return false;
+  filamentStudio.closePopover();
+  subPartDrillActive = true;
+  subPartSel = reg;
+  asmView.selectParts([reg.partId]);
+  asmView.setSubRegionHighlight?.(reg.partId, reg.tris);
+  if (navigator.vibrate) navigator.vibrate(12);
+  renderContextChip();
+  updateUndoRedoBtns();
+  return true;
+}
+
+function handleSubPartTap(cx, cy) {
+  if (!subPartDrillActive) return;
+  const reg = asmView.pickSubRegionAtClient?.(cx, cy);
+  if (!reg) {
+    exitSubPartDrill();
+    return;
+  }
+  subPartSel = reg;
+  asmView.selectParts([reg.partId]);
+  asmView.setSubRegionHighlight?.(reg.partId, reg.tris);
+  renderContextChip();
+}
+
+function hideSelectedSubRegion() {
+  if (!subPartSel?.partId || !subPartSel.tris?.length || !subPartSel.canHide) return;
+  const { partId, tris, label, seedTri } = subPartSel;
+  const nTris = asmView.getPartTriCount?.(partId) || 0;
+  if (asmView.hideSubRegionTriangles?.(partId, tris)) {
+    subPartUndoStack.push({ partId, seedTri, tris, label, nTris });
+    const saved = loadSavedSubRegionSeeds();
+    saved.push({ partId, seedTri, nTris });
+    saveSubRegionSeeds(saved);
+    subPartSel = null;
+    asmView.setSubRegionHighlight?.(null);
+    toast(`Hid ${label.toLowerCase()} (Assembly View only)`, 1500);
+    renderContextChip();
+    updateUndoRedoBtns();
+  }
+}
+
+function undoHiddenSubRegion() {
+  const last = subPartUndoStack.pop();
+  if (!last) return false;
+  asmView.unhideSubRegionTriangles?.(last.partId, last.tris);
+  const saved = loadSavedSubRegionSeeds();
+  const idx = saved.findLastIndex((s) => s.partId === last.partId && s.seedTri === last.seedTri);
+  if (idx >= 0) {
+    saved.splice(idx, 1);
+    saveSubRegionSeeds(saved);
+  }
+  toast(`Restored ${last.label?.toLowerCase() || 'sub-part'}`, 1400);
+  renderContextChip();
+  updateUndoRedoBtns();
+  return true;
+}
+
+function restorePartSubRegions(partId) {
+  if (!partId) return;
+  asmView.restoreAllHiddenSubRegions?.(partId);
+  subPartUndoStack = subPartUndoStack.filter((x) => x.partId !== partId);
+  const saved = loadSavedSubRegionSeeds().filter((s) => s.partId !== partId);
+  saveSubRegionSeeds(saved);
+  toast('Restored hidden sub-parts', 1400);
+  renderContextChip();
+  updateUndoRedoBtns();
+}
+
 const asmView = new AssemblyView($('assembly-host'), {
   onRender: () => asmTools?.updateSnapRotHandle?.(),
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
   getActiveSnapPlane: () => asmTools?.getActiveSnapPlane?.(),
+  isSubPartMode: () => subPartDrillActive,
+  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy),
+  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy),
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
     if (!pid) {
@@ -1366,6 +1508,29 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
+    if (subPartDrillActive) {
+      const pid = subPartSel?.partId || [...asmView.selectedIds][0] || null;
+      const partRec = (asmMeta?.parts || []).find((p) => p.id === pid);
+      const pName = subPartSel?.partName || partRec?.name || 'Sub-part';
+      const hidTris = pid ? (asmView.getPartHiddenTriCount?.(pid) || 0) : 0;
+      showChip({
+        dotBg: '#38bdf8',
+        label: subPartSel ? `${pName} · ${subPartSel.label}` : `${pName} · Tap sub-part`,
+        act: (subPartSel?.canHide)
+          ? {
+            label: 'Hide',
+            title: 'Hide this shell/region in Assembly View only (Print View untouched)',
+            onClick: () => hideSelectedSubRegion(),
+          }
+          : (hidTris > 0 ? {
+            label: 'Restore',
+            title: 'Show all hidden shells/tabs on this part',
+            onClick: () => restorePartSubRegions(pid),
+          } : null),
+        multi: { active: true, onClick: () => exitSubPartDrill() },
+      });
+      return;
+    }
     const ids = [...asmView.selectedIds];
     if (ids.length > 0 || multiSelectMode) {
       if (ids.length === 0 && multiSelectMode) {
@@ -1412,7 +1577,11 @@ function renderContextChip() {
             renderPlateList();
             pushState({ hidden_parts: state.hidden_parts });
           },
-        } : null,
+        } : ((!multiSelectMode && ids.length === 1 && (asmView.getPartHiddenTriCount?.(ids[0]) || 0) > 0) ? {
+          label: 'Restore',
+          title: 'Restore hidden shells/tabs on this part',
+          onClick: () => restorePartSubRegions(ids[0]),
+        } : null),
         onClear: () => {
           setMultiSelectMode(false);
           filamentStudio.closePopover();
@@ -2307,6 +2476,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   await asmView.loadAssembly(asmMeta, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
   }, fetchPart);
+  applySavedHiddenSubRegions();
   if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
   if (typeof st.explode === 'number' && st.explode > 0) {
     $('explode-slider').value = String(Math.round(st.explode * 100));
@@ -3346,6 +3516,10 @@ installTouchScrollGuard(document);
 $('btn-undo').onclick = () => {
   if (state?.world === 'print') {
     platesUI?.doPlateUndo?.(pendingPlateEditPromise);
+  } else if (asmTools?.hasActiveSnapPreview?.()) {
+    asmTools.cancelSnapPreview();
+  } else if (subPartUndoStack.length > 0) {
+    undoHiddenSubRegion();
   } else if (undoStack.length > 0) {
     doUndo();
   } else if (state?.assembly_is_project && state?.can_undo) {
@@ -3713,6 +3887,7 @@ asmTools = createAssemblyTools({
     updateWorldPip();
   },
   enqueueAsmEdit,
+  onSnapChanged: () => updateUndoRedoBtns(),
   onOpenColorPicker: (ids, anchorEl) => {
     const first = filamentStudio.describePartFilament(ids[0], 'assembly');
     const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);
@@ -3793,7 +3968,16 @@ document.addEventListener('pointerdown', (e) => {
 }, true);
 
 window.addEventListener('keydown', async (e) => {
+  if (e.key === 'Enter' && asmTools?.hasActiveSnapPreview?.() && e.target.tagName !== 'INPUT') {
+    e.preventDefault();
+    asmTools.commitSnapAndClose();
+    return;
+  }
   if (e.key === 'Escape') {
+    if (subPartDrillActive) {
+      exitSubPartDrill();
+      return;
+    }
     if (multiSelectMode) {
       setMultiSelectMode(false);
       return;
@@ -3841,6 +4025,10 @@ window.addEventListener('keydown', async (e) => {
     if (state?.world === 'print') {
       if (e.shiftKey) await platesUI?.doPlateRedo();
       else await platesUI?.doPlateUndo();
+    } else if (!e.shiftKey && asmTools?.hasActiveSnapPreview?.()) {
+      asmTools.cancelSnapPreview();
+    } else if (!e.shiftKey && subPartUndoStack.length > 0) {
+      undoHiddenSubRegion();
     } else {
       if (e.shiftKey) doRedo(); else doUndo();
     }

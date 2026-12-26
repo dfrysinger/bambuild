@@ -1,0 +1,392 @@
+// Universal 3D mesh sub-part / sub-region segmentation engine.
+// Used for drill-in sub-part selection (double-tap a part):
+//   Level 1: Exact disconnected topological shells (mouse-ear brims, sacrificial plugs, multi-body STLs)
+//   Level 2: Thin protruding bed-level tabs on boolean-merged meshes (top-patch + projected slab)
+//   Level 3: Sharp-crease surface patches (dihedral < 28° flood-fill — shared foundation for hiding,
+//            sub-part coloring, and painting supports)
+
+const _topoCache = new WeakMap();
+
+/**
+ * Build (and cache per BufferGeometry) topological connectivity, face normals, and connected shells.
+ * Works on both non-indexed (buildCreaseGeometry output) and indexed BufferGeometries.
+ */
+export function getMeshTopology(geom) {
+  if (!geom?.attributes?.position) return null;
+  const cached = _topoCache.get(geom);
+  if (cached) return cached;
+
+  const pos = geom.attributes.position;
+  const arr = pos.array;
+  const nTris = Math.floor(pos.count / 3);
+  if (nTris <= 0) return null;
+
+  // Quantize vertex positions at 0.02mm to weld non-indexed split vertices across crease seams
+  const vMap = new Map();
+  const triV = new Uint32Array(nTris * 3);
+  let uniqueVerts = 0;
+
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < nTris * 3; i++) {
+    const x = arr[i * 3];
+    const y = arr[i * 3 + 1]; // Three.js Y == CAD Z (height off bed)
+    const z = arr[i * 3 + 2];
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    const key = `${Math.round(x * 50)},${Math.round(y * 50)},${Math.round(z * 50)}`;
+    let vid = vMap.get(key);
+    if (vid === undefined) {
+      vid = uniqueVerts++;
+      vMap.set(key, vid);
+    }
+    triV[i] = vid;
+  }
+
+  // Face normals (in local Three.js Y-up coords) + triangle centroids
+  const fNorm = new Float32Array(nTris * 3);
+  for (let t = 0; t < nTris; t++) {
+    const o0 = t * 9;
+    const ax = arr[o0 + 3] - arr[o0], ay = arr[o0 + 4] - arr[o0 + 1], az = arr[o0 + 5] - arr[o0 + 2];
+    const bx = arr[o0 + 6] - arr[o0], by = arr[o0 + 7] - arr[o0 + 1], bz = arr[o0 + 8] - arr[o0 + 2];
+    let nx = ay * bz - az * by;
+    let ny = az * bx - ax * bz;
+    let nz = ax * by - ay * bx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-10) {
+      nx /= len; ny /= len; nz /= len;
+    } else {
+      nx = 0; ny = 1; nz = 0;
+    }
+    fNorm[t * 3] = nx;
+    fNorm[t * 3 + 1] = ny;
+    fNorm[t * 3 + 2] = nz;
+  }
+
+  // Edge -> adjacent triangles (up to 2 primary neighbors stored flat; rare non-manifold edges use overflow Map)
+  const edgeFirst = new Map();
+  const triAdj = new Int32Array(nTris * 3);
+  triAdj.fill(-1);
+  const extraAdj = new Map();
+
+  const linkTris = (tA, eA, tB, eB) => {
+    if (triAdj[tA * 3 + eA] === -1) triAdj[tA * 3 + eA] = tB;
+    else {
+      let ex = extraAdj.get(tA);
+      if (!ex) { ex = []; extraAdj.set(tA, ex); }
+      ex.push(tB);
+    }
+    if (triAdj[tB * 3 + eB] === -1) triAdj[tB * 3 + eB] = tA;
+    else {
+      let ex = extraAdj.get(tB);
+      if (!ex) { ex = []; extraAdj.set(tB, ex); }
+      ex.push(tA);
+    }
+  };
+
+  for (let t = 0; t < nTris; t++) {
+    const v0 = triV[t * 3];
+    const v1 = triV[t * 3 + 1];
+    const v2 = triV[t * 3 + 2];
+    const es = [[v0, v1, 0], [v1, v2, 1], [v2, v0, 2]];
+    for (let k = 0; k < 3; k++) {
+      const a = es[k][0], b = es[k][1], slot = es[k][2];
+      if (a === b) continue;
+      // Numeric edge key (safe up to ~6.7e7 vertices via BigInt? Use lo * 67108864 + hi for <=67M verts, safe in float64? 2^26*2^26 = 2^52 < 2^53!)
+      const lo = a < b ? a : b;
+      const hi = a < b ? b : a;
+      const ek = lo * 33554432 + hi; // supports up to 33.5M welded vertices cleanly inside IEEE-754 safe int!
+      const prev = edgeFirst.get(ek);
+      if (prev === undefined) {
+        edgeFirst.set(ek, t * 3 + slot);
+      } else {
+        const pt = Math.floor(prev / 3);
+        const ps = prev - pt * 3;
+        linkTris(pt, ps, t, slot);
+      }
+    }
+  }
+
+  // Union-find / BFS connected topological shells (using welded vertex adjacency so touching faces join)
+  const vHead = new Int32Array(uniqueVerts);
+  vHead.fill(-1);
+  const vNext = new Int32Array(nTris * 3);
+  for (let t = 0; t < nTris; t++) {
+    for (let c = 0; c < 3; c++) {
+      const vi = triV[t * 3 + c];
+      const idx = t * 3 + c;
+      vNext[idx] = vHead[vi];
+      vHead[vi] = idx;
+    }
+  }
+
+  const shellId = new Int32Array(nTris);
+  shellId.fill(-1);
+  const shellCounts = [];
+  const queue = new Int32Array(nTris);
+  let nextShell = 0;
+
+  for (let start = 0; start < nTris; start++) {
+    if (shellId[start] !== -1) continue;
+    const sid = nextShell++;
+    shellId[start] = sid;
+    let qh = 0, qt = 0;
+    queue[qt++] = start;
+    while (qh < qt) {
+      const t = queue[qh++];
+      for (let c = 0; c < 3; c++) {
+        const vi = triV[t * 3 + c];
+        for (let cur = vHead[vi]; cur !== -1; cur = vNext[cur]) {
+          const nt = Math.floor(cur / 3);
+          if (shellId[nt] === -1) {
+            shellId[nt] = sid;
+            queue[qt++] = nt;
+          }
+        }
+      }
+    }
+    shellCounts.push(qt);
+  }
+
+  let mainShellId = 0;
+  for (let s = 1; s < shellCounts.length; s++) {
+    if (shellCounts[s] > shellCounts[mainShellId]) mainShellId = s;
+  }
+
+  const topo = {
+    nTris,
+    fNorm,
+    triAdj,
+    extraAdj,
+    shellId,
+    shellCounts,
+    mainShellId,
+    minY,
+    maxY,
+    height: maxY - minY,
+  };
+  _topoCache.set(geom, topo);
+  return topo;
+}
+
+function getNeighbors(topo, t) {
+  const out = [];
+  const a0 = topo.triAdj[t * 3];
+  const a1 = topo.triAdj[t * 3 + 1];
+  const a2 = topo.triAdj[t * 3 + 2];
+  if (a0 !== -1) out.push(a0);
+  if (a1 !== -1) out.push(a1);
+  if (a2 !== -1) out.push(a2);
+  const ex = topo.extraAdj.get(t);
+  if (ex) {
+    for (let i = 0; i < ex.length; i++) out.push(ex[i]);
+  }
+  return out;
+}
+
+function pointInTri2D(px, pz, ax, az, bx, bz, cx, cz) {
+  const v0x = cx - ax, v0z = cz - az;
+  const v1x = bx - ax, v1z = bz - az;
+  const v2x = px - ax, v2z = pz - az;
+  const dot00 = v0x * v0x + v0z * v0z;
+  const dot01 = v0x * v1x + v0z * v1z;
+  const dot02 = v0x * v2x + v0z * v2z;
+  const dot11 = v1x * v1x + v1z * v1z;
+  const dot12 = v1x * v2x + v1z * v2z;
+  const denom = dot00 * dot11 - dot01 * dot01;
+  if (Math.abs(denom) < 1e-10) return false;
+  const inv = 1 / denom;
+  const u = (dot11 * dot02 - dot01 * dot12) * inv;
+  const v = (dot00 * dot12 - dot01 * dot02) * inv;
+  return u >= -0.04 && v >= -0.04 && (u + v) <= 1.04;
+}
+
+/**
+ * Attempt Level 2 extraction: thin protruding bed-level tab (e.g. boolean-merged mouse-ear brim)
+ * directly around the tapped triangle. Only fires when the part itself is >= 3mm tall and the tapped
+ * spot lies on a thin <= 0.65mm bed-level slab whose top face terminates cleanly at the body wall.
+ */
+function tryExtractThinBedTab(geom, topo, seedTri, hiddenMask) {
+  if (topo.height < 3.0) return null;
+  const arr = geom.attributes.position.array;
+  const yBase = topo.minY;
+  const MAX_TAB_H = 0.65;
+
+  const triMaxY = (t) => {
+    const o = t * 9;
+    return Math.max(arr[o + 1], arr[o + 4], arr[o + 7]) - yBase;
+  };
+  const triMinY = (t) => {
+    const o = t * 9;
+    return Math.min(arr[o + 1], arr[o + 4], arr[o + 7]) - yBase;
+  };
+  if (triMaxY(seedTri) > MAX_TAB_H + 0.05) return null;
+
+  // Locate a top-face seed triangle (ny > 0.85, height in [0.06, MAX_TAB_H]) at or near seedTri
+  const oS = seedTri * 9;
+  const scx = (arr[oS] + arr[oS + 3] + arr[oS + 6]) / 3;
+  const scz = (arr[oS + 2] + arr[oS + 5] + arr[oS + 8]) / 3;
+
+  let topSeed = -1;
+  if (topo.fNorm[seedTri * 3 + 1] > 0.85 && triMinY(seedTri) >= 0.05 && triMaxY(seedTri) <= MAX_TAB_H) {
+    topSeed = seedTri;
+  } else {
+    // User tapped the side rim or underside of the thin tab -> find matching top-face triangle above (scx, scz)
+    let bestD2 = 4.0; // within 2mm horizontally
+    for (let t = 0; t < topo.nTris; t++) {
+      if (hiddenMask && hiddenMask[t]) continue;
+      if (topo.fNorm[t * 3 + 1] <= 0.85) continue;
+      const my = triMaxY(t);
+      if (my < 0.06 || my > MAX_TAB_H || triMinY(t) < 0.05) continue;
+      const o = t * 9;
+      if (pointInTri2D(scx, scz, arr[o], arr[o + 2], arr[o + 3], arr[o + 5], arr[o + 6], arr[o + 8])) {
+        topSeed = t;
+        break;
+      }
+      const cx = (arr[o] + arr[o + 3] + arr[o + 6]) / 3;
+      const cz = (arr[o + 2] + arr[o + 5] + arr[o + 8]) / 3;
+      const d2 = (cx - scx) * (cx - scx) + (cz - scz) * (cz - scz);
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        topSeed = t;
+      }
+    }
+  }
+  if (topSeed === -1) return null;
+
+  const targetH = triMaxY(topSeed);
+  // 1. Flood-fill the coplanar top face of the thin tab (stops cleanly at the vertical wall of the main body!)
+  const topVisited = new Uint8Array(topo.nTris);
+  const topTris = [];
+  const stack = [topSeed];
+  topVisited[topSeed] = 1;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+
+  while (stack.length) {
+    const t = stack.pop();
+    topTris.push(t);
+    const o = t * 9;
+    for (let c = 0; c < 3; c++) {
+      const x = arr[o + c * 3], z = arr[o + c * 3 + 2];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const nbrs = getNeighbors(topo, t);
+    for (let i = 0; i < nbrs.length; i++) {
+      const nt = nbrs[i];
+      if (topVisited[nt] || (hiddenMask && hiddenMask[nt])) continue;
+      if (topo.fNorm[nt * 3 + 1] <= 0.85) continue;
+      if (Math.abs(triMaxY(nt) - targetH) > 0.12 || Math.abs(triMinY(nt) - targetH) > 0.12) continue;
+      topVisited[nt] = 1;
+      stack.push(nt);
+    }
+  }
+
+  if (topTris.length < 2) return null;
+  const pad = 0.35;
+  const bMinX = minX - pad, bMaxX = maxX + pad;
+  const bMinZ = minZ - pad, bMaxZ = maxZ + pad;
+
+  // 2. Collect top face + outer rim walls + bottom triangles directly underneath the top-face footprint
+  const selSet = new Uint8Array(topo.nTris);
+  for (let i = 0; i < topTris.length; i++) selSet[topTris[i]] = 1;
+
+  for (let t = 0; t < topo.nTris; t++) {
+    if (selSet[t] || (hiddenMask && hiddenMask[t])) continue;
+    if (triMaxY(t) > targetH + 0.12) continue;
+    const o = t * 9;
+    const cx = (arr[o] + arr[o + 3] + arr[o + 6]) / 3;
+    const cz = (arr[o + 2] + arr[o + 5] + arr[o + 8]) / 3;
+    if (cx < bMinX || cx > bMaxX || cz < bMinZ || cz > bMaxZ) continue;
+    // Verify centroid (or midpoint of side wall) falls inside or right on the edge of the top-face patch
+    let inside = false;
+    for (let j = 0; j < topTris.length; j++) {
+      const ot = topTris[j] * 9;
+      if (pointInTri2D(cx, cz, arr[ot], arr[ot + 2], arr[ot + 3], arr[ot + 5], arr[ot + 6], arr[ot + 8])) {
+        inside = true;
+        break;
+      }
+    }
+    if (!inside) {
+      // Side walls on the outer perimeter share an edge directly with a top-face triangle!
+      const nbrs = getNeighbors(topo, t);
+      for (let i = 0; i < nbrs.length; i++) {
+        if (topVisited[nbrs[i]]) {
+          inside = true;
+          break;
+        }
+      }
+    }
+    if (inside) selSet[t] = 1;
+  }
+
+  const tris = [];
+  for (let t = 0; t < topo.nTris; t++) {
+    if (selSet[t]) tris.push(t);
+  }
+  // Safety: never let a thin-tab extraction consume > 45% of the entire part
+  if (tris.length < 3 || tris.length > topo.nTris * 0.45) return null;
+  return { kind: 'tab', label: 'Thin Tab', tris };
+}
+
+/**
+ * Universal 3-level sub-region picker at a tapped triangle index.
+ * Returns { kind: 'shell' | 'tab' | 'region', label: string, tris: number[], canHide: boolean }
+ */
+export function pickSubRegionAtTri(geom, seedTri, hiddenMask = null, creaseDeg = 28) {
+  const topo = getMeshTopology(geom);
+  if (!topo || seedTri == null || seedTri < 0 || seedTri >= topo.nTris) return null;
+
+  // Level 1: Secondary disconnected topological shell (exact manifold component!)
+  const sid = topo.shellId[seedTri];
+  if (topo.shellCounts.length > 1 && sid !== topo.mainShellId) {
+    const tris = [];
+    for (let t = 0; t < topo.nTris; t++) {
+      if (topo.shellId[t] === sid && !(hiddenMask && hiddenMask[t])) tris.push(t);
+    }
+    if (tris.length > 0) {
+      return { kind: 'shell', label: 'Shell', tris, canHide: true, seedTri };
+    }
+  }
+
+  // Level 2: Thin protruding bed-level tab on a taller main shell (e.g. boolean-merged mouse-ear)
+  const tab = tryExtractThinBedTab(geom, topo, seedTri, hiddenMask);
+  if (tab) {
+    return { ...tab, canHide: true, seedTri };
+  }
+
+  // Level 3: Sharp-crease connected surface patch (universal foundation for painting/coloring/hiding)
+  const cosLim = Math.cos((creaseDeg * Math.PI) / 180);
+  const visited = new Uint8Array(topo.nTris);
+  const tris = [];
+  const stack = [seedTri];
+  visited[seedTri] = 1;
+
+  while (stack.length) {
+    const t = stack.pop();
+    tris.push(t);
+    const nx = topo.fNorm[t * 3];
+    const ny = topo.fNorm[t * 3 + 1];
+    const nz = topo.fNorm[t * 3 + 2];
+    const nbrs = getNeighbors(topo, t);
+    for (let i = 0; i < nbrs.length; i++) {
+      const nt = nbrs[i];
+      if (visited[nt] || (hiddenMask && hiddenMask[nt])) continue;
+      const dot = nx * topo.fNorm[nt * 3] + ny * topo.fNorm[nt * 3 + 1] + nz * topo.fNorm[nt * 3 + 2];
+      if (dot >= cosLim) {
+        visited[nt] = 1;
+        stack.push(nt);
+      }
+    }
+  }
+
+  return {
+    kind: 'region',
+    label: 'Face Region',
+    tris,
+    canHide: tris.length > 0 && tris.length < topo.nTris * 0.92,
+    seedTri,
+  };
+}
