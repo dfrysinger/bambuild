@@ -13,6 +13,7 @@ import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
 import { analyzeMeshSnapFace } from './three/snap_geometry.js';
 import { pickSubRegionAtTri } from './three/mesh_subparts.js';
+import { TransformGizmo } from './three/transform_gizmo.js';
 
 const DEFAULT_FINISHES = {
   matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
@@ -103,6 +104,7 @@ export class AssemblyView {
     this.toolOverlayGroup.renderOrder = 320;
     this.dragSnapGroup = new THREE.Group();
     this.dragSnapGroup.renderOrder = 322;
+    this.transformGizmo = new TransformGizmo();
     this._asmPreviewOrigin = null;
     this._stepOrigState = null;
     this._ghostMat = new THREE.MeshPhysicalMaterial({
@@ -218,6 +220,7 @@ export class AssemblyView {
     this.scene.add(this.grid);
     this.scene.add(this.toolOverlayGroup);
     this.scene.add(this.dragSnapGroup);
+    this.scene.add(this.transformGizmo.group);
 
     if (this.buildPlateMode) {
       this._bedMm = [256.0, 256.0];
@@ -1065,6 +1068,7 @@ export class AssemblyView {
       this.slice3d.sliceCutUniforms.uProjScaleY.value = (hPx * 0.5) / tanHalf;
     }
     this._syncViewCube();
+    if (this.transformGizmo?.visible) this.transformGizmo.update(this.camera);
     const rafNow = (typeof rafTs === 'number' && rafTs > 0) ? rafTs : performance.now();
     const frameDtMs = this._lastRenderTs > 0 ? Math.max(0, rafNow - this._lastRenderTs) : 0;
     this._lastRenderTs = rafNow;
@@ -1764,6 +1768,7 @@ export class AssemblyView {
   _clearModel() {
     this._loadGen = (this._loadGen || 0) + 1;
     this.setSubRegionHighlight?.(null);
+    this.hideTransformGizmo?.();
     this.clearViolationHighlight();
     this._modelBox = null;
     this._liveRotOrigin = null;
@@ -2133,6 +2138,7 @@ export class AssemblyView {
     this.scene.add(this.grid);
     this.scene.add(this.toolOverlayGroup);
     this.scene.add(this.dragSnapGroup);
+    this.scene.add(this.transformGizmo.group);
     if (this.buildPlateMode) this._syncBedTransform();
   }
 
@@ -4019,14 +4025,85 @@ export class AssemblyView {
     this.markDirty(3);
   }
 
+  _computePartsWorldSphere(partIds) {
+    const box = new THREE.Box3();
+    let count = 0;
+    for (const sid of partIds || []) {
+      const rec = this.partMeshes.get(sid);
+      if (rec?.mesh && rec.mesh.visible) {
+        rec.mesh.updateWorldMatrix(true, false);
+        box.expandByObject(rec.mesh);
+        count += 1;
+      }
+    }
+    if (!count || box.isEmpty()) return null;
+    const sphere = new THREE.Sphere();
+    box.getBoundingSphere(sphere);
+    return { center: sphere.center, radius: sphere.radius, box };
+  }
+
+  showTransformGizmo(partIds, { showZLift = false } = {}) {
+    const sp = this._computePartsWorldSphere(partIds);
+    if (!sp || !this.transformGizmo) return false;
+    this.transformGizmo.show({ centerWorld: sp.center, partRadius: sp.radius, showZLift });
+    this.transformGizmo.update(this.camera);
+    this.markDirty(2);
+    return true;
+  }
+
+  updateTransformGizmoAnchor(partIds) {
+    if (!this.transformGizmo?.visible) return;
+    const sp = this._computePartsWorldSphere(partIds);
+    if (sp) {
+      this.transformGizmo.setCenter(sp.center, sp.radius);
+      this.transformGizmo.update(this.camera);
+      this.markDirty(2);
+    }
+  }
+
+  hideTransformGizmo() {
+    if (!this.transformGizmo) return;
+    this.transformGizmo.hide();
+    this.markDirty(2);
+  }
+
+  _exactMinWorldY(partIds) {
+    let minY = Infinity;
+    for (const sid of partIds) {
+      const rec = this.partMeshes.get(sid);
+      const pos = rec?.mesh?.geometry?.attributes?.position;
+      if (!rec?.mesh || !pos) continue;
+      rec.mesh.updateWorldMatrix(true, false);
+      const e = rec.mesh.matrixWorld.elements;
+      const m1 = e[1], m5 = e[5], m9 = e[9], m13 = e[13];
+      const arr = pos.array;
+      const idx = rec.mesh.geometry.index;
+      if (idx) {
+        const iArr = idx.array;
+        for (let k = 0; k < iArr.length; k++) {
+          const o = iArr[k] * 3;
+          const wy = m1 * arr[o] + m5 * arr[o + 1] + m9 * arr[o + 2] + m13;
+          if (wy < minY) minY = wy;
+        }
+      } else {
+        for (let o = 0; o < arr.length; o += 3) {
+          const wy = m1 * arr[o] + m5 * arr[o + 1] + m9 * arr[o + 2] + m13;
+          if (wy < minY) minY = wy;
+        }
+      }
+    }
+    return Number.isFinite(minY) ? minY : 0;
+  }
+
   previewAssembleTransform(partIds, {
     dx = 0, dy = 0, dz = 0,
     rxDeg = 0, ryDeg = 0, rzDeg = 0,
     quatCad = null,
     pivotCad = null,
+    dropToBed = false,
   } = {}) {
     const idSet = new Set(partIds || []);
-    if (!idSet.size) return;
+    if (!idSet.size) return { dzDropMm: 0 };
     if (!this._asmPreviewOrigin) {
       const entries = new Map();
       const box = new THREE.Box3();
@@ -4067,8 +4144,21 @@ export class AssemblyView {
       rec.mesh.position.copy(pivotW).add(offset).add(dW);
       rec.mesh.quaternion.copy(qThree).multiply(orig.quat);
     }
+    let dzDropMm = 0;
+    if (dropToBed) {
+      const minY = this._exactMinWorldY(idSet);
+      dzDropMm = -minY;
+      if (Math.abs(dzDropMm) > 1e-5) {
+        for (const sid of this._asmPreviewOrigin.entries.keys()) {
+          const rec = this.partMeshes.get(sid);
+          if (rec) rec.mesh.position.y += dzDropMm;
+        }
+      }
+    }
     this._refreshSelectionBoxes();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
     this.markDirty(3);
+    return { dzDropMm };
   }
 
   revertAssemblePreview() {

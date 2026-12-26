@@ -3665,6 +3665,8 @@ class WorkspaceHub:
         """Apply rigid XY move/rotation to cached mesh metadata (bbox/center/hull_2d/pose) in <1ms; mark buffers stale."""
         if not mesh or not moved_objects:
             return None
+        if any(m.get("is_3d_rot") for m in moved_objects):
+            return None
         import copy as _copy
         import math as _math
         cls._ensure_mesh_poses(mesh)

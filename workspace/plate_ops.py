@@ -34,6 +34,26 @@ PLATE_STRIDE_MM = layout.plate_stride_x(layout.DEFAULT_BED_MM)  # 307.2 mm defau
 plate_stride_x = layout.plate_stride_x
 bed_center_xy = layout.bed_center_xy
 
+
+def _apply_3d_rotation_around(m, cx, cy, cz, quat=None, rx=0.0, ry=0.0, rz=0.0):
+    """Apply a 3D rotation (quaternion or extrinsic XYZ Euler degrees) around CAD point (cx, cy, cz)."""
+    has_quat = isinstance(quat, (list, tuple)) and len(quat) >= 4
+    has_euler = abs(rx) > 1e-6 or abs(ry) > 1e-6 or abs(rz) > 1e-6
+    if not has_quat and not has_euler:
+        return m
+    out = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
+    if has_quat:
+        qmat = threemf.mat_from_quat(float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+        out = threemf.mat_mul(qmat, out)
+    else:
+        if abs(rx) > 1e-6:
+            out = threemf.mat_mul(threemf.mat_rot_x(rx), out)
+        if abs(ry) > 1e-6:
+            out = threemf.mat_mul(threemf.mat_rot_y(ry), out)
+        if abs(rz) > 1e-6:
+            out = threemf.mat_mul(_mat_rot_z(rz), out)
+    return threemf.mat_mul(_mat_translate(cx, cy, cz), out)
+
 # Keys MUST match Bambu Studio's exact internal C++ BedType enum serialization strings
 # ("Textured PEI Plate", "High Temp Plate", "Supertack Plate", "Engineering Plate").
 # Using UI display labels like "Smooth PEI Plate / High Temp Plate" causes Bambu Studio CLI
@@ -1364,9 +1384,20 @@ class PlateWorkingSession:
             seen_oids.add(oid)
             cur_m = threemf.parse_transform(item.get("transform"))
             cx, cy = float(p["center"][0]), float(p["center"][1])
+            cz = float(p["center"][2]) if len(p.get("center") or ()) >= 3 else 0.0
             target_x = float(tr["x_mm"]) if tr.get("x_mm") is not None else (cx + float(tr.get("dx_mm") or 0.0))
             target_y = float(tr["y_mm"]) if tr.get("y_mm") is not None else (cy + float(tr.get("dy_mm") or 0.0))
+            dz_mm = float(tr.get("dz_mm") or 0.0)
+            rot_x = float(tr.get("rot_x_deg") or 0.0)
+            rot_y = float(tr.get("rot_y_deg") or 0.0)
             rot_z = float(tr.get("rot_z_deg") or 0.0)
+            quat = tr.get("quat")
+            is_3d_rot = bool(
+                (isinstance(quat, (list, tuple)) and len(quat) >= 4)
+                or abs(rot_x) > 1e-6
+                or abs(rot_y) > 1e-6
+                or abs(dz_mm) > 1e-6
+            )
             sc = float(tr.get("scale") or 1.0)
             sx = float(tr["scale_x"]) if tr.get("scale_x") is not None else sc
             sy = float(tr["scale_y"]) if tr.get("scale_y") is not None else sc
@@ -1375,15 +1406,26 @@ class PlateWorkingSession:
                 if sval <= 0.05 or sval > 20.0:
                     raise ValueError("scale out of range: %s" % sval)
 
-            # Rotate/scale about part's current world XY center (cx + po_x, cy + po_y), then translate to target
-            w_cx, w_cy = cx + po_x, cy + po_y
+            # Rotate/scale about part's current world center, then translate to target
+            piv = tr.get("pivot")
+            if isinstance(piv, (list, tuple)) and len(piv) >= 3:
+                w_cx, w_cy, w_cz = float(piv[0]) + po_x, float(piv[1]) + po_y, float(piv[2])
+            else:
+                w_cx, w_cy, w_cz = cx + po_x, cy + po_y, cz
             w_tx, w_ty = target_x + po_x, target_y + po_y
-            m = threemf.mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), cur_m)
+            m = cur_m
             if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
+                m = threemf.mat_mul(_mat_translate(-w_cx, -w_cy, 0.0), m)
                 m = threemf.mat_mul(_mat_scale(sx, sy, sz), m)
-            if abs(rot_z) > 1e-6:
-                m = threemf.mat_mul(_mat_rot_z(rot_z), m)
-            m = threemf.mat_mul(_mat_translate(w_tx, w_ty, 0.0), m)
+                m = threemf.mat_mul(_mat_translate(w_cx, w_cy, 0.0), m)
+            if is_3d_rot:
+                m = _apply_3d_rotation_around(m, w_cx, w_cy, w_cz, quat=quat, rx=rot_x, ry=rot_y, rz=rot_z)
+            elif abs(rot_z) > 1e-6:
+                m = _apply_3d_rotation_around(m, w_cx, w_cy, 0.0, rz=rot_z)
+            shift_x = w_tx - (cx + po_x)
+            shift_y = w_ty - (cy + po_y)
+            if abs(shift_x) > 1e-6 or abs(shift_y) > 1e-6 or abs(dz_mm) > 1e-6:
+                m = threemf.mat_mul(_mat_translate(shift_x, shift_y, dz_mm), m)
             item.set("transform", _format_3mf_transform(m))
 
             # Clear parked flag if part is explicitly moved back inside legal bed
@@ -1401,6 +1443,7 @@ class PlateWorkingSession:
                 "new_cx": target_x,
                 "new_cy": target_y,
                 "rot_z_deg": rot_z,
+                "is_3d_rot": is_3d_rot,
                 "scale": sc,
                 "scale_x": sx,
                 "scale_y": sy,
@@ -2477,21 +2520,7 @@ class PlateWorkingSession:
             rz = float(tr.get("rot_z_deg") or 0.0)
             quat = tr.get("quat")
 
-            m = cur_m
-            if isinstance(quat, (list, tuple)) and len(quat) >= 4:
-                qmat = threemf.mat_from_quat(quat[0], quat[1], quat[2], quat[3])
-                m = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
-                m = threemf.mat_mul(qmat, m)
-                m = threemf.mat_mul(_mat_translate(cx, cy, cz), m)
-            elif abs(rx) > 1e-6 or abs(ry) > 1e-6 or abs(rz) > 1e-6:
-                m = threemf.mat_mul(_mat_translate(-cx, -cy, -cz), m)
-                if abs(rx) > 1e-6:
-                    m = threemf.mat_mul(threemf.mat_rot_x(rx), m)
-                if abs(ry) > 1e-6:
-                    m = threemf.mat_mul(threemf.mat_rot_y(ry), m)
-                if abs(rz) > 1e-6:
-                    m = threemf.mat_mul(_mat_rot_z(rz), m)
-                m = threemf.mat_mul(_mat_translate(cx, cy, cz), m)
+            m = _apply_3d_rotation_around(cur_m, cx, cy, cz, quat=quat, rx=rx, ry=ry, rz=rz)
             if abs(dx) > 1e-6 or abs(dy) > 1e-6 or abs(dz) > 1e-6:
                 m = threemf.mat_mul(_mat_translate(dx, dy, dz), m)
             ai.set("transform", _format_3mf_transform(m))

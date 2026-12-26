@@ -392,6 +392,78 @@ export function bindViewportInput() {
     return true;
   };
 
+  const startGizmoDrag = (hit, pointerId, isTouch, clientX, clientY) => {
+    if (!hit || !this.transformGizmo) return false;
+    clearLongPress();
+    this._longPressFired = false;
+    this._holdPartId = null;
+    this._holdPointerId = null;
+    this._holdWasSelected = false;
+    this._holdMultiSelected = false;
+    this.transformGizmo.setActiveAxis(hit.axis);
+    this.cb.onGizmoDragStart?.(hit.axis);
+
+    const hud = document.getElementById('z-rot-hud');
+    if (hit.axis === 'z_lift') {
+      const camDir = this.camera.position.clone().sub(this.transformGizmo.centerWorld);
+      camDir.y = 0;
+      if (camDir.lengthSq() < 1e-4) camDir.set(0, 0, 1);
+      camDir.normalize();
+      const liftPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, this.transformGizmo.centerWorld);
+      const startPt = raycastWorldPlane(clientX, clientY, liftPlane);
+      if (!startPt) {
+        this.transformGizmo.setActiveAxis(null);
+        return false;
+      }
+      if (hud) {
+        hud.textContent = 'Z: +0.0 mm';
+        hud.classList.remove('hidden');
+      }
+      this._nav = {
+        mode: 'gizmo_drag',
+        axis: 'z_lift',
+        pointerId,
+        isTouch,
+        x0: clientX, y0: clientY,
+        liftPlane,
+        startPt,
+        moved: true,
+      };
+      this.markDirty(2);
+      return true;
+    }
+
+    const rDef = hit.ringDef;
+    const cx = hit.centerScreen.x;
+    const cy = hit.centerScreen.y;
+    const prevAng = Math.atan2(clientY - cy, clientX - cx);
+    const camDir = this.camera.position.clone().sub(this.transformGizmo.centerWorld);
+    const camSign = camDir.dot(rDef.normalW) >= 0 ? 1 : -1;
+    if (hud) {
+      hud.textContent = `${rDef.label}: 0° · 45° snap`;
+      hud.classList.remove('hidden');
+    }
+    this._nav = {
+      mode: 'gizmo_drag',
+      axis: hit.axis,
+      ringDef: rDef,
+      startAngleInRing: hit.startAngleInRing,
+      ringRpx: hit.ringRpx,
+      cx,
+      cy,
+      prevAng,
+      accumRad: 0,
+      camSign,
+      lastDeg: 0,
+      pointerId,
+      isTouch,
+      x0: clientX, y0: clientY,
+      moved: true,
+    };
+    this.markDirty(2);
+    return true;
+  };
+
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
     if (this.cb.isPickModeActive?.() && this.cb.onSurfacePick) {
       if (isTouch) {
@@ -472,6 +544,10 @@ export function bindViewportInput() {
           return;
         }
         const pid = pickAssemblyPartAt(cx, cy);
+        if (this.transformGizmo?.visible) {
+          if (!pid) this.cb.onGizmoEmptyTap?.();
+          return;
+        }
         if (pid) this.cb.onSelectPart(pid, false);
         else if (this.selectedIds.size > 0) this.cb.onSelectPart(null, false);
         else if (this.cb.onToggleHud) this.cb.onToggleHud();
@@ -489,6 +565,10 @@ export function bindViewportInput() {
       }
     }
     const pid = pickAssemblyPartAt(cx, cy);
+    if (this.transformGizmo?.visible) {
+      if (!pid) this.cb.onGizmoEmptyTap?.();
+      return;
+    }
     if (pid) this.cb.onSelectPart(pid, multiSelect);
     else this.cb.onSelectPart(null, false);
   };
@@ -656,6 +736,12 @@ export function bindViewportInput() {
         return;
       }
 
+      // 3-Axis World-Pinned Rotate / Z-Lift Gizmo drag (takes priority over part_drag and orbit)
+      if (this.view3dMode === 'model' && this.transformGizmo?.visible && !this.cb.isPickModeActive?.()) {
+        const gHit = this.transformGizmo.hitTest(e.clientX, e.clientY, this.camera, dom, true);
+        if (gHit && startGizmoDrag(gHit, e.pointerId, true, e.clientX, e.clientY)) return;
+      }
+
       // Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
       const snapPlaneTouch = this.view3dMode === 'model' ? this.cb.getActiveSnapPlane?.() : null;
       if (snapPlaneTouch) {
@@ -670,7 +756,8 @@ export function bindViewportInput() {
       const pickActive = Boolean(this.cb.isPickModeActive?.());
       const multiMode = Boolean(this.cb.isMultiSelectMode?.());
       const subPartMode = Boolean(this.cb.isSubPartMode?.());
-      const hitTouchPart = (!pickActive && !subPartMode && this.view3dMode === 'model')
+      const gizmoOpen = Boolean(this.transformGizmo?.visible);
+      const hitTouchPart = (!pickActive && !subPartMode && !gizmoOpen && this.view3dMode === 'model')
         ? pickAssemblyPartAt(e.clientX, e.clientY)
         : null;
       if (!multiMode && hitTouchPart && this.selectedIds.has(hitTouchPart)) {
@@ -763,6 +850,15 @@ export function bindViewportInput() {
       }
     }
 
+    // Desktop mouse: 3-Axis World-Pinned Rotate / Z-Lift Gizmo drag
+    if (e.button === 0 && !e.shiftKey && this.view3dMode === 'model' && this.transformGizmo?.visible && !this.cb.isPickModeActive?.()) {
+      const gHit = this.transformGizmo.hitTest(e.clientX, e.clientY, this.camera, dom, false);
+      if (gHit && startGizmoDrag(gHit, e.pointerId, false, e.clientX, e.clientY)) {
+        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
+    }
+
     // Desktop mouse: Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
     if (e.button === 0 && !e.shiftKey && this.view3dMode === 'model') {
       const snapPlaneMouse = this.cb.getActiveSnapPlane?.();
@@ -778,7 +874,7 @@ export function bindViewportInput() {
     }
 
     // Desktop mouse: Direct XY drag on already-selected part in Print Model or Project Assembly view (plain Left drag)
-    const pickActiveMouse = Boolean(this.cb.isPickModeActive?.()) || Boolean(this.cb.isSubPartMode?.());
+    const pickActiveMouse = Boolean(this.cb.isPickModeActive?.()) || Boolean(this.cb.isSubPartMode?.()) || Boolean(this.transformGizmo?.visible);
     if (!pickActiveMouse && e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
@@ -895,6 +991,50 @@ export function bindViewportInput() {
       const info = this.previewPinAtClient(nav.x, nav.pickY, true);
       nav.lastInfo = info;
       setGestureBadge(info?.overModel ? (info.title || 'Move Pin') : 'Drop pin on model');
+      return;
+    }
+
+    if (nav.mode === 'gizmo_drag') {
+      const hud = document.getElementById('z-rot-hud');
+      if (nav.axis === 'z_lift') {
+        const curPt = raycastWorldPlane(e.clientX, e.clientY, nav.liftPlane);
+        if (curPt && nav.startPt) {
+          let dz = curPt.y - nav.startPt.y;
+          const fine = Boolean(!nav.isTouch && e.altKey);
+          dz = fine ? Math.round(dz * 10) / 10 : Math.round(dz * 2) / 2;
+          if (!fine && Math.abs(dz) <= 1.2) dz = 0;
+          this.cb.onGizmoZLift?.(dz);
+          if (hud) {
+            hud.textContent = `Z: ${dz >= 0 ? '+' : ''}${dz.toFixed(1)} mm`;
+            hud.classList.remove('hidden');
+          }
+        }
+        return;
+      }
+      const dx = e.clientX - nav.cx;
+      const dy = e.clientY - nav.cy;
+      const curAng = Math.atan2(dy, dx);
+      let dA = curAng - nav.prevAng;
+      if (dA > Math.PI) dA -= Math.PI * 2;
+      if (dA < -Math.PI) dA += Math.PI * 2;
+      nav.prevAng = curAng;
+      nav.accumRad += -nav.camSign * dA;
+
+      const distPx = Math.hypot(dx, dy);
+      const rPx = Math.max(55, nav.ringRpx || 75);
+      const snap = distPx < rPx * 1.15 ? 45 : (distPx < rPx * 1.85 ? 15 : 1);
+      const rawDeg = (nav.accumRad * 180) / Math.PI;
+      const snappedDeg = Math.round(rawDeg / snap) * snap;
+      if (snappedDeg !== nav.lastDeg) {
+        if (nav.isTouch && snap >= 15 && navigator.vibrate) navigator.vibrate(7);
+        nav.lastDeg = snappedDeg;
+      }
+      this.transformGizmo?.updateWedge(nav.axis, nav.startAngleInRing, THREE.MathUtils.degToRad(snappedDeg));
+      this.cb.onGizmoRotate?.(nav.axis, snappedDeg);
+      if (hud) {
+        hud.textContent = `${nav.ringDef.label}: ${snappedDeg > 0 ? '+' : ''}${snappedDeg}° · ${snap}° snap`;
+        hud.classList.remove('hidden');
+      }
       return;
     }
 
@@ -1125,9 +1265,23 @@ export function bindViewportInput() {
 
     if (cancelled) {
       this.clearDragSnapGuides?.();
+      if (nav.mode === 'gizmo_drag') {
+        this.transformGizmo?.setActiveAxis(null);
+        document.getElementById('z-rot-hud')?.classList.add('hidden');
+        this.cb.onGizmoDragEnd?.(nav.axis);
+        return;
+      }
       if (nav.moved && nav.mode !== 'part_drag' && nav.mode !== 'snap_plane_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }
+      return;
+    }
+
+    if (nav.mode === 'gizmo_drag') {
+      this.transformGizmo?.setActiveAxis(null);
+      document.getElementById('z-rot-hud')?.classList.add('hidden');
+      this.cb.onGizmoDragEnd?.(nav.axis);
+      this.markDirty(2);
       return;
     }
 

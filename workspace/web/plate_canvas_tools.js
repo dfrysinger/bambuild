@@ -13,6 +13,7 @@ export function createPlateCanvasTools(opts) {
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
     setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
     onSwitchToModel, onOpenColorPicker, isMultiSelectMode, onSetMultiSelectMode,
+    onOpenRotateGizmo, isRotateGizmoOpen, isSubPartMode,
   } = opts;
 
   let dupBarOpen = false;
@@ -263,7 +264,7 @@ export function createPlateCanvasTools(opts) {
     const zHandle = $('z-rot-handle');
     if (!zHandle) return;
     const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
-    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || isMultiSelectMode?.() || printView.selectedIds.size === 0 || zRotState) {
+    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || isMultiSelectMode?.() || isRotateGizmoOpen?.() || isSubPartMode?.() || printView.selectedIds.size === 0 || zRotState) {
       zHandle.classList.add('hidden');
       return;
     }
@@ -403,7 +404,7 @@ export function createPlateCanvasTools(opts) {
       <button class="pcm-item" data-act="move"><span>Move to New Plate</span><span class="pcm-hint">›</span></button>
       <button class="pcm-item" data-act="selall"><span>Select All on Plate</span><span class="pcm-hint">All</span></button>
       <button class="pcm-item" data-act="arrange"><span>Auto-Arrange Plate</span><span class="pcm-hint">⊞</span></button>
-      <button class="pcm-item sep" data-act="rot90"><span>Rotate Z +90°</span><span class="pcm-hint">↻</span></button>
+      <button class="pcm-item sep" data-act="rotate"><span>Rotate / Lay Flat…</span><span class="pcm-hint">↻</span></button>
       <button class="pcm-item" data-act="pin"><span>Drop Pin Here</span><span class="pcm-hint">📍</span></button>
       <button class="pcm-item sep" data-act="hide"><span>${(obj0?.hidden ?? p0?.hidden) ? 'Show Part' : 'Hide Part'}</span><span class="pcm-hint">👁</span></button>
       <button class="pcm-item danger" data-act="del"><span>Delete Part${selObjs.length > 1 ? 's' : ''}</span><span class="pcm-hint">⌫</span></button>
@@ -438,38 +439,8 @@ export function createPlateCanvasTools(opts) {
             renderContextChip?.();
           } else if (act === 'arrange') {
             await runConsolidate({ plate_ids: [activePlateId()] });
-          } else if (act === 'rot90') {
-            const rotTransforms = selObjs.length
-              ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: 90 }))
-              : [{ part_id: ids[0], rot_z_deg: 90 }];
-            printView.setLivePartRotation(ids, 90);
-            const rotSnap = [];
-            if (printView._liveRotOrigin?.entries) {
-              for (const [sid, orig] of printView._liveRotOrigin.entries) {
-                const rec = printView.partMeshes.get(sid);
-                if (rec) rotSnap.push([sid, rec.mesh, orig.pos.clone(), orig.rotY, rec.mesh.position.clone(), rec.mesh.rotation.y]);
-              }
-            }
-            printView.commitLivePartRotation();
-            evaluateLiveViolations?.();
-            const rollbackFn = () => {
-              let changed = false;
-              for (const [sid, meshRef, p0, r0, pEnd, rEnd] of rotSnap) {
-                const cur = printView.partMeshes.get(sid);
-                if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4 && Math.abs(cur.mesh.rotation.y - rEnd) < 1e-4) {
-                  cur.mesh.position.copy(p0);
-                  cur.mesh.rotation.y = r0;
-                  changed = true;
-                }
-              }
-              if (changed) {
-                printView.commitLivePartRotation();
-                evaluateLiveViolations?.();
-              }
-            };
-            if (enqueuePlateTransform) {
-              enqueuePlateTransform(rotTransforms, { rollbackFn, errPrefix: 'Rotate failed' });
-            }
+          } else if (act === 'rotate') {
+            onOpenRotateGizmo?.(ids);
           } else if (act === 'pin') {
             if (onDropPinFromMenu) onDropPinFromMenu(ids[0], menuX, menuY);
           } else if (act === 'hide') {

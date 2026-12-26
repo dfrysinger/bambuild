@@ -17,15 +17,24 @@ import {
 
 export function createAssemblyTools(opts) {
   const {
-    $, getState, getAsmMeta, asmView, printView, toast,
-    onStateUpdated, onReloadAssembly, onOpenColorPicker, onJumpToPlate,
-    renderContextChip, onRenderAssemblyPanels, enqueueAsmEdit, onSnapChanged,
+    $, getState, getAsmMeta, getPrintMeta, asmView, printView, toast,
+    onStateUpdated, onReloadAssembly, onCommitPrintTransform,
+    onOpenColorPicker, onJumpToPlate,
+    renderContextChip, onRenderAssemblyPanels, onRenderPrintSelectionUI,
+    enqueueAsmEdit, onSnapChanged,
   } = opts;
 
+  // Universal 3-Axis Rotate / Lay Flat / Z-Lift Gizmo state (works in Assembly & Print Model views!)
   let poseDockOpen = false;
+  let poseWorld = 'assembly'; // 'assembly' | 'print'
   let posePartIds = [];
-  let poseDelta = { dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0 };
+  let poseQuat = new THREE.Quaternion(); // accumulated world-pinned CAD rotation
+  let poseDz = 0; // accumulated CAD Z lift (Assembly View)
+  let poseLastDropDz = 0; // exact bed-drop delta (Print Model View)
   let posePivotCad = null;
+  let poseLayFlatPick = false;
+  let poseDragBaseQuat = null;
+  let poseDragBaseDz = 0;
   let ctxMenuOpen = false;
 
   // Tier 2A: Snap state ('face' | 'point' | null)
@@ -59,11 +68,19 @@ export function createAssemblyTools(opts) {
   }
 
   function isPickModeActive() {
-    return Boolean(measureOpen || snapMode);
+    return Boolean(measureOpen || snapMode || (poseDockOpen && poseLayFlatPick));
   }
 
-  function expandAsmObjectIds(ids) {
-    const meta = getAsmMeta();
+  function metaForWorld(world) {
+    return world === 'print' ? getPrintMeta?.() : getAsmMeta?.();
+  }
+
+  function viewForWorld(world) {
+    return world === 'print' ? printView : asmView;
+  }
+
+  function expandObjectIdsForWorld(ids, world = 'assembly') {
+    const meta = metaForWorld(world);
     const parts = meta?.parts || [];
     const wantKeys = new Set();
     const out = new Set(ids || []);
@@ -79,8 +96,12 @@ export function createAssemblyTools(opts) {
     return [...out];
   }
 
-  function buildObjectTargets(partIds) {
-    const meta = getAsmMeta();
+  function expandAsmObjectIds(ids) {
+    return expandObjectIdsForWorld(ids, 'assembly');
+  }
+
+  function buildObjectTargetsForWorld(partIds, world = 'assembly') {
+    const meta = metaForWorld(world);
     const parts = meta?.parts || [];
     const seen = new Set();
     const out = [];
@@ -96,8 +117,22 @@ export function createAssemblyTools(opts) {
     return out;
   }
 
-  function computeGroupCenterCad(partIds) {
-    const meta = getAsmMeta();
+  function buildObjectTargets(partIds) {
+    return buildObjectTargetsForWorld(partIds, 'assembly');
+  }
+
+  function computeGroupCenterCadForWorld(partIds, world = 'assembly') {
+    const view = viewForWorld(world);
+    const sp = view?._computePartsWorldSphere?.(partIds);
+    if (sp?.center && view?.originOffset) {
+      const { cx, cy, cz } = view.originOffset;
+      return [
+        +(sp.center.x + cx).toFixed(3),
+        +(-sp.center.z + cy).toFixed(3),
+        +(sp.center.y + cz).toFixed(3),
+      ];
+    }
+    const meta = metaForWorld(world);
     const idSet = new Set(partIds || []);
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
@@ -165,7 +200,7 @@ export function createAssemblyTools(opts) {
       <div class="pcm-head"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(plateBadge)}</span></div>
       <button class="pcm-item" data-act="color"><span>Color / Filament…</span><span class="pcm-swatch-dot" style="background:${safeCssColor(swHex)}"></span></button>
       ${isProj ? `
-        <button class="pcm-item" data-act="pose"><span>Move &amp; Rotate (3D)…</span><span class="pcm-hint">✥</span></button>
+        <button class="pcm-item" data-act="pose"><span>Rotate / Lay Flat…</span><span class="pcm-hint">↻</span></button>
         <button class="pcm-item" data-act="snap-face"><span>Snap Face-to-Face…</span><span class="pcm-hint">◫</span></button>
         <button class="pcm-item" data-act="snap-point"><span>Snap Point-to-Point…</span><span class="pcm-hint">◎</span></button>
       ` : ''}
@@ -249,172 +284,209 @@ export function createAssemblyTools(opts) {
     return typeof enqueueAsmEdit === 'function' ? enqueueAsmEdit(run) : run();
   }
 
-  // ==================== TIER 1: 3D POSE DOCK (MOVE X/Y/Z + ROTATE RX/RY/RZ) ====================
+  // ==================== TIER 1: UNIVERSAL DIRECT-MANIPULATION 3-RING ROTATE & LAY FLAT ====================
 
-  function openPoseDock(ids) {
+  function hasPoseChanges() {
+    if (!poseDockOpen) return false;
+    const identityDot = Math.abs(poseQuat.w);
+    return (1 - identityDot) > 1e-5 || Math.abs(poseDz) > 1e-3;
+  }
+
+  function openPoseDock(ids, world = null) {
     const st = getState();
-    if (!st?.assembly_is_project) {
-      toast('3D pose editing is available on .3mf projects', 2200);
+    const targetWorld = world || (st?.world === 'print' ? 'print' : 'assembly');
+    if (targetWorld === 'assembly' && !st?.assembly_is_project) {
+      toast('3D rotation is available on .3mf projects', 2200);
       return;
     }
-    const expanded = expandAsmObjectIds(ids && ids.length ? ids : [...asmView.selectedIds]);
+    const view = viewForWorld(targetWorld);
+    const expanded = expandObjectIdsForWorld(ids && ids.length ? ids : [...view.selectedIds], targetWorld);
     if (!expanded.length) return;
     closeAllModes({ keep: 'pose' });
+    poseWorld = targetWorld;
     posePartIds = expanded;
-    poseDelta = { dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0 };
-    posePivotCad = computeGroupCenterCad(expanded);
+    poseQuat = new THREE.Quaternion();
+    poseDz = 0;
+    poseLastDropDz = 0;
+    poseLayFlatPick = false;
+    poseDragBaseQuat = null;
+    poseDragBaseDz = 0;
+    posePivotCad = computeGroupCenterCadForWorld(expanded, targetWorld);
     poseDockOpen = true;
+    view.selectParts(expanded);
+    view.showTransformGizmo?.(expanded, { showZLift: targetWorld === 'assembly' });
     $('sel-float-chip')?.classList.add('hidden');
+    onRenderPrintSelectionUI?.();
     renderPoseDock();
+    onSnapChanged?.();
   }
 
   function closePoseDock({ revert = true } = {}) {
-    if (revert) asmView.revertAssemblePreview();
+    const view = viewForWorld(poseWorld);
+    if (revert && view) view.revertAssemblePreview();
+    view?.hideTransformGizmo?.();
     poseDockOpen = false;
+    poseLayFlatPick = false;
     posePartIds = [];
+    poseQuat = new THREE.Quaternion();
+    poseDz = 0;
+    poseLastDropDz = 0;
+    poseDragBaseQuat = null;
     $('asm-pose-dock')?.classList.add('hidden');
+    $('z-rot-hud')?.classList.add('hidden');
     renderContextChip?.();
+    onRenderPrintSelectionUI?.();
+    onSnapChanged?.();
   }
 
   function applyLivePosePreview() {
-    asmView.previewAssembleTransform(posePartIds, {
-      dx: poseDelta.dx,
-      dy: poseDelta.dy,
-      dz: poseDelta.dz,
-      rxDeg: poseDelta.rx,
-      ryDeg: poseDelta.ry,
-      rzDeg: poseDelta.rz,
+    if (!poseDockOpen || !posePartIds.length) return;
+    const view = viewForWorld(poseWorld);
+    const res = view.previewAssembleTransform(posePartIds, {
+      quatCad: [poseQuat.x, poseQuat.y, poseQuat.z, poseQuat.w],
       pivotCad: posePivotCad,
+      dz: poseWorld === 'assembly' ? poseDz : 0,
+      dropToBed: poseWorld === 'print',
     });
+    poseLastDropDz = Number(res?.dzDropMm) || 0;
+    view.updateTransformGizmoAnchor?.(posePartIds);
+  }
+
+  async function commitPoseAndClose() {
+    if (!poseDockOpen) return;
+    const changed = hasPoseChanges();
+    const world = poseWorld;
+    const ids = [...posePartIds];
+    const q = poseQuat.clone();
+    const dz = world === 'print' ? poseLastDropDz : poseDz;
+    const pivot = posePivotCad;
+    const view = viewForWorld(world);
+    if (!changed) {
+      closePoseDock({ revert: true });
+      return;
+    }
+    const tgts = buildObjectTargetsForWorld(ids, world);
+    const payload = tgts.map((t) => ({
+      ...t,
+      quat: [
+        Number(q.x.toFixed(6)),
+        Number(q.y.toFixed(6)),
+        Number(q.z.toFixed(6)),
+        Number(q.w.toFixed(6)),
+      ],
+      pivot,
+      dz_mm: Number(dz.toFixed(4)),
+    }));
+    view.commitAssemblePreview();
+    closePoseDock({ revert: false });
+    if (world === 'print') {
+      await onCommitPrintTransform?.(payload);
+    } else {
+      await commitAssembleTransforms(payload, 'Rotated part');
+    }
+  }
+
+  function handleGizmoDragStart() {
+    if (!poseDockOpen) return;
+    poseDragBaseQuat = poseQuat.clone();
+    poseDragBaseDz = poseDz;
+  }
+
+  function handleGizmoRotate(axisKey, deg) {
+    if (!poseDockOpen || !poseDragBaseQuat) return;
+    const ax = axisKey === 'x'
+      ? new THREE.Vector3(1, 0, 0)
+      : (axisKey === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1));
+    const qStep = new THREE.Quaternion().setFromAxisAngle(ax, THREE.MathUtils.degToRad(deg));
+    // World/plate-pinned extrinsic rotation: pre-multiply qStep onto base quaternion!
+    poseQuat.copy(qStep).multiply(poseDragBaseQuat).normalize();
+    applyLivePosePreview();
+  }
+
+  function handleGizmoZLift(dz) {
+    if (!poseDockOpen || poseWorld !== 'assembly') return;
+    poseDz = poseDragBaseDz + (Number(dz) || 0);
+    applyLivePosePreview();
+  }
+
+  function handleGizmoDragEnd() {
+    poseDragBaseQuat = null;
+    onSnapChanged?.();
+  }
+
+  function handleLayFlatPick(hit) {
+    if (!poseDockOpen || !poseLayFlatPick) return;
+    if (!hit || !hit.normalCad) {
+      poseLayFlatPick = false;
+      renderPoseDock();
+      return;
+    }
+    const nCur = new THREE.Vector3(...hit.normalCad).normalize();
+    const down = new THREE.Vector3(0, 0, -1); // CAD Z-down (flat on build plate / horizon)
+    const qFlat = new THREE.Quaternion();
+    const dot = nCur.dot(down);
+    if (dot < -0.9999) {
+      qFlat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+    } else if (dot < 0.9999) {
+      qFlat.setFromUnitVectors(nCur, down);
+    }
+    poseQuat.premultiply(qFlat).normalize();
+    poseLayFlatPick = false;
+    applyLivePosePreview();
+    renderPoseDock();
+    onSnapChanged?.();
+    toast('Laid face flat', 1200);
   }
 
   function renderPoseDock() {
     const dock = $('asm-pose-dock');
     if (!dock || !poseDockOpen) return;
-    const meta = getAsmMeta();
-    const p0 = (meta?.parts || []).find((p) => p.id === posePartIds[0]);
-    const targets = buildObjectTargets(posePartIds);
-    const title = targets.length > 1 ? `3D Pose · ${targets.length} objects` : `3D Pose · ${p0?.name || 'Part'}`;
-    const hasChanges = Object.values(poseDelta).some((v) => Math.abs(v) > 1e-4);
+    const hint = poseLayFlatPick
+      ? 'Tap any face to lay flat'
+      : (poseWorld === 'assembly' ? 'Drag X · Y · Z rings · ↑ Z lift' : 'Drag X · Y · Z rings');
 
     dock.innerHTML = `
       <div class="dup-head">
-        <span class="pl-sw" style="background:${safeCssColor(p0?.color_hex, '#3da5ff')}"></span>
-        <strong>${escapeHtml(title)}</strong>
-        <button class="dup-ico-btn" id="ap-close" title="Cancel (Esc)" aria-label="Close">×</button>
+        <strong>Rotate</strong>
+        <span class="muted" style="font-size:11px;margin-left:auto">${escapeHtml(hint)}</span>
+        <button class="dup-cta" id="ap-done" type="button" style="padding:4px 11px;font-size:12px">Done</button>
       </div>
-      <div class="ap-grid">
-        <div class="ap-row">
-          <span class="ap-lbl">Move</span>
-          <label class="ap-field"><i>X</i><input id="ap-dx" type="number" step="1" value="${poseDelta.dx}" /></label>
-          <label class="ap-field"><i>Y</i><input id="ap-dy" type="number" step="1" value="${poseDelta.dy}" /></label>
-          <label class="ap-field"><i>Z</i><input id="ap-dz" type="number" step="1" value="${poseDelta.dz}" /></label>
-        </div>
-        <div class="ap-z-bar">
-          <span class="ap-lbl">Z Lift</span>
-          <input id="ap-z-slider" type="range" min="-120" max="120" step="0.5" value="${Math.max(-120, Math.min(120, poseDelta.dz))}" />
-          <span class="mono ap-z-val" id="ap-z-val">${poseDelta.dz >= 0 ? '+' : ''}${Number(poseDelta.dz).toFixed(1)}mm</span>
-        </div>
-        <div class="ap-row">
-          <span class="ap-lbl">Rotate</span>
-          <label class="ap-field"><i>RX</i><input id="ap-rx" type="number" step="15" value="${poseDelta.rx}" /></label>
-          <label class="ap-field"><i>RY</i><input id="ap-ry" type="number" step="15" value="${poseDelta.ry}" /></label>
-          <label class="ap-field"><i>RZ</i><input id="ap-rz" type="number" step="15" value="${poseDelta.rz}" /></label>
-        </div>
-        <div class="ap-qchips">
-          <button class="dup-qchip" data-rot="rx" data-deg="90">X +90°</button>
-          <button class="dup-qchip" data-rot="ry" data-deg="90">Y +90°</button>
-          <button class="dup-qchip" data-rot="rz" data-deg="90">Z +90°</button>
-          <button class="dup-qchip" data-rot="rz" data-deg="-90">Z −90°</button>
-        </div>
-      </div>
-      <div class="dup-foot">
-        <button class="viol-link" id="ap-reset" type="button">Reset Pose</button>
-        <div class="ap-foot-acts">
-          <button class="pbc-btn" id="ap-cancel" type="button">Cancel</button>
-          <button class="dup-cta" id="ap-apply" type="button" ${hasChanges ? '' : 'disabled'}>Apply</button>
-        </div>
+      <div class="snap-ctrl-row">
+        <button class="dup-qchip ${poseLayFlatPick ? 'on' : ''}" id="ap-lay-flat" type="button" title="Tap any face on the part to drop it flat on the bed">Lay Flat</button>
+        <button class="dup-qchip" id="ap-flip" type="button" title="Flip upside down (180°)">Flip 180°</button>
+        <button class="dup-qchip" id="ap-reset" type="button" title="Reset orientation">Reset</button>
       </div>
     `;
     dock.classList.remove('hidden');
 
-    const updateApplyState = () => {
-      const changed = Object.values(poseDelta).some((v) => Math.abs(v) > 1e-4);
-      const ab = dock.querySelector('#ap-apply');
-      if (ab) ab.disabled = !changed;
+    dock.querySelector('#ap-done').onclick = () => commitPoseAndClose();
+    dock.querySelector('#ap-lay-flat').onclick = () => {
+      poseLayFlatPick = !poseLayFlatPick;
+      renderPoseDock();
+      if (poseLayFlatPick) toast('Tap a face to lay flat', 1400);
     };
-    const bindNum = (id, key) => {
-      const el = dock.querySelector(id);
-      if (!el) return;
-      el.oninput = () => {
-        const v = Number(el.value);
-        if (!Number.isFinite(v)) return;
-        poseDelta[key] = v;
-        if (key === 'dz') {
-          const sl = dock.querySelector('#ap-z-slider');
-          const vl = dock.querySelector('#ap-z-val');
-          if (sl) sl.value = String(Math.max(-120, Math.min(120, v)));
-          if (vl) vl.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)}mm`;
-        }
-        applyLivePosePreview();
-        updateApplyState();
-      };
+    dock.querySelector('#ap-flip').onclick = () => {
+      poseLayFlatPick = false;
+      const qFlip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+      poseQuat.premultiply(qFlip).normalize();
+      applyLivePosePreview();
+      renderPoseDock();
+      onSnapChanged?.();
     };
-    bindNum('#ap-dx', 'dx');
-    bindNum('#ap-dy', 'dy');
-    bindNum('#ap-dz', 'dz');
-    bindNum('#ap-rx', 'rx');
-    bindNum('#ap-ry', 'ry');
-    bindNum('#ap-rz', 'rz');
-
-    const zSl = dock.querySelector('#ap-z-slider');
-    if (zSl) {
-      zSl.oninput = () => {
-        const v = Number(zSl.value) || 0;
-        poseDelta.dz = v;
-        const inp = dock.querySelector('#ap-dz');
-        const vl = dock.querySelector('#ap-z-val');
-        if (inp) inp.value = String(v);
-        if (vl) vl.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(1)}mm`;
-        applyLivePosePreview();
-        updateApplyState();
-      };
-    }
-
-    dock.querySelectorAll('[data-rot]').forEach((b) => {
-      b.onclick = () => {
-        const axis = b.dataset.rot;
-        const deg = Number(b.dataset.deg) || 0;
-        poseDelta[axis] = ((poseDelta[axis] + deg + 180) % 360 + 360) % 360 - 180;
-        const inp = dock.querySelector(`#ap-${axis}`);
-        if (inp) inp.value = String(poseDelta[axis]);
-        applyLivePosePreview();
-        updateApplyState();
-      };
-    });
-
-    dock.querySelector('#ap-close').onclick = () => closePoseDock({ revert: true });
-    dock.querySelector('#ap-cancel').onclick = () => closePoseDock({ revert: true });
     dock.querySelector('#ap-reset').onclick = async () => {
-      const tgts = buildObjectTargets(posePartIds);
-      closePoseDock({ revert: true });
-      await commitAssembleTransforms(tgts.map((t) => ({ ...t, reset: true })), 'Reset part pose');
-    };
-    dock.querySelector('#ap-apply').onclick = async () => {
-      const tgts = buildObjectTargets(posePartIds);
-      const payload = tgts.map((t) => ({
-        ...t,
-        dx_mm: Number(poseDelta.dx.toFixed(3)),
-        dy_mm: Number(poseDelta.dy.toFixed(3)),
-        dz_mm: Number(poseDelta.dz.toFixed(3)),
-        rot_x_deg: Number(poseDelta.rx.toFixed(3)),
-        rot_y_deg: Number(poseDelta.ry.toFixed(3)),
-        rot_z_deg: Number(poseDelta.rz.toFixed(3)),
-        pivot: posePivotCad,
-      }));
-      asmView.commitAssemblePreview();
-      closePoseDock({ revert: false });
-      await commitAssembleTransforms(payload, 'Updated 3D pose');
+      poseLayFlatPick = false;
+      if (hasPoseChanges()) {
+        poseQuat.identity();
+        poseDz = 0;
+        applyLivePosePreview();
+        renderPoseDock();
+        onSnapChanged?.();
+        toast('Reset rotation', 1100);
+      } else if (poseWorld === 'assembly') {
+        const tgts = buildObjectTargetsForWorld(posePartIds, 'assembly');
+        closePoseDock({ revert: true });
+        await commitAssembleTransforms(tgts.map((t) => ({ ...t, reset: true })), 'Reset part pose');
+      }
     };
   }
 
@@ -1126,6 +1198,10 @@ export function createAssemblyTools(opts) {
     if (!isPickModeActive()) return false;
     const view = activeView();
     const hit = view.pickSurfaceAt(clientX, clientY);
+    if (poseDockOpen && poseLayFlatPick) {
+      handleLayFlatPick(hit);
+      return true;
+    }
     if (measureOpen) {
       handleMeasurePick(hit);
       return true;
@@ -1153,6 +1229,16 @@ export function createAssemblyTools(opts) {
     syncHudToolButtons,
     isPickModeActive,
     isPoseDockOpen: () => poseDockOpen,
+    hasActivePosePreview: () => Boolean(poseDockOpen && hasPoseChanges()),
+    cancelPosePreview: () => {
+      closePoseDock({ revert: true });
+      toast('Reverted rotation', 1300);
+    },
+    commitPoseAndClose,
+    handleGizmoDragStart,
+    handleGizmoRotate,
+    handleGizmoZLift,
+    handleGizmoDragEnd,
     isSnapModeOpen: () => Boolean(snapMode),
     hasActiveSnapPreview: () => Boolean(snapMode && snapPickB),
     cancelSnapPreview: () => {

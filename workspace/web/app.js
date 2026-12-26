@@ -394,7 +394,7 @@ function updateUndoRedoBtns() {
     } else {
       const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
-      const canSnapUndo = Boolean(asmTools?.hasActiveSnapPreview?.());
+      const canSnapUndo = Boolean(asmTools?.hasActiveSnapPreview?.() || asmTools?.hasActivePosePreview?.());
       const canSubUndo = subPartUndoStack.length > 0;
       if (u) u.disabled = !(canSnapUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
       if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
@@ -404,7 +404,8 @@ function updateUndoRedoBtns() {
       if (u) u.disabled = true;
       if (r) r.disabled = true;
     } else {
-      if (u) u.disabled = !(state?.can_undo || optimisticPlateCanUndo);
+      const canPoseUndo = Boolean(asmTools?.hasActivePosePreview?.());
+      if (u) u.disabled = !(canPoseUndo || state?.can_undo || optimisticPlateCanUndo);
       if (r) r.disabled = !state?.can_redo;
     }
   } else {
@@ -511,34 +512,41 @@ function exitSubPartDrill() {
   subPartDrillActive = false;
   subPartSel = null;
   asmView.setSubRegionHighlight?.(null);
+  printView.setSubRegionHighlight?.(null);
   renderContextChip();
+  platesUI?.renderSelectionUI?.();
 }
 
-function enterSubPartAt(cx, cy) {
-  if (state?.world !== 'assembly') return false;
-  const reg = asmView.pickSubRegionAtClient?.(cx, cy);
+function enterSubPartAt(cx, cy, world = null) {
+  const w = world || (state?.world === 'print' ? 'print' : 'assembly');
+  if (w === 'print' && state?.plate_view !== '3d_model') return false;
+  const view = w === 'print' ? printView : asmView;
+  const reg = view.pickSubRegionAtClient?.(cx, cy);
   if (!reg) return false;
   filamentStudio.closePopover();
   subPartDrillActive = true;
-  subPartSel = reg;
-  asmView.selectParts([reg.partId]);
-  asmView.setSubRegionHighlight?.(reg.partId, reg.tris);
+  subPartSel = { ...reg, world: w };
+  view.selectParts([reg.partId]);
+  view.setSubRegionHighlight?.(reg.partId, reg.tris);
   if (navigator.vibrate) navigator.vibrate(12);
   renderContextChip();
+  platesUI?.renderSelectionUI?.();
   updateUndoRedoBtns();
   return true;
 }
 
-function handleSubPartTap(cx, cy) {
+function handleSubPartTap(cx, cy, world = null) {
   if (!subPartDrillActive) return;
-  const reg = asmView.pickSubRegionAtClient?.(cx, cy);
+  const w = world || subPartSel?.world || (state?.world === 'print' ? 'print' : 'assembly');
+  const view = w === 'print' ? printView : asmView;
+  const reg = view.pickSubRegionAtClient?.(cx, cy);
   if (!reg) {
     exitSubPartDrill();
     return;
   }
-  subPartSel = reg;
-  asmView.selectParts([reg.partId]);
-  asmView.setSubRegionHighlight?.(reg.partId, reg.tris);
+  subPartSel = { ...reg, world: w };
+  view.selectParts([reg.partId]);
+  view.setSubRegionHighlight?.(reg.partId, reg.tris);
   renderContextChip();
 }
 
@@ -591,8 +599,13 @@ const asmView = new AssemblyView($('assembly-host'), {
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
   getActiveSnapPlane: () => asmTools?.getActiveSnapPlane?.(),
   isSubPartMode: () => subPartDrillActive,
-  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy),
-  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy),
+  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'assembly'),
+  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'assembly'),
+  onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
+  onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
+  onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
+  onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
+  onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
     if (!pid) {
@@ -707,6 +720,14 @@ const asmView = new AssemblyView($('assembly-host'), {
   getVisibleInsets: () => visibleCanvasInsets('assembly'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
   isMultiSelectMode: () => multiSelectMode,
+  isSubPartMode: () => subPartDrillActive,
+  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'print'),
+  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'print'),
+  onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
+  onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
+  onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
+  onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
+  onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
@@ -767,6 +788,14 @@ const printView = new AssemblyView($('print-host'), {
   getVisibleInsets: () => visibleCanvasInsets('print'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
   isMultiSelectMode: () => multiSelectMode,
+  isSubPartMode: () => subPartDrillActive,
+  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'print'),
+  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'print'),
+  onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
+  onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
+  onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
+  onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
+  onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
   canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,
   onPickSliceMove: async (mv) => {
@@ -1617,8 +1646,23 @@ function renderContextChip() {
     return;
   }
 
-  // 2. Print World -> 3D Model View: slim [Dot · Part Name | + | ⋯ | ×] (hidden when Duplicate bar or multi-select bar is open)
+  // 2. Print World -> 3D Model View: slim [Dot · Part Name | + | ⋯ | ×] (hidden when Duplicate/Rotate bar or multi-select bar is open)
   if (state.world === 'print' && state.plate_view === '3d_model') {
+    if (asmTools?.isPoseDockOpen?.()) {
+      chip.classList.add('hidden');
+      return;
+    }
+    if (subPartDrillActive) {
+      const pid = subPartSel?.partId || [...printView.selectedIds][0] || null;
+      const partRec = (printMeta?.parts || []).find((p) => p.id === pid);
+      const pName = subPartSel?.partName || partRec?.name || 'Sub-part';
+      showChip({
+        dotBg: '#38bdf8',
+        label: subPartSel ? `${pName} · ${subPartSel.label}` : `${pName} · Tap sub-part`,
+        multi: { active: true, onClick: () => exitSubPartDrill() },
+      });
+      return;
+    }
     const ids = [...printView.selectedIds];
     const selObjs = platesUI?.getSelectedObjects ? platesUI.getSelectedObjects(ids) : [];
     if (platesUI?.isDupDockOpen() || platesUI?.isScaleDockOpen() || platesUI?.hasActiveViolation() || selObjs.length > 1 || (selObjs.length === 0 && ids.length > 1)) {
@@ -3514,7 +3558,9 @@ for (const id of [
 }
 installTouchScrollGuard(document);
 $('btn-undo').onclick = () => {
-  if (state?.world === 'print') {
+  if (asmTools?.hasActivePosePreview?.()) {
+    asmTools.cancelPosePreview();
+  } else if (state?.world === 'print') {
     platesUI?.doPlateUndo?.(pendingPlateEditPromise);
   } else if (asmTools?.hasActiveSnapPreview?.()) {
     asmTools.cancelSnapPreview();
@@ -3874,6 +3920,7 @@ asmTools = createAssemblyTools({
   $,
   getState: () => state,
   getAsmMeta: () => asmMeta,
+  getPrintMeta: () => printMeta,
   asmView,
   printView,
   toast,
@@ -3886,6 +3933,8 @@ asmTools = createAssemblyTools({
     renderSaveStatusBar();
     updateWorldPip();
   },
+  onCommitPrintTransform: (payload) => platesUI?.handlePartTransformCommit?.(payload),
+  onRenderPrintSelectionUI: () => platesUI?.renderSelectionUI?.(),
   enqueueAsmEdit,
   onSnapChanged: () => updateUndoRedoBtns(),
   onOpenColorPicker: (ids, anchorEl) => {
@@ -3968,6 +4017,11 @@ document.addEventListener('pointerdown', (e) => {
 }, true);
 
 window.addEventListener('keydown', async (e) => {
+  if (e.key === 'Enter' && asmTools?.hasActivePosePreview?.() && e.target.tagName !== 'INPUT') {
+    e.preventDefault();
+    asmTools.commitPoseAndClose();
+    return;
+  }
   if (e.key === 'Enter' && asmTools?.hasActiveSnapPreview?.() && e.target.tagName !== 'INPUT') {
     e.preventDefault();
     asmTools.commitSnapAndClose();
@@ -4022,7 +4076,9 @@ window.addEventListener('keydown', async (e) => {
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
-    if (state?.world === 'print') {
+    if (!e.shiftKey && asmTools?.hasActivePosePreview?.()) {
+      asmTools.cancelPosePreview();
+    } else if (state?.world === 'print') {
       if (e.shiftKey) await platesUI?.doPlateRedo();
       else await platesUI?.doPlateUndo();
     } else if (!e.shiftKey && asmTools?.hasActiveSnapPreview?.()) {
@@ -4223,6 +4279,9 @@ platesUI = createPlatesUI({
   },
   isMultiSelectMode: () => multiSelectMode,
   onSetMultiSelectMode: (val) => setMultiSelectMode(val),
+  onOpenRotateGizmo: (ids) => asmTools?.openPoseDock?.(ids, 'print'),
+  isRotateGizmoOpen: () => Boolean(asmTools?.isPoseDockOpen?.()),
+  isSubPartMode: () => subPartDrillActive,
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
   onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;
