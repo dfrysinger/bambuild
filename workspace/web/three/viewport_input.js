@@ -365,36 +365,40 @@ export function bindViewportInput() {
     return this._raycaster.ray.intersectPlane(plane, hit) ? hit : null;
   };
 
-  const startSnapPlaneDrag = (snapPlane, pointerId, isTouch, clientX, clientY) => {
-    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
-      snapPlane.planeNormalWorld,
-      snapPlane.planePointWorld,
-    );
-    const startPt = raycastWorldPlane(clientX, clientY, plane);
-    if (!startPt) return false;
-    const base = snapPlane.getSlide();
-    clearLongPress();
-    this._longPressFired = false;
-    this._holdPartId = null;
-    this._holdPointerId = null;
-    this._holdWasSelected = false;
-    this._holdMultiSelected = false;
+  const startPartDrag = (pointerId, isTouch, clientX, clientY) => {
+    const startBedPt = this._raycastBedPlane(clientX, clientY);
+    const dragIds = collectRigidDragIds(this.selectedIds);
+    const startPositions = new Map();
+    const startQuats = new Map();
+    for (const sid of dragIds) {
+      const rec = this.partMeshes.get(sid);
+      if (rec) {
+        startPositions.set(sid, rec.mesh.position.clone());
+        startQuats.set(sid, rec.mesh.quaternion.clone());
+      }
+    }
+    const startPins = this._attachedPinsForPartIds(dragIds);
+    const snapCtx = prepareDragSnapContext(dragIds);
     this._nav = {
-      mode: 'snap_plane_drag',
+      mode: 'part_drag',
       pointerId,
       isTouch,
+      button: 0,
       x0: clientX, y0: clientY,
       x: clientX, y: clientY,
-      snapPlane,
-      plane,
-      startPt,
-      baseX: Number(base?.x) || 0,
-      baseY: Number(base?.y) || 0,
-      baseSpinDeg: Number(base?.spinDeg) || 0,
+      dragIds: [...dragIds],
+      contactInitDone: false,
+      contactDrag: null,
+      startPlanePt: null,
+      lastContactTf: null,
+      startBedPt,
+      startPositions,
+      startQuats,
+      startPins,
+      snapCtx,
       lastSnapKey: '',
       moved: false,
     };
-    return true;
   };
 
   const startGizmoDrag = (hit, pointerId, isTouch, clientX, clientY) => {
@@ -755,16 +759,7 @@ export function bindViewportInput() {
         if (gHit && startGizmoDrag(gHit, e.pointerId, true, e.clientX, e.clientY)) return;
       }
 
-      // Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
-      const snapPlaneTouch = this.view3dMode === 'model' ? this.cb.getActiveSnapPlane?.() : null;
-      if (snapPlaneTouch) {
-        const hitSnap = pickAssemblyPartAt(e.clientX, e.clientY);
-        if (hitSnap && snapPlaneTouch.movingIds.includes(hitSnap)) {
-          if (startSnapPlaneDrag(snapPlaneTouch, e.pointerId, true, e.clientX, e.clientY)) return;
-        }
-      }
-
-      // Direct XY drag OR hold-anchor for 2-finger multi-select on any part (selected OR unselected!)
+      // Universal direct drag OR hold-anchor for 2-finger multi-select on any part (selected OR unselected!)
       // In one-handed Multi-Select Mode or Sub-Part Drill-In, skip part_drag so 1-finger drag always orbits freely!
       const pickActive = Boolean(this.cb.isPickModeActive?.());
       const multiMode = Boolean(this.cb.isMultiSelectMode?.());
@@ -780,28 +775,7 @@ export function bindViewportInput() {
         this._holdWasSelected = true;
         this._holdPartId = hitTouchPart;
         this._holdPointerId = e.pointerId;
-        const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
-        const dragIds = collectRigidDragIds(this.selectedIds);
-        const startPositions = new Map();
-        for (const sid of dragIds) {
-          const rec = this.partMeshes.get(sid);
-          if (rec) startPositions.set(sid, rec.mesh.position.clone());
-        }
-        const startPins = this._attachedPinsForPartIds(dragIds);
-        const snapCtx = prepareDragSnapContext(dragIds);
-        this._nav = {
-          mode: 'part_drag',
-          pointerId: e.pointerId,
-          isTouch: true,
-          x0: e.clientX, y0: e.clientY,
-          x: e.clientX, y: e.clientY,
-          startBedPt,
-          startPositions,
-          startPins,
-          snapCtx,
-          lastSnapKey: '',
-          moved: false,
-        };
+        startPartDrag(e.pointerId, true, e.clientX, e.clientY);
         return;
       }
       // Record unselected part as an Apple Keynote/Freeform hold-anchor too (unless already in one-handed multi-select mode)
@@ -872,48 +846,12 @@ export function bindViewportInput() {
       }
     }
 
-    // Desktop mouse: Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
-    if (e.button === 0 && !e.shiftKey && this.view3dMode === 'model') {
-      const snapPlaneMouse = this.cb.getActiveSnapPlane?.();
-      if (snapPlaneMouse) {
-        const hitSnap = pickAssemblyPartAt(e.clientX, e.clientY);
-        if (hitSnap && snapPlaneMouse.movingIds.includes(hitSnap)) {
-          if (startSnapPlaneDrag(snapPlaneMouse, e.pointerId, false, e.clientX, e.clientY)) {
-            try { dom.setPointerCapture(e.pointerId); } catch (_) {}
-            return;
-          }
-        }
-      }
-    }
-
-    // Desktop mouse: Direct XY drag on already-selected part in Print Model or Project Assembly view (plain Left drag)
+    // Desktop mouse: Universal direct drag on already-selected part in Print Model or Project Assembly view
     const pickActiveMouse = Boolean(this.cb.isPickModeActive?.()) || Boolean(this.cb.isSubPartMode?.()) || Boolean(this.transformGizmo?.visible);
     if (!pickActiveMouse && e.button === 0 && !e.shiftKey && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0) {
       const hitSel = pickAssemblyPartAt(e.clientX, e.clientY);
       if (hitSel && this.selectedIds.has(hitSel)) {
-        const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
-        const dragIds = collectRigidDragIds(this.selectedIds);
-        const startPositions = new Map();
-        for (const sid of dragIds) {
-          const rec = this.partMeshes.get(sid);
-          if (rec) startPositions.set(sid, rec.mesh.position.clone());
-        }
-        const startPins = this._attachedPinsForPartIds(dragIds);
-        const snapCtx = prepareDragSnapContext(dragIds);
-        this._nav = {
-          mode: 'part_drag',
-          pointerId: e.pointerId,
-          isTouch: false,
-          button: 0,
-          x0: e.clientX, y0: e.clientY,
-          x: e.clientX, y: e.clientY,
-          startBedPt,
-          startPositions,
-          startPins,
-          snapCtx,
-          lastSnapKey: '',
-          moved: false,
-        };
+        startPartDrag(e.pointerId, false, e.clientX, e.clientY);
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
         return;
       }
@@ -1053,59 +991,6 @@ export function bindViewportInput() {
       return;
     }
 
-    if (nav.mode === 'snap_plane_drag') {
-      const thresh = nav.isTouch ? 8 : 4;
-      if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
-      nav.moved = true;
-      nav.x = e.clientX;
-      nav.y = e.clientY;
-      const curPt = raycastWorldPlane(e.clientX, e.clientY, nav.plane);
-      if (curPt && nav.startPt && curPt.distanceTo(nav.startPt) < 1500) {
-        const delta = curPt.clone().sub(nav.startPt);
-        const sp = nav.snapPlane;
-        const rawX = nav.baseX + delta.dot(sp.uAxisWorld);
-        const rawY = nav.baseY + delta.dot(sp.vAxisWorld);
-        const bypassSnap = Boolean(!nav.isTouch && e.altKey);
-        const solved = (!bypassSnap && sp.solveSnap)
-          ? sp.solveSnap(rawX, rawY, nav.baseSpinDeg)
-          : { x: rawX, y: rawY, spinDeg: null, segments: [], rings: [], label: '', snapKey: '' };
-        const nx = solved.x;
-        const ny = solved.y;
-        const targetSpin = solved.spinDeg != null ? solved.spinDeg : nav.baseSpinDeg;
-        const guides = [];
-        const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
-        if (solved.rings?.length) {
-          const nW = sp.planeNormalWorld;
-          for (const rg of solved.rings) {
-            const c = originW.clone().addScaledVector(sp.uAxisWorld, rg.u).addScaledVector(sp.vAxisWorld, rg.v);
-            guides.push({ ring: { center: [c.x, c.y, c.z], normal: [nW.x, nW.y, nW.z], radius: rg.r, color: 0x34d399 } });
-          }
-        }
-        if (solved.segments?.length) {
-          for (const seg of solved.segments) {
-            const a = originW.clone().addScaledVector(sp.uAxisWorld, seg.a[0]).addScaledVector(sp.vAxisWorld, seg.a[1]);
-            const b = originW.clone().addScaledVector(sp.uAxisWorld, seg.b[0]).addScaledVector(sp.vAxisWorld, seg.b[1]);
-            guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: seg.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
-          }
-        }
-        this.setDragSnapGuides?.(guides);
-        const snapKey = solved.snapKey || '';
-        if (snapKey !== nav.lastSnapKey) {
-          if (nav.isTouch && snapKey && navigator.vibrate) navigator.vibrate(8);
-          nav.lastSnapKey = snapKey;
-        }
-        sp.setSlide(nx, ny, targetSpin);
-        if (solved.label) {
-          setGestureBadge(solved.label);
-        } else {
-          const xStr = `${nx >= 0 ? '+' : ''}${nx.toFixed(1)}`;
-          const yStr = `${ny >= 0 ? '+' : ''}${ny.toFixed(1)}`;
-          setGestureBadge(`Slide X ${xStr} · Y ${yStr} mm`);
-        }
-      }
-      return;
-    }
-
     if (nav.mode === 'part_drag') {
       const thresh = nav.isTouch ? 10 : 4;
       if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
@@ -1116,11 +1001,104 @@ export function bindViewportInput() {
       nav.moved = true;
       nav.x = e.clientX;
       nav.y = e.clientY;
+
+      // Lazy-detect a contacting neighbor face ONCE on drag start in Assembly View (zero cost on taps!)
+      if (!nav.contactInitDone) {
+        nav.contactInitDone = true;
+        if (!this.buildPlateMode && this.findContactPlaneContext) {
+          const cd = this.findContactPlaneContext(nav.dragIds);
+          if (cd) {
+            const p0 = raycastWorldPlane(nav.x0, nav.y0, cd.plane);
+            if (p0) {
+              nav.contactDrag = cd;
+              nav.startPlanePt = p0;
+            }
+          }
+        }
+      }
+
+      const bypassSnap = Boolean(!nav.isTouch && e.altKey);
+      if (nav.contactDrag && nav.startPlanePt) {
+        const curPt = raycastWorldPlane(e.clientX, e.clientY, nav.contactDrag.plane);
+        if (curPt && curPt.distanceTo(nav.startPlanePt) < 1500) {
+          const ctx = nav.contactDrag.ctx;
+          const deltaW = curPt.clone().sub(nav.startPlanePt);
+          const rawU = ctx.initU + deltaW.dot(ctx.uAxisWorld);
+          const rawV = ctx.initV + deltaW.dot(ctx.vAxisWorld);
+          const solved = !bypassSnap
+            ? ctx.solveSnap(rawU, rawV, 0)
+            : { x: rawU, y: rawV, spinDeg: null, segments: [], rings: [], label: '', snapKey: '' };
+          const qTotal = (solved.spinDeg != null && Math.abs(solved.spinDeg) > 1e-4)
+            ? new THREE.Quaternion().setFromAxisAngle(ctx.nBCad, THREE.MathUtils.degToRad(solved.spinDeg)).multiply(ctx.qBase.clone())
+            : ctx.qBase.clone();
+          const hasRot = (1 - Math.abs(qTotal.w)) > 1e-7;
+          const du = solved.x - ctx.initU;
+          const dv = solved.y - ctx.initV;
+          const dn = (solved.snapKey || solved.spinDeg != null) ? -ctx.initGap : 0;
+          const dCad = ctx.uAxis.clone().multiplyScalar(du)
+            .addScaledVector(ctx.vAxis, dv)
+            .addScaledVector(ctx.nBCad, dn);
+          const pivotCad = [ctx.pACad.x, ctx.pACad.y, ctx.pACad.z];
+          const quatCad = hasRot ? [qTotal.x, qTotal.y, qTotal.z, qTotal.w] : null;
+          this.previewAssembleTransform(nav.dragIds, {
+            quatCad,
+            pivotCad,
+            dx: dCad.x,
+            dy: dCad.y,
+            dz: dCad.z,
+          });
+          nav.lastContactTf = { dx: dCad.x, dy: dCad.y, dz: dCad.z, quatCad, pivotCad };
+          if (nav.startPins?.length) {
+            const { cx, cy, cz } = this.originOffset;
+            const pivotW = new THREE.Vector3(pivotCad[0] - cx, pivotCad[2] - cz, -(pivotCad[1] - cy));
+            const qThree = hasRot
+              ? new THREE.Quaternion(qTotal.x, qTotal.z, -qTotal.y, qTotal.w).normalize()
+              : new THREE.Quaternion();
+            const dW = new THREE.Vector3(dCad.x, dCad.z, -dCad.y);
+            for (const sp of nav.startPins) {
+              const off = sp.pos.clone().sub(pivotW).applyQuaternion(qThree);
+              sp.mesh.position.copy(pivotW).add(off).add(dW);
+            }
+            this._updatePinScales();
+          }
+          const guides = [];
+          const originW = ctx.planePointWorld.clone().addScaledVector(ctx.planeNormalWorld, 0.35);
+          if (solved.rings?.length) {
+            const nW = ctx.planeNormalWorld;
+            for (const rg of solved.rings) {
+              const c = originW.clone().addScaledVector(ctx.uAxisWorld, rg.u).addScaledVector(ctx.vAxisWorld, rg.v);
+              guides.push({ ring: { center: [c.x, c.y, c.z], normal: [nW.x, nW.y, nW.z], radius: rg.r, color: 0x34d399 } });
+            }
+          }
+          if (solved.segments?.length) {
+            for (const seg of solved.segments) {
+              const a = originW.clone().addScaledVector(ctx.uAxisWorld, seg.a[0]).addScaledVector(ctx.vAxisWorld, seg.a[1]);
+              const b = originW.clone().addScaledVector(ctx.uAxisWorld, seg.b[0]).addScaledVector(ctx.vAxisWorld, seg.b[1]);
+              guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: seg.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
+            }
+          }
+          this.setDragSnapGuides?.(guides);
+          const snapKey = solved.snapKey || '';
+          if (snapKey !== nav.lastSnapKey) {
+            if (nav.isTouch && snapKey && navigator.vibrate) navigator.vibrate(8);
+            nav.lastSnapKey = snapKey;
+          }
+          if (solved.label) {
+            setGestureBadge(solved.label);
+          } else {
+            const xStr = `${du >= 0 ? '+' : ''}${du.toFixed(1)}`;
+            const yStr = `${dv >= 0 ? '+' : ''}${dv.toFixed(1)}`;
+            setGestureBadge(`Slide ${xStr} · ${yStr} mm`);
+          }
+          if (this.cb.onPartDragLive) this.cb.onPartDragLive(dCad.x, dCad.y);
+        }
+        return;
+      }
+
       const curBedPt = this._raycastBedPlane(e.clientX, e.clientY);
       if (curBedPt && nav.startBedPt) {
         const rawDx = curBedPt.x - nav.startBedPt.x;
         const rawDz = curBedPt.z - nav.startBedPt.z;
-        const bypassSnap = Boolean(!nav.isTouch && e.altKey);
         const solved = (!bypassSnap && nav.snapCtx)
           ? solveDragSnapAndCollision(nav.snapCtx, rawDx, rawDz)
           : { dx: rawDx, dz: rawDz, guides: [], label: '', snapKey: '' };
@@ -1282,7 +1260,24 @@ export function bindViewportInput() {
         this.cb.onGizmoDragEnd?.(nav.axis);
         return;
       }
-      if (nav.moved && nav.mode !== 'part_drag' && nav.mode !== 'snap_plane_drag') {
+      if (nav.mode === 'part_drag' && nav.moved) {
+        if (nav.contactDrag) {
+          this.revertAssemblePreview?.();
+        } else {
+          for (const [sid, p0] of nav.startPositions) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) rec.mesh.position.copy(p0);
+          }
+          this._refreshSelectionBoxes();
+          this.markDirty(2);
+        }
+        if (nav.startPins?.length) {
+          for (const sp of nav.startPins) sp.mesh.position.copy(sp.pos);
+          this._updatePinScales();
+        }
+        return;
+      }
+      if (nav.moved && nav.mode !== 'part_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }
       return;
@@ -1298,19 +1293,90 @@ export function bindViewportInput() {
       return;
     }
 
-    if (nav.mode === 'snap_plane_drag') {
-      this.clearDragSnapGuides?.();
-      if (!nav.moved && nav.isTouch) {
-        this._lastTap = { t: performance.now(), x: e.clientX, y: e.clientY };
-      }
-      return;
-    }
-
     if (nav.mode === 'part_drag') {
       this.clearDragSnapGuides?.();
       this._holdPartId = null;
       this._holdPointerId = null;
       if (nav.moved) {
+        if (nav.contactDrag) {
+          const tf = nav.lastContactTf;
+          const hasMove = Boolean(tf && (Math.hypot(tf.dx, tf.dy, tf.dz) > 0.05 || tf.quatCad));
+          if (!hasMove) {
+            this.revertAssemblePreview?.();
+            if (nav.startPins?.length) {
+              for (const sp of nav.startPins) sp.mesh.position.copy(sp.pos);
+              this._updatePinScales();
+            }
+            return;
+          }
+          this.commitAssemblePreview?.();
+          const transforms = [];
+          const seenOids = new Set();
+          for (const sid of nav.dragIds) {
+            const rec = this.partMeshes.get(sid);
+            if (!rec) continue;
+            const iid = rec.meta?.instance_id ?? 0;
+            const oidKey = rec.meta?.object_id != null ? `${rec.meta.object_id}:${iid}` : `part:${sid}`;
+            if (seenOids.has(oidKey)) continue;
+            seenOids.add(oidKey);
+            const item = {
+              part_id: sid,
+              object_id: rec.meta?.object_id,
+              instance_id: iid,
+              dx_mm: Number(tf.dx.toFixed(4)),
+              dy_mm: Number(tf.dy.toFixed(4)),
+              dz_mm: Number(tf.dz.toFixed(4)),
+            };
+            if (tf.quatCad) {
+              item.quat = tf.quatCad.map((v) => Number(v.toFixed(6)));
+              item.pivot = tf.pivotCad.map((v) => Number(v.toFixed(4)));
+            }
+            transforms.push(item);
+          }
+          if (transforms.length && this.cb.onPartTransformCommit) {
+            const snapEntries = [];
+            for (const [sid, p0] of nav.startPositions) {
+              const rec = this.partMeshes.get(sid);
+              const q0 = nav.startQuats?.get(sid);
+              if (rec) {
+                snapEntries.push([
+                  sid,
+                  rec.mesh,
+                  p0.clone(),
+                  q0 ? q0.clone() : rec.mesh.quaternion.clone(),
+                  rec.mesh.position.clone(),
+                ]);
+              }
+            }
+            const snapPins = (nav.startPins || []).map((sp) => [sp.mesh, sp.pos.clone(), sp.mesh.position.clone()]);
+            const rollbackFn = () => {
+              let changed = false;
+              for (const [sid, meshRef, p0, q0, pEnd] of snapEntries) {
+                const cur = this.partMeshes.get(sid);
+                if (cur && cur.mesh === meshRef && cur.mesh.position.distanceToSquared(pEnd) < 1e-4) {
+                  cur.mesh.position.copy(p0);
+                  cur.mesh.quaternion.copy(q0);
+                  if (cur.basePos) cur.basePos.copy(p0);
+                  changed = true;
+                }
+              }
+              for (const [pm, p0, pEnd] of snapPins) {
+                if (pm.parent === this.pinGroup && pm.position.distanceToSquared(pEnd) < 1e-4) {
+                  pm.position.copy(p0);
+                  changed = true;
+                }
+              }
+              if (changed) {
+                this._updatePinScales();
+                this._refreshSelectionBoxes();
+                if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+                this.markDirty(2);
+              }
+            };
+            this.cb.onPartTransformCommit(transforms, rollbackFn);
+          }
+          return;
+        }
         const transforms = [];
         const seenOids = new Set();
         for (const [sid, p0] of nav.startPositions) {

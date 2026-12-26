@@ -11,7 +11,7 @@ import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
-import { analyzeMeshSnapFace } from './three/snap_geometry.js';
+import { analyzeMeshSnapFace, findContactingFacePair, buildPlaneSnapContext } from './three/snap_geometry.js';
 import { pickSubRegionAtTri } from './three/mesh_subparts.js';
 import { TransformGizmo } from './three/transform_gizmo.js';
 
@@ -3718,6 +3718,59 @@ export class AssemblyView {
     }
     if (!meshes.length) return null;
     return analyzeMeshSnapFace(meshes, pointWorld, normalWorld, this.originOffset);
+  }
+
+  /**
+   * Universal contact-plane detection for Assembly View: if the dragged/rotated rigid part group
+   * is currently touching/resting on a neighbor part's flat face (horizontal OR sloped), build a
+   * shared plane snap context for sliding/rotating strictly on that face with pin & seam snapping.
+   */
+  findContactPlaneContext(partIds) {
+    if (this.buildPlateMode) return null;
+    const idSet = new Set(partIds || []);
+    if (!idSet.size) return null;
+    const dragMeshes = [];
+    const dragBox = new THREE.Box3();
+    for (const sid of idSet) {
+      const rec = this.partMeshes.get(sid);
+      if (rec?.mesh && rec.mesh.visible) {
+        rec.mesh.updateWorldMatrix(true, false);
+        dragMeshes.push(rec.mesh);
+        dragBox.expandByObject(rec.mesh);
+      }
+    }
+    if (!dragMeshes.length || dragBox.isEmpty()) return null;
+    const searchBox = dragBox.clone().expandByScalar(2.0);
+    const nbMap = new Map();
+    for (const [pid, rec] of this.partMeshes) {
+      if (idSet.has(pid) || !rec?.mesh || !rec.mesh.visible) continue;
+      rec.mesh.updateWorldMatrix(true, false);
+      const b = new THREE.Box3().setFromObject(rec.mesh);
+      if (b.isEmpty() || !searchBox.intersectsBox(b)) continue;
+      const m = rec.meta;
+      const key = m?.object_id != null ? `${m.object_id}:${m.instance_id ?? 0}` : pid;
+      let grp = nbMap.get(key);
+      if (!grp) {
+        grp = { meshes: [] };
+        nbMap.set(key, grp);
+      }
+      grp.meshes.push(rec.mesh);
+    }
+    const neighborGroups = [...nbMap.values()];
+    if (!neighborGroups.length) return null;
+    const contact = findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm: 1.2, minOppDot: -0.985 });
+    if (!contact) return null;
+    const ctx = buildPlaneSnapContext(
+      dragMeshes,
+      contact.neighborMeshes,
+      contact.faceA.pointWorld,
+      contact.faceA.normalWorld,
+      contact.faceB.pointWorld,
+      contact.faceB.normalWorld,
+      this.originOffset,
+    );
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(ctx.planeNormalWorld, ctx.planePointWorld);
+    return { ctx, plane, gapMm: contact.gapMm };
   }
 
   pickSubRegionAtClient(clientX, clientY) {

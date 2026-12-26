@@ -887,6 +887,245 @@ function buildSeamSegment2D(sA, sB, sx, sy) {
   };
 }
 
+function extractMajorFlatFacesWorld(meshes, maxFaces = 14) {
+  const buckets = new Map();
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const n = new THREE.Vector3();
+
+  for (const mesh of meshes || []) {
+    const geom = mesh?.geometry;
+    const pos = geom?.attributes?.position;
+    if (!pos || pos.count < 3) continue;
+    mesh.updateWorldMatrix(true, false);
+    const mw = mesh.matrixWorld;
+    const idx = geom.index;
+    const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    const step = triCount > 60000 ? Math.ceil(triCount / 60000) : 1;
+    for (let t = 0; t < triCount; t += step) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+      a.fromBufferAttribute(pos, i0).applyMatrix4(mw);
+      b.fromBufferAttribute(pos, i1).applyMatrix4(mw);
+      c.fromBufferAttribute(pos, i2).applyMatrix4(mw);
+      e1.subVectors(b, a);
+      e2.subVectors(c, a);
+      n.crossVectors(e1, e2);
+      const ln = n.length();
+      if (ln < 1e-8) continue;
+      n.divideScalar(ln);
+      const area = 0.5 * ln * step;
+      const d = a.dot(n);
+      // Coarse quantize normal (~3 deg) and plane offset (0.5mm) to cluster flat faces fast
+      const key = `${Math.round(n.x * 20)},${Math.round(n.y * 20)},${Math.round(n.z * 20)}|${Math.round(d * 2)}`;
+      let st = buckets.get(key);
+      if (!st) {
+        st = {
+          area: 0,
+          nx: 0, ny: 0, nz: 0,
+          cx: 0, cy: 0, cz: 0,
+          minX: Infinity, maxX: -Infinity,
+          minY: Infinity, maxY: -Infinity,
+          minZ: Infinity, maxZ: -Infinity,
+        };
+        buckets.set(key, st);
+      }
+      st.area += area;
+      st.nx += n.x * area;
+      st.ny += n.y * area;
+      st.nz += n.z * area;
+      const mx = (a.x + b.x + c.x) / 3;
+      const my = (a.y + b.y + c.y) / 3;
+      const mz = (a.z + b.z + c.z) / 3;
+      st.cx += mx * area;
+      st.cy += my * area;
+      st.cz += mz * area;
+      for (const p of [a, b, c]) {
+        if (p.x < st.minX) st.minX = p.x; if (p.x > st.maxX) st.maxX = p.x;
+        if (p.y < st.minY) st.minY = p.y; if (p.y > st.maxY) st.maxY = p.y;
+        if (p.z < st.minZ) st.minZ = p.z; if (p.z > st.maxZ) st.maxZ = p.z;
+      }
+    }
+  }
+
+  const out = [];
+  for (const st of buckets.values()) {
+    if (st.area < 6.0) continue;
+    const nw = new THREE.Vector3(st.nx, st.ny, st.nz);
+    if (nw.lengthSq() < 1e-8) continue;
+    nw.normalize();
+    const pt = new THREE.Vector3(st.cx / st.area, st.cy / st.area, st.cz / st.area);
+    out.push({
+      area: st.area,
+      normalWorld: nw,
+      pointWorld: pt,
+      box: new THREE.Box3(
+        new THREE.Vector3(st.minX, st.minY, st.minZ),
+        new THREE.Vector3(st.maxX, st.maxY, st.maxZ),
+      ),
+    });
+  }
+  out.sort((x, y) => y.area - x.area);
+  return out.slice(0, maxFaces);
+}
+
+/**
+ * Automatically detect the strongest contacting opposing flat face pair between a grabbed part
+ * and any nearby/touching neighbor part in 3D space (works on both flat and sloped pockets!).
+ * Returns { faceA, faceB, neighborMeshes, gapMm } or null if the part is not resting on a neighbor face.
+ */
+export function findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm = 1.2, minOppDot = -0.985 } = {}) {
+  if (!dragMeshes?.length || !neighborGroups?.length) return null;
+  const facesA = extractMajorFlatFacesWorld(dragMeshes, 14);
+  if (!facesA.length) return null;
+
+  let best = null;
+  const expandBox = new THREE.Box3();
+  for (const nb of neighborGroups) {
+    if (!nb?.meshes?.length) continue;
+    const facesB = extractMajorFlatFacesWorld(nb.meshes, 14);
+    if (!facesB.length) continue;
+    for (let i = 0; i < facesA.length; i++) {
+      const fa = facesA[i];
+      for (let j = 0; j < facesB.length; j++) {
+        const fb = facesB[j];
+        const dot = fa.normalWorld.dot(fb.normalWorld);
+        if (dot > minOppDot) continue;
+        // Signed separation along fb's outward normal
+        const sep = Math.abs(fa.pointWorld.clone().sub(fb.pointWorld).dot(fb.normalWorld));
+        if (sep > maxGapMm) continue;
+        // Require 3D face bounding boxes to overlap (within 2.5mm tolerance)
+        expandBox.copy(fb.box).expandByScalar(2.5);
+        if (!expandBox.intersectsBox(fa.box)) continue;
+        const ovX = Math.max(0, Math.min(fa.box.max.x, fb.box.max.x) - Math.max(fa.box.min.x, fb.box.min.x));
+        const ovY = Math.max(0, Math.min(fa.box.max.y, fb.box.max.y) - Math.max(fa.box.min.y, fb.box.min.y));
+        const ovZ = Math.max(0, Math.min(fa.box.max.z, fb.box.max.z) - Math.max(fa.box.min.z, fb.box.min.z));
+        // Surface overlap proxy: product of the two largest overlap dimensions
+        const dims = [ovX, ovY, ovZ].sort((x, y) => y - x);
+        const ovArea = dims[0] * dims[1];
+        if (ovArea < 4.0) continue;
+        const score = ovArea / (1 + sep * 4.0) + Math.min(fa.area, fb.area) * 0.15;
+        if (!best || score > best.score) {
+          best = { faceA: fa, faceB: fb, neighborMeshes: nb.meshes, gapMm: sep, score };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Build a complete unified mated-plane drag & snap context from a pair of contacting/mated faces.
+ * Shared identically by normal Assembly drag (when touching a neighbor face) and Face-to-Face Snap!
+ */
+export function buildPlaneSnapContext(
+  dragMeshes,
+  targetMeshes,
+  pointWorldA,
+  normalWorldA,
+  pointWorldB,
+  normalWorldB,
+  originOffset = { cx: 0, cy: 0, cz: 0 },
+  { preQuatCad = null, curSpinDeg = 0 } = {},
+) {
+  const { cx = 0, cy = 0, cz = 0 } = originOffset || {};
+  const profA = analyzeMeshSnapFace(dragMeshes, pointWorldA, normalWorldA, originOffset);
+  const profB = analyzeMeshSnapFace(targetMeshes, pointWorldB, normalWorldB, originOffset);
+  const nACad = new THREE.Vector3(normalWorldA.x, -normalWorldA.z, normalWorldA.y).normalize();
+  const nBCad = new THREE.Vector3(normalWorldB.x, -normalWorldB.z, normalWorldB.y).normalize();
+  const pACad = new THREE.Vector3(pointWorldA.x + cx, -pointWorldA.z + cy, pointWorldA.y + cz);
+  const pBCad = new THREE.Vector3(pointWorldB.x + cx, -pointWorldB.z + cy, pointWorldB.y + cz);
+  const { uAxis, vAxis } = buildBasisFromDominantDirCad(nBCad, profB.dominantDirCad);
+
+  // If no explicit pre-rotation is supplied (normal drag on a slightly tilted touching face),
+  // compute the tiny flattening quaternion qFlat that seats nA strictly onto -nB!
+  let qBase = preQuatCad ? preQuatCad.clone() : new THREE.Quaternion();
+  if (!preQuatCad) {
+    const targetN = nBCad.clone().negate();
+    const dot = nACad.dot(targetN);
+    if (dot < 0.999999 && dot > -0.9999) {
+      qBase.setFromUnitVectors(nACad, targetN);
+    }
+  }
+  const qCur = Math.abs(curSpinDeg) > 1e-4
+    ? new THREE.Quaternion().setFromAxisAngle(nBCad, THREE.MathUtils.degToRad(curSpinDeg)).multiply(qBase.clone())
+    : qBase.clone();
+
+  const targetFace = projectHullBoundsCad(profB.faceHullCad, pBCad, uAxis, vAxis);
+  const targetPart = projectHullBoundsCad(profB.partHullCad, pBCad, uAxis, vAxis);
+  const movingFace = projectHullBoundsCad(profA.faceHullCad, pBCad, uAxis, vAxis, qCur, pACad);
+  const movingPart = projectHullBoundsCad(profA.partHullCad, pBCad, uAxis, vAxis, qCur, pACad);
+  const targetCircles = projectCirclesCad(profB.circlesCad, pBCad, uAxis, vAxis);
+  const movingCircles = projectCirclesCad(profA.circlesCad, pBCad, uAxis, vAxis, qCur, pACad);
+  const movingCirclesZero = projectCirclesCad(profA.circlesCad, pBCad, uAxis, vAxis, qBase, pACad);
+  const targetSeams = projectSeamsCad(profB.seamsCad, pBCad, uAxis, vAxis);
+  const movingSeams = projectSeamsCad(profA.seamsCad, pBCad, uAxis, vAxis, qCur, pACad);
+
+  const hullSrcA = profA.faceHullCad || profA.partHullCad || [];
+  const movingPts2DZero = [];
+  const tv = new THREE.Vector3();
+  for (let i = 0; i < hullSrcA.length; i++) {
+    const p = hullSrcA[i];
+    tv.set(p[0] - pACad.x, p[1] - pACad.y, p[2] - pACad.z).applyQuaternion(qBase);
+    movingPts2DZero.push([tv.dot(uAxis), tv.dot(vAxis)]);
+  }
+  const ovCtx = { movingPts2D: movingPts2DZero, targetBounds: targetFace || targetPart };
+  const multiHoleAlns = findHoleAlignments(
+    movingCirclesZero,
+    targetCircles,
+    curSpinDeg,
+    0,
+    0,
+    ovCtx,
+  ).filter((a) => a.count >= 2);
+
+  // Offset of pA projected onto plane B relative to pB (so rawX=0, rawY=0 means ZERO jump on drag start!)
+  const pADelta = pACad.clone().sub(pBCad);
+  const initU = pADelta.dot(uAxis);
+  const initV = pADelta.dot(vAxis);
+  const initGap = pADelta.dot(nBCad);
+
+  const cadVecToThree = (v) => new THREE.Vector3(v.x, v.z, -v.y).normalize();
+  const planePointWorld = pointWorldB.clone();
+  const planeNormalWorld = cadVecToThree(nBCad);
+  const uAxisWorld = cadVecToThree(uAxis);
+  const vAxisWorld = cadVecToThree(vAxis);
+
+  return {
+    profA,
+    profB,
+    pACad,
+    pBCad,
+    nBCad,
+    uAxis,
+    vAxis,
+    qBase,
+    initU,
+    initV,
+    initGap,
+    planePointWorld,
+    planeNormalWorld,
+    uAxisWorld,
+    vAxisWorld,
+    solveSnap: (slideU, slideV, baseSpinDeg = curSpinDeg) => solveMatedPlaneSnap(slideU, slideV, {
+      targetFace,
+      targetPart,
+      movingFace,
+      movingPart,
+      targetCircles,
+      movingCircles,
+      multiHoleAlns,
+      targetSeams,
+      movingSeams,
+      curSpinDeg: baseSpinDeg,
+    }),
+  };
+}
+
 /**
  * Unified 2D mated-plane drag snapper:
  *   Tier 0: 2+ pin constellation lock WITH ±8° rotation micro-snap (or 1-hole concentric)

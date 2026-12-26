@@ -394,9 +394,9 @@ function updateUndoRedoBtns() {
     } else {
       const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
-      const canSnapUndo = Boolean(asmTools?.hasActiveSnapPreview?.() || asmTools?.hasActivePosePreview?.());
+      const canPoseUndo = Boolean(asmTools?.hasActivePosePreview?.());
       const canSubUndo = subPartUndoStack.length > 0;
-      if (u) u.disabled = !(canSnapUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
+      if (u) u.disabled = !(canPoseUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
       if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
     }
   } else if (inPrintModel) {
@@ -650,7 +650,6 @@ function restorePartSubRegions(partId) {
 const asmView = new AssemblyView($('assembly-host'), {
   onRender: () => asmTools?.updateSnapRotHandle?.(),
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
-  getActiveSnapPlane: () => asmTools?.getActiveSnapPlane?.(),
   isSubPartMode: () => subPartDrillActive,
   onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'assembly'),
   onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'assembly'),
@@ -3612,8 +3611,6 @@ $('btn-undo').onclick = () => {
     asmTools.cancelPosePreview();
   } else if (state?.world === 'print') {
     platesUI?.doPlateUndo?.(pendingPlateEditPromise);
-  } else if (asmTools?.hasActiveSnapPreview?.()) {
-    asmTools.cancelSnapPreview();
   } else if (subPartUndoStack.length > 0) {
     undoHiddenSubRegion();
   } else if (undoStack.length > 0) {
@@ -4074,11 +4071,6 @@ window.addEventListener('keydown', async (e) => {
     asmTools.commitPoseAndClose();
     return;
   }
-  if (e.key === 'Enter' && asmTools?.hasActiveSnapPreview?.() && e.target.tagName !== 'INPUT') {
-    e.preventDefault();
-    asmTools.commitSnapAndClose();
-    return;
-  }
   if (e.key === 'Escape') {
     if (subPartDrillActive) {
       exitSubPartDrill();
@@ -4095,7 +4087,7 @@ window.addEventListener('keydown', async (e) => {
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
     if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
     if (asmTools?.isPoseDockOpen?.()) { asmTools.closePoseDock({ revert: true }); return; }
-    if (asmTools?.isSnapModeOpen?.()) { asmTools.closeSnapMode({ revert: true }); return; }
+    if (asmTools?.isSnapModeOpen?.()) { asmTools.closeSnapMode(); return; }
     if (asmTools?.isMeasureOpen?.()) { asmTools.closeMeasureMode(); return; }
     if (asmTools?.isStepsOpen?.()) { asmTools.closeStepsMode(); return; }
     asmTools?.closeContextMenu?.();
@@ -4133,8 +4125,6 @@ window.addEventListener('keydown', async (e) => {
     } else if (state?.world === 'print') {
       if (e.shiftKey) await platesUI?.doPlateRedo();
       else await platesUI?.doPlateUndo();
-    } else if (!e.shiftKey && asmTools?.hasActiveSnapPreview?.()) {
-      asmTools.cancelSnapPreview();
     } else if (!e.shiftKey && subPartUndoStack.length > 0) {
       undoHiddenSubRegion();
     } else {
