@@ -21,7 +21,7 @@ export function createAssemblyTools(opts) {
     onStateUpdated, onReloadAssembly, onCommitPrintTransform,
     onOpenColorPicker, onJumpToPlate,
     renderContextChip, onRenderAssemblyPanels, onRenderPrintSelectionUI,
-    enqueueAsmEdit, onSnapChanged,
+    enqueueAsmEdit, onSnapChanged, isMultiSelectMode, isSubPartMode,
   } = opts;
 
   // Universal 3-Axis Rotate / Lay Flat / Z-Lift Gizmo state (works in Assembly & Print Model views!)
@@ -657,11 +657,33 @@ export function createAssemblyTools(opts) {
   function updateSnapRotHandle() {
     const handle = $('asm-snap-rot-handle');
     if (!handle) return;
-    if (snapMode !== 'face' || !snapPickB || !snapMovingIds.length || snapRotState || getState()?.world !== 'assembly') {
+    const st = getState();
+    if (snapRotState || st?.world !== 'assembly') {
       handle.classList.add('hidden');
       return;
     }
-    const anchor = asmView.getPartsScreenAnchor?.(snapMovingIds);
+    const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
+    let targetIds = null;
+    if (snapMode === 'face' && snapPickB && snapMovingIds.length) {
+      targetIds = snapMovingIds;
+    } else if (
+      st?.assembly_is_project
+      && !snapMode
+      && !poseDockOpen
+      && !measureOpen
+      && !stepsOpen
+      && !pinPopOpen
+      && !isMultiSelectMode?.()
+      && !isSubPartMode?.()
+      && asmView.selectedIds.size > 0
+    ) {
+      targetIds = [...asmView.selectedIds];
+    }
+    if (!targetIds || !targetIds.length) {
+      handle.classList.add('hidden');
+      return;
+    }
+    const anchor = asmView.getPartsScreenAnchor?.(targetIds);
     if (!anchor || !anchor.top.visible) {
       handle.classList.add('hidden');
       return;
@@ -714,23 +736,40 @@ export function createAssemblyTools(opts) {
     handle.dataset.boundSnapRot = '1';
 
     handle.addEventListener('pointerdown', (e) => {
-      if (snapMode !== 'face' || !snapPickB || !snapMovingIds.length) return;
+      const isSnapRot = Boolean(snapMode === 'face' && snapPickB && snapMovingIds.length);
+      const isQuickZ = Boolean(!isSnapRot && getState()?.world === 'assembly' && getState()?.assembly_is_project && asmView.selectedIds.size > 0 && !snapMode && !poseDockOpen);
+      if (!isSnapRot && !isQuickZ) return;
       e.preventDefault();
       e.stopPropagation();
-      const anchor = asmView.getPartsScreenAnchor?.(snapMovingIds);
+      const ids = isSnapRot ? snapMovingIds : expandAsmObjectIds([...asmView.selectedIds]);
+      const anchor = asmView.getPartsScreenAnchor?.(ids);
       const cx = anchor?.center.x || (window.innerWidth * 0.5);
       const cy = anchor?.center.y || (window.innerHeight * 0.5);
       const a0 = Math.atan2(e.clientY - cy, e.clientX - cx);
-      snapRotState = { pointerId: e.pointerId, cx, cy, a0, baseDeg: snapSpinDeg, deg: snapSpinDeg, snap: 45 };
+      const pivotCad = isQuickZ ? computeGroupCenterCadForWorld(ids, 'assembly') : null;
+      snapRotState = {
+        mode: isSnapRot ? 'snap' : 'quick_z',
+        ids,
+        pivotCad,
+        pointerId: e.pointerId,
+        cx,
+        cy,
+        a0,
+        baseDeg: isSnapRot ? snapSpinDeg : 0,
+        deg: isSnapRot ? snapSpinDeg : 0,
+        snap: 45,
+      };
       try { handle.setPointerCapture(e.pointerId); } catch (_) {}
       handle.classList.add('hidden');
       if (rings) {
         rings.style.left = `${Math.round(cx)}px`;
         rings.style.top = `${Math.round(cy)}px`;
+        delete rings.dataset.axis;
+        rings.dataset.snap = '45';
         rings.classList.remove('hidden');
       }
       if (hud) {
-        hud.textContent = `↻ ${Math.round(snapSpinDeg)}° · 45° snap`;
+        hud.textContent = isSnapRot ? `↻ ${Math.round(snapSpinDeg)}° · 45° snap` : 'Z: 0° · 45° snap';
         hud.classList.remove('hidden');
       }
     });
@@ -741,7 +780,21 @@ export function createAssemblyTools(opts) {
       const dy = e.clientY - snapRotState.cy;
       const r = Math.hypot(dx, dy);
       const snap = r < 70 ? 45 : (r < 130 ? 15 : 1);
-      // Invert direction if face normal points away from camera so handle always turns visually with finger
+      if (rings) rings.dataset.snap = String(snap);
+      if (snapRotState.mode === 'quick_z') {
+        const rawDeg = -((Math.atan2(dy, dx) - snapRotState.a0) * 180 / Math.PI);
+        const snapped = Math.round(rawDeg / snap) * snap;
+        const norm = ((snapped + 180) % 360 + 360) % 360 - 180;
+        snapRotState.deg = norm;
+        snapRotState.snap = snap;
+        if (hud) hud.textContent = `Z: ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`;
+        asmView.previewAssembleTransform(snapRotState.ids, {
+          rzDeg: norm,
+          pivotCad: snapRotState.pivotCad,
+        });
+        return;
+      }
+      // Face Snap: invert direction if face normal points away from camera so handle turns visually with finger
       const plane = getActiveSnapPlane();
       let sign = 1;
       if (plane && asmView.camera) {
@@ -760,12 +813,27 @@ export function createAssemblyTools(opts) {
       updateSnapPreview();
     });
 
-    const endRot = (e) => {
+    const endRot = async (e) => {
       if (!snapRotState || snapRotState.pointerId !== e.pointerId) return;
       try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+      const stRot = snapRotState;
       snapRotState = null;
       rings?.classList.add('hidden');
       hud?.classList.add('hidden');
+      if (stRot.mode === 'quick_z') {
+        if (Math.abs(stRot.deg) > 0.1) {
+          const tgts = buildObjectTargets(stRot.ids);
+          const payload = tgts.map((t) => ({
+            ...t,
+            rot_z_deg: Number(stRot.deg.toFixed(3)),
+            pivot: stRot.pivotCad,
+          }));
+          asmView.commitAssemblePreview();
+          await commitAssembleTransforms(payload, `Rotated Z ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}°`);
+        } else {
+          asmView.revertAssemblePreview();
+        }
+      }
       updateSnapRotHandle();
     };
     handle.addEventListener('pointerup', endRot);

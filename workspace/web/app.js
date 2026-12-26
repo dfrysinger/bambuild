@@ -2424,7 +2424,11 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     asmTools?.closeAllModes?.();
     setMobDrawer(null);
   }
-  if (state.world !== world) multiSelectMode = false;
+  if (state.world !== world) {
+    multiSelectMode = false;
+    exitSubPartDrill();
+    asmTools?.closeAllModes?.();
+  }
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
@@ -3983,6 +3987,8 @@ asmTools = createAssemblyTools({
   onRenderPrintSelectionUI: () => platesUI?.renderSelectionUI?.(),
   enqueueAsmEdit,
   onSnapChanged: () => updateUndoRedoBtns(),
+  isMultiSelectMode: () => multiSelectMode,
+  isSubPartMode: () => subPartDrillActive,
   onOpenColorPicker: (ids, anchorEl) => {
     const first = filamentStudio.describePartFilament(ids[0], 'assembly');
     const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);

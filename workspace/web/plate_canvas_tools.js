@@ -301,6 +301,8 @@ export function createPlateCanvasTools(opts) {
       if (rings) {
         rings.style.left = `${Math.round(cx)}px`;
         rings.style.top = `${Math.round(cy)}px`;
+        delete rings.dataset.axis;
+        rings.dataset.snap = '45';
         rings.classList.remove('hidden');
       }
       if (hud) {
