@@ -2370,7 +2370,8 @@ export function createPlatesUI(ctx) {
       if (getSelectedObjects([...next]).length > 1) selectMode = true;
       renderPlatesDrawer();
       canvasTools.renderSelectionUI();
-      if (ctx.renderContextChip) ctx.renderContextChip();
+      if (onPrintSelectionChanged) onPrintSelectionChanged();
+      else if (ctx.renderContextChip) ctx.renderContextChip();
     },
     handlePartTransformCommit(transforms, rollbackFn) {
       return enqueuePlateTransform(transforms, { rollbackFn, errPrefix: 'Move failed' });

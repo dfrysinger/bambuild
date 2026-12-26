@@ -75,6 +75,7 @@ export function bindViewportInput() {
     this._touches.clear();
     this._nav = null;
     this._longPressFired = false;
+    this._holdMultiSelected = false;
     this._holdPartId = null;
     this._holdPointerId = null;
     this._hidePivotDot();
@@ -204,31 +205,64 @@ export function bindViewportInput() {
         this._touches.clear();
         this._nav = null;
         this._longPressFired = false;
+        this._holdMultiSelected = false;
         this._holdPartId = null;
         this._holdPointerId = null;
+        setGestureBadge('');
       }
       this._touches.set(e.pointerId, { x: e.clientX, y: e.clientY, ts: now });
       try { dom.setPointerCapture(e.pointerId); } catch (_) {}
 
-      // 2-finger pinch (or hold+tap multi-select ONLY after stationary hold has fired on finger 1!)
+      // 2-finger hold+tap multi-select (hold Finger 1 on a selected part, tap other parts with Finger 2)
+      // OR normal 2-finger pinch-zoom/pan. Works identically in Print Model & Assembly views!
       if (this._touches.size === 2) {
-        if (this.buildPlateMode && this.view3dMode === 'model' && this._holdPartId && this._longPressFired
-            && this._holdPointerId != null && this._touches.has(this._holdPointerId) && this.cb.onHoldTapMultiSelect) {
+        const pickModeNow = Boolean(this.cb.isPickModeActive?.());
+        const canHoldMulti = Boolean(
+          !pickModeNow
+          && this.view3dMode === 'model'
+          && this._holdPartId
+          && this._holdPointerId != null
+          && this._touches.has(this._holdPointerId)
+          && this.cb.onHoldTapMultiSelect
+          && (!this._nav || (this._nav.mode === 'part_drag' && !this._nav.moved))
+        );
+        if (canHoldMulti) {
           const held = this._touches.get(this._holdPointerId);
           if (held) held.ts = now;
-          clearLongPress();
           const tapPid = pickAssemblyPartAt(e.clientX, e.clientY);
-          const holdOid = this.partMeshes.get(this._holdPartId)?.meta?.object_id;
-          const tapOid = tapPid ? this.partMeshes.get(tapPid)?.meta?.object_id : null;
-          const sameHeldObj = tapPid === this._holdPartId || (holdOid != null && tapOid != null && String(holdOid) === String(tapOid));
+          const holdMeta = this.partMeshes.get(this._holdPartId)?.meta;
+          const tapMeta = tapPid ? this.partMeshes.get(tapPid)?.meta : null;
+          const sameHeldObj = Boolean(
+            tapPid && (
+              tapPid === this._holdPartId
+              || (
+                holdMeta?.object_id != null && tapMeta?.object_id != null
+                && String(holdMeta.object_id) === String(tapMeta.object_id)
+                && (holdMeta.instance_id ?? 0) === (tapMeta.instance_id ?? 0)
+              )
+            )
+          );
           if (tapPid && !sameHeldObj) {
+            clearLongPress();
+            clearSingleTap();
+            this._holdMultiSelected = true;
+            this._nav = null;
+            this._hidePivotDot();
+            if (navigator.vibrate) navigator.vibrate(10);
+            setGestureBadge('Multi-select');
             this.cb.onHoldTapMultiSelect(tapPid, e.clientX, e.clientY);
+            return;
           }
-          // Never fall through into pinch while finger 1 is holding for multi-select (e.g. tapping empty space to dismiss menu!)
-          return;
+          // Already locked in hold-multi-select: don't fall through into pinch on an accidental miss-tap
+          if (this._holdMultiSelected) {
+            return;
+          }
         }
         clearLongPress();
         clearSingleTap();
+        this._holdPartId = null;
+        this._holdPointerId = null;
+        this._holdMultiSelected = false;
         setGestureBadge('');
         const [p1, p2] = [...this._touches.values()];
         const mx = (p1.x + p2.x) * 0.5;
@@ -289,15 +323,18 @@ export function bindViewportInput() {
         return;
       }
 
-      // Direct XY drag on already-selected part in Print Model or Project Assembly view (disabled during Snap/Measure pick mode)
+      // Direct XY drag OR hold-anchor for 2-finger multi-select on already-selected part
+      // in Print Model or Assembly view (no long-press menu/pin popup to fight multi-select!)
       const pickActive = Boolean(this.cb.isPickModeActive?.());
-      const hitSelTouch = (!pickActive && (this.buildPlateMode || this.cb.onPartTransformCommit) && this.view3dMode === 'model' && this.selectedIds.size > 0)
+      const hitSelTouch = (!pickActive && this.view3dMode === 'model' && this.selectedIds.size > 0)
         ? pickAssemblyPartAt(e.clientX, e.clientY)
         : null;
       if (hitSelTouch && this.selectedIds.has(hitSelTouch)) {
+        clearLongPress();
         this._longPressFired = false;
+        this._holdMultiSelected = false;
         this._holdPartId = hitSelTouch;
-        this._holdPointerId = null;
+        this._holdPointerId = e.pointerId;
         const startBedPt = this._raycastBedPlane(e.clientX, e.clientY);
         const dragIds = collectRigidDragIds(this.selectedIds);
         const startPositions = new Map();
@@ -317,24 +354,14 @@ export function bindViewportInput() {
           startPins,
           moved: false,
         };
-        clearLongPress();
-        const sx = e.clientX, sy = e.clientY;
-        this._longPressTimer = setTimeout(() => {
-          this._longPressTimer = null;
-          if (this._touches.size === 1 && this._nav?.mode === 'part_drag' && !this._nav.moved) {
-            this._longPressFired = true;
-            this._holdPointerId = e.pointerId;
-            this._nav = null;
-            if (navigator.vibrate) navigator.vibrate(15);
-            if (this.cb.onPartContextMenu) this.cb.onPartContextMenu(hitSelTouch, sx, sy, { isHolding: true });
-          }
-        }, 450);
         return;
       }
       this._holdPartId = null;
       this._holdPointerId = null;
+      this._holdMultiSelected = false;
 
-      // 1-finger touch orbit + 450ms stationary hold for part context menu or dropping a pin
+      // 1-finger touch orbit (no canvas long-press pin/menu actions — use HUD pin drag & selection actions)
+      clearLongPress();
       this._longPressFired = false;
       const sx = e.clientX, sy = e.clientY;
       const pivot = this._smartPivotPoint(e);
@@ -348,30 +375,6 @@ export function bindViewportInput() {
         pivot,
         moved: false,
       };
-      clearLongPress();
-      this._longPressTimer = setTimeout(() => {
-        this._longPressTimer = null;
-        if (this._touches.size === 1 && this._nav?.mode === 'orbit' && !this._nav.moved) {
-          this._longPressFired = true;
-          this._holdPointerId = e.pointerId;
-          this._nav = null;
-          this._hidePivotDot();
-          if (this.buildPlateMode && this.view3dMode === 'model' && this.cb.onPartContextMenu) {
-            const hitPid = pickAssemblyPartAt(sx, sy);
-            if (hitPid) {
-              this._holdPartId = hitPid;
-              if (navigator.vibrate) navigator.vibrate(15);
-              this.cb.onPartContextMenu(hitPid, sx, sy, { isHolding: true });
-              return;
-            }
-          }
-          const info = this.pickPinAtClient(sx, sy);
-          if (info) {
-            if (navigator.vibrate) navigator.vibrate(15);
-            this.cb.onDropPin(info);
-          }
-        }
-      }, 450);
       return;
     }
 
@@ -503,6 +506,8 @@ export function bindViewportInput() {
       const thresh = nav.isTouch ? 8 : 4;
       if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
       clearLongPress();
+      this._holdPartId = null;
+      this._holdPointerId = null;
       nav.moved = true;
       nav.x = e.clientX;
       nav.y = e.clientY;
@@ -580,14 +585,15 @@ export function bindViewportInput() {
     try { dom.releasePointerCapture(e.pointerId); } catch (_) {}
 
     const nav = this._nav;
-    if (e.pointerType === 'touch' && this._longPressFired) {
+    if (e.pointerType === 'touch' && this._holdMultiSelected) {
       if (this._holdPointerId != null && e.pointerId !== this._holdPointerId && this._touches.has(this._holdPointerId)) {
-        // Finger 2 lifted while finger 1 stays held for multi-select — keep hold-multi-select active!
+        // Finger 2 lifted while finger 1 stays held on the selected anchor part — keep multi-select active!
         return;
       }
-      this._longPressFired = false;
+      this._holdMultiSelected = false;
       this._holdPointerId = null;
       this._holdPartId = null;
+      setGestureBadge('');
       if (!nav || nav.mode !== 'pin_drag') {
         this._nav = null;
         return;

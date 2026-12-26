@@ -467,6 +467,30 @@ const asmView = new AssemblyView($('assembly-host'), {
     renderPlateList();
     pushState({ selection: { part_id: asmView.selectedPartId } });
   },
+  onHoldTapMultiSelect: (pid) => {
+    if (!pid) return;
+    filamentStudio.closePopover();
+    let pickIds = [pid];
+    if (state?.assembly_is_project && asmMeta?.parts) {
+      const hitP = asmMeta.parts.find((p) => p.id === pid);
+      if (hitP?.object_id != null) {
+        const oid = String(hitP.object_id);
+        const iid = hitP.instance_id ?? 0;
+        const sibs = asmMeta.parts
+          .filter((p) => p.object_id != null && String(p.object_id) === oid && (p.instance_id ?? 0) === iid)
+          .map((p) => p.id);
+        if (sibs.length) pickIds = sibs;
+      }
+    }
+    const next = new Set(asmView.selectedIds);
+    const anyIn = pickIds.some((id) => next.has(id));
+    for (const id of pickIds) { if (anyIn) next.delete(id); else next.add(id); }
+    asmView.selectParts([...next]);
+    filamentStudio.renderAll();
+    asmTools?.syncHudToolButtons?.();
+    renderPlateList();
+    pushState({ selection: { part_id: asmView.selectedPartId } });
+  },
   onPartsDiscovered: (parts) => {
     if (!state || state.assembly_is_project) return;
     const pal = { ...(state.palette || {}) };
