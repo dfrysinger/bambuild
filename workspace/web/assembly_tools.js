@@ -715,7 +715,7 @@ export function createAssemblyTools(opts) {
 
     bar.innerHTML = `
       <div class="dup-head">
-        <strong>${isFace ? 'Face-to-Face Snap' : 'Point-to-Point Snap'}</strong>
+        <strong>${isFace ? 'Face Snap' : 'Point Snap'}</strong>
         <span class="muted" style="font-size:11px;margin-left:auto">${escapeHtml(stepText)}</span>
         <button class="dup-ico-btn" id="snap-close" title="Cancel (Esc)" aria-label="Close">×</button>
       </div>
@@ -737,7 +737,7 @@ export function createAssemblyTools(opts) {
         </div>
       ` : `
         <div class="snap-ctrl-row">
-          <span class="muted" style="font-size:11.5px">Orbit/zoom freely, then tap the 3D surface</span>
+          <span class="muted" style="font-size:11.5px">Orbit, pan &amp; zoom freely · tap 3D surface</span>
           ${snapPickA ? `<button class="pbc-btn" id="snap-repick" type="button" style="margin-left:auto">Repick</button>` : ''}
         </div>
       `}

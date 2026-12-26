@@ -393,22 +393,40 @@ export function bindViewportInput() {
   };
 
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
-    if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) return;
-    const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
-    if (pinHit && this.cb.onSelectPin) {
-      // One-handed Apple Multi-Select Mode: every tap immediately toggles a part (zero 270ms wait!)
-    // and tapping empty canvas NEVER clears your selection or hides the HUD!
+    if (this.cb.isPickModeActive?.() && this.cb.onSurfacePick) {
+      if (isTouch) {
+        // Defer surface pick by 260ms and record _lastTap so 1-Hand Pan / Zoom (Tap + Tap-Hold-Drag)
+        // and double-tap zoom work seamlessly in Snap & Measure modes without accidental picks!
+        this._lastTap = { t: performance.now(), x: cx, y: cy };
+        clearSingleTap();
+        this._singleTapTimer = setTimeout(() => {
+          this._singleTapTimer = null;
+          this.cb.onSurfacePick(cx, cy);
+        }, 260);
+        return;
+      }
+      if (this.cb.onSurfacePick(cx, cy)) return;
+    } else if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) {
+      return;
+    }
+
+    // One-handed Apple Multi-Select Mode: every tap on a part immediately toggles it (zero 270ms wait!),
+    // while tapping empty canvas records _lastTap (for 1-Hand Pan/Zoom) and NEVER clears selection or hides HUD!
     if (this.view3dMode === 'model' && this.cb.isMultiSelectMode?.()) {
       clearSingleTap();
       const pid = isTouch ? pickAssemblyPartForgiving(cx, cy, 14) : pickAssemblyPartAt(cx, cy);
       if (pid) {
         if (isTouch && navigator.vibrate) navigator.vibrate(10);
         this.cb.onSelectPart(pid, true);
+      } else if (isTouch) {
+        this._lastTap = { t: performance.now(), x: cx, y: cy };
       }
       return;
     }
 
-    if (isTouch) {
+    const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
+    if (pinHit && this.cb.onSelectPin) {
+      if (isTouch) {
         this._lastTap = { t: performance.now(), x: cx, y: cy };
         clearSingleTap();
         this._singleTapTimer = setTimeout(() => {
@@ -417,18 +435,6 @@ export function bindViewportInput() {
         }, 260);
       } else {
         this.cb.onSelectPin(pinHit.pin, pinHit.screenX, pinHit.screenY);
-      }
-      return;
-    }
-
-    // One-handed Apple Multi-Select Mode: every tap immediately toggles a part (zero 270ms wait!)
-    // and tapping empty canvas NEVER clears your selection or hides the HUD!
-    if (this.view3dMode === 'model' && this.cb.isMultiSelectMode?.()) {
-      clearSingleTap();
-      const pid = isTouch ? pickAssemblyPartForgiving(cx, cy, 14) : pickAssemblyPartAt(cx, cy);
-      if (pid) {
-        if (isTouch && navigator.vibrate) navigator.vibrate(10);
-        this.cb.onSelectPart(pid, true);
       }
       return;
     }
@@ -1092,7 +1098,7 @@ export function bindViewportInput() {
 
     if (cancelled) {
       this.clearDragSnapGuides?.();
-      if (nav.moved && nav.mode !== 'part_drag') {
+      if (nav.moved && nav.mode !== 'part_drag' && nav.mode !== 'snap_plane_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }
       return;
@@ -1100,6 +1106,9 @@ export function bindViewportInput() {
 
     if (nav.mode === 'snap_plane_drag') {
       this.clearDragSnapGuides?.();
+      if (!nav.moved && nav.isTouch) {
+        this._lastTap = { t: performance.now(), x: e.clientX, y: e.clientY };
+      }
       return;
     }
 
