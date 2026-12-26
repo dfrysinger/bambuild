@@ -459,12 +459,16 @@ let subPartDrillActive = false;
 let subPartUndoStack = []; // [{ partId, seedTri, tris, label }]
 
 function subRegionStorageKey() {
+  // Stable fallback key for standalone non-project STLs (filename only — never volatile temp path/mtime!)
   const f = state?.assembly_file || '';
-  const sig = state?.assembly_geo_sig || state?.assembly_sig || '';
-  return f ? `${f}|${sig}` : '';
+  const base = f.split('/').pop() || '';
+  return base ? `file:${base}` : '';
 }
 
-function loadSavedSubRegionSeeds() {
+function getSavedSubRegionItems() {
+  if (state?.assembly_is_project) {
+    return Array.isArray(state?.hidden_subregions) ? state.hidden_subregions.slice() : [];
+  }
   const key = subRegionStorageKey();
   if (!key) return [];
   try {
@@ -475,34 +479,70 @@ function loadSavedSubRegionSeeds() {
   }
 }
 
-function saveSubRegionSeeds(entries) {
+async function persistHiddenSubRegionItems(items) {
+  const clean = Array.isArray(items) ? items : [];
+  if (state?.assembly_is_project) {
+    state.hidden_subregions = clean;
+    try {
+      const r = await fetch('/api/assembly/hidden-subregions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plate_id: state?.active_plate_id || null, items: clean }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d.state) {
+          state = { ...(state || {}), ...d.state };
+          advanceContiguousStateRev(d.state);
+          renderSaveStatusBar();
+          updateUndoRedoBtns();
+        }
+      }
+    } catch (_) {}
+    return;
+  }
   const key = subRegionStorageKey();
   if (!key) return;
   try {
     const all = JSON.parse(localStorage.getItem(HIDDEN_SUBREGIONS_KEY) || '{}');
-    if (entries.length) all[key] = entries;
+    if (clean.length) all[key] = clean;
     else delete all[key];
-    // Cap stored projects at 25 most recent
     const keys = Object.keys(all);
-    while (keys.length > 25) {
-      delete all[keys.shift()];
-    }
+    while (keys.length > 25) delete all[keys.shift()];
     localStorage.setItem(HIDDEN_SUBREGIONS_KEY, JSON.stringify(all));
   } catch (_) {}
 }
 
-function applySavedHiddenSubRegions() {
-  subPartSel = null;
-  subPartDrillActive = false;
-  subPartUndoStack = [];
-  asmView.setSubRegionHighlight?.(null);
-  const saved = loadSavedSubRegionSeeds();
+function resolvePartIdForSubRegion(item) {
+  const parts = asmMeta?.parts || [];
+  if (item?.oid) {
+    const iid = Number(item.iid || 0);
+    const byObj = parts.find((p) => String(p.object_id ?? '') === String(item.oid) && Number(p.instance_id ?? 0) === iid);
+    if (byObj) return byObj.id;
+  }
+  if (item?.part_id && asmView.partMeshes.has(item.part_id)) return item.part_id;
+  if (item?.partId && asmView.partMeshes.has(item.partId)) return item.partId;
+  return null;
+}
+
+function applySavedHiddenSubRegions({ resetUndo = true } = {}) {
+  if (resetUndo) {
+    subPartSel = null;
+    subPartDrillActive = false;
+    subPartUndoStack = [];
+    asmView.setSubRegionHighlight?.(null);
+  }
+  asmView.restoreAllHiddenSubRegions?.();
+  const saved = getSavedSubRegionItems();
   for (const item of saved) {
-    if (!item?.partId || item.seedTri == null) continue;
-    if (item.nTris && asmView.getPartTriCount?.(item.partId) !== item.nTris) continue;
-    const reg = asmView.pickSubRegionBySeed?.(item.partId, item.seedTri);
+    const pid = resolvePartIdForSubRegion(item);
+    const seedTri = item?.seed_tri ?? item?.seedTri;
+    const nTris = Number(item?.n_tris ?? item?.nTris ?? 0);
+    if (!pid || seedTri == null) continue;
+    if (nTris && asmView.getPartTriCount?.(pid) !== nTris) continue;
+    const reg = asmView.pickSubRegionBySeed?.(pid, seedTri);
     if (reg?.tris?.length && reg.canHide) {
-      asmView.hideSubRegionTriangles?.(item.partId, reg.tris);
+      asmView.hideSubRegionTriangles?.(pid, reg.tris);
     }
   }
 }
@@ -554,11 +594,14 @@ function hideSelectedSubRegion() {
   if (!subPartSel?.partId || !subPartSel.tris?.length || !subPartSel.canHide) return;
   const { partId, tris, label, seedTri } = subPartSel;
   const nTris = asmView.getPartTriCount?.(partId) || 0;
+  const metaP = (asmMeta?.parts || []).find((p) => p.id === partId);
+  const oid = metaP?.object_id != null ? String(metaP.object_id) : partId;
+  const iid = Number(metaP?.instance_id ?? 0);
   if (asmView.hideSubRegionTriangles?.(partId, tris)) {
-    subPartUndoStack.push({ partId, seedTri, tris, label, nTris });
-    const saved = loadSavedSubRegionSeeds();
-    saved.push({ partId, seedTri, nTris });
-    saveSubRegionSeeds(saved);
+    subPartUndoStack.push({ partId, oid, iid, seedTri, tris, label, nTris });
+    const saved = getSavedSubRegionItems();
+    saved.push({ oid, iid, seed_tri: seedTri, n_tris: nTris, part_id: partId });
+    persistHiddenSubRegionItems(saved);
     subPartSel = null;
     asmView.setSubRegionHighlight?.(null);
     toast(`Hid ${label.toLowerCase()} (Assembly View only)`, 1500);
@@ -571,11 +614,14 @@ function undoHiddenSubRegion() {
   const last = subPartUndoStack.pop();
   if (!last) return false;
   asmView.unhideSubRegionTriangles?.(last.partId, last.tris);
-  const saved = loadSavedSubRegionSeeds();
-  const idx = saved.findLastIndex((s) => s.partId === last.partId && s.seedTri === last.seedTri);
+  const saved = getSavedSubRegionItems();
+  const idx = saved.findLastIndex((s) => (
+    String(s.oid || s.part_id || s.partId || '') === String(last.oid || last.partId)
+    && Number(s.seed_tri ?? s.seedTri) === Number(last.seedTri)
+  ));
   if (idx >= 0) {
     saved.splice(idx, 1);
-    saveSubRegionSeeds(saved);
+    persistHiddenSubRegionItems(saved);
   }
   toast(`Restored ${last.label?.toLowerCase() || 'sub-part'}`, 1400);
   renderContextChip();
@@ -585,10 +631,17 @@ function undoHiddenSubRegion() {
 
 function restorePartSubRegions(partId) {
   if (!partId) return;
+  const metaP = (asmMeta?.parts || []).find((p) => p.id === partId);
+  const oid = metaP?.object_id != null ? String(metaP.object_id) : partId;
+  const iid = Number(metaP?.instance_id ?? 0);
   asmView.restoreAllHiddenSubRegions?.(partId);
   subPartUndoStack = subPartUndoStack.filter((x) => x.partId !== partId);
-  const saved = loadSavedSubRegionSeeds().filter((s) => s.partId !== partId);
-  saveSubRegionSeeds(saved);
+  const saved = getSavedSubRegionItems().filter((s) => !(
+    (s.oid && String(s.oid) === oid && Number(s.iid ?? 0) === iid)
+    || s.part_id === partId
+    || s.partId === partId
+  ));
+  persistHiddenSubRegionItems(saved);
   toast('Restored hidden sub-parts', 1400);
   renderContextChip();
   updateUndoRedoBtns();
@@ -720,14 +773,6 @@ const asmView = new AssemblyView($('assembly-host'), {
   getVisibleInsets: () => visibleCanvasInsets('assembly'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
   isMultiSelectMode: () => multiSelectMode,
-  isSubPartMode: () => subPartDrillActive,
-  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'print'),
-  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'print'),
-  onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
-  onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
-  onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
-  onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
-  onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
@@ -2497,6 +2542,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
     loadedAsmKey = targetKey;
     loadedAsmGeoKey = targetGeoKey;
     asmView.syncPartMetadata(asmMeta);
+    applySavedHiddenSubRegions({ resetUndo: false });
     filamentStudio.renderColorGroups();
     filamentStudio.renderPartList();
     filamentStudio.renderSelectedPartControls();

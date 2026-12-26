@@ -578,6 +578,7 @@ class WorkspaceHub:
                 fsig = self._file_sig(st.get("assembly_file"))
                 st["assembly_geo_sig"] = fsig
                 st["assembly_sig"] = fsig
+            st["hidden_subregions"] = sess.get_hidden_subregions() if sess else []
             if base_sig:
                 geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
@@ -3104,10 +3105,21 @@ class WorkspaceHub:
         return True
 
     def assembly_edit(self, op, body):
-        """Mutate Bambu Studio `<assemble>` poses in the active project's working .3mf non-destructively."""
-        if op != "transform":
+        """Mutate Bambu Studio `<assemble>` poses or hidden sub-regions in the active project's working .3mf."""
+        if op not in ("transform", "hidden_subregions"):
             raise ValueError("unknown assembly op: %s" % op)
         body = body if isinstance(body, dict) else {}
+        if op == "hidden_subregions":
+            items = body.get("items") or []
+            with self.lock:
+                sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
+                res = sess.set_hidden_subregions(items, defer_disk=True)
+                self._bump_state_rev_locked()
+                st = self.snapshot_state()
+            res["state"] = st
+            self.broadcast("state", st)
+            self._schedule_save_session()
+            return res
         transforms = body.get("transforms") or []
         reset_all = bool(body.get("reset_all"))
         asm_cur = self._ensure_project_assembly()

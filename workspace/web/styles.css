@@ -2257,6 +2257,18 @@ html.pwa-standalone body {
 .z-rot-rings[data-snap="45"] .r45,
 .z-rot-rings[data-snap="15"] .r15,
 .z-rot-rings[data-snap="1"]  .r1 { border-color: rgba(61, 165, 255, 0.85); border-width: 1.5px; }
+.z-rot-rings[data-axis="x"] .z-ring { border-color: rgba(248, 113, 113, 0.32); }
+.z-rot-rings[data-axis="x"][data-snap="45"] .r45,
+.z-rot-rings[data-axis="x"][data-snap="15"] .r15,
+.z-rot-rings[data-axis="x"][data-snap="1"]  .r1 { border-color: rgba(248, 113, 113, 0.90); }
+.z-rot-rings[data-axis="y"] .z-ring { border-color: rgba(74, 222, 128, 0.32); }
+.z-rot-rings[data-axis="y"][data-snap="45"] .r45,
+.z-rot-rings[data-axis="y"][data-snap="15"] .r15,
+.z-rot-rings[data-axis="y"][data-snap="1"]  .r1 { border-color: rgba(74, 222, 128, 0.90); }
+.z-rot-rings[data-axis="z"] .z-ring { border-color: rgba(56, 189, 248, 0.32); }
+.z-rot-rings[data-axis="z"][data-snap="45"] .r45,
+.z-rot-rings[data-axis="z"][data-snap="15"] .r15,
+.z-rot-rings[data-axis="z"][data-snap="1"]  .r1 { border-color: rgba(56, 189, 248, 0.90); }
 .z-rot-hud {
   position: absolute; top: calc(var(--hud-top) + 12px); left: 50%; transform: translateX(-50%); z-index: var(--z-gizmo-hud);
   padding: 5px 12px; border-radius: 999px; pointer-events: none;

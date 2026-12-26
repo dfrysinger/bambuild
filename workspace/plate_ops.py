@@ -2543,6 +2543,80 @@ class PlateWorkingSession:
         )
         return {"ok": True, "updated": updated, "revision": rev}
 
+    def get_hidden_subregions(self):
+        """Read Assembly-only hidden sub-regions stored in `Metadata/model_settings.config`.
+
+        Non-destructive metadata ignored by Bambu Studio slicing; travels with the .3mf file.
+        """
+        try:
+            _, _, _, ms_root, _ = self._read_xml_state()
+        except Exception:
+            return []
+        if ms_root is None:
+            return []
+        raw = _get_meta(ms_root, "bam_hidden_subregions")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        out = []
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            oid = str(it.get("oid") or "").strip()
+            if not oid or it.get("seed_tri") is None:
+                continue
+            out.append({
+                "oid": oid,
+                "iid": int(it.get("iid") or 0),
+                "seed_tri": int(it["seed_tri"]),
+                "n_tris": int(it.get("n_tris") or 0),
+                "part_id": str(it.get("part_id") or ""),
+            })
+        return out
+
+    def set_hidden_subregions(self, items, defer_disk=True):
+        """Persist Assembly-only hidden sub-regions to `Metadata/model_settings.config`."""
+        _, _, _, ms_root, _ = self._read_xml_state()
+        clean = []
+        seen = set()
+        for it in (items or ()):
+            if not isinstance(it, dict):
+                continue
+            oid = str(it.get("oid") or "").strip()
+            if not oid or it.get("seed_tri") is None:
+                continue
+            iid = int(it.get("iid") or 0)
+            seed_tri = int(it["seed_tri"])
+            n_tris = int(it.get("n_tris") or 0)
+            key = (oid, iid, seed_tri)
+            if key in seen:
+                continue
+            seen.add(key)
+            clean.append({
+                "oid": oid,
+                "iid": iid,
+                "seed_tri": seed_tri,
+                "n_tris": n_tris,
+                "part_id": str(it.get("part_id") or ""),
+            })
+        if clean:
+            _set_meta(ms_root, "bam_hidden_subregions", json.dumps(clean, separators=(",", ":")))
+        else:
+            _del_meta(ms_root, "bam_hidden_subregions")
+        rev = self._commit_xml(
+            "Update hidden sub-parts",
+            ms_root=ms_root,
+            invalidate_plates=None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {"ok": True, "items": clean, "revision": rev}
+
     def set_parts_filament(self, targets, hex_color, material=None, filament_name=None,
                            finish=None, known_parts=None, defer_disk=True):
         """Assign a filament color/material to one or more objects/parts in working .3mf XML.

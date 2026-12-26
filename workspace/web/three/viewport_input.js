@@ -439,6 +439,14 @@ export function bindViewportInput() {
     const prevAng = Math.atan2(clientY - cy, clientX - cx);
     const camDir = this.camera.position.clone().sub(this.transformGizmo.centerWorld);
     const camSign = camDir.dot(rDef.normalW) >= 0 ? 1 : -1;
+    const rings = document.getElementById('z-rot-rings');
+    if (rings) {
+      rings.style.left = `${Math.round(cx)}px`;
+      rings.style.top = `${Math.round(cy)}px`;
+      rings.dataset.axis = hit.axis;
+      rings.dataset.snap = '45';
+      rings.classList.remove('hidden');
+    }
     if (hud) {
       hud.textContent = `${rDef.label}: 0° · 45° snap`;
       hud.classList.remove('hidden');
@@ -1021,14 +1029,16 @@ export function bindViewportInput() {
       nav.accumRad += -nav.camSign * dA;
 
       const distPx = Math.hypot(dx, dy);
-      const rPx = Math.max(55, nav.ringRpx || 75);
-      const snap = distPx < rPx * 1.15 ? 45 : (distPx < rPx * 1.85 ? 15 : 1);
+      // Match the exact pixel radii of #z-rot-rings (.r45 = 140px/2, .r15 = 260px/2, .r1 = outer)
+      const snap = distPx < 70 ? 45 : (distPx < 130 ? 15 : 1);
       const rawDeg = (nav.accumRad * 180) / Math.PI;
       const snappedDeg = Math.round(rawDeg / snap) * snap;
       if (snappedDeg !== nav.lastDeg) {
         if (nav.isTouch && snap >= 15 && navigator.vibrate) navigator.vibrate(7);
         nav.lastDeg = snappedDeg;
       }
+      const rings = document.getElementById('z-rot-rings');
+      if (rings) rings.dataset.snap = String(snap);
       this.transformGizmo?.updateWedge(nav.axis, nav.startAngleInRing, THREE.MathUtils.degToRad(snappedDeg));
       this.cb.onGizmoRotate?.(nav.axis, snappedDeg);
       if (hud) {
@@ -1268,6 +1278,8 @@ export function bindViewportInput() {
       if (nav.mode === 'gizmo_drag') {
         this.transformGizmo?.setActiveAxis(null);
         document.getElementById('z-rot-hud')?.classList.add('hidden');
+        const rings = document.getElementById('z-rot-rings');
+        if (rings) { rings.classList.add('hidden'); delete rings.dataset.axis; }
         this.cb.onGizmoDragEnd?.(nav.axis);
         return;
       }
@@ -1280,6 +1292,8 @@ export function bindViewportInput() {
     if (nav.mode === 'gizmo_drag') {
       this.transformGizmo?.setActiveAxis(null);
       document.getElementById('z-rot-hud')?.classList.add('hidden');
+      const rings = document.getElementById('z-rot-rings');
+      if (rings) { rings.classList.add('hidden'); delete rings.dataset.axis; }
       this.cb.onGizmoDragEnd?.(nav.axis);
       this.markDirty(2);
       return;
