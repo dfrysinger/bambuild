@@ -26,6 +26,8 @@ export function createAssemblyTools(opts) {
   let snapPickB = null; // pick on target part
   let snapFlip = false;
   let snapGapMm = 0;
+  let snapSlideX = 0;
+  let snapSlideY = 0;
 
   // Tier 2B: Universal Measure state (works in both Assembly & Print Model views)
   let measureOpen = false;
@@ -417,6 +419,8 @@ export function createAssemblyTools(opts) {
     snapPickB = null;
     snapFlip = false;
     snapGapMm = 0;
+    snapSlideX = 0;
+    snapSlideY = 0;
     $('sel-float-chip')?.classList.add('hidden');
     renderSnapBar();
   }
@@ -451,7 +455,8 @@ export function createAssemblyTools(opts) {
         dz: d.z,
       };
     }
-    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), then place pA onto pB + gap * nB
+    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), then place pA onto
+    // pB + gap * nB + slideX * uAxis + slideY * vAxis (in-plane XY adjustment along mated face!)
     const nA = new THREE.Vector3(...snapPickA.normalCad).normalize();
     const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
     const targetN = snapFlip ? nB.clone() : nB.clone().negate();
@@ -465,7 +470,24 @@ export function createAssemblyTools(opts) {
     } else {
       q.setFromUnitVectors(nA, targetN);
     }
-    const d = pB.clone().addScaledVector(nB, snapGapMm).sub(pA);
+    // Build orthonormal tangent basis (uAxis, vAxis) lying directly in target face B's plane
+    const uAxis = new THREE.Vector3();
+    const vAxis = new THREE.Vector3();
+    if (Math.abs(nB.z) > 0.85) {
+      // Horizontal face: align U with world +X, V with world +Y
+      vAxis.set(0, 1, 0).addScaledVector(nB, -nB.y).normalize();
+      uAxis.crossVectors(vAxis, nB).normalize();
+      if (uAxis.x < 0) uAxis.negate();
+    } else {
+      // Vertical / angled wall: align V with world +Z (up/down), U horizontally along the wall
+      vAxis.set(0, 0, 1).addScaledVector(nB, -nB.z).normalize();
+      uAxis.crossVectors(vAxis, nB).normalize();
+    }
+    const d = pB.clone()
+      .addScaledVector(nB, snapGapMm)
+      .addScaledVector(uAxis, snapSlideX)
+      .addScaledVector(vAxis, snapSlideY)
+      .sub(pA);
     return {
       quatCad: [q.x, q.y, q.z, q.w],
       pivotCad: snapPickA.pointCad,
@@ -516,11 +538,15 @@ export function createAssemblyTools(opts) {
       asmView.revertAssemblePreview();
       snapPickA = hit;
       snapPickB = null;
+      snapSlideX = 0;
+      snapSlideY = 0;
       updateSnapPreview();
       renderSnapBar();
       return;
     }
     snapPickB = hit;
+    snapSlideX = 0;
+    snapSlideY = 0;
     updateSnapPreview();
     renderSnapBar();
   }
@@ -542,8 +568,23 @@ export function createAssemblyTools(opts) {
         <button class="dup-ico-btn" id="snap-close" title="Cancel (Esc)" aria-label="Close">×</button>
       </div>
       ${snapPickB ? `
+        ${isFace ? `
+          <div class="snap-xy-grid">
+            <div class="snap-xy-row">
+              <span class="ap-lbl">Slide X</span>
+              <input id="snap-sx-sl" type="range" min="-80" max="80" step="0.5" value="${Math.max(-80, Math.min(80, snapSlideX))}" />
+              <label class="ap-field snap-num"><i>X</i><input id="snap-sx" type="number" step="0.5" value="${snapSlideX}" /></label>
+            </div>
+            <div class="snap-xy-row">
+              <span class="ap-lbl">Slide Y</span>
+              <input id="snap-sy-sl" type="range" min="-80" max="80" step="0.5" value="${Math.max(-80, Math.min(80, snapSlideY))}" />
+              <label class="ap-field snap-num"><i>Y</i><input id="snap-sy" type="number" step="0.5" value="${snapSlideY}" /></label>
+            </div>
+          </div>
+        ` : ''}
         <div class="snap-ctrl-row">
           ${isFace ? `<button class="dup-qchip ${snapFlip ? 'on' : ''}" id="snap-flip" type="button">Flip</button>` : ''}
+          ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset X/Y slide to 0">Zero XY</button>` : ''}
           <label class="ap-field"><i>Gap</i><input id="snap-gap" type="number" step="0.5" value="${snapGapMm}" /><span class="muted">mm</span></label>
           <button class="pbc-btn" id="snap-repick" type="button">Repick</button>
           <button class="dup-cta" id="snap-apply" type="button">Apply Snap</button>
@@ -564,6 +605,8 @@ export function createAssemblyTools(opts) {
         asmView.revertAssemblePreview();
         snapPickA = null;
         snapPickB = null;
+        snapSlideX = 0;
+        snapSlideY = 0;
         updateSnapPreview();
         renderSnapBar();
       };
@@ -576,6 +619,45 @@ export function createAssemblyTools(opts) {
         renderSnapBar();
       };
     }
+    const zxy = bar.querySelector('#snap-zero-xy');
+    if (zxy) {
+      zxy.onclick = () => {
+        snapSlideX = 0;
+        snapSlideY = 0;
+        const sx = bar.querySelector('#snap-sx');
+        const sy = bar.querySelector('#snap-sy');
+        const sxs = bar.querySelector('#snap-sx-sl');
+        const sys = bar.querySelector('#snap-sy-sl');
+        if (sx) sx.value = '0';
+        if (sy) sy.value = '0';
+        if (sxs) sxs.value = '0';
+        if (sys) sys.value = '0';
+        updateSnapPreview();
+      };
+    }
+    const bindSlide = (slId, numId, setter) => {
+      const sl = bar.querySelector(slId);
+      const num = bar.querySelector(numId);
+      if (sl) {
+        sl.oninput = () => {
+          const v = Number(sl.value) || 0;
+          setter(v);
+          if (num) num.value = String(v);
+          updateSnapPreview();
+        };
+      }
+      if (num) {
+        num.oninput = () => {
+          const v = Number(num.value);
+          if (!Number.isFinite(v)) return;
+          setter(v);
+          if (sl) sl.value = String(Math.max(-80, Math.min(80, v)));
+          updateSnapPreview();
+        };
+      }
+    };
+    bindSlide('#snap-sx-sl', '#snap-sx', (v) => { snapSlideX = v; });
+    bindSlide('#snap-sy-sl', '#snap-sy', (v) => { snapSlideY = v; });
     const gp = bar.querySelector('#snap-gap');
     if (gp) {
       gp.oninput = () => {

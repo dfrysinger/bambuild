@@ -1396,24 +1396,21 @@ function renderContextChip() {
         focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
         multi: { active: multiSelectMode, onClick: () => setMultiSelectMode(!multiSelectMode) },
         onMore: multiSelectMode ? null : () => asmTools?.openContextMenu?.(ids[0]),
-        act: multiSelectMode ? null : {
-          label: allHidden ? 'Show' : 'Hide',
-          title: allHidden ? 'Show hidden part (H)' : 'Hide selected part (H)',
+        act: (!multiSelectMode && allHidden) ? {
+          label: 'Show',
+          title: 'Show hidden part (H)',
           onClick: () => {
             const nextHidden = new Set(state.hidden_parts || []);
-            if (allHidden) {
-              for (const id of ids) nextHidden.delete(id);
-            } else {
-              for (const id of ids) nextHidden.add(id);
-            }
+            for (const id of ids) nextHidden.delete(id);
             state.hidden_parts = [...nextHidden];
             asmView.setHiddenParts(state.hidden_parts);
             filamentStudio.renderColorGroups();
             filamentStudio.renderPartList();
             filamentStudio.renderSelectedPartControls();
+            renderPlateList();
             pushState({ hidden_parts: state.hidden_parts });
           },
-        },
+        } : null,
         onClear: () => {
           setMultiSelectMode(false);
           filamentStudio.closePopover();

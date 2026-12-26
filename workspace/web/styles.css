@@ -3023,6 +3023,10 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .ap-qchips { display: flex; gap: 5px; flex-wrap: wrap; padding-left: 48px; }
 .ap-foot-acts { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .snap-ctrl-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.snap-xy-grid { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+.snap-xy-row { display: flex; align-items: center; gap: 7px; }
+.snap-xy-row input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); height: 4px; cursor: pointer; }
+.snap-num { flex: none; width: 78px; }
 .measure-bar {
   position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
   z-index: var(--z-canvas-dock);

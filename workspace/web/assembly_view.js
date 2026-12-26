@@ -99,6 +99,8 @@ export class AssemblyView {
     this.findingHighlightGroup.visible = false;
     this.toolOverlayGroup = new THREE.Group();
     this.toolOverlayGroup.renderOrder = 320;
+    this.dragSnapGroup = new THREE.Group();
+    this.dragSnapGroup.renderOrder = 322;
     this._asmPreviewOrigin = null;
     this._stepOrigState = null;
     this._ghostMat = new THREE.MeshPhysicalMaterial({
@@ -213,6 +215,7 @@ export class AssemblyView {
     }
     this.scene.add(this.grid);
     this.scene.add(this.toolOverlayGroup);
+    this.scene.add(this.dragSnapGroup);
 
     if (this.buildPlateMode) {
       this._bedMm = [256.0, 256.0];
@@ -2126,6 +2129,7 @@ export class AssemblyView {
     }
     this.scene.add(this.grid);
     this.scene.add(this.toolOverlayGroup);
+    this.scene.add(this.dragSnapGroup);
     if (this.buildPlateMode) this._syncBedTransform();
   }
 
@@ -3698,6 +3702,38 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
+  clearDragSnapGuides() {
+    if (!this.dragSnapGroup || !this.dragSnapGroup.children.length) return;
+    while (this.dragSnapGroup.children.length) {
+      const ch = this.dragSnapGroup.children[0];
+      this.dragSnapGroup.remove(ch);
+      this._disposeObject3D(ch, { disposeGeos: true });
+    }
+    this.markDirty(2);
+  }
+
+  setDragSnapGuides(guides) {
+    this.clearDragSnapGuides();
+    if (!Array.isArray(guides) || !guides.length || !this.dragSnapGroup) return;
+    for (const g of guides) {
+      if (!g?.a || !g?.b) continue;
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(g.a[0], g.a[1], g.a[2]),
+        new THREE.Vector3(g.b[0], g.b[1], g.b[2]),
+      ]);
+      const mat = new THREE.LineBasicMaterial({
+        color: g.color ?? 0x38bdf8,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.renderOrder = 326;
+      this.dragSnapGroup.add(line);
+    }
+    this.markDirty(2);
+  }
+
   setToolOverlay({ points = [], faces = [], line = null } = {}) {
     this.clearToolOverlay();
     if (!this.toolOverlayGroup) return;
@@ -3930,6 +3966,7 @@ export class AssemblyView {
         this.cutterZoneGroup,
         this.primeTowerGroup,
         this.toolOverlayGroup,
+        this.dragSnapGroup,
       ]) {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }

@@ -87,6 +87,7 @@ export function bindViewportInput() {
       this.clearMovingPin();
       this.clearPinPreview();
     }
+    this.clearDragSnapGuides?.();
     this._touches.clear();
     this._nav = null;
     this._longPressFired = false;
@@ -146,6 +147,211 @@ export function bindViewportInput() {
       }
     }
     return out;
+  };
+
+  const prepareDragSnapContext = (dragIds) => {
+    const dragBox = new THREE.Box3();
+    for (const sid of dragIds) {
+      const rec = this.partMeshes.get(sid);
+      if (rec?.mesh && rec.mesh.visible) {
+        rec.mesh.updateWorldMatrix(true, false);
+        dragBox.expandByObject(rec.mesh);
+      }
+    }
+    if (dragBox.isEmpty()) return null;
+
+    // Group non-dragged visible meshes into rigid neighbor obstacles (by object_id + instance_id)
+    const obMap = new Map();
+    for (const [pid, rec] of this.partMeshes) {
+      if (dragIds.has(pid) || !rec?.mesh || !rec.mesh.visible) continue;
+      const m = rec.meta;
+      const key = m?.object_id != null ? `${m.object_id}:${m.instance_id ?? 0}` : pid;
+      let b = obMap.get(key);
+      if (!b) {
+        b = new THREE.Box3();
+        obMap.set(key, b);
+      }
+      rec.mesh.updateWorldMatrix(true, false);
+      b.expandByObject(rec.mesh);
+    }
+    const dMinX = dragBox.min.x, dMaxX = dragBox.max.x, dMidX = (dMinX + dMaxX) * 0.5;
+    const dMinY = dragBox.min.y, dMaxY = dragBox.max.y;
+    const dMinZ = dragBox.min.z, dMaxZ = dragBox.max.z, dMidZ = (dMinZ + dMaxZ) * 0.5;
+    const clearance = this.buildPlateMode ? 0.5 : 0.0;
+    const otherBoxes = [];
+    for (const b of obMap.values()) {
+      if (b.isEmpty()) continue;
+      // Only collide/snap with neighbors overlapping vertically in Y (CAD Z height)
+      if (b.max.y <= dMinY + 0.15 || b.min.y >= dMaxY - 0.15) continue;
+      const initOvX = Math.min(dMaxX, b.max.x + clearance) - Math.max(dMinX, b.min.x - clearance);
+      const initOvZ = Math.min(dMaxZ, b.max.z + clearance) - Math.max(dMinZ, b.min.z - clearance);
+      otherBoxes.push({
+        minX: b.min.x, maxX: b.max.x, midX: (b.min.x + b.max.x) * 0.5,
+        minY: b.min.y, maxY: b.max.y,
+        minZ: b.min.z, maxZ: b.max.z, midZ: (b.min.z + b.max.z) * 0.5,
+        initialOverlap: initOvX > 0.2 && initOvZ > 0.2,
+      });
+    }
+    return {
+      dMinX, dMaxX, dMidX, dMinY, dMaxY, dMinZ, dMaxZ, dMidZ,
+      dW: dMaxX - dMinX, dD: dMaxZ - dMinZ,
+      clearance,
+      otherBoxes,
+    };
+  };
+
+  const solveDragSnapAndCollision = (ctx, rawDx, rawDz) => {
+    if (!ctx || !ctx.otherBoxes.length) {
+      return { dx: rawDx, dz: rawDz, guides: [], label: '', snapKey: '' };
+    }
+    const { dMinX, dMaxX, dMidX, dMinY, dMinZ, dMaxZ, dMidZ, dW, dD, clearance, otherBoxes } = ctx;
+    let dx = rawDx;
+    let dz = rawDz;
+    const SNAP_FACE = 3.0;
+    const SNAP_ALIGN = 2.2;
+    const guideY = Math.max(0.25, dMinY + 0.25);
+
+    const wouldCollide = (tx, tz) => {
+      const cMinX = dMinX + tx, cMaxX = dMaxX + tx;
+      const cMinZ = dMinZ + tz, cMaxZ = dMaxZ + tz;
+      for (const ob of otherBoxes) {
+        if (ob.initialOverlap) continue;
+        const ovX = Math.min(cMaxX, ob.maxX + clearance) - Math.max(cMinX, ob.minX - clearance);
+        const ovZ = Math.min(cMaxZ, ob.maxZ + clearance) - Math.max(cMinZ, ob.minZ - clearance);
+        if (ovX > 0.05 && ovZ > 0.05) return true;
+      }
+      return false;
+    };
+
+    // Pass 1: Collision avoidance (smooth bumper push-out along shallower penetration axis; slides cleanly along walls)
+    let contactGuideX = null;
+    let contactGuideZ = null;
+    for (let iter = 0; iter < 2; iter += 1) {
+      let pushed = false;
+      for (const ob of otherBoxes) {
+        if (ob.initialOverlap) continue;
+        const cMinX = dMinX + dx, cMaxX = dMaxX + dx, cMidX = dMidX + dx;
+        const cMinZ = dMinZ + dz, cMaxZ = dMaxZ + dz, cMidZ = dMidZ + dz;
+        const ovX = Math.min(cMaxX, ob.maxX + clearance) - Math.max(cMinX, ob.minX - clearance);
+        const ovZ = Math.min(cMaxZ, ob.maxZ + clearance) - Math.max(cMinZ, ob.minZ - clearance);
+        if (ovX > 0.02 && ovZ > 0.02) {
+          pushed = true;
+          if (ovX <= ovZ) {
+            if (cMidX < ob.midX) {
+              dx = (ob.minX - clearance) - dMaxX;
+              contactGuideX = { x: ob.minX - clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
+            } else {
+              dx = (ob.maxX + clearance) - dMinX;
+              contactGuideX = { x: ob.maxX + clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
+            }
+          } else {
+            if (cMidZ < ob.midZ) {
+              dz = (ob.minZ - clearance) - dMaxZ;
+              contactGuideZ = { z: ob.minZ - clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
+            } else {
+              dz = (ob.maxZ + clearance) - dMinZ;
+              contactGuideZ = { z: ob.maxZ + clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
+            }
+          }
+        }
+      }
+      if (!pushed) break;
+    }
+
+    // Pass 2: Magnetic Face-to-Face & Edge/Centerline Auto-Snap on X and Z independently
+    let bestX = null;
+    const cMinZ0 = dMinZ + dz, cMaxZ0 = dMaxZ + dz;
+    for (const ob of otherBoxes) {
+      const zGap = Math.max(0, Math.max(cMinZ0 - ob.maxZ, ob.minZ - cMaxZ0));
+      const xCands = [];
+      if (zGap <= 18) {
+        xCands.push({ tx: (ob.minX - clearance) - dMaxX, gx: ob.minX - clearance * 0.5, kind: 'flush', lim: SNAP_FACE });
+        xCands.push({ tx: (ob.maxX + clearance) - dMinX, gx: ob.maxX + clearance * 0.5, kind: 'flush', lim: SNAP_FACE });
+      }
+      if (zGap <= 90) {
+        xCands.push({ tx: ob.minX - dMinX, gx: ob.minX, kind: 'edge', lim: SNAP_ALIGN });
+        xCands.push({ tx: ob.maxX - dMaxX, gx: ob.maxX, kind: 'edge', lim: SNAP_ALIGN });
+        xCands.push({ tx: ob.midX - dMidX, gx: ob.midX, kind: 'center', lim: SNAP_ALIGN });
+      }
+      for (const c of xCands) {
+        const err = Math.abs(c.tx - dx);
+        if (err <= c.lim && (!bestX || err < bestX.err)) {
+          if (!wouldCollide(c.tx, dz)) {
+            bestX = { ...c, err, ob };
+          }
+        }
+      }
+    }
+    if (bestX) {
+      dx = bestX.tx;
+      contactGuideX = {
+        x: bestX.gx,
+        z0: Math.min(dMinZ + dz, bestX.ob.minZ) - 5,
+        z1: Math.max(dMaxZ + dz, bestX.ob.maxZ) + 5,
+        kind: bestX.kind,
+      };
+    }
+
+    let bestZ = null;
+    const cMinX1 = dMinX + dx, cMaxX1 = dMaxX + dx;
+    for (const ob of otherBoxes) {
+      const xGap = Math.max(0, Math.max(cMinX1 - ob.maxX, ob.minX - cMaxX1));
+      const zCands = [];
+      if (xGap <= 18) {
+        zCands.push({ tz: (ob.minZ - clearance) - dMaxZ, gz: ob.minZ - clearance * 0.5, kind: 'flush', lim: SNAP_FACE });
+        zCands.push({ tz: (ob.maxZ + clearance) - dMinZ, gz: ob.maxZ + clearance * 0.5, kind: 'flush', lim: SNAP_FACE });
+      }
+      if (xGap <= 90) {
+        zCands.push({ tz: ob.minZ - dMinZ, gz: ob.minZ, kind: 'edge', lim: SNAP_ALIGN });
+        zCands.push({ tz: ob.maxZ - dMaxZ, gz: ob.maxZ, kind: 'edge', lim: SNAP_ALIGN });
+        zCands.push({ tz: ob.midZ - dMidZ, gz: ob.midZ, kind: 'center', lim: SNAP_ALIGN });
+      }
+      for (const c of zCands) {
+        const err = Math.abs(c.tz - dz);
+        if (err <= c.lim && (!bestZ || err < bestZ.err)) {
+          if (!wouldCollide(dx, c.tz)) {
+            bestZ = { ...c, err, ob };
+          }
+        }
+      }
+    }
+    if (bestZ) {
+      dz = bestZ.tz;
+      contactGuideZ = {
+        z: bestZ.gz,
+        x0: Math.min(dMinX + dx, bestZ.ob.minX) - 5,
+        x1: Math.max(dMaxX + dx, bestZ.ob.maxX) + 5,
+        kind: bestZ.kind,
+      };
+    }
+
+    const guides = [];
+    const tags = [];
+    if (contactGuideX) {
+      guides.push({
+        a: [contactGuideX.x, guideY, contactGuideX.z0],
+        b: [contactGuideX.x, guideY, contactGuideX.z1],
+        color: contactGuideX.kind === 'flush' ? 0xfbbf24 : 0x38bdf8,
+      });
+      tags.push(contactGuideX.kind === 'flush' ? 'Flush' : (contactGuideX.kind === 'center' ? 'Center' : 'Edge'));
+    }
+    if (contactGuideZ) {
+      guides.push({
+        a: [contactGuideZ.x0, guideY, contactGuideZ.z],
+        b: [contactGuideZ.x1, guideY, contactGuideZ.z],
+        color: contactGuideZ.kind === 'flush' ? 0xfbbf24 : 0x38bdf8,
+      });
+      const t = contactGuideZ.kind === 'flush' ? 'Flush' : (contactGuideZ.kind === 'center' ? 'Center' : 'Edge');
+      if (!tags.includes(t)) tags.push(t);
+    }
+    const snapKey = `${contactGuideX ? `${contactGuideX.kind}:${contactGuideX.x.toFixed(1)}` : ''}|${contactGuideZ ? `${contactGuideZ.kind}:${contactGuideZ.z.toFixed(1)}` : ''}`;
+    return {
+      dx,
+      dz,
+      guides,
+      label: tags.length ? `Snap: ${tags.join(' + ')}` : '',
+      snapKey: tags.length ? snapKey : '',
+    };
   };
 
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
@@ -412,6 +618,7 @@ export function bindViewportInput() {
           if (rec) startPositions.set(sid, rec.mesh.position.clone());
         }
         const startPins = this._attachedPinsForPartIds(dragIds);
+        const snapCtx = prepareDragSnapContext(dragIds);
         this._nav = {
           mode: 'part_drag',
           pointerId: e.pointerId,
@@ -421,6 +628,8 @@ export function bindViewportInput() {
           startBedPt,
           startPositions,
           startPins,
+          snapCtx,
+          lastSnapKey: '',
           moved: false,
         };
         return;
@@ -497,6 +706,7 @@ export function bindViewportInput() {
           if (rec) startPositions.set(sid, rec.mesh.position.clone());
         }
         const startPins = this._attachedPinsForPartIds(dragIds);
+        const snapCtx = prepareDragSnapContext(dragIds);
         this._nav = {
           mode: 'part_drag',
           pointerId: e.pointerId,
@@ -507,6 +717,8 @@ export function bindViewportInput() {
           startBedPt,
           startPositions,
           startPins,
+          snapCtx,
+          lastSnapKey: '',
           moved: false,
         };
         try { dom.setPointerCapture(e.pointerId); } catch (_) {}
@@ -614,8 +826,14 @@ export function bindViewportInput() {
       nav.y = e.clientY;
       const curBedPt = this._raycastBedPlane(e.clientX, e.clientY);
       if (curBedPt && nav.startBedPt) {
-        const dx = curBedPt.x - nav.startBedPt.x;
-        const dz = curBedPt.z - nav.startBedPt.z;
+        const rawDx = curBedPt.x - nav.startBedPt.x;
+        const rawDz = curBedPt.z - nav.startBedPt.z;
+        const bypassSnap = Boolean(!nav.isTouch && e.altKey);
+        const solved = (!bypassSnap && nav.snapCtx)
+          ? solveDragSnapAndCollision(nav.snapCtx, rawDx, rawDz)
+          : { dx: rawDx, dz: rawDz, guides: [], label: '', snapKey: '' };
+        const dx = solved.dx;
+        const dz = solved.dz;
         for (const [sid, p0] of nav.startPositions) {
           const rec = this.partMeshes.get(sid);
           if (rec) {
@@ -630,6 +848,12 @@ export function bindViewportInput() {
           }
           this._updatePinScales();
         }
+        this.setDragSnapGuides?.(solved.guides);
+        if (solved.snapKey !== nav.lastSnapKey) {
+          if (nav.isTouch && solved.snapKey && navigator.vibrate) navigator.vibrate(8);
+          nav.lastSnapKey = solved.snapKey;
+        }
+        setGestureBadge(solved.label);
         this._refreshSelectionBoxes();
         if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
         this.markDirty(2);
@@ -757,6 +981,7 @@ export function bindViewportInput() {
     }
 
     if (cancelled) {
+      this.clearDragSnapGuides?.();
       if (nav.moved && nav.mode !== 'part_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }
@@ -764,6 +989,7 @@ export function bindViewportInput() {
     }
 
     if (nav.mode === 'part_drag') {
+      this.clearDragSnapGuides?.();
       this._holdPartId = null;
       this._holdPointerId = null;
       if (nav.moved) {
