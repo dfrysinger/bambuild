@@ -5,6 +5,12 @@
 import * as THREE from 'three';
 import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
+import {
+  buildBasisFromDominantDirCad,
+  computeAutoSquareAngleRad,
+  projectHullBoundsCad,
+  solveMatedPlaneSnap,
+} from './three/snap_geometry.js';
 
 export function createAssemblyTools(opts) {
   const {
@@ -24,6 +30,8 @@ export function createAssemblyTools(opts) {
   let snapMovingIds = [];
   let snapPickA = null; // pick on moving part
   let snapPickB = null; // pick on target part
+  let snapProfileA = null; // coplanar face & footprint geometry for moving part A
+  let snapProfileB = null; // coplanar face & footprint geometry for target part B
   let snapFlip = false;
   let snapGapMm = 0;
   let snapSlideX = 0;
@@ -419,6 +427,8 @@ export function createAssemblyTools(opts) {
     snapMovingIds = preselectedIds?.length ? expandAsmObjectIds(preselectedIds) : [];
     snapPickA = null;
     snapPickB = null;
+    snapProfileA = null;
+    snapProfileB = null;
     snapFlip = false;
     snapGapMm = 0;
     snapSlideX = 0;
@@ -438,6 +448,8 @@ export function createAssemblyTools(opts) {
     snapMovingIds = [];
     snapPickA = null;
     snapPickB = null;
+    snapProfileA = null;
+    snapProfileB = null;
     snapSpinDeg = 0;
     snapRotState = null;
     $('asm-snap-bar')?.classList.add('hidden');
@@ -448,17 +460,50 @@ export function createAssemblyTools(opts) {
   }
 
   function computeFaceTangentBasisCad(nB) {
-    const uAxis = new THREE.Vector3();
-    const vAxis = new THREE.Vector3();
-    if (Math.abs(nB.z) > 0.85) {
-      vAxis.set(0, 1, 0).addScaledVector(nB, -nB.y).normalize();
-      uAxis.crossVectors(vAxis, nB).normalize();
-      if (uAxis.x < 0) uAxis.negate();
+    return buildBasisFromDominantDirCad(nB, snapProfileB?.dominantDirCad || null);
+  }
+
+  function computeFaceMateQuatCad() {
+    if (!snapPickA || !snapPickB) return null;
+    const nA = new THREE.Vector3(...snapPickA.normalCad).normalize();
+    const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
+    const targetN = snapFlip ? nB.clone() : nB.clone().negate();
+    const qAlign = new THREE.Quaternion();
+    const dot = nA.dot(targetN);
+    if (dot < -0.9999) {
+      const ortho = Math.abs(nA.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      ortho.cross(nA).normalize();
+      qAlign.setFromAxisAngle(ortho, Math.PI);
     } else {
-      vAxis.set(0, 0, 1).addScaledVector(nB, -nB.z).normalize();
-      uAxis.crossVectors(vAxis, nB).normalize();
+      qAlign.setFromUnitVectors(nA, targetN);
     }
-    return { uAxis, vAxis };
+    const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
+    // Rule 2: Auto-square Face A's dominant straight edge against Face B's edge axis (nearest 90°)
+    let q = qAlign;
+    const squareRad = computeAutoSquareAngleRad(snapProfileA?.dominantDirCad, qAlign, nB, uAxis);
+    if (Math.abs(squareRad) > 1e-4) {
+      const qSquare = new THREE.Quaternion().setFromAxisAngle(nB, squareRad);
+      q = qSquare.multiply(qAlign);
+    }
+    if (Math.abs(snapSpinDeg) > 1e-4) {
+      const qSpin = new THREE.Quaternion().setFromAxisAngle(nB, THREE.MathUtils.degToRad(snapSpinDeg));
+      q = qSpin.multiply(q);
+    }
+    return { q, nB, uAxis, vAxis };
+  }
+
+  function computeMatedPlaneBounds() {
+    if (snapMode !== 'face' || !snapPickA || !snapPickB) return null;
+    const mate = computeFaceMateQuatCad();
+    if (!mate) return null;
+    const { q, nB, uAxis, vAxis } = mate;
+    const pACad = new THREE.Vector3(...snapPickA.pointCad);
+    const pBCad = new THREE.Vector3(...snapPickB.pointCad);
+    const targetFace = projectHullBoundsCad(snapProfileB?.faceHullCad, pBCad, uAxis, vAxis);
+    const targetPart = projectHullBoundsCad(snapProfileB?.partHullCad, pBCad, uAxis, vAxis);
+    const movingFace = projectHullBoundsCad(snapProfileA?.faceHullCad, pBCad, uAxis, vAxis, q, pACad);
+    const movingPart = projectHullBoundsCad(snapProfileA?.partHullCad, pBCad, uAxis, vAxis, q, pACad);
+    return { targetFace, targetPart, movingFace, movingPart, nB, uAxis, vAxis, pBCad };
   }
 
   function syncSnapBarReadouts() {
@@ -491,8 +536,9 @@ export function createAssemblyTools(opts) {
 
   function getActiveSnapPlane() {
     if (snapMode !== 'face' || !snapPickA || !snapPickB || !snapMovingIds.length) return null;
-    const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
-    const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
+    const bounds = computeMatedPlaneBounds();
+    if (!bounds) return null;
+    const { nB, uAxis, vAxis } = bounds;
     const pBCad = new THREE.Vector3(...snapPickB.pointCad).addScaledVector(nB, snapGapMm);
     const { cx, cy, cz } = asmView.originOffset || { cx: 0, cy: 0, cz: 0 };
     const cadPtToThree = (v) => new THREE.Vector3(v.x - cx, v.z - cz, -(v.y - cy));
@@ -503,6 +549,7 @@ export function createAssemblyTools(opts) {
       planeNormalWorld: cadVecToThree(nB),
       uAxisWorld: cadVecToThree(uAxis),
       vAxisWorld: cadVecToThree(vAxis),
+      solveSnap: (rawX, rawY) => solveMatedPlaneSnap(rawX, rawY, bounds),
       getSlide: () => ({ x: snapSlideX, y: snapSlideY, spinDeg: snapSpinDeg }),
       setSlide: (x, y) => {
         snapSlideX = Number(x) || 0;
@@ -608,27 +655,11 @@ export function createAssemblyTools(opts) {
         dz: d.z,
       };
     }
-    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), then spin in-plane around nB,
-    // and place pA onto pB + gap * nB + slideX * uAxis + slideY * vAxis!
-    const nA = new THREE.Vector3(...snapPickA.normalCad).normalize();
-    const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
-    const targetN = snapFlip ? nB.clone() : nB.clone().negate();
-    const qAlign = new THREE.Quaternion();
-    const dot = nA.dot(targetN);
-    if (dot < -0.9999) {
-      // 180-degree flip around an arbitrary orthogonal axis
-      const ortho = Math.abs(nA.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
-      ortho.cross(nA).normalize();
-      qAlign.setFromAxisAngle(ortho, Math.PI);
-    } else {
-      qAlign.setFromUnitVectors(nA, targetN);
-    }
-    let q = qAlign;
-    if (Math.abs(snapSpinDeg) > 1e-4) {
-      const qSpin = new THREE.Quaternion().setFromAxisAngle(nB, THREE.MathUtils.degToRad(snapSpinDeg));
-      q = qSpin.multiply(qAlign);
-    }
-    const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
+    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), auto-square straight edges,
+    // spin in-plane around nB, and place pA onto pB + gap * nB + slideX * uAxis + slideY * vAxis!
+    const mate = computeFaceMateQuatCad();
+    if (!mate) return null;
+    const { q, nB, uAxis, vAxis } = mate;
     const d = pB.clone()
       .addScaledVector(nB, snapGapMm)
       .addScaledVector(uAxis, snapSlideX)
@@ -674,6 +705,10 @@ export function createAssemblyTools(opts) {
     if (!snapPickA) {
       snapPickA = hit;
       snapMovingIds = expandAsmObjectIds([hit.partId]);
+      snapProfileA = snapMode === 'face'
+        ? (asmView.analyzeSnapFace?.(snapMovingIds, hit.pointWorld, hit.normalWorld) || null)
+        : null;
+      snapProfileB = null;
       asmView.selectParts(snapMovingIds);
       updateSnapPreview();
       renderSnapBar();
@@ -686,6 +721,10 @@ export function createAssemblyTools(opts) {
       asmView.revertAssemblePreview();
       snapPickA = hit;
       snapPickB = null;
+      snapProfileA = snapMode === 'face'
+        ? (asmView.analyzeSnapFace?.(snapMovingIds, hit.pointWorld, hit.normalWorld) || null)
+        : null;
+      snapProfileB = null;
       snapSlideX = 0;
       snapSlideY = 0;
       snapSpinDeg = 0;
@@ -695,6 +734,10 @@ export function createAssemblyTools(opts) {
       return;
     }
     snapPickB = hit;
+    const targetIds = expandAsmObjectIds([hit.partId]);
+    snapProfileB = snapMode === 'face'
+      ? (asmView.analyzeSnapFace?.(targetIds, hit.pointWorld, hit.normalWorld) || null)
+      : null;
     snapSlideX = 0;
     snapSlideY = 0;
     snapSpinDeg = 0;
@@ -729,6 +772,7 @@ export function createAssemblyTools(opts) {
           </div>
         ` : ''}
         <div class="snap-ctrl-row">
+          ${isFace ? `<button class="dup-qchip" id="snap-center" type="button" title="Center mated faces">Center</button>` : ''}
           ${isFace ? `<button class="dup-qchip ${snapFlip ? 'on' : ''}" id="snap-flip" type="button">Flip</button>` : ''}
           ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset slide & rotation to 0">Reset</button>` : ''}
           <label class="ap-field"><i>Gap</i><input id="snap-gap" type="number" step="0.5" value="${snapGapMm}" /><span class="muted">mm</span></label>
@@ -749,14 +793,33 @@ export function createAssemblyTools(opts) {
     if (rp) {
       rp.onclick = () => {
         asmView.revertAssemblePreview();
+        asmView.clearDragSnapGuides?.();
         snapPickA = null;
         snapPickB = null;
+        snapProfileA = null;
+        snapProfileB = null;
         snapSlideX = 0;
         snapSlideY = 0;
         snapSpinDeg = 0;
         updateSnapPreview();
         renderSnapBar();
         updateSnapRotHandle();
+      };
+    }
+    const ctr = bar.querySelector('#snap-center');
+    if (ctr) {
+      ctr.onclick = () => {
+        const b = computeMatedPlaneBounds();
+        const mB = b?.movingFace || b?.movingPart;
+        const tB = b?.targetFace || b?.targetPart;
+        if (mB && tB) {
+          snapSlideX = Number((tB.midU - mB.midU).toFixed(2));
+          snapSlideY = Number((tB.midV - mB.midV).toFixed(2));
+          syncSnapBarReadouts();
+          updateSnapPreview();
+          updateSnapRotHandle();
+          toast('Centered on target face', 1200);
+        }
       };
     }
     const fl = bar.querySelector('#snap-flip');

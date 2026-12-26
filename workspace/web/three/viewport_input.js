@@ -891,41 +891,44 @@ export function bindViewportInput() {
       if (curPt && nav.startPt && curPt.distanceTo(nav.startPt) < 1500) {
         const delta = curPt.clone().sub(nav.startPt);
         const sp = nav.snapPlane;
-        let nx = nav.baseX + delta.dot(sp.uAxisWorld);
-        let ny = nav.baseY + delta.dot(sp.vAxisWorld);
+        const rawX = nav.baseX + delta.dot(sp.uAxisWorld);
+        const rawY = nav.baseY + delta.dot(sp.vAxisWorld);
         const bypassSnap = Boolean(!nav.isTouch && e.altKey);
+        const solved = (!bypassSnap && sp.solveSnap)
+          ? sp.solveSnap(rawX, rawY)
+          : { x: rawX, y: rawY, guideU: null, guideV: null, label: '', snapKey: '' };
+        const nx = solved.x;
+        const ny = solved.y;
         const guides = [];
-        let snapX = false;
-        let snapY = false;
-        if (!bypassSnap && Math.abs(nx) <= 1.5) {
-          nx = 0;
-          snapX = true;
+        const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
+        if (solved.guideU) {
+          const g = solved.guideU;
+          const base = originW.clone().addScaledVector(sp.uAxisWorld, g.coord);
+          const a = base.clone().addScaledVector(sp.vAxisWorld, g.spanMin);
+          const b = base.clone().addScaledVector(sp.vAxisWorld, g.spanMax);
+          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: g.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
         }
-        if (!bypassSnap && Math.abs(ny) <= 1.5) {
-          ny = 0;
-          snapY = true;
-        }
-        const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.25);
-        if (snapX) {
-          const a = originW.clone().addScaledVector(sp.vAxisWorld, -60);
-          const b = originW.clone().addScaledVector(sp.vAxisWorld, 60);
-          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: 0x38bdf8 });
-        }
-        if (snapY) {
-          const a = originW.clone().addScaledVector(sp.uAxisWorld, -60);
-          const b = originW.clone().addScaledVector(sp.uAxisWorld, 60);
-          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: 0x38bdf8 });
+        if (solved.guideV) {
+          const g = solved.guideV;
+          const base = originW.clone().addScaledVector(sp.vAxisWorld, g.coord);
+          const a = base.clone().addScaledVector(sp.uAxisWorld, g.spanMin);
+          const b = base.clone().addScaledVector(sp.uAxisWorld, g.spanMax);
+          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: g.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
         }
         this.setDragSnapGuides?.(guides);
-        const snapKey = `${snapX ? 'X0' : ''}|${snapY ? 'Y0' : ''}`;
+        const snapKey = solved.snapKey || '';
         if (snapKey !== nav.lastSnapKey) {
-          if (nav.isTouch && (snapX || snapY) && navigator.vibrate) navigator.vibrate(8);
+          if (nav.isTouch && snapKey && navigator.vibrate) navigator.vibrate(8);
           nav.lastSnapKey = snapKey;
         }
         sp.setSlide(nx, ny);
-        const xStr = `${nx >= 0 ? '+' : ''}${nx.toFixed(1)}`;
-        const yStr = `${ny >= 0 ? '+' : ''}${ny.toFixed(1)}`;
-        setGestureBadge(`Slide X ${xStr} · Y ${yStr} mm`);
+        if (solved.label) {
+          setGestureBadge(solved.label);
+        } else {
+          const xStr = `${nx >= 0 ? '+' : ''}${nx.toFixed(1)}`;
+          const yStr = `${ny >= 0 ? '+' : ''}${ny.toFixed(1)}`;
+          setGestureBadge(`Slide X ${xStr} · Y ${yStr} mm`);
+        }
       }
       return;
     }

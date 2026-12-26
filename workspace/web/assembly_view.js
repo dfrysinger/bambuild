@@ -11,6 +11,7 @@ import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
+import { analyzeMeshSnapFace } from './three/snap_geometry.js';
 
 const DEFAULT_FINISHES = {
   matte:       { roughness: 0.90, metalness: 0.00, clearcoat: 0.00, opacity: 1.0 },
@@ -3698,6 +3699,17 @@ export class AssemblyView {
       pointCad,
       normalCad,
     };
+  }
+
+  analyzeSnapFace(partIds, pointWorld, normalWorld) {
+    if (!pointWorld || !normalWorld) return null;
+    const meshes = [];
+    for (const sid of partIds || []) {
+      const rec = this.partMeshes.get(sid);
+      if (rec?.mesh && rec.mesh.visible) meshes.push(rec.mesh);
+    }
+    if (!meshes.length) return null;
+    return analyzeMeshSnapFace(meshes, pointWorld, normalWorld, this.originOffset);
   }
 
   clearToolOverlay() {
