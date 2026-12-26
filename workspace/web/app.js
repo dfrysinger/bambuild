@@ -448,7 +448,9 @@ function doRedo() {
 }
 
 const asmView = new AssemblyView($('assembly-host'), {
+  onRender: () => asmTools?.updateSnapRotHandle?.(),
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
+  getActiveSnapPlane: () => asmTools?.getActiveSnapPlane?.(),
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
     if (!pid) {

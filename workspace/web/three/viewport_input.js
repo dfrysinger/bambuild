@@ -354,6 +354,44 @@ export function bindViewportInput() {
     };
   };
 
+  const raycastWorldPlane = (clientX, clientY, plane) => {
+    if (!plane) return null;
+    this._raycaster.setFromCamera(this._ndcFromClient(clientX, clientY), this.camera);
+    const hit = new THREE.Vector3();
+    return this._raycaster.ray.intersectPlane(plane, hit) ? hit : null;
+  };
+
+  const startSnapPlaneDrag = (snapPlane, pointerId, isTouch, clientX, clientY) => {
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+      snapPlane.planeNormalWorld,
+      snapPlane.planePointWorld,
+    );
+    const startPt = raycastWorldPlane(clientX, clientY, plane);
+    if (!startPt) return false;
+    const base = snapPlane.getSlide();
+    clearLongPress();
+    this._longPressFired = false;
+    this._holdPartId = null;
+    this._holdPointerId = null;
+    this._holdWasSelected = false;
+    this._holdMultiSelected = false;
+    this._nav = {
+      mode: 'snap_plane_drag',
+      pointerId,
+      isTouch,
+      x0: clientX, y0: clientY,
+      x: clientX, y: clientY,
+      snapPlane,
+      plane,
+      startPt,
+      baseX: Number(base?.x) || 0,
+      baseY: Number(base?.y) || 0,
+      lastSnapKey: '',
+      moved: false,
+    };
+    return true;
+  };
+
   const handleTapOrClick = (cx, cy, isTouch, multiSelect) => {
     if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) return;
     const pinHit = this._hitPinAtClient(cx, cy, isTouch ? 28 : 22);
@@ -596,6 +634,15 @@ export function bindViewportInput() {
         return;
       }
 
+      // Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
+      const snapPlaneTouch = this.view3dMode === 'model' ? this.cb.getActiveSnapPlane?.() : null;
+      if (snapPlaneTouch) {
+        const hitSnap = pickAssemblyPartAt(e.clientX, e.clientY);
+        if (hitSnap && snapPlaneTouch.movingIds.includes(hitSnap)) {
+          if (startSnapPlaneDrag(snapPlaneTouch, e.pointerId, true, e.clientX, e.clientY)) return;
+        }
+      }
+
       // Direct XY drag OR hold-anchor for 2-finger multi-select on any part (selected OR unselected!)
       // In one-handed Multi-Select Mode, skip part_drag so 1-finger drag always orbits freely around the model!
       const pickActive = Boolean(this.cb.isPickModeActive?.());
@@ -690,6 +737,20 @@ export function bindViewportInput() {
           }
         }, 320);
         return;
+      }
+    }
+
+    // Desktop mouse: Direct in-plane XY slide when Face-to-Face Snap is mated and user drags the moving part
+    if (e.button === 0 && !e.shiftKey && this.view3dMode === 'model') {
+      const snapPlaneMouse = this.cb.getActiveSnapPlane?.();
+      if (snapPlaneMouse) {
+        const hitSnap = pickAssemblyPartAt(e.clientX, e.clientY);
+        if (hitSnap && snapPlaneMouse.movingIds.includes(hitSnap)) {
+          if (startSnapPlaneDrag(snapPlaneMouse, e.pointerId, false, e.clientX, e.clientY)) {
+            try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+            return;
+          }
+        }
       }
     }
 
@@ -811,6 +872,55 @@ export function bindViewportInput() {
       const info = this.previewPinAtClient(nav.x, nav.pickY, true);
       nav.lastInfo = info;
       setGestureBadge(info?.overModel ? (info.title || 'Move Pin') : 'Drop pin on model');
+      return;
+    }
+
+    if (nav.mode === 'snap_plane_drag') {
+      const thresh = nav.isTouch ? 8 : 4;
+      if (!nav.moved && Math.hypot(e.clientX - nav.x0, e.clientY - nav.y0) < thresh) return;
+      nav.moved = true;
+      nav.x = e.clientX;
+      nav.y = e.clientY;
+      const curPt = raycastWorldPlane(e.clientX, e.clientY, nav.plane);
+      if (curPt && nav.startPt && curPt.distanceTo(nav.startPt) < 1500) {
+        const delta = curPt.clone().sub(nav.startPt);
+        const sp = nav.snapPlane;
+        let nx = nav.baseX + delta.dot(sp.uAxisWorld);
+        let ny = nav.baseY + delta.dot(sp.vAxisWorld);
+        const bypassSnap = Boolean(!nav.isTouch && e.altKey);
+        const guides = [];
+        let snapX = false;
+        let snapY = false;
+        if (!bypassSnap && Math.abs(nx) <= 1.5) {
+          nx = 0;
+          snapX = true;
+        }
+        if (!bypassSnap && Math.abs(ny) <= 1.5) {
+          ny = 0;
+          snapY = true;
+        }
+        const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.25);
+        if (snapX) {
+          const a = originW.clone().addScaledVector(sp.vAxisWorld, -60);
+          const b = originW.clone().addScaledVector(sp.vAxisWorld, 60);
+          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: 0x38bdf8 });
+        }
+        if (snapY) {
+          const a = originW.clone().addScaledVector(sp.uAxisWorld, -60);
+          const b = originW.clone().addScaledVector(sp.uAxisWorld, 60);
+          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: 0x38bdf8 });
+        }
+        this.setDragSnapGuides?.(guides);
+        const snapKey = `${snapX ? 'X0' : ''}|${snapY ? 'Y0' : ''}`;
+        if (snapKey !== nav.lastSnapKey) {
+          if (nav.isTouch && (snapX || snapY) && navigator.vibrate) navigator.vibrate(8);
+          nav.lastSnapKey = snapKey;
+        }
+        sp.setSlide(nx, ny);
+        const xStr = `${nx >= 0 ? '+' : ''}${nx.toFixed(1)}`;
+        const yStr = `${ny >= 0 ? '+' : ''}${ny.toFixed(1)}`;
+        setGestureBadge(`Slide X ${xStr} · Y ${yStr} mm`);
+      }
       return;
     }
 
@@ -985,6 +1095,11 @@ export function bindViewportInput() {
       if (nav.moved && nav.mode !== 'part_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }
+      return;
+    }
+
+    if (nav.mode === 'snap_plane_drag') {
+      this.clearDragSnapGuides?.();
       return;
     }
 

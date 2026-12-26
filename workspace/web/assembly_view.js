@@ -3625,13 +3625,15 @@ export class AssemblyView {
     this.markDirty(2);
   }
 
-  getSelectedScreenAnchor() {
-    if (!this.buildPlateMode || this.view3dMode !== 'model' || this.selectedIds.size === 0) return null;
+  getPartsScreenAnchor(partIds) {
+    const ids = partIds ? [...partIds] : [];
+    if (!ids.length) return null;
     const box = new THREE.Box3();
     let count = 0;
-    for (const sid of this.selectedIds) {
+    for (const sid of ids) {
       const rec = this.partMeshes.get(sid);
       if (rec && rec.mesh.visible) {
+        rec.mesh.updateWorldMatrix(true, false);
         box.expandByObject(rec.mesh);
         count++;
       }
@@ -3654,6 +3656,11 @@ export class AssemblyView {
       };
     };
     return { top: proj(topCenter), center: proj(center) };
+  }
+
+  getSelectedScreenAnchor() {
+    if (!this.buildPlateMode || this.view3dMode !== 'model' || this.selectedIds.size === 0) return null;
+    return this.getPartsScreenAnchor(this.selectedIds);
   }
 
   pickSurfaceAt(clientX, clientY) {

@@ -28,6 +28,8 @@ export function createAssemblyTools(opts) {
   let snapGapMm = 0;
   let snapSlideX = 0;
   let snapSlideY = 0;
+  let snapSpinDeg = 0;
+  let snapRotState = null;
 
   // Tier 2B: Universal Measure state (works in both Assembly & Print Model views)
   let measureOpen = false;
@@ -421,20 +423,171 @@ export function createAssemblyTools(opts) {
     snapGapMm = 0;
     snapSlideX = 0;
     snapSlideY = 0;
+    snapSpinDeg = 0;
+    snapRotState = null;
     $('sel-float-chip')?.classList.add('hidden');
     renderSnapBar();
+    updateSnapRotHandle();
   }
 
   function closeSnapMode({ revert = true } = {}) {
     if (revert) asmView.revertAssemblePreview();
     asmView.clearToolOverlay();
+    asmView.clearDragSnapGuides?.();
     snapMode = null;
     snapMovingIds = [];
     snapPickA = null;
     snapPickB = null;
+    snapSpinDeg = 0;
+    snapRotState = null;
     $('asm-snap-bar')?.classList.add('hidden');
+    $('asm-snap-rot-handle')?.classList.add('hidden');
+    $('z-rot-rings')?.classList.add('hidden');
+    $('z-rot-hud')?.classList.add('hidden');
     renderContextChip?.();
   }
+
+  function computeFaceTangentBasisCad(nB) {
+    const uAxis = new THREE.Vector3();
+    const vAxis = new THREE.Vector3();
+    if (Math.abs(nB.z) > 0.85) {
+      vAxis.set(0, 1, 0).addScaledVector(nB, -nB.y).normalize();
+      uAxis.crossVectors(vAxis, nB).normalize();
+      if (uAxis.x < 0) uAxis.negate();
+    } else {
+      vAxis.set(0, 0, 1).addScaledVector(nB, -nB.z).normalize();
+      uAxis.crossVectors(vAxis, nB).normalize();
+    }
+    return { uAxis, vAxis };
+  }
+
+  function syncSnapBarReadouts() {
+    const bar = $('asm-snap-bar');
+    if (!bar || bar.classList.contains('hidden')) return;
+    const sx = bar.querySelector('#snap-sx');
+    const sy = bar.querySelector('#snap-sy');
+    const sr = bar.querySelector('#snap-spin');
+    if (sx && document.activeElement !== sx) sx.value = String(Number(snapSlideX.toFixed(1)));
+    if (sy && document.activeElement !== sy) sy.value = String(Number(snapSlideY.toFixed(1)));
+    if (sr && document.activeElement !== sr) sr.value = String(Math.round(snapSpinDeg));
+  }
+
+  function updateSnapRotHandle() {
+    const handle = $('asm-snap-rot-handle');
+    if (!handle) return;
+    if (snapMode !== 'face' || !snapPickB || !snapMovingIds.length || snapRotState || getState()?.world !== 'assembly') {
+      handle.classList.add('hidden');
+      return;
+    }
+    const anchor = asmView.getPartsScreenAnchor?.(snapMovingIds);
+    if (!anchor || !anchor.top.visible) {
+      handle.classList.add('hidden');
+      return;
+    }
+    handle.style.left = `${Math.round(anchor.top.x)}px`;
+    handle.style.top = `${Math.max(66, Math.round(anchor.top.y - 26))}px`;
+    handle.classList.remove('hidden');
+  }
+
+  function getActiveSnapPlane() {
+    if (snapMode !== 'face' || !snapPickA || !snapPickB || !snapMovingIds.length) return null;
+    const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
+    const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
+    const pBCad = new THREE.Vector3(...snapPickB.pointCad).addScaledVector(nB, snapGapMm);
+    const { cx, cy, cz } = asmView.originOffset || { cx: 0, cy: 0, cz: 0 };
+    const cadPtToThree = (v) => new THREE.Vector3(v.x - cx, v.z - cz, -(v.y - cy));
+    const cadVecToThree = (v) => new THREE.Vector3(v.x, v.z, -v.y).normalize();
+    return {
+      movingIds: [...snapMovingIds],
+      planePointWorld: cadPtToThree(pBCad),
+      planeNormalWorld: cadVecToThree(nB),
+      uAxisWorld: cadVecToThree(uAxis),
+      vAxisWorld: cadVecToThree(vAxis),
+      getSlide: () => ({ x: snapSlideX, y: snapSlideY, spinDeg: snapSpinDeg }),
+      setSlide: (x, y) => {
+        snapSlideX = Number(x) || 0;
+        snapSlideY = Number(y) || 0;
+        syncSnapBarReadouts();
+        updateSnapPreview();
+        updateSnapRotHandle();
+      },
+      setSpin: (deg) => {
+        snapSpinDeg = ((Number(deg) || 0) + 180) % 360;
+        if (snapSpinDeg < 0) snapSpinDeg += 360;
+        snapSpinDeg -= 180;
+        syncSnapBarReadouts();
+        updateSnapPreview();
+        updateSnapRotHandle();
+      },
+    };
+  }
+
+  function initSnapRotHandle() {
+    const handle = $('asm-snap-rot-handle');
+    const rings = $('z-rot-rings');
+    const hud = $('z-rot-hud');
+    if (!handle || handle.dataset.boundSnapRot) return;
+    handle.dataset.boundSnapRot = '1';
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (snapMode !== 'face' || !snapPickB || !snapMovingIds.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const anchor = asmView.getPartsScreenAnchor?.(snapMovingIds);
+      const cx = anchor?.center.x || (window.innerWidth * 0.5);
+      const cy = anchor?.center.y || (window.innerHeight * 0.5);
+      const a0 = Math.atan2(e.clientY - cy, e.clientX - cx);
+      snapRotState = { pointerId: e.pointerId, cx, cy, a0, baseDeg: snapSpinDeg, deg: snapSpinDeg, snap: 45 };
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      handle.classList.add('hidden');
+      if (rings) {
+        rings.style.left = `${Math.round(cx)}px`;
+        rings.style.top = `${Math.round(cy)}px`;
+        rings.classList.remove('hidden');
+      }
+      if (hud) {
+        hud.textContent = `↻ ${Math.round(snapSpinDeg)}° · 45° snap`;
+        hud.classList.remove('hidden');
+      }
+    });
+
+    handle.addEventListener('pointermove', (e) => {
+      if (!snapRotState || snapRotState.pointerId !== e.pointerId) return;
+      const dx = e.clientX - snapRotState.cx;
+      const dy = e.clientY - snapRotState.cy;
+      const r = Math.hypot(dx, dy);
+      const snap = r < 70 ? 45 : (r < 130 ? 15 : 1);
+      // Invert direction if face normal points away from camera so handle always turns visually with finger
+      const plane = getActiveSnapPlane();
+      let sign = 1;
+      if (plane && asmView.camera) {
+        const camDir = asmView.camera.position.clone().sub(plane.planePointWorld);
+        if (camDir.dot(plane.planeNormalWorld) < 0) sign = -1;
+      }
+      const deltaDeg = -sign * ((Math.atan2(dy, dx) - snapRotState.a0) * 180 / Math.PI);
+      const raw = snapRotState.baseDeg + deltaDeg;
+      const snapped = Math.round(raw / snap) * snap;
+      const norm = ((snapped + 180) % 360 + 360) % 360 - 180;
+      snapRotState.deg = norm;
+      snapRotState.snap = snap;
+      snapSpinDeg = norm;
+      if (hud) hud.textContent = `↻ ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`;
+      syncSnapBarReadouts();
+      updateSnapPreview();
+    });
+
+    const endRot = (e) => {
+      if (!snapRotState || snapRotState.pointerId !== e.pointerId) return;
+      try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+      snapRotState = null;
+      rings?.classList.add('hidden');
+      hud?.classList.add('hidden');
+      updateSnapRotHandle();
+    };
+    handle.addEventListener('pointerup', endRot);
+    handle.addEventListener('pointercancel', endRot);
+  }
+  initSnapRotHandle();
 
   function computeSnapTransform() {
     if (!snapPickA || !snapPickB) return null;
@@ -455,34 +608,27 @@ export function createAssemblyTools(opts) {
         dz: d.z,
       };
     }
-    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), then place pA onto
-    // pB + gap * nB + slideX * uAxis + slideY * vAxis (in-plane XY adjustment along mated face!)
+    // Face-to-Face: rotate nA onto -nB (or +nB when flipped), then spin in-plane around nB,
+    // and place pA onto pB + gap * nB + slideX * uAxis + slideY * vAxis!
     const nA = new THREE.Vector3(...snapPickA.normalCad).normalize();
     const nB = new THREE.Vector3(...snapPickB.normalCad).normalize();
     const targetN = snapFlip ? nB.clone() : nB.clone().negate();
-    const q = new THREE.Quaternion();
+    const qAlign = new THREE.Quaternion();
     const dot = nA.dot(targetN);
     if (dot < -0.9999) {
       // 180-degree flip around an arbitrary orthogonal axis
       const ortho = Math.abs(nA.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
       ortho.cross(nA).normalize();
-      q.setFromAxisAngle(ortho, Math.PI);
+      qAlign.setFromAxisAngle(ortho, Math.PI);
     } else {
-      q.setFromUnitVectors(nA, targetN);
+      qAlign.setFromUnitVectors(nA, targetN);
     }
-    // Build orthonormal tangent basis (uAxis, vAxis) lying directly in target face B's plane
-    const uAxis = new THREE.Vector3();
-    const vAxis = new THREE.Vector3();
-    if (Math.abs(nB.z) > 0.85) {
-      // Horizontal face: align U with world +X, V with world +Y
-      vAxis.set(0, 1, 0).addScaledVector(nB, -nB.y).normalize();
-      uAxis.crossVectors(vAxis, nB).normalize();
-      if (uAxis.x < 0) uAxis.negate();
-    } else {
-      // Vertical / angled wall: align V with world +Z (up/down), U horizontally along the wall
-      vAxis.set(0, 0, 1).addScaledVector(nB, -nB.z).normalize();
-      uAxis.crossVectors(vAxis, nB).normalize();
+    let q = qAlign;
+    if (Math.abs(snapSpinDeg) > 1e-4) {
+      const qSpin = new THREE.Quaternion().setFromAxisAngle(nB, THREE.MathUtils.degToRad(snapSpinDeg));
+      q = qSpin.multiply(qAlign);
     }
+    const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
     const d = pB.clone()
       .addScaledVector(nB, snapGapMm)
       .addScaledVector(uAxis, snapSlideX)
@@ -534,21 +680,27 @@ export function createAssemblyTools(opts) {
       return;
     }
     if (snapMovingIds.includes(hit.partId)) {
-      // Tapping moving part again re-picks surface A!
+      // Once Face B is already picked, tapping the mated moving part keeps the fit (use Repick to restart)
+      if (snapPickB && snapMode === 'face') return;
+      // Before Face B is picked, tapping moving part re-picks surface A!
       asmView.revertAssemblePreview();
       snapPickA = hit;
       snapPickB = null;
       snapSlideX = 0;
       snapSlideY = 0;
+      snapSpinDeg = 0;
       updateSnapPreview();
       renderSnapBar();
+      updateSnapRotHandle();
       return;
     }
     snapPickB = hit;
     snapSlideX = 0;
     snapSlideY = 0;
+    snapSpinDeg = 0;
     updateSnapPreview();
     renderSnapBar();
+    updateSnapRotHandle();
   }
 
   function renderSnapBar() {
@@ -559,7 +711,7 @@ export function createAssemblyTools(opts) {
       ? (isFace ? '1/2 · Tap face on part to move' : '1/2 · Tap point on part to move')
       : (!snapPickB
         ? (isFace ? `2/2 · Tap target face to mate "${snapPickA.partName}"` : `2/2 · Tap target point for "${snapPickA.partName}"`)
-        : `${snapPickA.partName} → ${snapPickB.partName}`);
+        : (isFace ? 'Drag part to slide · ↻ to rotate' : `${snapPickA.partName} → ${snapPickB.partName}`));
 
     bar.innerHTML = `
       <div class="dup-head">
@@ -569,22 +721,16 @@ export function createAssemblyTools(opts) {
       </div>
       ${snapPickB ? `
         ${isFace ? `
-          <div class="snap-xy-grid">
-            <div class="snap-xy-row">
-              <span class="ap-lbl">Slide X</span>
-              <input id="snap-sx-sl" type="range" min="-80" max="80" step="0.5" value="${Math.max(-80, Math.min(80, snapSlideX))}" />
-              <label class="ap-field snap-num"><i>X</i><input id="snap-sx" type="number" step="0.5" value="${snapSlideX}" /></label>
-            </div>
-            <div class="snap-xy-row">
-              <span class="ap-lbl">Slide Y</span>
-              <input id="snap-sy-sl" type="range" min="-80" max="80" step="0.5" value="${Math.max(-80, Math.min(80, snapSlideY))}" />
-              <label class="ap-field snap-num"><i>Y</i><input id="snap-sy" type="number" step="0.5" value="${snapSlideY}" /></label>
-            </div>
+          <div class="snap-ctrl-row">
+            <label class="ap-field"><i>X</i><input id="snap-sx" type="number" step="0.5" value="${Number(snapSlideX.toFixed(1))}" /></label>
+            <label class="ap-field"><i>Y</i><input id="snap-sy" type="number" step="0.5" value="${Number(snapSlideY.toFixed(1))}" /></label>
+            <label class="ap-field"><i>↻</i><input id="snap-spin" type="number" step="15" value="${Math.round(snapSpinDeg)}" /><span class="muted">°</span></label>
+            <button class="dup-qchip" id="snap-rot90" type="button" title="Rotate +90° on mated face">+90°</button>
           </div>
         ` : ''}
         <div class="snap-ctrl-row">
           ${isFace ? `<button class="dup-qchip ${snapFlip ? 'on' : ''}" id="snap-flip" type="button">Flip</button>` : ''}
-          ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset X/Y slide to 0">Zero XY</button>` : ''}
+          ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset slide & rotation to 0">Reset</button>` : ''}
           <label class="ap-field"><i>Gap</i><input id="snap-gap" type="number" step="0.5" value="${snapGapMm}" /><span class="muted">mm</span></label>
           <button class="pbc-btn" id="snap-repick" type="button">Repick</button>
           <button class="dup-cta" id="snap-apply" type="button">Apply Snap</button>
@@ -607,8 +753,10 @@ export function createAssemblyTools(opts) {
         snapPickB = null;
         snapSlideX = 0;
         snapSlideY = 0;
+        snapSpinDeg = 0;
         updateSnapPreview();
         renderSnapBar();
+        updateSnapRotHandle();
       };
     }
     const fl = bar.querySelector('#snap-flip');
@@ -617,6 +765,7 @@ export function createAssemblyTools(opts) {
         snapFlip = !snapFlip;
         updateSnapPreview();
         renderSnapBar();
+        updateSnapRotHandle();
       };
     }
     const zxy = bar.querySelector('#snap-zero-xy');
@@ -624,40 +773,35 @@ export function createAssemblyTools(opts) {
       zxy.onclick = () => {
         snapSlideX = 0;
         snapSlideY = 0;
-        const sx = bar.querySelector('#snap-sx');
-        const sy = bar.querySelector('#snap-sy');
-        const sxs = bar.querySelector('#snap-sx-sl');
-        const sys = bar.querySelector('#snap-sy-sl');
-        if (sx) sx.value = '0';
-        if (sy) sy.value = '0';
-        if (sxs) sxs.value = '0';
-        if (sys) sys.value = '0';
+        snapSpinDeg = 0;
+        syncSnapBarReadouts();
         updateSnapPreview();
+        updateSnapRotHandle();
       };
     }
-    const bindSlide = (slId, numId, setter) => {
-      const sl = bar.querySelector(slId);
-      const num = bar.querySelector(numId);
-      if (sl) {
-        sl.oninput = () => {
-          const v = Number(sl.value) || 0;
-          setter(v);
-          if (num) num.value = String(v);
-          updateSnapPreview();
-        };
-      }
-      if (num) {
-        num.oninput = () => {
-          const v = Number(num.value);
-          if (!Number.isFinite(v)) return;
-          setter(v);
-          if (sl) sl.value = String(Math.max(-80, Math.min(80, v)));
-          updateSnapPreview();
-        };
-      }
+    const rot90 = bar.querySelector('#snap-rot90');
+    if (rot90) {
+      rot90.onclick = () => {
+        snapSpinDeg = ((snapSpinDeg + 90 + 180) % 360 + 360) % 360 - 180;
+        syncSnapBarReadouts();
+        updateSnapPreview();
+        updateSnapRotHandle();
+      };
+    }
+    const bindField = (id, setter) => {
+      const num = bar.querySelector(id);
+      if (!num) return;
+      num.oninput = () => {
+        const v = Number(num.value);
+        if (!Number.isFinite(v)) return;
+        setter(v);
+        updateSnapPreview();
+        updateSnapRotHandle();
+      };
     };
-    bindSlide('#snap-sx-sl', '#snap-sx', (v) => { snapSlideX = v; });
-    bindSlide('#snap-sy-sl', '#snap-sy', (v) => { snapSlideY = v; });
+    bindField('#snap-sx', (v) => { snapSlideX = v; });
+    bindField('#snap-sy', (v) => { snapSlideY = v; });
+    bindField('#snap-spin', (v) => { snapSpinDeg = v; });
     const gp = bar.querySelector('#snap-gap');
     if (gp) {
       gp.oninput = () => {
@@ -910,6 +1054,8 @@ export function createAssemblyTools(opts) {
     isPickModeActive,
     isPoseDockOpen: () => poseDockOpen,
     isSnapModeOpen: () => Boolean(snapMode),
+    getActiveSnapPlane,
+    updateSnapRotHandle,
     isMeasureOpen: () => measureOpen,
     isStepsOpen: () => stepsOpen,
     openContextMenu,
