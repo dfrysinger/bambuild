@@ -115,6 +115,7 @@ export class AssemblyView {
     this._longPressTimer = null;
     this._longPressFired = false;
     this._holdMultiSelected = false;
+    this._holdWasSelected = false;
     this._holdPartId = null;
     this._holdPointerId = null;
     this._liveScaleOrigin = null;

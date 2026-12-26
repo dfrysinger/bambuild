@@ -12,7 +12,7 @@ export function createPlateCanvasTools(opts) {
     packOpts, activePlateId, expandObjectIds, getSelectedObjects,
     withPlateBusy, showUndoToast, runConsolidate, renderPlatesDrawer,
     setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
-    onSwitchToModel, onOpenColorPicker,
+    onSwitchToModel, onOpenColorPicker, isMultiSelectMode, onSetMultiSelectMode,
   } = opts;
 
   let dupBarOpen = false;
@@ -237,13 +237,23 @@ export function createPlateCanvasTools(opts) {
     }
     if (scaleDock) scaleDock.classList.add('hidden');
 
+    const multiOn = Boolean(isMultiSelectMode?.());
     if (selObjs.length > 1) {
       if (bulkChip) {
         bulkChip.classList.remove('hidden');
-        $('pbc-title').textContent = `${selObjs.length} parts selected`;
+        bulkChip.classList.toggle('is-multi-select', multiOn);
+        $('pbc-title').textContent = multiOn
+          ? `${selObjs.length} selected · Tap parts`
+          : `${selObjs.length} parts selected`;
+        const pbcMulti = $('pbc-multi');
+        if (pbcMulti) {
+          pbcMulti.textContent = multiOn ? 'Done' : '+ Select';
+          pbcMulti.classList.toggle('primary', multiOn);
+        }
       }
     } else if (bulkChip) {
       bulkChip.classList.add('hidden');
+      bulkChip.classList.remove('is-multi-select');
     }
 
     updateZHandlePosition();
@@ -253,7 +263,7 @@ export function createPlateCanvasTools(opts) {
     const zHandle = $('z-rot-handle');
     if (!zHandle) return;
     const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
-    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || printView.selectedIds.size === 0 || zRotState) {
+    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || isMultiSelectMode?.() || printView.selectedIds.size === 0 || zRotState) {
       zHandle.classList.add('hidden');
       return;
     }
@@ -966,7 +976,11 @@ export function createPlateCanvasTools(opts) {
       printView.selectParts(allIds);
       renderSelectionUI();
     });
+    $('pbc-multi')?.addEventListener('click', () => {
+      onSetMultiSelectMode?.(!isMultiSelectMode?.());
+    });
     $('pbc-clear')?.addEventListener('click', () => {
+      onSetMultiSelectMode?.(false);
       setSelectMode?.(false);
       printView.selectParts([]);
       renderPlatesDrawer();

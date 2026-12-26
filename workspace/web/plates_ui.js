@@ -14,6 +14,7 @@ export function createPlatesUI(ctx) {
     onTransformsIdle, onOpenColorPicker,
     onSwitchToAssembly, onSwitchToPrint, onAssemblyExplodeChange, onAssemblyToggleVisibility,
     onAssemblySelectParts, describePartFilament, onPrintSelectionChanged,
+    isMultiSelectMode, onSetMultiSelectMode,
   } = ctx;
 
   const packOpts = {
@@ -2332,6 +2333,8 @@ export function createPlatesUI(ctx) {
     evaluateLiveViolations,
     onViolationsSynced: recordLiveViolations,
     onSwitchToModel,
+    isMultiSelectMode,
+    onSetMultiSelectMode,
   });
 
   initPlatesToolbar();

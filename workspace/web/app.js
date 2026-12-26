@@ -43,6 +43,20 @@ let loadedAsmGeoKey = null;
 let asmEditQueue = Promise.resolve();
 let pendingAsmEditCount = 0;
 let loadedPlateKey = null;
+let multiSelectMode = false;
+
+function setMultiSelectMode(on) {
+  const next = Boolean(on);
+  if (multiSelectMode === next) return;
+  multiSelectMode = next;
+  if (next) {
+    filamentStudio?.closePopover?.();
+    platesUI?.closeContextMenu?.();
+    asmTools?.closeContextMenu?.();
+  }
+  platesUI?.renderSelectionUI?.();
+  renderContextChip();
+}
 let loadedPrintSig = null;
 let loadedGeometrySig = null;
 let inFlightPrintLoad = null; // { key, promise } to deduplicate concurrent SSE loaded + slice_progress(done)
@@ -548,6 +562,7 @@ const asmView = new AssemblyView($('assembly-host'), {
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('assembly'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  isMultiSelectMode: () => multiSelectMode,
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
@@ -607,6 +622,7 @@ const printView = new AssemblyView($('print-host'), {
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('print'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  isMultiSelectMode: () => multiSelectMode,
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
   canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,
   onPickSliceMove: async (mv) => {
@@ -1272,6 +1288,7 @@ function renderContextChip() {
   const dot = $('chip-dot');
   const nameEl = $('chip-name');
   const sep = $('chip-sep');
+  const multiBtn = $('btn-chip-multi');
   const dupBtn = $('btn-chip-dup');
   const moreBtn = $('btn-chip-more');
   const actBtn = $('btn-chip-hide');
@@ -1280,10 +1297,12 @@ function renderContextChip() {
   const showChip = ({
     swatchBtnBg = null, onSwatch = null,
     dotBg = null, label = '', onFocus = null, focusTitle = '',
+    multi = null,
     onDup = null, onMore = null,
     act = null, onClear = null,
   }) => {
     chip.classList.remove('hidden');
+    chip.classList.toggle('is-multi-select', Boolean(multi?.active));
     if (swatchBtnBg && onSwatch) {
       swatch.style.background = swatchBtnBg;
       swBtn.onclick = onSwatch;
@@ -1302,7 +1321,19 @@ function renderContextChip() {
     primBtn.onclick = onFocus || null;
     primBtn.title = onFocus ? (focusTitle || `Tap to focus on ${label}`) : label;
     nameEl.textContent = label;
-    sep.classList.toggle('hidden', !act && !onClear && !onDup && !onMore);
+    sep.classList.toggle('hidden', !act && !onClear && !onDup && !onMore && !multi);
+    if (multiBtn) {
+      if (multi) {
+        multiBtn.textContent = multi.active ? 'Done' : '+ Select';
+        multiBtn.title = multi.active ? 'Finish multi-selecting parts' : 'Tap additional parts to multi-select (one-handed)';
+        multiBtn.classList.toggle('primary', Boolean(multi.active));
+        multiBtn.onclick = multi.onClick;
+        multiBtn.classList.remove('hidden');
+      } else {
+        multiBtn.onclick = null;
+        multiBtn.classList.add('hidden');
+      }
+    }
     if (dupBtn) {
       dupBtn.onclick = onDup || null;
       dupBtn.classList.toggle('hidden', !onDup);
@@ -1334,28 +1365,38 @@ function renderContextChip() {
       return;
     }
     const ids = [...asmView.selectedIds];
-    if (ids.length > 0) {
+    if (ids.length > 0 || multiSelectMode) {
+      if (ids.length === 0 && multiSelectMode) {
+        showChip({
+          label: 'Tap parts to select',
+          multi: { active: true, onClick: () => setMultiSelectMode(false) },
+        });
+        return;
+      }
       const first = filamentStudio.describePartFilament(ids[0]);
       const allSame = ids.every((id) => filamentStudio.describePartFilament(id).key === first.key);
       const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
       const hiddenSet = new Set(state.hidden_parts || []);
       const allHidden = ids.every((id) => hiddenSet.has(id));
       const baseTitle = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
-      const titleText = allHidden ? `${baseTitle} (hidden)` : baseTitle;
+      const titleText = multiSelectMode
+        ? `${ids.length === 1 ? baseTitle : `${ids.length} selected`} · Tap parts`
+        : (allHidden ? `${baseTitle} (hidden)` : baseTitle);
       const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
-        swatchBtnBg: swatchBg,
-        onSwatch: () => filamentStudio.openPopover(swBtn, {
+        swatchBtnBg: multiSelectMode ? null : swatchBg,
+        onSwatch: multiSelectMode ? null : () => filamentStudio.openPopover(swBtn, {
           anchorKey: 'selection',
           targetIds: ids,
           title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
           excludeKey: allSame ? first.key : null,
         }),
         label: titleText,
-        onFocus: allHidden ? null : () => asmView.frameSelection(true),
+        onFocus: (allHidden || multiSelectMode) ? null : () => asmView.frameSelection(true),
         focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
-        onMore: () => asmTools?.openContextMenu?.(ids[0]),
-        act: {
+        multi: { active: multiSelectMode, onClick: () => setMultiSelectMode(!multiSelectMode) },
+        onMore: multiSelectMode ? null : () => asmTools?.openContextMenu?.(ids[0]),
+        act: multiSelectMode ? null : {
           label: allHidden ? 'Show' : 'Hide',
           title: allHidden ? 'Show hidden part (H)' : 'Hide selected part (H)',
           onClick: () => {
@@ -1374,11 +1415,13 @@ function renderContextChip() {
           },
         },
         onClear: () => {
+          setMultiSelectMode(false);
           filamentStudio.closePopover();
           asmView.selectParts([]);
           filamentStudio.renderColorGroups();
           filamentStudio.renderPartList();
           filamentStudio.renderSelectedPartControls();
+          renderPlateList();
           pushState({ selection: { part_id: null } });
         },
       });
@@ -1414,19 +1457,26 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
+    if (selObjs.length === 0 && ids.length === 0 && multiSelectMode) {
+      showChip({
+        label: 'Tap parts to select',
+        multi: { active: true, onClick: () => setMultiSelectMode(false) },
+      });
+      return;
+    }
     if (selObjs.length === 1 || ids.length === 1) {
       const obj0 = selObjs[0];
       const part0 = (printMeta?.parts || []).find((p) => p.id === (obj0?.id || ids[0]));
       const objIds = obj0 ? [...obj0.part_ids] : [ids[0]];
       const isHid = Boolean(obj0?.hidden ?? part0?.hidden) || objIds.every((id) => printHiddenParts.has(id));
       const baseTitle = obj0?.name || part0?.name || ids[0];
-      const titleText = isHid ? `${baseTitle} (hidden)` : baseTitle;
+      const titleText = multiSelectMode ? `${baseTitle} · Tap parts` : (isHid ? `${baseTitle} (hidden)` : baseTitle);
       const firstPrintFil = filamentStudio.describePartFilament(objIds[0], 'print');
       const allSamePrint = objIds.every((id) => filamentStudio.describePartFilament(id, 'print').key === firstPrintFil.key);
       const printSwBg = allSamePrint ? ((obj0?.colors && obj0.colors[0]) || part0?.color_hex || firstPrintFil.hex) : 'linear-gradient(135deg,#888,#3da5ff)';
       showChip({
-        swatchBtnBg: printSwBg,
-        onSwatch: () => filamentStudio.openPopover(swBtn, {
+        swatchBtnBg: multiSelectMode ? null : printSwBg,
+        onSwatch: multiSelectMode ? null : () => filamentStudio.openPopover(swBtn, {
           world: 'print',
           anchorKey: 'print-selection',
           targetIds: objIds,
@@ -1434,14 +1484,18 @@ function renderContextChip() {
           excludeKey: allSamePrint ? firstPrintFil.key : null,
         }),
         label: titleText,
-        onFocus: isHid ? null : () => printView.frameSelection(true),
+        onFocus: (isHid || multiSelectMode) ? null : () => printView.frameSelection(true),
         focusTitle: isHid ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
-        onDup: () => platesUI?.openDupDock(objIds),
-        onMore: () => platesUI?.openContextMenu(objIds[0], 0, 0),
+        multi: { active: multiSelectMode, onClick: () => setMultiSelectMode(!multiSelectMode) },
+        onDup: multiSelectMode ? null : () => platesUI?.openDupDock(objIds),
+        onMore: multiSelectMode ? null : () => platesUI?.openContextMenu(objIds[0], 0, 0),
         onClear: () => {
+          setMultiSelectMode(false);
           filamentStudio.closePopover();
           printView.selectParts([]);
           platesUI?.renderSelectionUI();
+          filamentStudio.renderColorGroups();
+          filamentStudio.renderSelectedPartControls();
           renderContextChip();
         },
       });
@@ -1982,6 +2036,7 @@ function updatePlateViewControls() {
   else updateSliceLegend();
   // Show G-code drawer only in sliced views (close cleanly when switching to Model view or while loading!)
   const showGcode = showSlicerRails && !railsPending && gcodeInspector.isOpen();
+  if (pv === '3d_sliced' && multiSelectMode) multiSelectMode = false;
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
@@ -2182,6 +2237,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     asmTools?.closeAllModes?.();
     setMobDrawer(null);
   }
+  if (state.world !== world) multiSelectMode = false;
   state.world = world;
   const inAsm = world === 'assembly';
   const inPrint = world === 'print';
@@ -3810,6 +3866,10 @@ document.addEventListener('pointerdown', (e) => {
 
 window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
+    if (multiSelectMode) {
+      setMultiSelectMode(false);
+      return;
+    }
     const cmPop = $('color-menu-pop');
     if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
@@ -4045,6 +4105,8 @@ platesUI = createPlatesUI({
     filamentStudio.renderColorGroups();
     filamentStudio.renderSelectedPartControls();
   },
+  isMultiSelectMode: () => multiSelectMode,
+  onSetMultiSelectMode: (val) => setMultiSelectMode(val),
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
   onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;
