@@ -896,11 +896,18 @@ export function bindViewportInput() {
         const bypassSnap = Boolean(!nav.isTouch && e.altKey);
         const solved = (!bypassSnap && sp.solveSnap)
           ? sp.solveSnap(rawX, rawY)
-          : { x: rawX, y: rawY, guideU: null, guideV: null, label: '', snapKey: '' };
+          : { x: rawX, y: rawY, guideU: null, guideV: null, rings: [], label: '', snapKey: '' };
         const nx = solved.x;
         const ny = solved.y;
         const guides = [];
         const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
+        if (solved.rings?.length) {
+          const nW = sp.planeNormalWorld;
+          for (const rg of solved.rings) {
+            const c = originW.clone().addScaledVector(sp.uAxisWorld, rg.u).addScaledVector(sp.vAxisWorld, rg.v);
+            guides.push({ ring: { center: [c.x, c.y, c.z], normal: [nW.x, nW.y, nW.z], radius: rg.r, color: 0x34d399 } });
+          }
+        }
         if (solved.guideU) {
           const g = solved.guideU;
           const base = originW.clone().addScaledVector(sp.uAxisWorld, g.coord);

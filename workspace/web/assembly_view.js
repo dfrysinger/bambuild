@@ -3735,6 +3735,33 @@ export class AssemblyView {
     this.clearDragSnapGuides();
     if (!Array.isArray(guides) || !guides.length || !this.dragSnapGroup) return;
     for (const g of guides) {
+      if (g?.ring && g.ring.center && g.ring.normal) {
+        const c = new THREE.Vector3(g.ring.center[0], g.ring.center[1], g.ring.center[2]);
+        const n = new THREE.Vector3(g.ring.normal[0], g.ring.normal[1], g.ring.normal[2]).normalize();
+        const rad = Math.max(0.8, Number(g.ring.radius) || 2.0);
+        const col = g.ring.color ?? 0x34d399;
+        const ringGeo = new THREE.RingGeometry(rad * 0.88, rad * 1.18, 32);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: col,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.92,
+          depthTest: false,
+        });
+        const mesh = new THREE.Mesh(ringGeo, ringMat);
+        mesh.position.copy(c);
+        mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+        mesh.renderOrder = 327;
+        this.dragSnapGroup.add(mesh);
+        // Tiny center dot inside the locked hole ring
+        const dotGeo = new THREE.CircleGeometry(Math.min(0.65, rad * 0.28), 16);
+        const dotMesh = new THREE.Mesh(dotGeo, ringMat.clone());
+        dotMesh.position.copy(c);
+        dotMesh.quaternion.copy(mesh.quaternion);
+        dotMesh.renderOrder = 328;
+        this.dragSnapGroup.add(dotMesh);
+        continue;
+      }
       if (!g?.a || !g?.b) continue;
       const geo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(g.a[0], g.a[1], g.a[2]),

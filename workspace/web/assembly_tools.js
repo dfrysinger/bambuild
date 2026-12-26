@@ -9,6 +9,9 @@ import {
   buildBasisFromDominantDirCad,
   computeAutoSquareAngleRad,
   projectHullBoundsCad,
+  projectCirclesCad,
+  extractAxisEdgeRailsCad,
+  findHoleAlignments,
   solveMatedPlaneSnap,
 } from './three/snap_geometry.js';
 
@@ -38,6 +41,7 @@ export function createAssemblyTools(opts) {
   let snapSlideY = 0;
   let snapSpinDeg = 0;
   let snapRotState = null;
+  let snapHoleCycleIdx = 0;
 
   // Tier 2B: Universal Measure state (works in both Assembly & Print Model views)
   let measureOpen = false;
@@ -435,6 +439,7 @@ export function createAssemblyTools(opts) {
     snapSlideY = 0;
     snapSpinDeg = 0;
     snapRotState = null;
+    snapHoleCycleIdx = 0;
     $('sel-float-chip')?.classList.add('hidden');
     renderSnapBar();
     updateSnapRotHandle();
@@ -452,6 +457,7 @@ export function createAssemblyTools(opts) {
     snapProfileB = null;
     snapSpinDeg = 0;
     snapRotState = null;
+    snapHoleCycleIdx = 0;
     $('asm-snap-bar')?.classList.add('hidden');
     $('asm-snap-rot-handle')?.classList.add('hidden');
     $('z-rot-rings')?.classList.add('hidden');
@@ -479,31 +485,64 @@ export function createAssemblyTools(opts) {
     }
     const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
     // Rule 2: Auto-square Face A's dominant straight edge against Face B's edge axis (nearest 90°)
-    let q = qAlign;
+    let qBase = qAlign;
     const squareRad = computeAutoSquareAngleRad(snapProfileA?.dominantDirCad, qAlign, nB, uAxis);
     if (Math.abs(squareRad) > 1e-4) {
       const qSquare = new THREE.Quaternion().setFromAxisAngle(nB, squareRad);
-      q = qSquare.multiply(qAlign);
+      qBase = qSquare.multiply(qAlign);
     }
+    let q = qBase;
     if (Math.abs(snapSpinDeg) > 1e-4) {
       const qSpin = new THREE.Quaternion().setFromAxisAngle(nB, THREE.MathUtils.degToRad(snapSpinDeg));
-      q = qSpin.multiply(q);
+      q = qSpin.multiply(qBase.clone());
     }
-    return { q, nB, uAxis, vAxis };
+    return { q, qBase, nB, uAxis, vAxis };
   }
 
   function computeMatedPlaneBounds() {
     if (snapMode !== 'face' || !snapPickA || !snapPickB) return null;
     const mate = computeFaceMateQuatCad();
     if (!mate) return null;
-    const { q, nB, uAxis, vAxis } = mate;
+    const { q, qBase, nB, uAxis, vAxis } = mate;
     const pACad = new THREE.Vector3(...snapPickA.pointCad);
     const pBCad = new THREE.Vector3(...snapPickB.pointCad);
     const targetFace = projectHullBoundsCad(snapProfileB?.faceHullCad, pBCad, uAxis, vAxis);
     const targetPart = projectHullBoundsCad(snapProfileB?.partHullCad, pBCad, uAxis, vAxis);
     const movingFace = projectHullBoundsCad(snapProfileA?.faceHullCad, pBCad, uAxis, vAxis, q, pACad);
     const movingPart = projectHullBoundsCad(snapProfileA?.partHullCad, pBCad, uAxis, vAxis, q, pACad);
-    return { targetFace, targetPart, movingFace, movingPart, nB, uAxis, vAxis, pBCad };
+    const targetCircles = projectCirclesCad(snapProfileB?.circlesCad, pBCad, uAxis, vAxis);
+    const movingCircles = projectCirclesCad(snapProfileA?.circlesCad, pBCad, uAxis, vAxis, q, pACad);
+    const movingCirclesZeroSpin = projectCirclesCad(snapProfileA?.circlesCad, pBCad, uAxis, vAxis, qBase, pACad);
+    const hullSrcA = snapProfileA?.faceHullCad || snapProfileA?.partHullCad || [];
+    const movingPts2DZeroSpin = [];
+    const tmpV = new THREE.Vector3();
+    for (let i = 0; i < hullSrcA.length; i++) {
+      const p = hullSrcA[i];
+      tmpV.set(p[0] - pACad.x, p[1] - pACad.y, p[2] - pACad.z).applyQuaternion(qBase);
+      movingPts2DZeroSpin.push([tmpV.dot(uAxis), tmpV.dot(vAxis)]);
+    }
+    const { railsU: targetRailsU, railsV: targetRailsV } = extractAxisEdgeRailsCad(
+      snapProfileB?.boundaryEdgesCad,
+      pBCad,
+      uAxis,
+      vAxis,
+    );
+    return {
+      targetFace,
+      targetPart,
+      movingFace,
+      movingPart,
+      targetCircles,
+      movingCircles,
+      movingCirclesZeroSpin,
+      movingPts2DZeroSpin,
+      targetRailsU,
+      targetRailsV,
+      nB,
+      uAxis,
+      vAxis,
+      pBCad,
+    };
   }
 
   function syncSnapBarReadouts() {
@@ -741,6 +780,7 @@ export function createAssemblyTools(opts) {
     snapSlideX = 0;
     snapSlideY = 0;
     snapSpinDeg = 0;
+    snapHoleCycleIdx = 0;
     updateSnapPreview();
     renderSnapBar();
     updateSnapRotHandle();
@@ -750,6 +790,17 @@ export function createAssemblyTools(opts) {
     const bar = $('asm-snap-bar');
     if (!bar || !snapMode) return;
     const isFace = snapMode === 'face';
+    const holeAlns = (isFace && snapPickB)
+      ? (() => {
+        const b = computeMatedPlaneBounds();
+        if (!b) return [];
+        const ovCtx = { movingPts2D: b.movingPts2DZeroSpin, targetBounds: b.targetFace || b.targetPart };
+        return findHoleAlignments(b.movingCirclesZeroSpin, b.targetCircles, snapSpinDeg, snapSlideX, snapSlideY, ovCtx);
+      })()
+      : [];
+    const holeBtnLabel = holeAlns.length
+      ? (holeAlns[0].count >= 2 ? `Align ${holeAlns[0].count} Holes` : 'Align Hole')
+      : '';
     const stepText = !snapPickA
       ? (isFace ? '1/2 · Tap face on part to move' : '1/2 · Tap point on part to move')
       : (!snapPickB
@@ -772,6 +823,7 @@ export function createAssemblyTools(opts) {
           </div>
         ` : ''}
         <div class="snap-ctrl-row">
+          ${isFace && holeBtnLabel ? `<button class="dup-qchip on" id="snap-holes" type="button" title="Align matching pins/holes (${holeAlns.length} fit${holeAlns.length > 1 ? 's' : ''})">${escapeHtml(holeBtnLabel)}</button>` : ''}
           ${isFace ? `<button class="dup-qchip" id="snap-center" type="button" title="Center mated faces">Center</button>` : ''}
           ${isFace ? `<button class="dup-qchip ${snapFlip ? 'on' : ''}" id="snap-flip" type="button">Flip</button>` : ''}
           ${isFace ? `<button class="dup-qchip" id="snap-zero-xy" type="button" title="Reset slide & rotation to 0">Reset</button>` : ''}
@@ -801,9 +853,40 @@ export function createAssemblyTools(opts) {
         snapSlideX = 0;
         snapSlideY = 0;
         snapSpinDeg = 0;
+        snapHoleCycleIdx = 0;
         updateSnapPreview();
         renderSnapBar();
         updateSnapRotHandle();
+      };
+    }
+    const hlBtn = bar.querySelector('#snap-holes');
+    if (hlBtn) {
+      hlBtn.onclick = () => {
+        const b = computeMatedPlaneBounds();
+        if (!b) return;
+        const ovCtx = { movingPts2D: b.movingPts2DZeroSpin, targetBounds: b.targetFace || b.targetPart };
+        const alns = findHoleAlignments(b.movingCirclesZeroSpin, b.targetCircles, snapSpinDeg, snapSlideX, snapSlideY, ovCtx);
+        if (!alns.length) return;
+        const pick = alns[snapHoleCycleIdx % alns.length];
+        snapHoleCycleIdx = (snapHoleCycleIdx + 1) % alns.length;
+        snapSpinDeg = pick.spinDeg;
+        snapSlideX = pick.x;
+        snapSlideY = pick.y;
+        syncSnapBarReadouts();
+        updateSnapPreview();
+        updateSnapRotHandle();
+        // Highlight the locked holes right on the mated plane!
+        const sp = getActiveSnapPlane();
+        if (sp && pick.rings?.length) {
+          const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
+          const nW = sp.planeNormalWorld;
+          const guides = pick.rings.map((rg) => {
+            const c = originW.clone().addScaledVector(sp.uAxisWorld, rg.u).addScaledVector(sp.vAxisWorld, rg.v);
+            return { ring: { center: [c.x, c.y, c.z], normal: [nW.x, nW.y, nW.z], radius: rg.r, color: 0x34d399 } };
+          });
+          asmView.setDragSnapGuides?.(guides);
+        }
+        toast(pick.count >= 2 ? `Locked ${pick.count} matching holes` : 'Aligned concentric hole', 1400);
       };
     }
     const ctr = bar.querySelector('#snap-center');
@@ -826,6 +909,8 @@ export function createAssemblyTools(opts) {
     if (fl) {
       fl.onclick = () => {
         snapFlip = !snapFlip;
+        snapHoleCycleIdx = 0;
+        asmView.clearDragSnapGuides?.();
         updateSnapPreview();
         renderSnapBar();
         updateSnapRotHandle();
