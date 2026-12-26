@@ -1797,78 +1797,8 @@ function visibleCanvasInsets(worldKind = 'print') {
   return { left, right, top, bottom };
 }
 
-function setWorldPipImage(img, ph, src) {
-  if (!img || !ph) return;
-  if (!src) {
-    delete img.dataset.pipSrc;
-    img.classList.add('hidden');
-    img.classList.remove('pip-img-iso');
-    ph.classList.remove('hidden');
-    return;
-  }
-  img.classList.toggle('pip-img-iso', !src.startsWith('data:'));
-  if (img.dataset.pipSrc === src) {
-    if (img.complete && img.naturalWidth > 0) {
-      img.classList.remove('hidden');
-      ph.classList.add('hidden');
-    }
-    return;
-  }
-  img.dataset.pipSrc = src;
-  img.onload = () => {
-    if (img.dataset.pipSrc !== src) return;
-    img.classList.remove('hidden');
-    ph.classList.add('hidden');
-  };
-  img.onerror = () => {
-    if (img.dataset.pipSrc !== src) return;
-    img.classList.add('hidden');
-    ph.classList.remove('hidden');
-  };
-  img.src = src;
-  if (img.complete && img.naturalWidth > 0) {
-    img.classList.remove('hidden');
-    ph.classList.add('hidden');
-  } else {
-    img.classList.add('hidden');
-    ph.classList.remove('hidden');
-  }
-}
-
 function updateWorldPip() {
-  const pip = $('world-pip');
-  const bothLoaded = !!(state?.has_assembly_world && state?.has_print_world);
-  pip.classList.toggle('hidden', !bothLoaded);
-  if (!bothLoaded) return;
-  const img = $('world-pip-img');
-  const ph = $('world-pip-placeholder');
-  const pill = $('world-pip-pill');
-  if (state.world === 'assembly') {
-    const plates = state.plates || [];
-    const activePl = plates.find((p) => p.id === state.active_plate_id) || plates[0];
-    $('world-pip-title').textContent = plates.length > 1 ? `Print Plates (${plates.length})` : 'Print Plate';
-    $('world-pip-sub').textContent = activePl ? `P${activePl.plate_num} · ${activePl.name}` : 'Switch to Print Plates';
-    if (pill) pill.textContent = activePl ? `Plate ${activePl.plate_num}` : 'Plates';
-    const plUrl = activePl?.has_thumb
-      ? `/api/plates/${encodeURIComponent(activePl.id)}/thumb${activePl.thumb_sig ? `?v=${encodeURIComponent(activePl.thumb_sig)}` : ''}`
-      : null;
-    setWorldPipImage(img, ph, worldThumbs.print || plUrl);
-  } else {
-    const nParts = asmMeta?.parts?.length || 0;
-    const fname = state.assembly_project_name || (state.assembly_file ? state.assembly_file.split('/').pop() : 'Assembly');
-    $('world-pip-title').textContent = 'Assembly';
-    $('world-pip-sub').textContent = nParts ? `${nParts} parts · ${fname}` : fname;
-    if (pill) pill.textContent = 'Assembly';
-    if (!worldThumbs.assembly && asmMeta && loadedAsmKey === buildAsmKey(state)) {
-      const pre = asmView.captureThumbDataUrl(true);
-      if (pre) {
-        worldThumbs.assembly = pre;
-        worldThumbSigs.assembly = state.assembly_sig || null;
-      }
-    }
-    const asmUrl = `/api/assembly/thumb${state.assembly_sig ? `?v=${encodeURIComponent(state.assembly_sig)}` : ''}`;
-    setWorldPipImage(img, ph, worldThumbs.assembly || asmUrl);
-  }
+  // Portal removed — Assembly & Plates live together in the unified left panel.
 }
 
 const BELOW_MODES = [
@@ -3390,7 +3320,6 @@ function connectSSE() {
 
 // --- UI Event Bindings ---
 
-$('world-pip').onclick = () => switchWorld(state?.world === 'assembly' ? 'print' : 'assembly', true);
 $('btn-mob-left').onclick = () => setMobDrawer(mobDrawer === 'left' ? null : 'left');
 $('btn-mob-right').onclick = () => setMobDrawer(mobDrawer === 'right' ? null : 'right');
 $('mob-scrim').onclick = () => setMobDrawer(null);
