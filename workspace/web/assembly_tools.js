@@ -7,10 +7,10 @@ import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
-  computeAutoSquareAngleRad,
+  computeSmartMateRotationRad,
   projectHullBoundsCad,
   projectCirclesCad,
-  extractAxisEdgeRailsCad,
+  projectSeamsCad,
   findHoleAlignments,
   solveMatedPlaneSnap,
 } from './three/snap_geometry.js';
@@ -582,12 +582,14 @@ export function createAssemblyTools(opts) {
       qAlign.setFromUnitVectors(nA, targetN);
     }
     const { uAxis, vAxis } = computeFaceTangentBasisCad(nB);
-    // Rule 2: Auto-square Face A's dominant straight edge against Face B's edge axis (nearest 90°)
+    const pACad = new THREE.Vector3(...snapPickA.pointCad);
+    const pBCad = new THREE.Vector3(...snapPickB.pointCad);
+    // Smart initial rotation: multi-pin constellation + multi-seam consensus across ALL seam angles!
     let qBase = qAlign;
-    const squareRad = computeAutoSquareAngleRad(snapProfileA?.dominantDirCad, qAlign, nB, uAxis);
-    if (Math.abs(squareRad) > 1e-4) {
-      const qSquare = new THREE.Quaternion().setFromAxisAngle(nB, squareRad);
-      qBase = qSquare.multiply(qAlign);
+    const smartRad = computeSmartMateRotationRad(snapProfileA, snapProfileB, qAlign, pACad, pBCad, uAxis, vAxis);
+    if (Math.abs(smartRad) > 1e-4) {
+      const qSmart = new THREE.Quaternion().setFromAxisAngle(nB, smartRad);
+      qBase = qSmart.multiply(qAlign);
     }
     let q = qBase;
     if (Math.abs(snapSpinDeg) > 1e-4) {
@@ -611,6 +613,8 @@ export function createAssemblyTools(opts) {
     const targetCircles = projectCirclesCad(snapProfileB?.circlesCad, pBCad, uAxis, vAxis);
     const movingCircles = projectCirclesCad(snapProfileA?.circlesCad, pBCad, uAxis, vAxis, q, pACad);
     const movingCirclesZeroSpin = projectCirclesCad(snapProfileA?.circlesCad, pBCad, uAxis, vAxis, qBase, pACad);
+    const targetSeams = projectSeamsCad(snapProfileB?.seamsCad, pBCad, uAxis, vAxis);
+    const movingSeams = projectSeamsCad(snapProfileA?.seamsCad, pBCad, uAxis, vAxis, q, pACad);
     const hullSrcA = snapProfileA?.faceHullCad || snapProfileA?.partHullCad || [];
     const movingPts2DZeroSpin = [];
     const tmpV = new THREE.Vector3();
@@ -619,12 +623,15 @@ export function createAssemblyTools(opts) {
       tmpV.set(p[0] - pACad.x, p[1] - pACad.y, p[2] - pACad.z).applyQuaternion(qBase);
       movingPts2DZeroSpin.push([tmpV.dot(uAxis), tmpV.dot(vAxis)]);
     }
-    const { railsU: targetRailsU, railsV: targetRailsV } = extractAxisEdgeRailsCad(
-      snapProfileB?.boundaryEdgesCad,
-      pBCad,
-      uAxis,
-      vAxis,
-    );
+    const ovCtx = { movingPts2D: movingPts2DZeroSpin, targetBounds: targetFace || targetPart };
+    const multiHoleAlns = findHoleAlignments(
+      movingCirclesZeroSpin,
+      targetCircles,
+      snapSpinDeg,
+      snapSlideX,
+      snapSlideY,
+      ovCtx,
+    ).filter((a) => a.count >= 2);
     return {
       targetFace,
       targetPart,
@@ -634,8 +641,9 @@ export function createAssemblyTools(opts) {
       movingCircles,
       movingCirclesZeroSpin,
       movingPts2DZeroSpin,
-      targetRailsU,
-      targetRailsV,
+      targetSeams,
+      movingSeams,
+      multiHoleAlns,
       nB,
       uAxis,
       vAxis,
@@ -708,11 +716,18 @@ export function createAssemblyTools(opts) {
       planeNormalWorld: cadVecToThree(nB),
       uAxisWorld: cadVecToThree(uAxis),
       vAxisWorld: cadVecToThree(vAxis),
-      solveSnap: (rawX, rawY) => solveMatedPlaneSnap(rawX, rawY, bounds),
+      solveSnap: (rawX, rawY, curSpinDeg = snapSpinDeg) => solveMatedPlaneSnap(rawX, rawY, {
+        ...bounds,
+        curSpinDeg,
+      }),
       getSlide: () => ({ x: snapSlideX, y: snapSlideY, spinDeg: snapSpinDeg }),
-      setSlide: (x, y) => {
+      setSlide: (x, y, optSpinDeg = null) => {
         snapSlideX = Number(x) || 0;
         snapSlideY = Number(y) || 0;
+        if (optSpinDeg != null && Number.isFinite(Number(optSpinDeg))) {
+          let sd = ((Number(optSpinDeg) + 180) % 360 + 360) % 360 - 180;
+          snapSpinDeg = sd;
+        }
         syncSnapBarReadouts();
         updateSnapPreview();
         updateSnapRotHandle();

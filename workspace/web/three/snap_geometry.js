@@ -1,5 +1,13 @@
-// Mated-plane geometry extraction and magnetic edge/centerline/hole snapping for Face-to-Face Snap.
-// Works purely on loaded Three.js BufferGeometries in CAD Z-up coordinates.
+// General 2D Mated-Plane Feature Registration Engine for Face-to-Face Snap.
+// Works purely on loaded Three.js BufferGeometries in CAD Z-up coordinates:
+//   1. Extracts connected coplanar face patches (filtering stray disconnected slivers)
+//   2. Merges collinear open boundary edges into real straight seams at ANY angle
+//   3. Detects circular pin/hole/boss boundary loops
+//   4. Computes optimal initial mate rotation via pin-constellation + multi-seam consensus
+//   5. Live drag solver:
+//      - Tier 0: 2+ pin constellation lock WITH ±8° rotation micro-snap (or 1-hole concentric)
+//      - Tier 1: True parallel seam-to-seam snap at ANY angle + 2x2 non-parallel seam corner lock
+//      - Tier 2: Fallback face/part centerline & outer-edge snap
 
 import * as THREE from 'three';
 
@@ -35,6 +43,16 @@ export function buildBasisFromDominantDirCad(nCad, domDirCad) {
 
 function cross2D(o, a, b) {
   return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+}
+
+function normAngleDeg(deg) {
+  let a = ((Number(deg) || 0) + 180) % 360;
+  if (a < 0) a += 360;
+  return a - 180;
+}
+
+function angleDiffDeg(a, b) {
+  return normAngleDeg(a - b);
 }
 
 export function convexHull2D(rawPts) {
@@ -89,13 +107,103 @@ export function convexHull2D(rawPts) {
 }
 
 /**
+ * Merge collinear open boundary edges in 2D into clean, maximal physical straight seam segments
+ * at arbitrary angles (works equally well on rectangles, trapezoids, wedges, hexagons, chamfers).
+ */
+function mergeBoundarySeams2D(rawEdges, minSeamLen = 2.2) {
+  if (!rawEdges || !rawEdges.length) return [];
+  // Normalize each segment direction to [0, π) so collinear edges share a canonical (dir, normal, lineOffset)
+  const segs = [];
+  for (let i = 0; i < rawEdges.length; i++) {
+    const e = rawEdges[i];
+    let du = e.u1 - e.u0;
+    let dv = e.v1 - e.v0;
+    const len = Math.hypot(du, dv);
+    if (len < 0.35) continue;
+    du /= len; dv /= len;
+    if (dv < -1e-6 || (Math.abs(dv) <= 1e-6 && du < 0)) {
+      du = -du; dv = -dv;
+    }
+    const nu = -dv, nv = du;
+    const dLine = e.u0 * nu + e.v0 * nv;
+    const t0 = e.u0 * du + e.v0 * dv;
+    const t1 = e.u1 * du + e.v1 * dv;
+    segs.push({
+      du, dv, nu, nv, dLine,
+      tMin: Math.min(t0, t1),
+      tMax: Math.max(t0, t1),
+      len,
+    });
+  }
+  // Cluster collinear segments (angle <= 2.5 deg, perpendicular offset <= 0.16mm)
+  const cosAngTol = Math.cos((2.5 * Math.PI) / 180);
+  const clusters = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    let matched = null;
+    for (let j = 0; j < clusters.length; j++) {
+      const c = clusters[j];
+      const dot = s.du * c.du + s.dv * c.dv;
+      if (Math.abs(dot) < cosAngTol) continue;
+      const sign = dot >= 0 ? 1 : -1;
+      const perpDiff = Math.abs(s.dLine * sign - c.dLine);
+      if (perpDiff <= 0.16) {
+        matched = { c, sign };
+        break;
+      }
+    }
+    if (!matched) {
+      clusters.push({
+        du: s.du, dv: s.dv, nu: s.nu, nv: s.nv, dLine: s.dLine,
+        wSum: s.len,
+        intervals: [[s.tMin, s.tMax]],
+      });
+    } else {
+      const { c } = matched;
+      // Re-project segment onto cluster's canonical (du, dv)
+      const aU = s.du * s.tMin + s.nu * s.dLine;
+      const aV = s.dv * s.tMin + s.nv * s.dLine;
+      const bU = s.du * s.tMax + s.nu * s.dLine;
+      const bV = s.dv * s.tMax + s.nv * s.dLine;
+      const ta = aU * c.du + aV * c.dv;
+      const tb = bU * c.du + bV * c.dv;
+      c.intervals.push([Math.min(ta, tb), Math.max(ta, tb)]);
+      c.wSum += s.len;
+    }
+  }
+
+  // Merge contiguous/nearly-touching intervals (gap <= 0.45mm) on each collinear line
+  const seams = [];
+  for (let j = 0; j < clusters.length; j++) {
+    const c = clusters[j];
+    const ivs = c.intervals.sort((a, b) => a[0] - b[0]);
+    const merged = [ivs[0].slice()];
+    for (let k = 1; k < ivs.length; k++) {
+      const cur = ivs[k];
+      const last = merged[merged.length - 1];
+      if (cur[0] <= last[1] + 0.45) {
+        if (cur[1] > last[1]) last[1] = cur[1];
+      } else {
+        merged.push(cur.slice());
+      }
+    }
+    for (let k = 0; k < merged.length; k++) {
+      const [t0, t1] = merged[k];
+      const len = t1 - t0;
+      if (len < minSeamLen) continue;
+      const u0 = c.du * t0 + c.nu * c.dLine;
+      const v0 = c.dv * t0 + c.nv * c.dLine;
+      const u1 = c.du * t1 + c.nu * c.dLine;
+      const v1 = c.dv * t1 + c.nv * c.dLine;
+      seams.push({ u0, v0, u1, v1, len });
+    }
+  }
+  seams.sort((a, b) => b.len - a.len);
+  return seams.slice(0, 32);
+}
+
+/**
  * Analyze a picked flat face and its parent rigid object(s) from Three.js meshes.
- * Extracts:
- * - dominantDirCad: dominant straight boundary edge direction of the coplanar face (or null)
- * - faceHullCad: 2D convex hull of the filtered coplanar mated face boundary in CAD space
- * - partHullCad: 2D convex hull of the whole object projected onto the face plane in CAD space
- * - circlesCad: detected circular hole/pin/boss loops on the mated face [{ centerCad, radius }]
- * - boundaryEdgesCad: straight open boundary segments on the mated face [{ aCad, bCad, len }]
  */
 export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffset = { cx: 0, cy: 0, cz: 0 }) {
   const { cx = 0, cy = 0, cz = 0 } = originOffset || {};
@@ -106,12 +214,10 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
   const refUW = new THREE.Vector3(refU.x, refU.z, -refU.y).normalize();
   const refVW = new THREE.Vector3(refV.x, refV.z, -refV.y).normalize();
 
-  const COPLANAR_TOL = 0.35; // mm from clicked plane
-  const NORMAL_DOT_MIN = 0.96; // ~16 deg
-
+  const COPLANAR_TOL = 0.35;
+  const NORMAL_DOT_MIN = 0.96;
   const qKey = (u, v) => `${Math.round(u * 20)},${Math.round(v * 20)}`;
 
-  // Collect coplanar triangles so we can filter out tiny disconnected stray islands
   const coplanarTris = [];
   const edgeToTris = new Map();
   const partPts2D = [];
@@ -142,14 +248,12 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     nLoc.divideScalar(nLocLen);
     const locTol = COPLANAR_TOL / Math.max(1e-4, nLocLen);
 
-    // 1. Sample whole-part silhouette points projected onto the face plane
     const stride = pos.count > 4000 ? Math.floor(pos.count / 2500) : 1;
     for (let i = 0; i < pos.count; i += stride) {
       tmpW.fromBufferAttribute(pos, i).applyMatrix4(mw).sub(pointWorld);
       partPts2D.push([tmpW.dot(refUW), tmpW.dot(refVW)]);
     }
 
-    // 2. Collect coplanar triangles on the clicked plane
     const idx = geom.index;
     const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
     const triStep = triCount > 180000 ? Math.ceil(triCount / 180000) : 1;
@@ -239,16 +343,11 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     patches.push({ trisIdx, area, span, minU, maxU, minV, maxV, minDistSq, containsClick });
   }
 
-  // Pick anchor patch (contains or closest to clicked point) + keep significant neighbor patches (e.g. split rims across slots)
   let anchorPatch = null;
   for (const p of patches) {
-    if (!anchorPatch) {
-      anchorPatch = p;
-    } else if (p.containsClick && !anchorPatch.containsClick) {
-      anchorPatch = p;
-    } else if (p.containsClick === anchorPatch.containsClick && p.minDistSq < anchorPatch.minDistSq) {
-      anchorPatch = p;
-    }
+    if (!anchorPatch) anchorPatch = p;
+    else if (p.containsClick && !anchorPatch.containsClick) anchorPatch = p;
+    else if (p.containsClick === anchorPatch.containsClick && p.minDistSq < anchorPatch.minDistSq) anchorPatch = p;
   }
 
   const keptPatches = [];
@@ -270,17 +369,13 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     }
   }
 
-  // Build open boundary edge map strictly from kept coplanar patches
   const edgeMap = new Map();
   const addEdge = (u0, v0, u1, v1, k0, k1) => {
     if (k0 === k1) return;
     const key = k0 < k1 ? `${k0}|${k1}` : `${k1}|${k0}`;
     const existing = edgeMap.get(key);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      edgeMap.set(key, { u0, v0, u1, v1, k0, k1, count: 1 });
-    }
+    if (existing) existing.count += 1;
+    else edgeMap.set(key, { u0, v0, u1, v1, k0, k1, count: 1 });
   };
   for (const p of keptPatches) {
     for (let i = 0; i < p.trisIdx.length; i++) {
@@ -297,9 +392,8 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     pCad.z + refU.z * u + refV.z * v,
   ];
 
-  // Collect open boundary edges (count === 1) -> dominant straight edge direction, straight edge rails, & circular loops
   const facePts2D = [];
-  const boundaryEdgesCad = [];
+  const openEdges2D = [];
   const adj = new Map();
   const k2pt = new Map();
   const bins = new Float64Array(90);
@@ -308,6 +402,7 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
   for (const ed of edgeMap.values()) {
     if (ed.count !== 1) continue;
     facePts2D.push([ed.u0, ed.v0], [ed.u1, ed.v1]);
+    openEdges2D.push(ed);
     if (!k2pt.has(ed.k0)) k2pt.set(ed.k0, [ed.u0, ed.v0]);
     if (!k2pt.has(ed.k1)) k2pt.set(ed.k1, [ed.u1, ed.v1]);
     if (!adj.has(ed.k0)) adj.set(ed.k0, []);
@@ -319,17 +414,13 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     const dv = ed.v1 - ed.v0;
     const len = Math.hypot(du, dv);
     if (len < 0.25) continue;
-    if (len >= 1.2) {
-      boundaryEdgesCad.push({ aCad: lift2DToCad(ed.u0, ed.v0), bCad: lift2DToCad(ed.u1, ed.v1), len });
-    }
     totalEdgeLen += len;
     let deg = (Math.atan2(dv, du) * 180) / Math.PI;
     deg = ((deg % 90) + 90) % 90;
-    const bi = Math.floor(deg) % 90;
-    bins[bi] += len;
+    bins[Math.floor(deg) % 90] += len;
   }
 
-  // Extract circular hole/pin/boss boundary loops from connected open-edge components
+  // Extract circular hole/pin/boss boundary loops
   const circlesCad = [];
   const visNode = new Set();
   for (const startNode of adj.keys()) {
@@ -384,10 +475,8 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
       const dr = rs[i] - rMean;
       varSum += dr * dr;
     }
-    const rStd = Math.sqrt(varSum / rs.length);
-    if (rStd / rMean >= 0.08) continue;
+    if (Math.sqrt(varSum / rs.length) / rMean >= 0.08) continue;
 
-    // Deduplicate identical circle centers+radii
     const cCad = lift2DToCad(cu, cv);
     const dup = circlesCad.some((c) => (
       Math.hypot(c.centerCad[0] - cCad[0], c.centerCad[1] - cCad[1], c.centerCad[2] - cCad[2]) < 0.35
@@ -397,6 +486,14 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
       circlesCad.push({ centerCad: cCad, radius: Number(rMean.toFixed(3)) });
     }
   }
+
+  // Merge collinear open edges into real physical straight seams at ANY angle
+  const seams2D = mergeBoundarySeams2D(openEdges2D, 2.2);
+  const seamsCad = seams2D.map((s) => ({
+    aCad: lift2DToCad(s.u0, s.v0),
+    bCad: lift2DToCad(s.u1, s.v1),
+    len: Number(s.len.toFixed(3)),
+  }));
 
   let dominantDirCad = null;
   if (totalEdgeLen >= 4.0) {
@@ -412,8 +509,7 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     if (bestScore / totalEdgeLen >= 0.24) {
       let sumSin = 0;
       let sumCos = 0;
-      for (const ed of edgeMap.values()) {
-        if (ed.count !== 1) continue;
+      for (const ed of openEdges2D) {
         const du = ed.u1 - ed.u0;
         const dv = ed.v1 - ed.v0;
         const len = Math.hypot(du, dv);
@@ -460,25 +556,8 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
     partHullCad: partHullInfo?.pts || null,
     partSpanMm: partHullInfo?.span || 0,
     circlesCad,
-    boundaryEdgesCad,
+    seamsCad,
   };
-}
-
-/**
- * Compute shortest in-plane rotation (in [-45°, +45°]) around nB that aligns
- * qAlign(domDirA) parallel or perpendicular to uAxisB.
- */
-export function computeAutoSquareAngleRad(domDirA, qAlign, nB, uAxisB) {
-  if (!domDirA || !qAlign || !nB || !uAxisB) return 0;
-  const dirOnB = domDirA.clone().applyQuaternion(qAlign);
-  dirOnB.addScaledVector(nB, -dirOnB.dot(nB));
-  if (dirOnB.lengthSq() < 1e-6) return 0;
-  dirOnB.normalize();
-  const cosA = THREE.MathUtils.clamp(dirOnB.dot(uAxisB), -1, 1);
-  const sinA = nB.dot(new THREE.Vector3().crossVectors(dirOnB, uAxisB));
-  const ang = Math.atan2(sinA, cosA);
-  const k = Math.round(ang / (Math.PI * 0.5));
-  return ang - k * (Math.PI * 0.5);
 }
 
 /**
@@ -530,56 +609,36 @@ export function projectCirclesCad(circlesCad, originCad, uAxis, vAxis, quatCad =
 }
 
 /**
- * Extract significant interior & outer straight boundary edge rails along U (constant u) and V (constant v).
+ * Project merged straight seam segments onto Target Face B's (uAxis, vAxis) plane.
  */
-export function extractAxisEdgeRailsCad(boundaryEdgesCad, originCad, uAxis, vAxis) {
-  if (!boundaryEdgesCad || !boundaryEdgesCad.length) return { railsU: [], railsV: [] };
-  const bucketsU = new Map();
-  const bucketsV = new Map();
-  const a = new THREE.Vector3();
-  const b = new THREE.Vector3();
-
-  const addBucket = (map, coord, segMin, segMax, segLen) => {
-    const k = Math.round(coord * 5); // 0.2mm clustering
-    const prev = map.get(k);
-    if (!prev) {
-      map.set(k, { sum: coord * segLen, len: segLen, min: segMin, max: segMax });
+export function projectSeamsCad(seamsCad, originCad, uAxis, vAxis, quatCad = null, pivotCad = null) {
+  if (!seamsCad || !seamsCad.length) return [];
+  const out = [];
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  for (let i = 0; i < seamsCad.length; i++) {
+    const s = seamsCad[i];
+    if (quatCad && pivotCad) {
+      va.set(s.aCad[0] - pivotCad.x, s.aCad[1] - pivotCad.y, s.aCad[2] - pivotCad.z).applyQuaternion(quatCad);
+      vb.set(s.bCad[0] - pivotCad.x, s.bCad[1] - pivotCad.y, s.bCad[2] - pivotCad.z).applyQuaternion(quatCad);
     } else {
-      prev.sum += coord * segLen;
-      prev.len += segLen;
-      if (segMin < prev.min) prev.min = segMin;
-      if (segMax > prev.max) prev.max = segMax;
+      va.set(s.aCad[0] - originCad.x, s.aCad[1] - originCad.y, s.aCad[2] - originCad.z);
+      vb.set(s.bCad[0] - originCad.x, s.bCad[1] - originCad.y, s.bCad[2] - originCad.z);
     }
-  };
-
-  for (let i = 0; i < boundaryEdgesCad.length; i++) {
-    const ed = boundaryEdgesCad[i];
-    a.set(ed.aCad[0] - originCad.x, ed.aCad[1] - originCad.y, ed.aCad[2] - originCad.z);
-    b.set(ed.bCad[0] - originCad.x, ed.bCad[1] - originCad.y, ed.bCad[2] - originCad.z);
-    const au = a.dot(uAxis), av = a.dot(vAxis);
-    const bu = b.dot(uAxis), bv = b.dot(vAxis);
-    const du = Math.abs(bu - au);
-    const dv = Math.abs(bv - av);
+    const u0 = va.dot(uAxis), v0 = va.dot(vAxis);
+    const u1 = vb.dot(uAxis), v1 = vb.dot(vAxis);
+    const du = u1 - u0, dv = v1 - v0;
     const len = Math.hypot(du, dv);
-    if (len < 1.2) continue;
-    // Nearly constant U (runs along V within ~3.5°)
-    if (du <= len * 0.06) {
-      addBucket(bucketsU, 0.5 * (au + bu), Math.min(av, bv), Math.max(av, bv), len);
-    } else if (dv <= len * 0.06) {
-      addBucket(bucketsV, 0.5 * (av + bv), Math.min(au, bu), Math.max(au, bu), len);
-    }
+    if (len < 1.5) continue;
+    const ux = du / len, uy = dv / len;
+    out.push({
+      u0, v0, u1, v1, len,
+      dx: ux, dy: uy,
+      nx: -uy, ny: ux,
+      ang: Math.atan2(uy, ux),
+    });
   }
-
-  const finalize = (map) => {
-    const rails = [];
-    for (const r of map.values()) {
-      if (r.len >= 3.5) {
-        rails.push({ coord: r.sum / r.len, len: r.len, min: r.min, max: r.max });
-      }
-    }
-    return rails;
-  };
-  return { railsU: finalize(bucketsU), railsV: finalize(bucketsV) };
+  return out;
 }
 
 function radiiCompatible(rA, rB) {
@@ -590,9 +649,8 @@ function radiiCompatible(rA, rB) {
 
 /**
  * Find exact in-plane spinDeg and (slideX, slideY) alignments that lock circular pins/holes
- * between Face A and Face B. Supports both 2+ hole keyed patterns (solving exact rotation + XY!)
- * and single-hole concentric alignment. Uses mated-face overlap to rank symmetric 0°/180° fits
- * so the physically seated orientation always comes first.
+ * between Face A and Face B. Ranks symmetric fits by face overlap so the physically seated
+ * orientation wins first.
  */
 export function findHoleAlignments(
   circlesA_atZeroSpin,
@@ -622,10 +680,9 @@ export function findHoleAlignments(
     const mArea = Math.max(1e-4, (maxU - minU) * (maxV - minV));
     const ovU = Math.max(0, Math.min(maxU, tb.maxU) - Math.max(minU, tb.minU));
     const ovV = Math.max(0, Math.min(maxV, tb.maxV) - Math.max(minV, tb.minV));
-    return (ovU * ovV) / mArea; // 1.0 = moving face sits 100% inside target face
+    return (ovU * ovV) / mArea;
   };
 
-  // Multi-hole keyed lock (solves exact rotation + translation!)
   if (circlesA_atZeroSpin.length >= 2 && circlesB.length >= 2) {
     for (let i = 0; i < circlesA_atZeroSpin.length; i++) {
       for (let j = i + 1; j < circlesA_atZeroSpin.length; j++) {
@@ -670,19 +727,17 @@ export function findHoleAlignments(
                 errSum += bestErr;
               }
             }
-            let spinDeg = (dRad * 180) / Math.PI;
-            spinDeg = ((spinDeg + 180) % 360 + 360) % 360 - 180;
-            const dup = results.some((r) => {
-              let da = Math.abs(r.spinDeg - spinDeg);
-              if (da > 180) da = 360 - da;
-              return da < 1.5 && Math.hypot(r.x - sx, r.y - sy) < 0.5;
-            });
+            const spinDeg = normAngleDeg((dRad * 180) / Math.PI);
+            const dup = results.some((r) => (
+              Math.abs(angleDiffDeg(r.spinDeg, spinDeg)) < 1.5
+              && Math.hypot(r.x - sx, r.y - sy) < 0.5
+            ));
             if (!dup && matched.length >= 2) {
               results.push({
                 count: matched.length,
-                spinDeg: Number(spinDeg.toFixed(2)),
-                x: Number(sx.toFixed(2)),
-                y: Number(sy.toFixed(2)),
+                spinDeg: Number(spinDeg.toFixed(3)),
+                x: Number(sx.toFixed(3)),
+                y: Number(sy.toFixed(3)),
                 err: errSum / matched.length,
                 overlap: scoreFaceOverlap(dRad, sx, sy),
                 rings: matched,
@@ -697,10 +752,9 @@ export function findHoleAlignments(
   if (results.length) {
     results.sort((a, b) => {
       if (b.count !== a.count) return b.count - a.count;
-      // Treat hole errors within 0.15mm as tied so face overlap chooses the physically seated orientation!
       if (Math.abs(a.err - b.err) > 0.15) return a.err - b.err;
       if (Math.abs((b.overlap || 0) - (a.overlap || 0)) > 0.04) return (b.overlap || 0) - (a.overlap || 0);
-      return Math.abs(a.spinDeg - curSpinDeg) - Math.abs(b.spinDeg - curSpinDeg);
+      return Math.abs(angleDiffDeg(a.spinDeg, curSpinDeg)) - Math.abs(angleDiffDeg(b.spinDeg, curSpinDeg));
     });
     return results;
   }
@@ -734,19 +788,165 @@ export function findHoleAlignments(
 }
 
 /**
- * Magnetic concentric-hole, outer-edge, interior-rail, centerline, and flush-butt solver on a mated 2D plane.
+ * Smart initial mate rotation around nB (replaces single-edge auto-square!).
+ * Priority 1: Multi-pin constellation match (2+ pins with high overlap -> dead-exact alignment).
+ * Priority 2: Multi-seam consensus across ALL straight boundary seams at ANY angle (handles trapezoids,
+ *             wedges, hexagons, and rectangles cleanly without twisting onto one mismatched diagonal!).
+ */
+export function computeSmartMateRotationRad(profA, profB, qAlign, pACad, pBCad, uAxis, vAxis) {
+  if (!profA || !profB || !qAlign) return 0;
+
+  // Priority 1: 2+ circular pin/hole constellation
+  if (profA.circlesCad?.length >= 2 && profB.circlesCad?.length >= 2) {
+    const cA = projectCirclesCad(profA.circlesCad, pBCad, uAxis, vAxis, qAlign, pACad);
+    const cB = projectCirclesCad(profB.circlesCad, pBCad, uAxis, vAxis);
+    const targetBounds = projectHullBoundsCad(profB.faceHullCad || profB.partHullCad, pBCad, uAxis, vAxis);
+    const hullA = profA.faceHullCad || profA.partHullCad || [];
+    const tv = new THREE.Vector3();
+    const movingPts2D = hullA.map((p) => {
+      tv.set(p[0] - pACad.x, p[1] - pACad.y, p[2] - pACad.z).applyQuaternion(qAlign);
+      return [tv.dot(uAxis), tv.dot(vAxis)];
+    });
+    const alns = findHoleAlignments(cA, cB, 0, 0, 0, { movingPts2D, targetBounds });
+    if (alns.length && alns[0].count >= 2 && alns[0].err <= 0.15 && (alns[0].overlap ?? 0) >= 0.45) {
+      return THREE.MathUtils.degToRad(alns[0].spinDeg);
+    }
+  }
+
+  // Priority 2: Multi-seam directional consensus across ALL straight seams of A and B
+  const seamsA = projectSeamsCad(profA.seamsCad, pBCad, uAxis, vAxis, qAlign, pACad).slice(0, 12);
+  const seamsB = projectSeamsCad(profB.seamsCad, pBCad, uAxis, vAxis).slice(0, 16);
+  if (!seamsA.length || !seamsB.length) return 0;
+
+  const candDegs = [0];
+  const addCand = (deg) => {
+    const nd = normAngleDeg(deg);
+    if (!candDegs.some((d) => Math.abs(angleDiffDeg(d, nd)) < 1.2)) {
+      candDegs.push(nd);
+    }
+  };
+  for (let i = 0; i < Math.min(6, seamsA.length); i++) {
+    for (let j = 0; j < Math.min(8, seamsB.length); j++) {
+      const diff = ((seamsB[j].ang - seamsA[i].ang) * 180) / Math.PI;
+      addCand(diff);
+      addCand(diff + 180);
+    }
+  }
+
+  const cosTol = Math.cos((2.0 * Math.PI) / 180);
+  let bestDeg = 0;
+  let bestScore = -1;
+  for (let c = 0; c < candDegs.length; c++) {
+    const deg = candDegs[c];
+    const rad = (deg * Math.PI) / 180;
+    const cR = Math.cos(rad), sR = Math.sin(rad);
+    let score = 0;
+    let matchedCount = 0;
+    for (let i = 0; i < seamsA.length; i++) {
+      const sa = seamsA[i];
+      const rdx = sa.dx * cR - sa.dy * sR;
+      const rdy = sa.dx * sR + sa.dy * cR;
+      let bestMatchLen = 0;
+      for (let j = 0; j < seamsB.length; j++) {
+        const sb = seamsB[j];
+        if (Math.abs(rdx * sb.dx + rdy * sb.dy) >= cosTol) {
+          const ml = Math.min(sa.len, sb.len);
+          if (ml > bestMatchLen) bestMatchLen = ml;
+        }
+      }
+      if (bestMatchLen > 0) {
+        score += bestMatchLen;
+        matchedCount += 1;
+      }
+    }
+    // Bonus for matching multiple distinct seams; tiny preference for minimal rotation when tied (e.g. 0° vs 180°)
+    const total = score + matchedCount * 3.0 - Math.abs(deg) * 0.015;
+    if (total > bestScore) {
+      bestScore = total;
+      bestDeg = deg;
+    }
+  }
+  return THREE.MathUtils.degToRad(bestDeg);
+}
+
+function buildSeamSegment2D(sA, sB, sx, sy) {
+  // Union of sA shifted by (sx, sy) and sB projected onto sB's line for crisp gold highlight
+  const a0u = sA.u0 + sx, a0v = sA.v0 + sy;
+  const a1u = sA.u1 + sx, a1v = sA.v1 + sy;
+  const tB0 = sB.u0 * sB.dx + sB.v0 * sB.dy;
+  const tB1 = sB.u1 * sB.dx + sB.v1 * sB.dy;
+  const tA0 = a0u * sB.dx + a0v * sB.dy;
+  const tA1 = a1u * sB.dx + a1v * sB.dy;
+  const tMin = Math.min(tB0, tB1, tA0, tA1) - 3;
+  const tMax = Math.max(tB0, tB1, tA0, tA1) + 3;
+  const dLine = sB.u0 * sB.nx + sB.v0 * sB.ny;
+  return {
+    a: [sB.dx * tMin + sB.nx * dLine, sB.dy * tMin + sB.ny * dLine],
+    b: [sB.dx * tMax + sB.nx * dLine, sB.dy * tMax + sB.ny * dLine],
+    kind: 'edge',
+  };
+}
+
+/**
+ * Unified 2D mated-plane drag snapper:
+ *   Tier 0: 2+ pin constellation lock WITH ±8° rotation micro-snap (or 1-hole concentric)
+ *   Tier 1: True parallel seam-to-seam snap at ANY angle + 2x2 non-parallel seam corner intersection
+ *   Tier 2: Fallback face/part centerline & outer-edge snap
  */
 export function solveMatedPlaneSnap(
   rawX,
   rawY,
-  { movingFace, movingPart, targetFace, targetPart, movingCircles = [], targetCircles = [], targetRailsU = [], targetRailsV = [] } = {},
+  {
+    movingFace,
+    movingPart,
+    targetFace,
+    targetPart,
+    movingCircles = [],
+    targetCircles = [],
+    multiHoleAlns = [],
+    movingSeams = [],
+    targetSeams = [],
+    curSpinDeg = 0,
+  } = {},
   opts = {},
 ) {
-  const holeTol = opts.holeTol ?? 3.8;
-  const edgeTol = opts.edgeTol ?? 2.8;
-  const buttTol = opts.buttTol ?? 2.2;
+  const holeTol = opts.holeTol ?? 4.0;
+  const holeAngleTolDeg = opts.holeAngleTolDeg ?? 8.0;
+  const seamTol = opts.seamTol ?? 2.8;
+  const cornerTol = opts.cornerTol ?? 3.6;
+  const edgeTol = opts.edgeTol ?? 2.6;
 
-  // Tier 0 (Highest priority): Concentric Pin / Hole Lock (1-hole or 2+ simultaneous holes!)
+  // Tier 0A: Multi-pin constellation lock WITH gentle rotation micro-snap (corrects ±8° manual twist!)
+  if (multiHoleAlns.length) {
+    let bestConst = null;
+    for (let i = 0; i < multiHoleAlns.length; i++) {
+      const aln = multiHoleAlns[i];
+      if (aln.count < 2) continue;
+      const dAng = Math.abs(angleDiffDeg(aln.spinDeg, curSpinDeg));
+      if (dAng > holeAngleTolDeg) continue;
+      const dist = Math.hypot(aln.x - rawX, aln.y - rawY);
+      if (dist > holeTol) continue;
+      const score = dist + dAng * 0.25 - (aln.count - 2) * 3.0;
+      if (!bestConst || score < bestConst.score) {
+        bestConst = { aln, dAng, score };
+      }
+    }
+    if (bestConst) {
+      const { aln, dAng } = bestConst;
+      const rotNote = dAng >= 0.25 ? ` · ↻ ${angleDiffDeg(aln.spinDeg, curSpinDeg) > 0 ? '+' : ''}${angleDiffDeg(aln.spinDeg, curSpinDeg).toFixed(1)}°` : '';
+      return {
+        x: aln.x,
+        y: aln.y,
+        spinDeg: aln.spinDeg,
+        segments: [],
+        rings: aln.rings || [],
+        label: `Snap: ${aln.count} Holes Locked${rotNote}`,
+        snapKey: `HC${aln.count}:${aln.x.toFixed(1)},${aln.y.toFixed(1)},${aln.spinDeg.toFixed(1)}`,
+      };
+    }
+  }
+
+  // Tier 0B: Single-hole concentric snap (at current rotation)
   if (movingCircles.length && targetCircles.length) {
     let bestHole = null;
     for (let i = 0; i < movingCircles.length; i++) {
@@ -757,24 +957,9 @@ export function solveMatedPlaneSnap(
         const tx = tc.u - mc.u;
         const ty = tc.v - mc.v;
         const dist = Math.hypot(tx - rawX, ty - rawY);
-        if (dist > holeTol) continue;
-        const rings = [];
-        for (let k = 0; k < movingCircles.length; k++) {
-          const mk = movingCircles[k];
-          const ku = mk.u + tx, kv = mk.v + ty;
-          for (let m = 0; m < targetCircles.length; m++) {
-            const tm = targetCircles[m];
-            if (!radiiCompatible(mk.r, tm.r)) continue;
-            if (Math.hypot(tm.u - ku, tm.v - kv) <= 0.45) {
-              rings.push({ u: tm.u, v: tm.v, r: Math.max(mk.r, tm.r) });
-              break;
-            }
-          }
-        }
-        const count = Math.max(1, rings.length);
-        const score = dist - (count - 1) * 4.5;
-        if (!bestHole || score < bestHole.score) {
-          bestHole = { tx, ty, count, rings, score };
+        if (dist > holeTol * 0.9) continue;
+        if (!bestHole || dist < bestHole.dist) {
+          bestHole = { tx, ty, dist, ring: { u: tc.u, v: tc.v, r: Math.max(mc.r, tc.r) } };
         }
       }
     }
@@ -782,152 +967,148 @@ export function solveMatedPlaneSnap(
       return {
         x: bestHole.tx,
         y: bestHole.ty,
-        guideU: null,
-        guideV: null,
-        rings: bestHole.rings,
-        label: bestHole.count >= 2 ? `Snap: ${bestHole.count} Holes Locked` : 'Snap: Hole Center',
-        snapKey: `H${bestHole.count}:${bestHole.tx.toFixed(1)},${bestHole.ty.toFixed(1)}`,
+        spinDeg: null,
+        segments: [],
+        rings: [bestHole.ring],
+        label: 'Snap: Hole Center',
+        snapKey: `H1:${bestHole.tx.toFixed(1)},${bestHole.ty.toFixed(1)}`,
       };
     }
   }
 
-  const pairs = [];
-  if (movingFace && targetFace) pairs.push({ m: movingFace, t: targetFace, penalty: 0.0, src: 'face' });
-  if (movingPart && targetPart) pairs.push({ m: movingPart, t: targetPart, penalty: 0.35, src: 'part' });
-  if (movingPart && targetFace) pairs.push({ m: movingPart, t: targetFace, penalty: 0.55, src: 'cross' });
-  if (movingFace && targetPart) pairs.push({ m: movingFace, t: targetPart, penalty: 0.55, src: 'cross' });
+  // Tier 1: True Seam-to-Seam Magnetic Snapping at ANY angle (0°, 90°, -29° diagonal, etc.)
+  if (movingSeams.length && targetSeams.length) {
+    const cosPar = Math.cos((3.0 * Math.PI) / 180);
+    const seamCands = [];
+    for (let i = 0; i < movingSeams.length; i++) {
+      const sA = movingSeams[i];
+      for (let j = 0; j < targetSeams.length; j++) {
+        const sB = targetSeams[j];
+        if (Math.abs(sA.dx * sB.dx + sA.dy * sB.dy) < cosPar) continue;
+        // Check along-seam interval overlap (within 10mm so distant non-adjacent seams don't interfere)
+        const a0t = (sA.u0 + rawX) * sB.dx + (sA.v0 + rawY) * sB.dy;
+        const a1t = (sA.u1 + rawX) * sB.dx + (sA.v1 + rawY) * sB.dy;
+        const aMin = Math.min(a0t, a1t), aMax = Math.max(a0t, a1t);
+        const b0t = sB.u0 * sB.dx + sB.v0 * sB.dy;
+        const b1t = sB.u1 * sB.dx + sB.v1 * sB.dy;
+        const bMin = Math.min(b0t, b1t), bMax = Math.max(b0t, b1t);
+        const alongGap = Math.max(0, Math.max(aMin - bMax, bMin - aMax));
+        if (alongGap > 10.0) continue;
 
-  if (!pairs.length) {
-    const snapX = Math.abs(rawX) <= 1.5;
-    const snapY = Math.abs(rawY) <= 1.5;
-    const x = snapX ? 0 : rawX;
-    const y = snapY ? 0 : rawY;
-    return {
-      x,
-      y,
-      guideU: snapX ? { coord: 0, spanMin: -55, spanMax: 55, kind: 'center' } : null,
-      guideV: snapY ? { coord: 0, spanMin: -55, spanMax: 55, kind: 'center' } : null,
-      rings: [],
-      label: (snapX || snapY) ? 'Snap: Origin' : '',
-      snapKey: `${snapX ? 'O0' : ''}|${snapY ? 'O0' : ''}`,
-    };
+        // Linear constraint: sB.nx * x + sB.ny * y = c
+        const c = sB.nx * (sB.u0 - sA.u0) + sB.ny * (sB.v0 - sA.v0);
+        const curDot = sB.nx * rawX + sB.ny * rawY;
+        const perpErr = Math.abs(c - curDot);
+        if (perpErr > seamTol) continue;
+
+        const overlapLen = Math.max(0, Math.min(aMax, bMax) - Math.max(aMin, bMin));
+        const score = perpErr - Math.min(1.2, overlapLen * 0.04) + alongGap * 0.08;
+        seamCands.push({ sA, sB, nx: sB.nx, ny: sB.ny, c, perpErr, score });
+      }
+    }
+
+    if (seamCands.length) {
+      seamCands.sort((a, b) => a.score - b.score);
+      const c1 = seamCands[0];
+      // Try finding a second non-parallel seam (angle >= 15 deg) for an exact 2x2 corner lock!
+      let bestPair = null;
+      for (let k = 1; k < seamCands.length; k++) {
+        const c2 = seamCands[k];
+        const det = c1.nx * c2.ny - c1.ny * c2.nx;
+        if (Math.abs(det) < 0.25) continue;
+        const ix = (c1.c * c2.ny - c2.c * c1.ny) / det;
+        const iy = (c1.nx * c2.c - c2.nx * c1.c) / det;
+        const moveDist = Math.hypot(ix - rawX, iy - rawY);
+        if (moveDist > cornerTol) continue;
+        const pScore = moveDist + c2.score * 0.5;
+        if (!bestPair || pScore < bestPair.pScore) {
+          bestPair = { c2, ix, iy, pScore };
+        }
+      }
+      if (bestPair) {
+        const { c2, ix, iy } = bestPair;
+        return {
+          x: ix,
+          y: iy,
+          spinDeg: null,
+          segments: [
+            buildSeamSegment2D(c1.sA, c1.sB, ix, iy),
+            buildSeamSegment2D(c2.sA, c2.sB, ix, iy),
+          ],
+          rings: [],
+          label: 'Snap: 2 Seams',
+          snapKey: `S2:${ix.toFixed(1)},${iy.toFixed(1)}`,
+        };
+      }
+      // Single seam lock: project (rawX, rawY) orthogonally onto seam line c1
+      const delta = c1.c - (c1.nx * rawX + c1.ny * rawY);
+      const sx = rawX + c1.nx * delta;
+      const sy = rawY + c1.ny * delta;
+      return {
+        x: sx,
+        y: sy,
+        spinDeg: null,
+        segments: [buildSeamSegment2D(c1.sA, c1.sB, sx, sy)],
+        rings: [],
+        label: 'Snap: Seam',
+        snapKey: `S1:${c1.c.toFixed(1)}:${c1.nx.toFixed(2)}`,
+      };
+    }
   }
+
+  // Tier 2: Fallback face/part centerline & outer-edge snap (for curved/organic parts without straight seams)
+  const pairs = [];
+  if (movingFace && targetFace) pairs.push({ m: movingFace, t: targetFace, penalty: 0.0 });
+  if (movingPart && targetPart) pairs.push({ m: movingPart, t: targetPart, penalty: 0.35 });
 
   let bestU = null;
   let bestV = null;
-
-  for (const { m, t, penalty, src } of pairs) {
-    const uCands = [
-      { target: t.minU - m.minU, rail: t.minU, kind: 'edge', lim: edgeTol },
-      { target: t.maxU - m.maxU, rail: t.maxU, kind: 'edge', lim: edgeTol },
-      { target: t.midU - m.midU, rail: t.midU, kind: 'center', lim: edgeTol },
-      { target: t.minU - m.maxU, rail: t.minU, kind: 'butt', lim: buttTol },
-      { target: t.maxU - m.minU, rail: t.maxU, kind: 'butt', lim: buttTol },
-    ];
-    for (const c of uCands) {
+  for (const { m, t, penalty } of pairs) {
+    for (const c of [
+      { target: t.midU - m.midU, rail: t.midU, kind: 'center' },
+      { target: t.minU - m.minU, rail: t.minU, kind: 'edge' },
+      { target: t.maxU - m.maxU, rail: t.maxU, kind: 'edge' },
+    ]) {
       const err = Math.abs(c.target - rawX);
-      if (err <= c.lim) {
-        const score = err + penalty + (c.kind === 'butt' ? 0.25 : 0);
-        if (!bestU || score < bestU.score) {
-          bestU = { ...c, err, score, m, t, src };
-        }
+      if (err <= edgeTol && (!bestU || err + penalty < bestU.score)) {
+        bestU = { ...c, score: err + penalty, m, t };
       }
     }
-
-    const vCands = [
-      { target: t.minV - m.minV, rail: t.minV, kind: 'edge', lim: edgeTol },
-      { target: t.maxV - m.maxV, rail: t.maxV, kind: 'edge', lim: edgeTol },
-      { target: t.midV - m.midV, rail: t.midV, kind: 'center', lim: edgeTol },
-      { target: t.minV - m.maxV, rail: t.minV, kind: 'butt', lim: buttTol },
-      { target: t.maxV - m.minV, rail: t.maxV, kind: 'butt', lim: buttTol },
-    ];
-    for (const c of vCands) {
+    for (const c of [
+      { target: t.midV - m.midV, rail: t.midV, kind: 'center' },
+      { target: t.minV - m.minV, rail: t.minV, kind: 'edge' },
+      { target: t.maxV - m.maxV, rail: t.maxV, kind: 'edge' },
+    ]) {
       const err = Math.abs(c.target - rawY);
-      if (err <= c.lim) {
-        const score = err + penalty + (c.kind === 'butt' ? 0.25 : 0);
-        if (!bestV || score < bestV.score) {
-          bestV = { ...c, err, score, m, t, src };
-        }
-      }
-    }
-  }
-
-  // Interior straight-edge rails on Target Face B (catches stepped ledges & recessed walls!)
-  const mRef = movingFace || movingPart;
-  if (mRef && targetRailsU.length) {
-    for (let i = 0; i < targetRailsU.length; i++) {
-      const rail = targetRailsU[i];
-      for (const mEdge of [mRef.minU, mRef.maxU]) {
-        const target = rail.coord - mEdge;
-        const err = Math.abs(target - rawX);
-        if (err <= edgeTol) {
-          const score = err + 0.18;
-          if (!bestU || score < bestU.score) {
-            bestU = {
-              target,
-              rail: rail.coord,
-              kind: 'edge',
-              err,
-              score,
-              m: mRef,
-              t: { minV: rail.min, maxV: rail.max },
-              src: 'rail',
-            };
-          }
-        }
-      }
-    }
-  }
-  if (mRef && targetRailsV.length) {
-    for (let i = 0; i < targetRailsV.length; i++) {
-      const rail = targetRailsV[i];
-      for (const mEdge of [mRef.minV, mRef.maxV]) {
-        const target = rail.coord - mEdge;
-        const err = Math.abs(target - rawY);
-        if (err <= edgeTol) {
-          const score = err + 0.18;
-          if (!bestV || score < bestV.score) {
-            bestV = {
-              target,
-              rail: rail.coord,
-              kind: 'edge',
-              err,
-              score,
-              m: mRef,
-              t: { minU: rail.min, maxU: rail.max },
-              src: 'rail',
-            };
-          }
-        }
+      if (err <= edgeTol && (!bestV || err + penalty < bestV.score)) {
+        bestV = { ...c, score: err + penalty, m, t };
       }
     }
   }
 
   const x = bestU ? bestU.target : rawX;
   const y = bestV ? bestV.target : rawY;
-
-  const guideU = bestU ? {
-    coord: bestU.rail,
-    spanMin: Math.min(bestU.m.minV + y, bestU.t.minV) - 6,
-    spanMax: Math.max(bestU.m.maxV + y, bestU.t.maxV) + 6,
-    kind: bestU.kind,
-  } : null;
-
-  const guideV = bestV ? {
-    coord: bestV.rail,
-    spanMin: Math.min(bestV.m.minU + x, bestV.t.minU) - 6,
-    spanMax: Math.max(bestV.m.maxU + x, bestV.t.maxU) + 6,
-    kind: bestV.kind,
-  } : null;
-
-  const kindLabel = (k) => (k === 'center' ? 'Center' : (k === 'butt' ? 'Flush' : 'Edge'));
+  const segments = [];
   const tags = [];
-  if (bestU) tags.push(kindLabel(bestU.kind));
-  if (bestV) tags.push(kindLabel(bestV.kind));
-  const label = tags.length === 2
-    ? `Snap: ${tags[0]} + ${tags[1]}`
-    : (tags.length === 1 ? `Snap: ${tags[0]}` : '');
-  const snapKey = `${bestU ? `${bestU.kind}:${bestU.rail.toFixed(1)}` : ''}|${bestV ? `${bestV.kind}:${bestV.rail.toFixed(1)}` : ''}`;
-
-  return { x, y, guideU, guideV, rings: [], label, snapKey };
+  if (bestU) {
+    const v0 = Math.min(bestU.m.minV + y, bestU.t.minV) - 6;
+    const v1 = Math.max(bestU.m.maxV + y, bestU.t.maxV) + 6;
+    segments.push({ a: [bestU.rail, v0], b: [bestU.rail, v1], kind: bestU.kind });
+    tags.push(bestU.kind === 'center' ? 'Center' : 'Edge');
+  }
+  if (bestV) {
+    const u0 = Math.min(bestV.m.minU + x, bestV.t.minU) - 6;
+    const u1 = Math.max(bestV.m.maxU + x, bestV.t.maxU) + 6;
+    segments.push({ a: [u0, bestV.rail], b: [u1, bestV.rail], kind: bestV.kind });
+    tags.push(bestV.kind === 'center' ? 'Center' : 'Edge');
+  }
+  return {
+    x,
+    y,
+    spinDeg: null,
+    segments,
+    rings: [],
+    label: tags.length ? `Snap: ${tags.join(' + ')}` : '',
+    snapKey: `${bestU ? `U:${bestU.rail.toFixed(1)}` : ''}|${bestV ? `V:${bestV.rail.toFixed(1)}` : ''}`,
+  };
 }

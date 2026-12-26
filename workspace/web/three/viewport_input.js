@@ -262,6 +262,9 @@ export function bindViewportInput() {
     let bestX = null;
     const cMinZ0 = dMinZ + dz, cMaxZ0 = dMaxZ + dz;
     for (const ob of otherBoxes) {
+      // In Assembly View, skip outer-AABB snapping against obstacles that already overlap the part
+      // (e.g. a lid nested inside a housing pocket) so we never yank nested parts to unrelated outer walls!
+      if (!this.buildPlateMode && ob.initialOverlap) continue;
       const zGap = Math.max(0, Math.max(cMinZ0 - ob.maxZ, ob.minZ - cMaxZ0));
       const xCands = [];
       if (zGap <= 18) {
@@ -295,6 +298,7 @@ export function bindViewportInput() {
     let bestZ = null;
     const cMinX1 = dMinX + dx, cMaxX1 = dMaxX + dx;
     for (const ob of otherBoxes) {
+      if (!this.buildPlateMode && ob.initialOverlap) continue;
       const xGap = Math.max(0, Math.max(cMinX1 - ob.maxX, ob.minX - cMaxX1));
       const zCands = [];
       if (xGap <= 18) {
@@ -386,6 +390,7 @@ export function bindViewportInput() {
       startPt,
       baseX: Number(base?.x) || 0,
       baseY: Number(base?.y) || 0,
+      baseSpinDeg: Number(base?.spinDeg) || 0,
       lastSnapKey: '',
       moved: false,
     };
@@ -1062,10 +1067,11 @@ export function bindViewportInput() {
         const rawY = nav.baseY + delta.dot(sp.vAxisWorld);
         const bypassSnap = Boolean(!nav.isTouch && e.altKey);
         const solved = (!bypassSnap && sp.solveSnap)
-          ? sp.solveSnap(rawX, rawY)
-          : { x: rawX, y: rawY, guideU: null, guideV: null, rings: [], label: '', snapKey: '' };
+          ? sp.solveSnap(rawX, rawY, nav.baseSpinDeg)
+          : { x: rawX, y: rawY, spinDeg: null, segments: [], rings: [], label: '', snapKey: '' };
         const nx = solved.x;
         const ny = solved.y;
+        const targetSpin = solved.spinDeg != null ? solved.spinDeg : nav.baseSpinDeg;
         const guides = [];
         const originW = sp.planePointWorld.clone().addScaledVector(sp.planeNormalWorld, 0.35);
         if (solved.rings?.length) {
@@ -1075,19 +1081,12 @@ export function bindViewportInput() {
             guides.push({ ring: { center: [c.x, c.y, c.z], normal: [nW.x, nW.y, nW.z], radius: rg.r, color: 0x34d399 } });
           }
         }
-        if (solved.guideU) {
-          const g = solved.guideU;
-          const base = originW.clone().addScaledVector(sp.uAxisWorld, g.coord);
-          const a = base.clone().addScaledVector(sp.vAxisWorld, g.spanMin);
-          const b = base.clone().addScaledVector(sp.vAxisWorld, g.spanMax);
-          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: g.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
-        }
-        if (solved.guideV) {
-          const g = solved.guideV;
-          const base = originW.clone().addScaledVector(sp.vAxisWorld, g.coord);
-          const a = base.clone().addScaledVector(sp.uAxisWorld, g.spanMin);
-          const b = base.clone().addScaledVector(sp.uAxisWorld, g.spanMax);
-          guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: g.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
+        if (solved.segments?.length) {
+          for (const seg of solved.segments) {
+            const a = originW.clone().addScaledVector(sp.uAxisWorld, seg.a[0]).addScaledVector(sp.vAxisWorld, seg.a[1]);
+            const b = originW.clone().addScaledVector(sp.uAxisWorld, seg.b[0]).addScaledVector(sp.vAxisWorld, seg.b[1]);
+            guides.push({ a: [a.x, a.y, a.z], b: [b.x, b.y, b.z], color: seg.kind === 'center' ? 0x38bdf8 : 0xfbbf24 });
+          }
         }
         this.setDragSnapGuides?.(guides);
         const snapKey = solved.snapKey || '';
@@ -1095,7 +1094,7 @@ export function bindViewportInput() {
           if (nav.isTouch && snapKey && navigator.vibrate) navigator.vibrate(8);
           nav.lastSnapKey = snapKey;
         }
-        sp.setSlide(nx, ny);
+        sp.setSlide(nx, ny, targetSpin);
         if (solved.label) {
           setGestureBadge(solved.label);
         } else {
