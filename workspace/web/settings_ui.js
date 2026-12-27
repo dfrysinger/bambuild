@@ -68,6 +68,7 @@ export function createSettingsUI({
   let sessionProjectSig = '';
   const sessionEdits = new Map(); // rowId -> { target, key, wasModified, origValue }
   let sessionPresetBackup = null; // { presetId, projectSnapshot, projectModified }
+  const revertedRows = new Map(); // rowId -> { target, key, prevValue, sectionTitle, focusOid, showInRegular, showInMod, reason }
   const lastSlicedByPlate = new Map(); // plateId -> boolean
   let awaitingSliceComplete = false;
   let suppressWorkspaceRefresh = false;
@@ -103,6 +104,7 @@ export function createSettingsUI({
     if (sig && sessionProjectSig && sig !== sessionProjectSig) {
       sessionEdits.clear();
       sessionPresetBackup = null;
+      revertedRows.clear();
       lastSlicedByPlate.clear();
       awaitingSliceComplete = false;
     }
@@ -115,6 +117,7 @@ export function createSettingsUI({
       if (nowSliced && (prevSliced === false || awaitingSliceComplete)) {
         sessionEdits.clear();
         sessionPresetBackup = null;
+        revertedRows.clear();
         awaitingSliceComplete = false;
       }
       lastSlicedByPlate.set(plId, nowSliced);
@@ -269,33 +272,65 @@ export function createSettingsUI({
     return q.split(/\s+/).every((tok) => hay.includes(tok));
   }
 
+  function inferSectionMeta(target, key) {
+    if (target.scope === 'project') {
+      return { title: 'Project', focusOid: null };
+    }
+    if (target.scope === 'plate') {
+      const pn = Number(target.plate_num ?? slicerState?.plate_num ?? 1);
+      const child = findChildEntry(key, target);
+      const stPlate = (getState()?.plates || []).find((p) => Number(p.plate_num) === pn);
+      const name = child?.name || stPlate?.name || (pn === Number(slicerState?.plate_num) ? slicerState?.plate_name : '') || `Plate ${pn}`;
+      return { title: formatPlateHeading(pn, name), focusOid: null };
+    }
+    const child = findChildEntry(key, target);
+    const sel = selectedObj();
+    const rawName = child?.name || (sel && String(sel.object_id) === String(target.object_id) ? sel.name : '') || `Object ${target.object_id}`;
+    return {
+      title: target.scope === 'part' ? `Sub-part · ${rawName}` : `Part · ${rawName}`,
+      focusOid: target.object_id || null,
+    };
+  }
+
   // Build unified cross-scope Modified sections across Project + all Plates + all Objects/Parts
-  function buildGlobalModifiedSections(q = '') {
+  function buildGlobalModifiedSections(q = '', { includePlaceholders = false } = {}) {
     if (!schema?.fields || !slicerState) return [];
     const sections = [];
+    const schemaIdx = new Map();
+    schema.fields.forEach((f, idx) => schemaIdx.set(f.key, idx));
 
-    // 1. Project section (preserving schema field order)
+    // 1. Project section (preserving schema field order, keeping reverted placeholders in slot)
     const projTarget = { scope: 'project', plate_num: null, object_id: null, part_id: null };
-    const projFields = [];
+    const projItems = [];
+    const projActiveKeys = [];
     for (const f of schema.fields) {
       if (!Array.isArray(f.scopes) || !f.scopes.includes('project')) continue;
-      if (!isModifiedForTarget(f.key, projTarget)) continue;
       if (q && !matchesSearch(f, q)) continue;
-      projFields.push(f);
+      const rId = makeRowId(projTarget, f.key);
+      if (isModifiedForTarget(f.key, projTarget)) {
+        projItems.push({ field: f, reverted: null });
+        projActiveKeys.push(f.key);
+      } else if (includePlaceholders) {
+        const rev = revertedRows.get(rId);
+        if (rev?.showInMod) {
+          projItems.push({ field: f, reverted: rev });
+        }
+      }
     }
-    if (projFields.length) {
+    if (projItems.length) {
       sections.push({
         id: 'mod-project',
         title: 'Project',
         target: projTarget,
-        fields: projFields,
+        items: projItems,
+        activeKeys: projActiveKeys,
         focusOid: null,
       });
     }
 
     // 2. Gather child overrides (all Plates, Objects, Parts) in schema order
-    const plateMap = new Map(); // plate_num -> { plateNum, name, fields: [] }
-    const objMap = new Map(); // `${scope}|${oid}|${pid}` -> { scope, oid, pid, name, fields: [] }
+    const plateMap = new Map(); // plate_num -> { plateNum, title, target, items: [], activeKeys: [], seenKeys: Set }
+    const objMap = new Map(); // `${scope}|${oid}|${pid}` -> { scope, oid, pid, title, sortName, target, items: [], activeKeys: [], seenKeys: Set }
 
     const childOv = slicerState.child_overrides || {};
     for (const f of schema.fields) {
@@ -309,52 +344,125 @@ export function createSettingsUI({
           if (!bucket) {
             bucket = {
               plateNum: pn,
-              name: c.name || `Plate ${pn}`,
+              title: formatPlateHeading(pn, c.name || `Plate ${pn}`),
               target: { scope: 'plate', plate_num: pn, object_id: null, part_id: null },
-              fields: [],
+              items: [],
+              activeKeys: [],
+              seenKeys: new Set(),
             };
             plateMap.set(pn, bucket);
           }
-          bucket.fields.push(f);
+          if (!bucket.seenKeys.has(f.key)) {
+            bucket.seenKeys.add(f.key);
+            bucket.items.push({ field: f, reverted: null });
+            bucket.activeKeys.push(f.key);
+          }
         } else if (c.scope === 'object' || c.scope === 'part') {
           const oid = String(c.object_id || '');
           const pid = c.scope === 'part' ? String(c.part_id || '') : '';
           const bKey = `${c.scope}|${oid}|${pid}`;
           let bucket = objMap.get(bKey);
           if (!bucket) {
+            const name = c.name || `Object ${oid}`;
             bucket = {
               scope: c.scope,
               oid,
               pid: pid || null,
-              name: c.name || `Object ${oid}`,
+              sortName: name,
+              title: c.scope === 'part' ? `Sub-part · ${name}` : `Part · ${name}`,
               target: { scope: c.scope, plate_num: null, object_id: oid, part_id: pid || null },
-              fields: [],
+              items: [],
+              activeKeys: [],
+              seenKeys: new Set(),
             };
             objMap.set(bKey, bucket);
           }
-          bucket.fields.push(f);
+          if (!bucket.seenKeys.has(f.key)) {
+            bucket.seenKeys.add(f.key);
+            bucket.items.push({ field: f, reverted: null });
+            bucket.activeKeys.push(f.key);
+          }
         }
       }
     }
 
+    // 3. Inject reverted placeholders for Plates / Objects / Parts (preserving original schema slot & section)
+    if (includePlaceholders) {
+      for (const rev of revertedRows.values()) {
+        if (!rev.showInMod || rev.target.scope === 'project') continue;
+        const f = fieldByKey.get(rev.key);
+        if (!f) continue;
+        if (q && !matchesSearch(f, q)) continue;
+        if (rev.target.scope === 'plate') {
+          const pn = Number(rev.target.plate_num ?? slicerState?.plate_num ?? 1);
+          let bucket = plateMap.get(pn);
+          if (!bucket) {
+            bucket = {
+              plateNum: pn,
+              title: rev.sectionTitle || `Plate ${pn}`,
+              target: { scope: 'plate', plate_num: pn, object_id: null, part_id: null },
+              items: [],
+              activeKeys: [],
+              seenKeys: new Set(),
+            };
+            plateMap.set(pn, bucket);
+          }
+          if (!bucket.seenKeys.has(f.key)) {
+            bucket.seenKeys.add(f.key);
+            bucket.items.push({ field: f, reverted: rev });
+          }
+        } else if (rev.target.scope === 'object' || rev.target.scope === 'part') {
+          const oid = String(rev.target.object_id || '');
+          const pid = rev.target.scope === 'part' ? String(rev.target.part_id || '') : '';
+          const bKey = `${rev.target.scope}|${oid}|${pid}`;
+          let bucket = objMap.get(bKey);
+          if (!bucket) {
+            const title = rev.sectionTitle || (rev.target.scope === 'part' ? `Sub-part · Object ${oid}` : `Part · Object ${oid}`);
+            bucket = {
+              scope: rev.target.scope,
+              oid,
+              pid: pid || null,
+              sortName: title,
+              title,
+              target: { scope: rev.target.scope, plate_num: null, object_id: oid, part_id: pid || null },
+              items: [],
+              activeKeys: [],
+              seenKeys: new Set(),
+            };
+            objMap.set(bKey, bucket);
+          }
+          if (!bucket.seenKeys.has(f.key)) {
+            bucket.seenKeys.add(f.key);
+            bucket.items.push({ field: f, reverted: rev });
+          }
+        }
+      }
+    }
+
+    const bySchemaOrder = (a, b) => (schemaIdx.get(a.field.key) ?? 9999) - (schemaIdx.get(b.field.key) ?? 9999);
+
     const sortedPlates = [...plateMap.values()].sort((a, b) => a.plateNum - b.plateNum);
     for (const pb of sortedPlates) {
+      pb.items.sort(bySchemaOrder);
       sections.push({
         id: `mod-plate-${pb.plateNum}`,
-        title: formatPlateHeading(pb.plateNum, pb.name),
+        title: pb.title,
         target: pb.target,
-        fields: pb.fields,
+        items: pb.items,
+        activeKeys: pb.activeKeys,
         focusOid: null,
       });
     }
 
-    const sortedObjs = [...objMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const sortedObjs = [...objMap.values()].sort((a, b) => a.sortName.localeCompare(b.sortName));
     for (const ob of sortedObjs) {
+      ob.items.sort(bySchemaOrder);
       sections.push({
         id: `mod-${ob.scope}-${ob.oid}-${ob.pid || ''}`,
-        title: ob.scope === 'part' ? `Sub-part · ${ob.name}` : `Part · ${ob.name}`,
+        title: ob.title,
         target: ob.target,
-        fields: ob.fields,
+        items: ob.items,
+        activeKeys: ob.activeKeys,
         focusOid: ob.oid,
       });
     }
@@ -364,8 +472,8 @@ export function createSettingsUI({
 
   function countGlobalModified() {
     let total = 0;
-    for (const sec of buildGlobalModifiedSections('')) {
-      total += sec.fields.length;
+    for (const sec of buildGlobalModifiedSections('', { includePlaceholders: false })) {
+      total += sec.activeKeys.length;
     }
     return total;
   }
@@ -441,7 +549,7 @@ export function createSettingsUI({
     }
   }
 
-  async function refresh({ forceSchema = false, scrollSnap = null } = {}) {
+  async function refresh({ forceSchema = false, scrollSnap = null, onAfterStateLoaded = null } = {}) {
     if (!visible) return;
     const host = $('settings-panel-host');
     const capturedSnap = scrollSnap || captureScrollState(host);
@@ -489,6 +597,7 @@ export function createSettingsUI({
       if (seq === refreshSeq) {
         loading = false;
         syncSessionLifecycle();
+        if (onAfterStateLoaded) onAfterStateLoaded();
         render({ scrollSnap: capturedSnap });
       }
     }
@@ -516,6 +625,8 @@ export function createSettingsUI({
     anchorRowId = null,
     successToast = null,
     trackSession = true,
+    trackRevert = true,
+    sectionMeta = null,
   } = {}) {
     const plId = activePlateId();
     if (!plId) return;
@@ -529,6 +640,24 @@ export function createSettingsUI({
     const firstKey = Object.keys(patchObj)[0];
     const effRowId = anchorRowId || (firstKey ? makeRowId(effTarget, firstKey) : null);
     const scrollSnap = captureScrollState(host, effRowId);
+
+    // Snapshot pre-patch modified state so we can show Undo inline or as a Mod placeholder if removed
+    const preModInfo = new Map();
+    for (const [k, nextVal] of Object.entries(patchObj)) {
+      const rId = makeRowId(effTarget, k);
+      if (trackRevert && isModifiedForTarget(k, effTarget)) {
+        const meta = sectionMeta || inferSectionMeta(effTarget, k);
+        preModInfo.set(k, {
+          rowId: rId,
+          prevValue: cloneVal(getValueForTarget(k, effTarget)),
+          explicitReset: nextVal === null,
+          sectionTitle: meta.title,
+          focusOid: meta.focusOid,
+        });
+      } else if (nextVal !== null) {
+        revertedRows.delete(rId);
+      }
+    }
 
     if (trackSession) {
       recordSessionEditBeforePatch(effTarget, patchObj);
@@ -558,12 +687,45 @@ export function createSettingsUI({
           suppressWorkspaceRefresh = false;
         }
       }
-      await refresh({ scrollSnap });
+      await refresh({
+        scrollSnap,
+        onAfterStateLoaded: () => {
+          for (const [k, info] of preModInfo.entries()) {
+            const stillMod = isModifiedForTarget(k, effTarget);
+            if (!stillMod) {
+              revertedRows.set(info.rowId, {
+                target: { ...effTarget },
+                key: k,
+                prevValue: info.prevValue,
+                sectionTitle: info.sectionTitle,
+                focusOid: info.focusOid,
+                showInRegular: info.explicitReset,
+                showInMod: true,
+                reason: info.explicitReset ? 'reverted to default' : 'matches default',
+              });
+            } else {
+              revertedRows.delete(info.rowId);
+            }
+          }
+        },
+      });
       if (successToast) toast(successToast, 1400);
     } catch (err) {
       toast(`Setting update failed: ${err.message}`, 2400);
       await refresh({ scrollSnap });
     }
+  }
+
+  async function undoRevertedRow(rowId) {
+    const rec = revertedRows.get(rowId);
+    if (!rec) return;
+    revertedRows.delete(rowId);
+    await commitPatch({ [rec.key]: rec.prevValue }, {
+      target: rec.target,
+      anchorRowId: rowId,
+      successToast: 'Restored setting',
+      trackRevert: false,
+    });
   }
 
   async function applyPreset(presetId, keepOverrides = true) {
@@ -662,6 +824,7 @@ export function createSettingsUI({
       const forceSchema = Boolean(sessionPresetBackup);
       sessionEdits.clear();
       sessionPresetBackup = null;
+      revertedRows.clear();
 
       if (lastState) {
         suppressWorkspaceRefresh = true;
@@ -679,12 +842,13 @@ export function createSettingsUI({
     }
   }
 
-  async function resetSection(target, keys, label) {
+  async function resetSection(target, keys, label, focusOid = null) {
     if (!keys.length) return;
     const patch = {};
     for (const k of keys) patch[k] = null;
     await commitPatch(patch, {
       target,
+      sectionMeta: { title: label, focusOid },
       successToast: `Reset ${keys.length} setting${keys.length === 1 ? '' : 's'} in ${label}`,
     });
   }
@@ -725,9 +889,12 @@ export function createSettingsUI({
     const childBadge = childList.length
       ? `<button type="button" class="ss-child-pill" data-child-oid="${escHtml(childList[0].object_id || '')}" title="${escHtml(childList.map((c) => `${c.name}: ${c.value}`).join(', '))}">${childList.length} ${childList.length === 1 ? 'override' : 'overrides'}</button>`
       : '';
-    const resetBtn = mod
+    const revRec = !mod ? revertedRows.get(rowId) : null;
+    const resetOrUndoBtn = mod
       ? `<button type="button" class="ss-reset-btn" data-reset-key="${escHtml(f.key)}" title="Reset to inherited default">↺</button>`
-      : '';
+      : (revRec?.showInRegular
+        ? `<button type="button" class="ss-undo-btn" data-undo-row-id="${escHtml(rowId)}" title="Restore previous value">Undo</button>`
+        : '');
     const ctxText = contextTag || (showContextTag ? (tabLabelById.get(f.tab) || f.tab || '') : '');
     const ctxBadge = ctxText ? `<span class="ss-ctx-tag">${escHtml(ctxText)}</span>` : '';
     const tip = f.tooltip ? ` title="${escHtml(f.tooltip)}"` : '';
@@ -747,9 +914,27 @@ export function createSettingsUI({
       + ctxBadge
       + (inh && !showContextTag ? `<span class="ss-inh-tag">${escHtml(inh)}</span>` : '')
       + childBadge
-      + resetBtn
+      + resetOrUndoBtn
       + `</div>`
       + `<div class="ss-row-ctrl">${renderFieldControlHtml(f, val, widgetCtx)}</div>`
+      + `</div>`
+    );
+  }
+
+  function renderRevertedPlaceholderHtml(f, target, rev) {
+    const rowId = makeRowId(target, f.key);
+    const ctxText = tabLabelById.get(f.tab) || f.tab || '';
+    const ctxBadge = ctxText ? `<span class="ss-ctx-tag">${escHtml(ctxText)}</span>` : '';
+    return (
+      `<div class="ss-row ss-row-reverted" data-row-id="${escHtml(rowId)}">`
+      + `<div class="ss-row-head">`
+      + `<span class="ss-reverted-name">${escHtml(f.label)}</span>`
+      + ctxBadge
+      + `<span class="ss-reverted-meta">${escHtml(rev.reason || 'reverted to default')}</span>`
+      + `</div>`
+      + `<div class="ss-row-ctrl">`
+      + `<button type="button" class="ss-undo-btn" data-undo-row-id="${escHtml(rowId)}" title="Restore previous value">Undo</button>`
+      + `</div>`
       + `</div>`
     );
   }
@@ -856,30 +1041,37 @@ export function createSettingsUI({
     let bodyHtml = '';
 
     if (modifiedOnly) {
-      // Global cross-scope Modified Audit View (all tabs, all plates, all parts)
-      const sections = buildGlobalModifiedSections(q);
+      // Global cross-scope Modified Audit View (all tabs, all plates, all parts + reverted placeholders)
+      const sections = buildGlobalModifiedSections(q, { includePlaceholders: true });
       if (!sections.length) {
         bodyHtml = `<div class="ss-empty muted">${q ? `No modified settings match "${escHtml(searchQuery)}".` : 'No modified settings anywhere in this project.'}</div>`;
       } else {
         bodyHtml = sections.map((sec) => {
-          const rowsHtml = sec.fields.map((f) => renderRowHtml(f, sec.target, { showContextTag: true, showChildBadges: false })).join('');
+          const rowsHtml = sec.items.map(({ field, reverted }) => (
+            reverted
+              ? renderRevertedPlaceholderHtml(field, sec.target, reverted)
+              : renderRowHtml(field, sec.target, { showContextTag: true, showChildBadges: false })
+          )).join('');
           const focusBtn = sec.focusOid
             ? `<button type="button" class="ss-sec-action" data-focus-oid="${escHtml(sec.focusOid)}" title="Select this part on the canvas">Select</button>`
             : '';
-          const resetSecBtn = (
-            `<button type="button" class="ss-sec-action ss-sec-reset"`
-            + ` data-reset-sec-scope="${escHtml(sec.target.scope)}"`
-            + (sec.target.plate_num != null ? ` data-reset-sec-plate="${escHtml(sec.target.plate_num)}"` : '')
-            + (sec.target.object_id != null ? ` data-reset-sec-oid="${escHtml(sec.target.object_id)}"` : '')
-            + (sec.target.part_id != null ? ` data-reset-sec-pid="${escHtml(sec.target.part_id)}"` : '')
-            + ` data-reset-sec-label="${escHtml(sec.title)}"`
-            + ` data-reset-sec-keys="${escHtml(sec.fields.map((f) => f.key).join(','))}"`
-            + ` title="Reset all ${sec.fields.length} override(s) in ${escHtml(sec.title)}">Reset</button>`
-          );
+          const resetSecBtn = sec.activeKeys.length
+            ? (
+              `<button type="button" class="ss-sec-action ss-sec-reset"`
+              + ` data-reset-sec-scope="${escHtml(sec.target.scope)}"`
+              + (sec.target.plate_num != null ? ` data-reset-sec-plate="${escHtml(sec.target.plate_num)}"` : '')
+              + (sec.target.object_id != null ? ` data-reset-sec-oid="${escHtml(sec.target.object_id)}"` : '')
+              + (sec.target.part_id != null ? ` data-reset-sec-pid="${escHtml(sec.target.part_id)}"` : '')
+              + (sec.focusOid ? ` data-reset-sec-focus="${escHtml(sec.focusOid)}"` : '')
+              + ` data-reset-sec-label="${escHtml(sec.title)}"`
+              + ` data-reset-sec-keys="${escHtml(sec.activeKeys.join(','))}"`
+              + ` title="Reset all ${sec.activeKeys.length} override(s) in ${escHtml(sec.title)}">Reset</button>`
+            )
+            : '';
           return (
             `<div class="ss-group ss-mod-section">`
             + `<div class="ss-group-head">`
-            + `<span class="ss-group-title">${escHtml(sec.title)} <em>(${sec.fields.length})</em></span>`
+            + `<span class="ss-group-title">${escHtml(sec.title)} <em>(${sec.activeKeys.length})</em></span>`
             + `<span class="ss-group-actions">${focusBtn}${resetSecBtn}</span>`
             + `</div>`
             + rowsHtml
@@ -949,7 +1141,8 @@ export function createSettingsUI({
             return false;
           }
           if (!showAdvanced && activeTab !== 'essentials' && f.tier === 'advanced') {
-            if (!isModifiedForTarget(f.key, curTarget)) return false;
+            const rId = makeRowId(curTarget, f.key);
+            if (!isModifiedForTarget(f.key, curTarget) && !revertedRows.get(rId)?.showInRegular) return false;
           }
         }
         if (!evalDependsOn(f, getEffective)) return false;
@@ -1013,6 +1206,7 @@ export function createSettingsUI({
         if (btn.disabled) return;
         scope = btn.dataset.scope || 'project';
         modifiedOnly = false;
+        revertedRows.clear();
         render({ resetScroll: true });
       };
     });
@@ -1044,6 +1238,7 @@ export function createSettingsUI({
     if (modBtn) {
       modBtn.onclick = () => {
         modifiedOnly = !modifiedOnly;
+        revertedRows.clear();
         render({ resetScroll: true });
       };
     }
@@ -1073,6 +1268,7 @@ export function createSettingsUI({
       btn.onclick = () => {
         const prevLeft = host.querySelector('.ss-cat-tabs')?.scrollLeft || 0;
         activeTab = btn.dataset.tab || 'essentials';
+        revertedRows.clear();
         render({ resetScroll: true });
         const nextTabs = $('settings-panel-host')?.querySelector('.ss-cat-tabs');
         if (nextTabs) {
@@ -1097,6 +1293,12 @@ export function createSettingsUI({
     const body = host.querySelector('#ss-scroll-body');
     if (body) {
       body.addEventListener('click', (e) => {
+        const ubtn = e.target.closest('.ss-undo-btn');
+        if (ubtn?.dataset.undoRowId) {
+          undoRevertedRow(ubtn.dataset.undoRowId);
+          return;
+        }
+
         const rbtn = e.target.closest('.ss-reset-btn');
         if (rbtn?.dataset.resetKey) {
           const { target, rowId } = readRowTarget(rbtn);
@@ -1123,7 +1325,12 @@ export function createSettingsUI({
             object_id: resetSecBtn.dataset.resetSecOid || null,
             part_id: resetSecBtn.dataset.resetSecPid || null,
           };
-          resetSection(target, keys, resetSecBtn.dataset.resetSecLabel || target.scope);
+          resetSection(
+            target,
+            keys,
+            resetSecBtn.dataset.resetSecLabel || target.scope,
+            resetSecBtn.dataset.resetSecFocus || null,
+          );
           return;
         }
 
@@ -1131,6 +1338,7 @@ export function createSettingsUI({
         if (cbtn?.dataset.childOid) {
           onFocusObject?.(cbtn.dataset.childOid);
           modifiedOnly = false;
+          revertedRows.clear();
           scope = 'object';
           refresh();
         }
