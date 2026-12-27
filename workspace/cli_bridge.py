@@ -293,6 +293,7 @@ def register_workspace_subcommands(wsub):
     p = asub.add_parser("features", help="extract planar faces, circular bolt holes, and optional 1-DOF hinges")
     p.add_argument("--part-id", help="specific part ID or name (omit for all visible parts)")
     p.add_argument("--hinges-for", help="comma-separated part ID(s) to detect shared coaxial hinge axes against neighbors")
+    p.add_argument("--skip-group", action="store_true", help="do not expand rigid group siblings for --hinges-for")
     p.add_argument("--world", choices=["assembly", "print"], default="assembly")
     p.add_argument("--plate-id")
     p.add_argument("--port", type=int)
@@ -1137,7 +1138,13 @@ def _handle_workspace_impl(a):
         if ac == "subparts":
             return _call_json("GET", "/api/assembly/subparts" + _qs({"part_id": a.part_id}), port=port, timeout=60)
         if ac == "features":
-            q = _qs({"part_id": a.part_id, "hinges_for": a.hinges_for, "world": a.world, "plate_id": a.plate_id})
+            q = _qs({
+                "part_id": a.part_id,
+                "hinges_for": a.hinges_for,
+                "world": a.world,
+                "plate_id": a.plate_id,
+                "skip_group": "1" if getattr(a, "skip_group", False) else None,
+            })
             return _call_json("GET", "/api/assembly/features" + q, port=port, timeout=60)
         if ac == "lay-flat":
             body = {"op": "lay_flat", "part_id": a.part_id, "world": a.world, "plate_id": a.plate_id}

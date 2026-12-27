@@ -1261,7 +1261,61 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
   assert.match(settingsSrc, /!writeQueue\.hasPendingPatch\(\)/);
   assert.match(settingsSrc, /const editsToRevert\s*=\s*new Map\(sessionEdits\);/);
   assert.match(settingsSrc, /const presetBackupToRevert\s*=\s*sessionPresetBackup;/);
-  assert.match(settingsSrc, /if\s*\(sessionEdits\.get\(rId\)\s*===\s*rec\)/);
+  assert.match(settingsSrc, /sessionEdits\.clear\(\);\s*sessionPresetBackup\s*=\s*null;/);
+  assert.match(settingsSrc, /if\s*\(!sessionEdits\.has\(rId\)\)/);
+}
+
+// 17. Round 2 Closure Fixes (R2-claude-1/R2-codex-7, R2-codex-4, R2-codex-5)
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const settingsSrc = fs.readFileSync(path.join(webDir, 'settings_ui.js'), 'utf8');
+  const vpSrc = fs.readFileSync(path.join(webDir, 'three/viewport_input.js'), 'utf8');
+  const toolsSrc = fs.readFileSync(path.join(webDir, 'assembly_tools.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+
+  // R2-claude-1 + R2-codex-7: cancelSessionEdits clears sessionEdits/sessionPresetBackup at click time
+  // before runExclusive, so post-Cancel edits are never deleted by Cancel completion, and restores on failure.
+  const cancelIdx = settingsSrc.indexOf('async function cancelSessionEdits()');
+  const cancelSnippet = settingsSrc.slice(cancelIdx, cancelIdx + 4200);
+  assert.ok(cancelIdx > 0);
+  assert.ok(
+    cancelSnippet.indexOf('sessionEdits.clear()') < cancelSnippet.indexOf('writeQueue.runExclusive'),
+    'cancelSessionEdits must clear sessionEdits before enqueueing runExclusive',
+  );
+  assert.ok(
+    cancelSnippet.indexOf('sessionPresetBackup = null') < cancelSnippet.indexOf('writeQueue.runExclusive'),
+    'cancelSessionEdits must clear sessionPresetBackup before enqueueing runExclusive',
+  );
+  assert.match(cancelSnippet, /catch\s*\(err\)\s*\{[\s\S]*if\s*\(sessionProjectSig\s*===\s*cancelSig\)[\s\S]*sessionEdits\.set\(rId,\s*rec\)/);
+
+  // R2-codex-4: rollbackActiveDrag calls onGizmoDragCancel (falling back to onGizmoDragEnd),
+  // assembly_tools.js implements & exports handleGizmoDragCancel, and app.js wires it on both views.
+  const rbIdx = vpSrc.indexOf('const rollbackActiveDrag = (nav) =>');
+  const rbSnippet = vpSrc.slice(rbIdx, rbIdx + 650);
+  assert.ok(rbIdx > 0);
+  assert.match(rbSnippet, /typeof this\.cb\.onGizmoDragCancel === 'function'/);
+  assert.match(rbSnippet, /this\.cb\.onGizmoDragCancel\(nav\.axis\)/);
+  assert.match(rbSnippet, /this\.cb\.onGizmoDragEnd\?\.\(nav\.axis\)/);
+
+  const gCancelIdx = toolsSrc.indexOf('function handleGizmoDragCancel()');
+  const gCancelSnippet = toolsSrc.slice(gCancelIdx, gCancelIdx + 400);
+  assert.ok(gCancelIdx > 0);
+  assert.match(gCancelSnippet, /poseQuat\.copy\(poseDragBaseQuat\)/);
+  assert.match(gCancelSnippet, /poseDz\s*=\s*poseDragBaseDz/);
+  assert.match(gCancelSnippet, /applyLivePosePreview\(\)/);
+  assert.match(toolsSrc, /\bhandleGizmoDragCancel,/);
+  const gizmoCancelWirings = appSrc.match(/onGizmoDragCancel:\s*\(axis\)\s*=>\s*asmTools\?\.handleGizmoDragCancel\?\.\(axis\)/g) || [];
+  assert.equal(gizmoCancelWirings.length, 2, 'app.js must wire onGizmoDragCancel on both asmView and printView');
+
+  // R2-codex-5: updateUndoRedoBtns includes pendingAsmEditCount > 0 and enqueueAsmEdit updates buttons on enqueue/finish
+  const undoBtnIdx = appSrc.indexOf('function updateUndoRedoBtns()');
+  const undoBtnSnippet = appSrc.slice(undoBtnIdx, undoBtnIdx + 700);
+  assert.ok(undoBtnIdx > 0);
+  assert.match(undoBtnSnippet, /state\?\.can_undo\s*\|\|\s*pendingAsmEditCount\s*>\s*0/);
+  const enqIdx = appSrc.indexOf('function enqueueAsmEdit(fn)');
+  const enqSnippet = appSrc.slice(enqIdx, enqIdx + 350);
+  assert.ok(enqIdx > 0);
+  assert.equal((enqSnippet.match(/updateUndoRedoBtns\(\)/g) || []).length, 2);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

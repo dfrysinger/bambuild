@@ -90,7 +90,11 @@ export function bindViewportInput() {
       document.getElementById('z-rot-hud')?.classList.add('hidden');
       const rings = document.getElementById('z-rot-rings');
       if (rings) { rings.classList.add('hidden'); delete rings.dataset.axis; }
-      this.cb.onGizmoDragEnd?.(nav.axis);
+      if (typeof this.cb.onGizmoDragCancel === 'function') {
+        this.cb.onGizmoDragCancel(nav.axis);
+      } else {
+        this.cb.onGizmoDragEnd?.(nav.axis);
+      }
       this.markDirty(2);
       return true;
     }

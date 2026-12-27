@@ -747,6 +747,119 @@ class SlicerCatalogTest(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_retarget_strips_uncatalogued_source_gcode_and_classifies_filaments_pre_clamp(self):
+        """R2-codex-2 & R2-codex-3: strip all source machine *_gcode keys independently of catalog,
+        and classify filament user overrides against original pre-clamped source project_settings.config."""
+        from unittest import mock
+        from gui import slicer as gui_slicer
+
+        with tempfile.TemporaryDirectory() as td:
+            src_3mf = os.path.join(td, "x1e_source.3mf")
+            _make_sample_3mf(src_3mf)
+            sys_dir = gui_slicer._bambu_system_profile_dir()
+            self.assertTrue(sys_dir and os.path.isdir(sys_dir), "BambuStudio system profile dir required")
+
+            # Resolve real X1E/X1C ABS preset default so we have an unmodified thermal key above A1 mini's 80C bed cap
+            src_fil_name, _ = gui_slicer.resolve_filament_preset_for_model("X1E", material="ABS", sys_dir=sys_dir)
+            self.assertTrue(src_fil_name)
+            src_fchain = gui_slicer._load_bambu_preset_chain(sys_dir, "filament", src_fil_name)
+            tgt_fil_name, _ = gui_slicer.resolve_filament_preset_for_model("A1_MINI", material="ABS", sys_dir=sys_dir)
+            self.assertTrue(tgt_fil_name)
+            tgt_fchain = gui_slicer._load_bambu_preset_chain(sys_dir, "filament", tgt_fil_name)
+
+            # Pick a bed plate temp key present in source preset with value > 80C (A1 mini max bed temp is 80C)
+            src_bed_val = None
+            bed_key = None
+            for cand_k in ("textured_plate_temp", "hot_plate_temp", "eng_plate_temp"):
+                v = src_fchain.get(cand_k)
+                v0 = v[0] if isinstance(v, list) and v else v
+                try:
+                    if v0 is not None and float(v0) > 80.0:
+                        bed_key = cand_k
+                        src_bed_val = str(v0)
+                        break
+                except (TypeError, ValueError):
+                    pass
+            self.assertIsNotNone(bed_key, "Expected X1E ABS preset to have a plate temp > 80C")
+
+            # Build source project_settings.config with:
+            # - uncatalogued source printer G-code keys (must be stripped even if _all_bambu_machine_keys returns empty!)
+            # - filament_start_gcode / filament_end_gcode (must NOT be stripped!)
+            # - slot 0 unmodified at source preset default (src_bed_val > 80C); slot 1 user-overridden to 95C
+            cfg = {
+                "printer_model": "Bambu Lab X1E",
+                "printer_settings_id": "Bambu Lab X1E 0.4 nozzle",
+                "print_settings_id": "0.20mm Standard @BBL X1C",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "machine_start_gcode": "; X1E START",
+                "machine_future_custom_gcode": "; FUTURE UNCATALOGUED X1E",
+                "before_layer_change_gcode": "; X1E BEFORE LAYER",
+                "template_custom_gcode": "; X1E TEMPLATE",
+                "pause_print_gcode": "; X1E PAUSE",
+                "change_filament_gcode": "; X1E CHANGE",
+                "layer_change_gcode": "; X1E LAYER",
+                "time_lapse_gcode": "; X1E TIMELAPSE",
+                "filament_start_gcode": ["; USER FIL START 0", "; USER FIL START 1"],
+                "filament_end_gcode": ["; USER FIL END 0", "; USER FIL END 1"],
+                "filament_settings_id": [src_fil_name, src_fil_name],
+                "filament_type": ["ABS", "ABS"],
+                "filament_colour": ["#111111", "#222222"],
+                bed_key: [src_bed_val, "95"],
+                "different_settings_to_system": ["", "", "", ""],
+            }
+            plate_ops._atomic_rewrite_3mf(
+                src_3mf, src_3mf, {"Metadata/project_settings.config": json.dumps(cfg).encode("utf-8")},
+            )
+
+            # 1. R2-codex-2: Even if _all_bambu_machine_keys is empty, ALL source printer *_gcode keys are stripped
+            with mock.patch.object(gui_slicer, "_all_bambu_machine_keys", return_value=frozenset()):
+                retargeted, _ = gui_slicer._apply_target_printer_for_cli(
+                    src_3mf, 1, td,
+                    printer_model="A1_MINI",
+                    bed_mm=(180.0, 180.0),
+                    exclude_mm=(0.0, 0.0, 0.0, 0.0),
+                )
+            with zipfile.ZipFile(retargeted, "r") as z:
+                rcfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
+            for stripped_k in (
+                "machine_future_custom_gcode",
+                "before_layer_change_gcode",
+                "template_custom_gcode",
+                "pause_print_gcode",
+            ):
+                self.assertNotIn(stripped_k, rcfg, f"uncatalogued source G-code key {stripped_k} must be stripped")
+            self.assertNotIn("; X1E START", str(rcfg.get("machine_start_gcode") or ""))
+            self.assertEqual(rcfg.get("filament_start_gcode"), ["; USER FIL START 0", "; USER FIL START 1"])
+            self.assertEqual(rcfg.get("filament_end_gcode"), ["; USER FIL END 0", "; USER FIL END 1"])
+
+            # 2. R2-codex-3: Now verify _retarget_filaments_for_cli classifies against pre-clamped source_path!
+            # Use a fake target preset default (e.g. "65") distinct from A1 mini's 80C clamp so a false override is unmistakable.
+            fake_tgt_chain = dict(tgt_fchain)
+            fake_tgt_chain[bed_key] = ["65"]
+            orig_load_chain = gui_slicer._load_bambu_preset_chain
+
+            def _patched_chain(sd, kind, name):
+                ch = orig_load_chain(sd, kind, name)
+                if kind == "filament" and name == tgt_fil_name:
+                    ch = dict(ch)
+                    ch[bed_key] = ["65"]
+                return ch
+
+            with mock.patch.object(gui_slicer, "_load_bambu_preset_chain", side_effect=_patched_chain):
+                fil_paths = gui_slicer._retarget_filaments_for_cli(
+                    retargeted, td, printer_model="A1_MINI", source_path=src_3mf,
+                )
+            self.assertEqual(len(fil_paths), 2)
+            with open(fil_paths[0], "r", encoding="utf-8") as f0:
+                d0 = json.load(f0)
+            with open(fil_paths[1], "r", encoding="utf-8") as f1:
+                d1 = json.load(f1)
+            # Slot 0 was UNMODIFIED in source (matched src_fchain) -> must keep target preset default "65", NOT clamped "80"!
+            self.assertEqual(d0.get(bed_key), ["65"], "unmodified source thermal key must not become a false override after clamping")
+            # Slot 1 WAS genuinely user-overridden (95 vs src default) -> must be carried and clamped to A1 mini's 80C cap!
+            self.assertEqual(d1.get(bed_key), ["80"], "genuine user thermal override must be preserved and clamped to target cap")
+
 
 if __name__ == "__main__":
     unittest.main()

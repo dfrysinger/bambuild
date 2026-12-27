@@ -983,8 +983,11 @@ export function createSettingsUI({
     if (!total) return;
     const plId = activePlateId();
     if (!plId) return;
+    const cancelSig = sessionProjectSig;
     const editsToRevert = new Map(sessionEdits);
     const presetBackupToRevert = sessionPresetBackup;
+    sessionEdits.clear();
+    sessionPresetBackup = null;
     await writeQueue.runExclusive(async () => {
       const scrollSnap = captureScrollState($('settings-panel-host'));
 
@@ -1037,14 +1040,6 @@ export function createSettingsUI({
         const forceSchema = Boolean(presetBackupToRevert) || pendingExternalForceSchema;
         pendingExternalForceSchema = false;
         pendingExternalRefresh = false;
-        for (const [rId, rec] of editsToRevert.entries()) {
-          if (sessionEdits.get(rId) === rec) {
-            sessionEdits.delete(rId);
-          }
-        }
-        if (presetBackupToRevert && sessionPresetBackup === presetBackupToRevert) {
-          sessionPresetBackup = null;
-        }
         revertedRows.clear();
 
         if (lastState) {
@@ -1059,6 +1054,16 @@ export function createSettingsUI({
         await refresh({ forceSchema, scrollSnap });
         toast(`Cancelled ${total} unsliced change${total === 1 ? '' : 's'}`, 1600);
       } catch (err) {
+        if (sessionProjectSig === cancelSig) {
+          for (const [rId, rec] of editsToRevert.entries()) {
+            if (!sessionEdits.has(rId)) {
+              sessionEdits.set(rId, rec);
+            }
+          }
+          if (presetBackupToRevert && !sessionPresetBackup) {
+            sessionPresetBackup = presetBackupToRevert;
+          }
+        }
         toast(`Cancel failed: ${err.message}`, 2400);
         await refresh({ scrollSnap });
       } finally {

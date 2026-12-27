@@ -170,15 +170,19 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(ok_pal))
 
     def test_origin_csrf_blocks_cross_origin_and_allows_loopback_or_cli(self):
-        # Cross-origin & cross-port POST/PUT/DELETE rejected with 403
+        # Cross-origin, cross-port, & cross-scheme POST/PUT/DELETE rejected with 403
         for bad_hdrs in (
             {"Origin": "https://evil.example"},
             {"Origin": "null"},
             {"Origin": "http://localhost:3000"},
             {"Origin": "http://127.0.0.1:9000"},
+            {"Origin": f"https://127.0.0.1:{self.port}"},
+            {"Origin": "https://myhost:8012", "Host": "myhost:8012"},
+            {"Origin": "https://proxy.example.test", "Host": "proxy.example.test"},
             {"Origin": "http://myhost:9000", "Host": "myhost:8012"},
             {"Origin": "http://myhost", "Host": "myhost:8012"},
             {"Origin": "http://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
+            {"Origin": "http://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "ftp"},
         ):
             code, _ = self._req("POST", "/api/state", body={"mode": "print"}, headers=bad_hdrs)
             self.assertEqual(code, 403, f"expected 403 for headers={bad_hdrs!r}, got {code}")
@@ -187,18 +191,37 @@ class SecurityAndSafetyTest(unittest.TestCase):
         code, _ = self._req("PUT", "/api/state", body={}, headers={"Origin": "https://evil.example"})
         self.assertEqual(code, 403)
 
-        # Same-origin (host+port), same-port loopback alias, HTTPS proxy default-port, and CLI (no Origin) succeed
+        # Same-origin (host+port), same-port loopback alias, HTTPS reverse proxy (with X-Forwarded-Proto: https), and CLI (no Origin) succeed
         for hdrs in (
             {},
             {"Origin": f"http://127.0.0.1:{self.port}"},
             {"Origin": f"http://localhost:{self.port}"},
             {"Origin": "http://myhost:8012", "Host": "myhost:8012"},
-            {"Origin": "https://proxy.example.test", "Host": "proxy.example.test"},
+            {"Origin": "https://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
             {"Origin": "https://proxy.example.test", "X-Forwarded-Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
         ):
             code, raw = self._req("POST", "/api/state", body={"show_seams": True}, headers=hdrs)
             self.assertEqual(code, 200, f"expected 200 for headers={hdrs!r}, got {code}")
             self.assertTrue(json.loads(raw)["ok"])
+
+    def test_assembly_features_http_route_forwards_skip_group(self):
+        """R2-codex-6: GET /api/assembly/features parses skip_group query param and forwards it to hub.assembly_features."""
+        from unittest import mock
+
+        captured = []
+
+        def _fake_features(part_id=None, hinges_for=None, world=None, plate_id=None, skip_group=False):
+            captured.append({"part_id": part_id, "hinges_for": hinges_for, "world": world, "plate_id": plate_id, "skip_group": skip_group})
+            return {"ok": True, "hinges": []}
+
+        with mock.patch.object(self.hub, "assembly_features", side_effect=_fake_features):
+            c1, _ = self._req("GET", "/api/assembly/features?hinges_for=5")
+            c2, _ = self._req("GET", "/api/assembly/features?hinges_for=5&skip_group=1")
+            c3, _ = self._req("GET", "/api/assembly/features?hinges_for=5&skip_group=true")
+            c4, _ = self._req("GET", "/api/assembly/features?hinges_for=5&skip_group=false")
+        self.assertEqual((c1, c2, c3, c4), (200, 200, 200, 200))
+        self.assertEqual([c["skip_group"] for c in captured], [False, True, True, False])
+        self.assertEqual(captured[1]["hinges_for"], ["5"])
 
     # ---------- 2. Concurrent Upload Atomicity ----------
 

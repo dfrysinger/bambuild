@@ -2591,6 +2591,10 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 feats = hub.assembly_features(hinges_for="5")
                 self.assertTrue(feats["ok"])
                 self.assertEqual(len(feats["hinges"]), 1, "assembly_features must expand Rigid Group for hinges_for")
+                # R2-codex-6: skip_group=True disables Rigid Group expansion so PartA alone finds 0 hinges
+                feats_skip = hub.assembly_features(hinges_for="5", skip_group=True)
+                self.assertTrue(feats_skip["ok"])
+                self.assertEqual(len(feats_skip["hinges"]), 0, "skip_group=True must suppress Rigid Group expansion in assembly_features")
                 h0 = feats["hinges"][0]
                 self.assertAlmostEqual(h0["pivot"][0], 110.0, delta=0.2)
                 self.assertAlmostEqual(h0["pivot"][1], 110.0, delta=0.2)
@@ -2681,6 +2685,45 @@ class PlateTransformAndPinTests(unittest.TestCase):
             # Subsequent clean restart preserves the rotated session_uid
             sess4 = plate_ops.PlateWorkingSession(sess3.working_path, work_root=work_root)
             self.assertEqual(sess4.session_uid, sess3.session_uid)
+
+    def test_recover_pending_journal_preserves_journal_if_history_replace_fails(self):
+        """R2-codex-8: recover_pending_journal must NOT remove pending_journal.json if rotating undo_history fails."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "journal_fail.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            work_root = os.path.join(td, "work")
+            sess = plate_ops.PlateWorkingSession(src, work_root=work_root)
+            uid_before = sess.session_uid
+            sess.transform_assemble([{"object_id": "5", "instance_id": 0, "dz_mm": 4.0}], defer_disk=True)
+            if sess._flush_timer is not None:
+                sess._flush_timer.cancel()
+                sess._flush_timer = None
+            self.assertTrue(os.path.isfile(sess.journal_path))
+
+            orig_replace = os.replace
+
+            def _fail_history_replace(src_p, dst_p):
+                if dst_p == sess.history_path:
+                    raise OSError("simulated disk full on history replace")
+                return orig_replace(src_p, dst_p)
+
+            with mock.patch("workspace.plate_ops.os.replace", side_effect=_fail_history_replace):
+                with self.assertRaises(OSError):
+                    plate_ops.recover_pending_journal(sess.working_path)
+
+            # Journal MUST still exist on disk so a subsequent recovery retries rotation!
+            self.assertTrue(os.path.isfile(sess.journal_path))
+            # No stray .tmp files left behind
+            leftovers = [fn for fn in os.listdir(sess.work_dir) if fn.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+            # Retry cleanly without failure -> rotates session_uid and removes journal
+            self.assertTrue(plate_ops.recover_pending_journal(sess.working_path))
+            self.assertFalse(os.path.isfile(sess.journal_path))
+            sess_after = plate_ops.PlateWorkingSession(sess.working_path, work_root=work_root)
+            self.assertNotEqual(sess_after.session_uid, uid_before)
 
 
 if __name__ == "__main__":

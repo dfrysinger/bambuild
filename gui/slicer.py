@@ -529,6 +529,21 @@ def _all_bambu_machine_keys(sys_dir):
     return res
 
 
+_FILAMENT_GCODE_KEYS = frozenset({"filament_start_gcode", "filament_end_gcode"})
+
+
+def _is_source_machine_gcode_key(key):
+    """True for any printer/machine custom G-code key that must never survive a cross-model swap."""
+    if not isinstance(key, str):
+        return False
+    low = key.lower()
+    if low in _FILAMENT_GCODE_KEYS:
+        return False
+    if low.startswith("machine_") and "gcode" in low:
+        return True
+    return low.endswith("_gcode")
+
+
 def _is_stale_runtime_machine_key(key):
     """True for BambuStudio GUI-persisted runtime nozzle/extruder/hardware-map keys tied to the source printer."""
     if not isinstance(key, str):
@@ -955,11 +970,12 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         # Schema-driven machine swap:
         # 1. Remove ALL machine-owned keys from ANY Bambu machine preset (so source-only keys
         #    like bed_heat_soak_area / aux_fan_independent_control / unprintable_filament_types
-        #    never leak into a target printer that omits them) + all runtime nozzle/map arrays.
+        #    never leak into a target printer that omits them) + all runtime nozzle/map arrays
+        #    + ALL source printer G-code keys unconditionally (independent of catalog coverage).
         all_mach_keys = _all_bambu_machine_keys(sys_dir)
         for ak in all_mach_keys:
             new_cfg.pop(ak, None)
-        for rk in [k for k in new_cfg.keys() if _is_stale_runtime_machine_key(k)]:
+        for rk in [k for k in new_cfg.keys() if _is_stale_runtime_machine_key(k) or _is_source_machine_gcode_key(k)]:
             new_cfg.pop(rk, None)
 
         # 2. Apply the full resolved target machine preset chain.
@@ -1023,7 +1039,8 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                 proc_override_keys.add(pk)
         for pk in sorted(proc_override_keys):
             if (pk in _RETARGET_SKIP_PROCESS_KEYS or pk in all_mach_keys
-                    or _is_stale_runtime_machine_key(pk) or pk.startswith("filament_") or pk not in cfg):
+                    or _is_stale_runtime_machine_key(pk) or _is_source_machine_gcode_key(pk)
+                    or pk.startswith("filament_") or pk not in cfg):
                 continue
             pv = _clamp_thermal_value(pk, cfg[pk], target_model)
             if pk in tgt_pchain:
@@ -1200,27 +1217,36 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
     if not isinstance(fil_ids, list) or not fil_ids:
         return load_filaments
 
+    scfg = None
     orig_fil_ids = None
     if source_path and source_path != path and os.path.isfile(source_path):
         try:
             with zipfile.ZipFile(source_path, "r") as zs:
                 if "Metadata/project_settings.config" in zs.namelist():
-                    scfg = json.loads(zs.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
-                    if isinstance(scfg, dict) and isinstance(scfg.get("filament_settings_id"), list):
-                        orig_fil_ids = scfg["filament_settings_id"]
+                    loaded_scfg = json.loads(zs.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+                    if isinstance(loaded_scfg, dict):
+                        scfg = loaded_scfg
+                        if isinstance(scfg.get("filament_settings_id"), list):
+                            orig_fil_ids = scfg["filament_settings_id"]
         except Exception:
             pass
 
+    # Classify genuine user overrides against the original pre-clamped source project_settings.config
+    # (when available), so thermal clamping applied during target-printer retargeting is never
+    # mistaken for a user override against the source filament preset.
+    src_cfg = scfg if isinstance(scfg, dict) else cfg
     target_model = normalize_printer_model(printer_model)
-    diff_list = cfg.get("different_settings_to_system") if isinstance(cfg.get("different_settings_to_system"), list) else []
+    diff_list = src_cfg.get("different_settings_to_system") if isinstance(src_cfg.get("different_settings_to_system"), list) else []
     n_fils = len(fil_ids)
     fsi = cfg.get("filament_self_index")
     k_var = (len(fsi) // n_fils) if (n_fils > 0 and isinstance(fsi, list) and len(fsi) > n_fils and (len(fsi) % n_fils) == 0) else 1
+    src_fsi = src_cfg.get("filament_self_index")
+    src_k_var = (len(src_fsi) // n_fils) if (n_fils > 0 and isinstance(src_fsi, list) and len(src_fsi) > n_fils and (len(src_fsi) % n_fils) == 0) else 1
 
-    def _slot_slice(raw_v, slot_i):
+    def _slot_slice(raw_v, slot_i, kv=k_var):
         if isinstance(raw_v, list):
-            if k_var > 1 and len(raw_v) == n_fils * k_var:
-                return [str(x) for x in raw_v[slot_i * k_var : (slot_i + 1) * k_var]]
+            if kv > 1 and len(raw_v) == n_fils * kv:
+                return [str(x) for x in raw_v[slot_i * kv : (slot_i + 1) * kv]]
             if slot_i < len(raw_v):
                 return [str(raw_v[slot_i])]
             return [str(raw_v[0])] if raw_v else [""]
@@ -1243,29 +1269,36 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
         slot_keys = set(_parse_diff_slot(diff_list, 1 + idx))
         if src_fchain:
             for fk, src_v in src_fchain.items():
-                if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
+                if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in src_cfg:
                     continue
-                ss = _slot_slice(cfg[fk], idx)
+                ss = _slot_slice(src_cfg[fk], idx, src_k_var)
                 if not _filament_slot_values_equal(ss, src_v):
                     slot_keys.add(fk)
         else:
             for fk in _FALLBACK_FILAMENT_USER_KEYS:
-                if fk in cfg and fk in tgt_fchain:
-                    ss = _slot_slice(cfg[fk], idx)
+                if fk in src_cfg and fk in tgt_fchain:
+                    ss = _slot_slice(src_cfg[fk], idx, src_k_var)
                     if not _filament_slot_values_equal(ss, tgt_fchain[fk]):
                         slot_keys.add(fk)
 
         ov = {}
         for fk in sorted(slot_keys):
-            if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
+            if fk in _RETARGET_SKIP_FILAMENT_KEYS:
                 continue
-            ss = _slot_slice(cfg[fk], idx)
+            if fk in src_cfg:
+                raw_val = src_cfg[fk]
+                ss = _slot_slice(raw_val, idx, src_k_var)
+            elif fk in cfg:
+                raw_val = cfg[fk]
+                ss = _slot_slice(raw_val, idx, k_var)
+            else:
+                continue
             sv_raw = ss if len(ss) > 1 else (ss[0] if ss else "")
             sv = _clamp_thermal_value(fk, sv_raw, target_model)
             if fk in tgt_fchain:
                 ov[fk] = _match_list_shape(sv, tgt_fchain[fk])
             else:
-                ov[fk] = (list(sv) if isinstance(sv, list) else [str(sv)]) if isinstance(cfg[fk], list) else sv
+                ov[fk] = (list(sv) if isinstance(sv, list) else [str(sv)]) if isinstance(raw_val, list) else sv
         if idx < len(raw_cols) and raw_cols[idx]:
             ov["default_filament_colour"] = [raw_cols[idx]]
             ov["filament_colour"] = [raw_cols[idx]]

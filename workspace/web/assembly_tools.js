@@ -611,6 +611,17 @@ export function createAssemblyTools(opts) {
     onSnapChanged?.();
   }
 
+  function handleGizmoDragCancel() {
+    if (poseDockOpen && poseDragBaseQuat) {
+      poseQuat.copy(poseDragBaseQuat);
+      poseDz = poseDragBaseDz;
+      applyLivePosePreview();
+    }
+    poseDragBaseQuat = null;
+    poseDragBaseDz = 0;
+    onSnapChanged?.();
+  }
+
   function handleLayFlatPick(hit) {
     if (!poseDockOpen || !poseLayFlatPick) return;
     if (!hit || !hit.normalCad) {
@@ -1471,6 +1482,7 @@ export function createAssemblyTools(opts) {
     handleGizmoRotate,
     handleGizmoZLift,
     handleGizmoDragEnd,
+    handleGizmoDragCancel,
     isSnapModeOpen: () => Boolean(snapMode),
     updateSnapRotHandle,
     isMeasureOpen: () => measureOpen,

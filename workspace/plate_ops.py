@@ -293,9 +293,9 @@ def recover_pending_journal(working_path):
         raw_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
         with open(htmp, "wb") as f:
             f.write(gzip.compress(raw_bytes, compresslevel=1))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(htmp, hpath)
-    except Exception as exc:
-        sys.stderr.write("[plate_ops] failed to rotate session_uid during journal recovery for %s: %s\n" % (ap, exc))
     finally:
         if os.path.exists(htmp):
             try:

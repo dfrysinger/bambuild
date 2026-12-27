@@ -134,9 +134,11 @@ function buildAsmGeoKey(st) {
 
 function enqueueAsmEdit(fn) {
   pendingAsmEditCount += 1;
+  updateUndoRedoBtns();
   const run = async () => fn();
   const next = asmEditQueue.then(run, run).finally(() => {
     pendingAsmEditCount = Math.max(0, pendingAsmEditCount - 1);
+    updateUndoRedoBtns();
   });
   asmEditQueue = next;
   return next;
@@ -436,7 +438,7 @@ function updateUndoRedoBtns() {
       if (u) u.disabled = true;
       if (r) r.disabled = true;
     } else {
-      const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
+      const canSessionUndo = Boolean(state?.assembly_is_project && (state?.can_undo || pendingAsmEditCount > 0));
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
       const canPoseUndo = Boolean(asmTools?.hasActivePosePreview?.());
       const canSubUndo = !state?.assembly_is_project && subPartUndoStack.length > 0;
@@ -757,6 +759,7 @@ const asmView = new AssemblyView($('assembly-host'), {
   onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
   onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
   onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
+  onGizmoDragCancel: (axis) => asmTools?.handleGizmoDragCancel?.(axis),
   onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
@@ -926,6 +929,7 @@ const printView = new AssemblyView($('print-host'), {
   onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
   onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
   onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
+  onGizmoDragCancel: (axis) => asmTools?.handleGizmoDragCancel?.(axis),
   onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
   onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
   canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,

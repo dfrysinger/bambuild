@@ -1446,6 +1446,125 @@ def _mesh_delta_matrix(part_meta):
     return None
 
 
+def iter_world_vertices(buf, part_meta=None):
+    """Stream unique referenced world-mm `(x, y, z)` vertices directly from a binary mesh buffer
+    without allocating intermediate Python triangle lists."""
+    if not buf or len(buf) < 8:
+        return
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    v_end = 8 + nv * 12
+    if nv <= 0 or len(buf) < v_end:
+        return
+
+    mv = memoryview(buf)
+    rel = _mesh_delta_matrix(part_meta)
+    i_end = v_end + (ni * 4 if ni > 0 else 0)
+
+    used = None
+    if ni > 0 and len(buf) >= i_end:
+        used = bytearray(nv)
+        n_tris = ni // 3
+        tri_end = v_end + n_tris * 12
+        for i0, i1, i2 in struct.iter_unpack("<III", mv[v_end:tri_end]):
+            if i0 < nv and i1 < nv and i2 < nv:
+                used[i0] = 1
+                used[i1] = 1
+                used[i2] = 1
+    else:
+        nv_eff = (nv // 3) * 3
+        if nv_eff <= 0:
+            return
+        v_end = 8 + nv_eff * 12
+
+    if rel is not None:
+        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+        if used is not None:
+            for idx, (x, y, z) in enumerate(struct.iter_unpack("<fff", mv[8:v_end])):
+                if used[idx]:
+                    yield (
+                        m0 * x + m1 * y + m2 * z + m3,
+                        m4 * x + m5 * y + m6 * z + m7,
+                        m8 * x + m9 * y + m10 * z + m11,
+                    )
+        else:
+            for x, y, z in struct.iter_unpack("<fff", mv[8:v_end]):
+                yield (
+                    m0 * x + m1 * y + m2 * z + m3,
+                    m4 * x + m5 * y + m6 * z + m7,
+                    m8 * x + m9 * y + m10 * z + m11,
+                )
+    else:
+        if used is not None:
+            for idx, pt in enumerate(struct.iter_unpack("<fff", mv[8:v_end])):
+                if used[idx]:
+                    yield pt
+        else:
+            yield from struct.iter_unpack("<fff", mv[8:v_end])
+
+
+def min_rotated_z_world(buf, part_meta, pivot, quat):
+    """Stream exact minimum world-mm Z after rotating buffer vertices around `pivot` by `quat` `(qx, qy, qz, qw)`."""
+    if not buf or len(buf) < 8:
+        return None
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    v_end = 8 + nv * 12
+    if nv <= 0 or len(buf) < v_end:
+        return None
+
+    mv = memoryview(buf)
+    i_end = v_end + (ni * 4 if ni > 0 else 0)
+    used = None
+    if ni > 0 and len(buf) >= i_end:
+        used = bytearray(nv)
+        n_tris = ni // 3
+        tri_end = v_end + n_tris * 12
+        for i0, i1, i2 in struct.iter_unpack("<III", mv[v_end:tri_end]):
+            if i0 < nv and i1 < nv and i2 < nv:
+                used[i0] = 1
+                used[i1] = 1
+                used[i2] = 1
+    else:
+        nv_eff = (nv // 3) * 3
+        if nv_eff <= 0:
+            return None
+        v_end = 8 + nv_eff * 12
+
+    qx, qy, qz, qw = quat
+    px, py, pz = pivot
+    r20 = 2.0 * (qx * qz - qw * qy)
+    r21 = 2.0 * (qy * qz + qw * qx)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    rel = _mesh_delta_matrix(part_meta)
+    if rel is not None:
+        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+        ax = r20 * m0 + r21 * m4 + r22 * m8
+        ay = r20 * m1 + r21 * m5 + r22 * m9
+        az = r20 * m2 + r21 * m6 + r22 * m10
+        c = pz + r20 * (m3 - px) + r21 * (m7 - py) + r22 * (m11 - pz)
+    else:
+        ax, ay, az = r20, r21, r22
+        c = pz - (r20 * px + r21 * py + r22 * pz)
+
+    min_z = float("inf")
+    if used is not None:
+        for idx, (x, y, z) in enumerate(struct.iter_unpack("<fff", mv[8:v_end])):
+            if used[idx]:
+                rz = ax * x + ay * y + az * z + c
+                if rz < min_z:
+                    min_z = rz
+    else:
+        for x, y, z in struct.iter_unpack("<fff", mv[8:v_end]):
+            rz = ax * x + ay * y + az * z + c
+            if rz < min_z:
+                min_z = rz
+    return None if min_z == float("inf") else min_z
+
+
 def unpack_world_triangles(buf, part_meta=None, max_tris=None, include_pcol=False):
     """Unpack a binary mesh buffer (`<II` + Float32 verts + optional Uint32 indices + optional `PCOL`)
     into world-mm triangles `(p0, p1, p2)` (or `(p0, p1, p2, (r, g, b))` when `include_pcol=True` and

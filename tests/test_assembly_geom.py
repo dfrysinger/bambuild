@@ -397,6 +397,68 @@ class AssemblyGeomParityTest(unittest.TestCase):
         body_post_z = [_apply_transform_pt(pt, tf)[2] for tri in live_tris_a for pt in tri]
         self.assertAlmostEqual(min(body_post_z), 15.0, delta=1e-2, msg="Body rests 15mm above bed on its 15mm protruding foot")
 
+    def test_streaming_min_rotated_z_and_iter_world_vertices_parity(self):
+        """R2-codex-9: streaming iter_world_vertices & min_rotated_z_world match unpack_world_triangles
+        without allocating triangle lists, ignore unreferenced vertices, and power solve_lay_flat."""
+        from unittest import mock
+
+        # Indexed mesh with an UNREFERENCED decoy vertex at z = -999.0 that must be ignored!
+        verts = [
+            (0.0, 0.0, 10.0), (20.0, 0.0, 10.0), (20.0, 10.0, 10.0), (0.0, 10.0, 10.0),
+            (0.0, 0.0, 25.0), (20.0, 0.0, 25.0), (20.0, 10.0, 25.0), (0.0, 10.0, 25.0),
+            (5.0, 5.0, -999.0),  # decoy unreferenced vertex index 8
+        ]
+        tris = [
+            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+            (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+            (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+        ]
+        buf_idx = _pack_mesh_buffer(verts, tris)
+
+        # Non-indexed buffer (ni == 0)
+        v_arr = array.array("f")
+        for a, b, c in tris:
+            for vi in (a, b, c):
+                v_arr.extend(verts[vi])
+        buf_raw = struct.pack("<II", len(tris) * 3, 0) + v_arr.tobytes()
+
+        buf_pose = {"cx": 10.0, "cy": 5.0, "rot_z_deg": 0.0, "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0}
+        live_pose = {"cx": 50.0, "cy": 70.0, "rot_z_deg": 45.0, "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.2}
+        meta = {"id": "p_stream", "object_id": "1", "instance_id": 0, "buf_pose": buf_pose, "pose": live_pose}
+        pivot = (50.0, 70.0, 20.0)
+        q = assembly_geom._quat_from_axis_angle((0.3, 0.7, 0.6), 1.1)
+
+        for label, b in (("indexed", buf_idx), ("non_indexed", buf_raw)):
+            for pm in (None, meta):
+                ref_tris = assembly.unpack_world_triangles(b, part_meta=pm, max_tris=None)
+                ref_min_z = min(
+                    pivot[2] + assembly_geom._quat_rotate_vec(q, assembly_geom._v_sub(pt, pivot))[2]
+                    for tri in ref_tris for pt in tri
+                )
+                stream_min_z = assembly.min_rotated_z_world(b, pm, pivot, q)
+                self.assertIsNotNone(stream_min_z)
+                self.assertAlmostEqual(stream_min_z, ref_min_z, delta=1e-4, msg=f"mismatch for {label} pm={bool(pm)}")
+
+                stream_verts = list(assembly.iter_world_vertices(b, part_meta=pm))
+                self.assertGreater(len(stream_verts), 0)
+                self.assertAlmostEqual(
+                    min(pt[2] for pt in stream_verts),
+                    min(pt[2] for tri in ref_tris for pt in tri),
+                    delta=1e-4,
+                )
+
+        # Verify solve_lay_flat does NOT call unpack_world_triangles(..., max_tris=None)
+        orig_unpack = assembly.unpack_world_triangles
+
+        def _forbid_unsampled(b, part_meta=None, max_tris=None, include_pcol=False):
+            if max_tris is None:
+                raise AssertionError("solve_lay_flat must use streaming min_rotated_z_world, not unsampled unpack_world_triangles")
+            return orig_unpack(b, part_meta=part_meta, max_tris=max_tris, include_pcol=include_pcol)
+
+        with mock.patch.object(assembly, "unpack_world_triangles", side_effect=_forbid_unsampled):
+            lf = assembly_geom.solve_lay_flat(buf_idx, part_meta=meta, direction="+x", drop_to_bed=True)
+        self.assertTrue(lf["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

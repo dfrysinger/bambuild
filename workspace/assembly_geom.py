@@ -403,12 +403,9 @@ def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None, drop_to_b
                 items_to_scan.append((sp_meta, sp_buf))
         min_z = float("inf")
         for item_meta, item_buf in items_to_scan:
-            tris = assembly.unpack_world_triangles(item_buf, part_meta=item_meta, max_tris=None)
-            for p0, p1, p2 in tris:
-                for pt in (p0, p1, p2):
-                    rz = pivot[2] + _quat_rotate_vec(q, _v_sub(pt, pivot))[2]
-                    if rz < min_z:
-                        min_z = rz
+            z_lo = assembly.min_rotated_z_world(item_buf, item_meta, pivot, q)
+            if z_lo is not None and z_lo < min_z:
+                min_z = z_lo
         if min_z != float("inf"):
             dz_mm = round(-min_z, 4)
 

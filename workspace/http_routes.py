@@ -140,7 +140,11 @@ class Handler(BaseHTTPRequestHandler):
         origin_eff_port = origin_port if origin_port is not None else (443 if origin_scheme == "https" else 80)
 
         xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-        if xfp in ("http", "https") and origin_scheme != xfp:
+        if xfp and xfp not in ("http", "https"):
+            self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
+            return False
+        expected_scheme = xfp or "http"
+        if origin_scheme != expected_scheme:
             self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
             return False
 
@@ -162,9 +166,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if req_port is not None:
                 return origin_eff_port == req_port
-            if xfp in ("http", "https"):
-                return origin_eff_port == (443 if xfp == "https" else 80)
-            return origin_eff_port == (443 if origin_scheme == "https" else 80)
+            return origin_eff_port == (443 if expected_scheme == "https" else 80)
 
         raw_host = (self.headers.get("Host") or "").strip()
         if _matches_target_host(raw_host):
@@ -699,7 +701,9 @@ class Handler(BaseHTTPRequestHandler):
             hf_q = [x.strip() for x in hf_raw.split(",") if x.strip()] if hf_raw else None
             w_q = (qs.get("world", [""])[0] or "").strip() or None
             pl_q = (qs.get("plate_id", [""])[0] or "").strip() or None
-            res = hub.assembly_features(part_id=pid_q, hinges_for=hf_q, world=w_q, plate_id=pl_q)
+            sg_raw = (qs.get("skip_group", [""])[0] or "").strip().lower()
+            sg_q = sg_raw in ("1", "true", "yes")
+            res = hub.assembly_features(part_id=pid_q, hinges_for=hf_q, world=w_q, plate_id=pl_q, skip_group=sg_q)
             self._send_json(200 if res.get("ok") else 404, res)
             return
         if p.startswith("/api/assembly/mesh/"):
