@@ -569,6 +569,111 @@ class CliBridgeTest(unittest.TestCase):
         self.assertEqual(ub_raw, b"")
         self.assertEqual(ub_hdrs.get("x-client-error"), "unreachable")
 
+    def test_global_dry_run_preserved_and_fail_closed_on_mutating_commands(self):
+        _RecordingHandler.recorded = []
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def run_cli(*args):
+                p = subprocess.run(
+                    [sys.executable, AGENTCTL] + list(args) + ["--port", str(port)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                return p.returncode, json.loads(p.stdout)
+
+            # C3-1a: global --dry-run before `fleet print start` MUST forward dry_run=True (never overwritten to False)
+            rc, d = run_cli("--dry-run", "fleet", "print", "start", "--plate-id", "pl_1", "--printer-id", "p1")
+            self.assertEqual(rc, 0, d)
+            self.assertEqual(d["path"], "/api/print/start")
+            self.assertTrue(d["echo"]["dry_run"])
+
+            # Global --dry-run before `workspace plate duplicate` MUST also forward dry_run=True
+            rc, d = run_cli("--dry-run", "workspace", "plate", "duplicate", "--part-ids", "p1", "--plate-id", "pl_1")
+            self.assertEqual(rc, 0, d)
+            self.assertEqual(d["path"], "/api/plates/duplicate")
+            self.assertTrue(d["echo"]["dry_run"])
+
+            # Read-only queries are allowed cleanly under global --dry-run
+            rc, d = run_cli("--dry-run", "workspace", "plate", "list")
+            self.assertEqual(rc, 0, d)
+            self.assertEqual(d["active_plate_id"], "pl_1")
+
+            rc, d = run_cli("--dry-run", "fleet", "printer", "overview")
+            self.assertEqual(rc, 0, d)
+            self.assertEqual(d["path"], "/api/printers/overview")
+
+            # C3-1b: mutating commands without dry-run support MUST fail closed with exit 64 and ZERO HTTP calls
+            before_count = len(_RecordingHandler.recorded)
+            for mut_argv in (
+                ("--dry-run", "workspace", "plate", "delete", "pl_1"),
+                ("--dry-run", "fleet", "printer", "control", "p1", "stop"),
+                ("--dry-run", "workspace", "project", "close"),
+                ("--dry-run", "workspace", "assembly", "transform", "--reset-all"),
+                ("--dry-run", "workspace", "palette", "--apply", '{"p1":{"hex":"#112233"}}'),
+                ("--dry-run", "fleet", "printer", "auto-power", "p1", "--config", '{"enabled":true}'),
+                ("--dry-run", "fleet", "printer", "videos", "p1", "--mode", "timelapse"),
+            ):
+                rc, d = run_cli(*mut_argv)
+                self.assertEqual(rc, 64, f"expected exit 64 for {mut_argv}: {d}")
+                self.assertFalse(d["ok"])
+                self.assertIn("--dry-run", d["error"])
+            self.assertEqual(len(_RecordingHandler.recorded), before_count, "fail-closed --dry-run must make zero HTTP calls")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_client_catches_http_client_incomplete_read_and_bad_status_line(self):
+        import http.client
+        from unittest import mock
+        from workspace import client as ws_client
+
+        for exc in (http.client.IncompleteRead(b"part", 10), http.client.BadStatusLine("garbage")):
+            with mock.patch("urllib.request.urlopen", side_effect=exc):
+                code, res = ws_client.req_json("GET", "/api/state", port=8012, timeout=1.0)
+                self.assertIsNone(code)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res.get("unreachable"))
+
+                b_code, b_raw, b_hdrs = ws_client.req_bytes("GET", "/api/render/3d", port=8012, timeout=1.0)
+                self.assertIsNone(b_code)
+                self.assertEqual(b_raw, b"")
+                self.assertEqual(b_hdrs.get("x-client-error"), "unreachable")
+
+    def test_bridge_parser_blocks_help_stdout_while_cli_help_still_works(self):
+        import contextlib
+        import io
+        from workspace import cli_bridge
+
+        # Bridge mode: --help on leaf subcommand writes ZERO bytes to stdout/stderr and returns exit 64
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            rc, res = cli_bridge.dispatch_argv(["fleet", "printer", "status", "--help"])
+        self.assertEqual(rc, 64)
+        self.assertFalse(res["ok"])
+        self.assertEqual(buf_out.getvalue(), "")
+        self.assertEqual(buf_err.getvalue(), "")
+
+        # Bridge parser print_help / print_usage raises _CliParseError without writing stdout
+        parser = cli_bridge.build_parser()
+        buf_out = io.StringIO()
+        with contextlib.redirect_stdout(buf_out):
+            with self.assertRaises(cli_bridge._CliParseError):
+                parser.print_help()
+            with self.assertRaises(cli_bridge._CliParseError):
+                parser.print_usage()
+        self.assertEqual(buf_out.getvalue(), "")
+
+        # Regular CLI `agentctl workspace --help` and `agentctl fleet --help` still print normal help on stdout
+        for sub_cmd in ("workspace", "fleet"):
+            p = subprocess.run(
+                [sys.executable, AGENTCTL, sub_cmd, "--help"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("usage:", p.stdout.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

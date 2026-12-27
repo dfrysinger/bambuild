@@ -613,8 +613,11 @@ def _agentctl_cmd(argv):
 def run_agentctl(argv, timeout=900):
     """Run workspace/fleet commands in-process via cli_bridge, or agentctl subprocess otherwise."""
     if argv and argv[0] in _IN_PROCESS_ROOTS and AGENTCTL == DEFAULT_AGENTCTL:
-        from workspace import cli_bridge
-        return cli_bridge.dispatch_argv(argv)
+        try:
+            from workspace import cli_bridge
+            return cli_bridge.dispatch_argv(argv)
+        except Exception as exc:
+            return 6, {"ok": False, "error": "in-process dispatch error: %s" % exc, "exit_code": 6}
     try:
         p = subprocess.run(_agentctl_cmd(argv), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:

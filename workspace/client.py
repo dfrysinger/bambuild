@@ -1,4 +1,5 @@
 """Client helpers for starting and communicating with workspace/server.py."""
+import http.client
 import json
 import os
 import socket
@@ -43,13 +44,15 @@ def req_json(method, path, body=None, port=None, timeout=15):
     except urllib.error.HTTPError as e:
         try:
             body_bytes = e.read()
+        except (http.client.HTTPException, OSError):
+            body_bytes = b""
         finally:
             e.close()
         try:
             return e.code, json.loads(body_bytes or b"{}")
         except ValueError:
             return e.code, {"ok": False, "error": "HTTP %d" % e.code}
-    except (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
         if _is_timeout_error(e):
             return None, {
                 "ok": False,
@@ -75,10 +78,12 @@ def req_bytes(method, path, port=None, timeout=20):
         hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else ())}
         try:
             raw = e.read()
+        except (http.client.HTTPException, OSError):
+            raw = b""
         finally:
             e.close()
         return e.code, raw, hdrs
-    except (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
         if _is_timeout_error(e):
             return None, b"", {"x-client-error": "timeout"}
         return None, b"", {"x-client-error": "unreachable"}

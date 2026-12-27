@@ -84,7 +84,20 @@ export function createSerializedWriteQueue(executeFn, { mergeMeta = null } = {})
   function enqueue(targetKey, patch, meta = {}) {
     return new Promise((resolve, reject) => {
       if (running && targetKey != null) {
-        const existing = pending.find((p) => !p.exclusive && p.targetKey === targetKey);
+        let lastExclIdx = -1;
+        for (let i = pending.length - 1; i >= 0; i -= 1) {
+          if (pending[i].exclusive) {
+            lastExclIdx = i;
+            break;
+          }
+        }
+        let existing = null;
+        for (let i = lastExclIdx + 1; i < pending.length; i += 1) {
+          if (!pending[i].exclusive && pending[i].targetKey === targetKey) {
+            existing = pending[i];
+            break;
+          }
+        }
         if (existing) {
           existing.patch = { ...existing.patch, ...patch };
           existing.meta = mergeMeta ? mergeMeta(existing.meta, meta) : { ...existing.meta, ...meta };
@@ -120,6 +133,7 @@ export function createSerializedWriteQueue(executeFn, { mergeMeta = null } = {})
     enqueue,
     runExclusive,
     hasPending: () => pending.length > 0,
+    hasPendingPatch: () => pending.length > 0 && !pending[0].exclusive,
     pendingCount: () => pending.length,
     isBusy: () => running || pending.length > 0,
   };
@@ -165,6 +179,7 @@ export function createSettingsUI({
   let lastHandledSig = '';
   let lastHandledPlateId = null;
   let pendingExternalForceSchema = false;
+  let pendingExternalRefresh = false;
   let searchTimer = null;
   const batchPreModInfo = new Map(); // rowId -> { target, key, info }
 
@@ -668,6 +683,7 @@ export function createSettingsUI({
     const host = $('settings-panel-host');
     const capturedSnap = scrollSnap || captureScrollState(host);
     const seq = ++refreshSeq;
+    const preFetchState = getState();
     const plId = activePlateId();
     const prId = activePrinterId();
     const sel = selectedObj();
@@ -710,7 +726,7 @@ export function createSettingsUI({
     } finally {
       if (seq === refreshSeq) {
         loading = false;
-        recordHandledStateRev(getState());
+        recordHandledStateRev(preFetchState);
         syncSessionLifecycle();
         if (onAfterStateLoaded) onAfterStateLoaded();
         render({ scrollSnap: capturedSnap });
@@ -754,6 +770,15 @@ export function createSettingsUI({
     };
   }
 
+  function flushPendingExternalRefresh() {
+    if (inFlightCommits === 0 && (pendingExternalRefresh || pendingExternalForceSchema) && !writeQueue.hasPending()) {
+      const forceSchema = pendingExternalForceSchema;
+      pendingExternalForceSchema = false;
+      pendingExternalRefresh = false;
+      refresh({ forceSchema });
+    }
+  }
+
   const writeQueue = createSerializedWriteQueue(async (item) => {
     const { plId, effTarget, scrollSnap, successToast, preModInfo, clearedRevertRowIds } = item.meta;
     const patchObj = item.patch;
@@ -793,11 +818,12 @@ export function createSettingsUI({
           batchPreModInfo.get(rId).explicitReset = entry.explicitReset;
         }
       }
-      if (!writeQueue.hasPending()) {
+      if (!writeQueue.hasPendingPatch()) {
         const finalPreMod = new Map(batchPreModInfo);
         batchPreModInfo.clear();
         const forceSchema = pendingExternalForceSchema;
         pendingExternalForceSchema = false;
+        pendingExternalRefresh = false;
         await refresh({
           forceSchema,
           scrollSnap,
@@ -829,10 +855,7 @@ export function createSettingsUI({
       await refresh({ scrollSnap });
     } finally {
       inFlightCommits = Math.max(0, inFlightCommits - 1);
-      if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
-        pendingExternalForceSchema = false;
-        refresh({ forceSchema: true });
-      }
+      flushPendingExternalRefresh();
     }
   }, { mergeMeta: mergeWriteMeta });
 
@@ -942,6 +965,7 @@ export function createSettingsUI({
           }
         }
         pendingExternalForceSchema = false;
+        pendingExternalRefresh = false;
         await refresh({ forceSchema: true, scrollSnap });
         toast('Switched preset', 1500);
       } catch (err) {
@@ -949,10 +973,7 @@ export function createSettingsUI({
         await refresh({ scrollSnap });
       } finally {
         inFlightCommits = Math.max(0, inFlightCommits - 1);
-        if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
-          pendingExternalForceSchema = false;
-          refresh({ forceSchema: true });
-        }
+        flushPendingExternalRefresh();
       }
     });
   }
@@ -962,6 +983,8 @@ export function createSettingsUI({
     if (!total) return;
     const plId = activePlateId();
     if (!plId) return;
+    const editsToRevert = new Map(sessionEdits);
+    const presetBackupToRevert = sessionPresetBackup;
     await writeQueue.runExclusive(async () => {
       const scrollSnap = captureScrollState($('settings-panel-host'));
 
@@ -970,8 +993,8 @@ export function createSettingsUI({
         let lastState = null;
 
         // 1. If preset was changed during this unsliced session, restore original preset + its original overrides
-        if (sessionPresetBackup) {
-          const bak = sessionPresetBackup;
+        if (presetBackupToRevert) {
+          const bak = presetBackupToRevert;
           const pRes = await apiPost('/api/slicer/preset', {
             plate_id: plId,
             preset_id: bak.presetId,
@@ -990,8 +1013,8 @@ export function createSettingsUI({
 
         // 2. Group remaining per-key session edits by target scope and revert in batches
         const batches = new Map();
-        for (const rec of sessionEdits.values()) {
-          if (sessionPresetBackup && rec.target.scope === 'project') continue;
+        for (const rec of editsToRevert.values()) {
+          if (presetBackupToRevert && rec.target.scope === 'project') continue;
           const bKey = `${rec.target.scope}|${rec.target.plate_num ?? ''}|${rec.target.object_id ?? ''}|${rec.target.part_id ?? ''}`;
           let batch = batches.get(bKey);
           if (!batch) {
@@ -1011,10 +1034,17 @@ export function createSettingsUI({
           if (r?.state) lastState = r.state;
         }
 
-        const forceSchema = Boolean(sessionPresetBackup) || pendingExternalForceSchema;
+        const forceSchema = Boolean(presetBackupToRevert) || pendingExternalForceSchema;
         pendingExternalForceSchema = false;
-        sessionEdits.clear();
-        sessionPresetBackup = null;
+        pendingExternalRefresh = false;
+        for (const [rId, rec] of editsToRevert.entries()) {
+          if (sessionEdits.get(rId) === rec) {
+            sessionEdits.delete(rId);
+          }
+        }
+        if (presetBackupToRevert && sessionPresetBackup === presetBackupToRevert) {
+          sessionPresetBackup = null;
+        }
         revertedRows.clear();
 
         if (lastState) {
@@ -1033,10 +1063,7 @@ export function createSettingsUI({
         await refresh({ scrollSnap });
       } finally {
         inFlightCommits = Math.max(0, inFlightCommits - 1);
-        if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
-          pendingExternalForceSchema = false;
-          refresh({ forceSchema: true });
-        }
+        flushPendingExternalRefresh();
       }
     });
   }
@@ -1631,6 +1658,7 @@ export function createSettingsUI({
     }
     if (inFlightCommits > 0) {
       if (forceSchema) pendingExternalForceSchema = true;
+      if (!isDuplicateStateEcho(st)) pendingExternalRefresh = true;
       return;
     }
     if (!forceSchema && isDuplicateStateEcho(st)) return;

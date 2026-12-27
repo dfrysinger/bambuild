@@ -1168,4 +1168,100 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
   assert.match(vpSrc, /const rollbackActiveDrag\s*=\s*\(nav\)\s*=>/);
 }
 
+// 16. Chunk 3 (C3-4, C3-5, C3-6): writeQueue exclusive barrier coalescing, hasPendingPatch, preFetchState, & pendingExternalRefresh
+{
+  // C3-4 & C3-6: patch3 enqueued AFTER exclusive Cancel must NEVER coalesce into patch2 ahead of Cancel,
+  // and hasPendingPatch() returns false when next pending item is exclusive.
+  const order = [];
+  const hasPatchSnapshots = [];
+  let releaseFirst = null;
+  const firstInFlight = new Promise((r) => { releaseFirst = r; });
+
+  let q3;
+  q3 = createSerializedWriteQueue(async (item) => {
+    order.push(`patch:${item.patch.k}`);
+    if (item.patch.k === '1') {
+      await firstInFlight;
+    }
+    hasPatchSnapshots.push({
+      after: item.patch.k,
+      hasPending: q3.hasPending(),
+      hasPendingPatch: q3.hasPendingPatch(),
+    });
+  });
+
+  const p1 = q3.enqueue('t1', { k: '1' }); // immediately in-flight
+  const p2 = q3.enqueue('t1', { k: '2' }); // queued before exclusive barrier
+  const cancelP = q3.runExclusive(async () => {
+    order.push('cancel');
+  });
+  const p3 = q3.enqueue('t1', { k: '3' }); // queued AFTER exclusive barrier — must NOT coalesce into p2!
+  const p4 = q3.enqueue('t1', { k: '4' }); // queued AFTER p3 — SHOULD coalesce into p3 (still after cancel)
+
+  releaseFirst();
+  await Promise.all([p1, p2, cancelP, p3, p4]);
+
+  assert.deepEqual(order, ['patch:1', 'patch:2', 'cancel', 'patch:4']);
+  // After patch:1 completes, next pending item is patch:2 -> hasPendingPatch() === true
+  assert.deepEqual(hasPatchSnapshots[0], { after: '1', hasPending: true, hasPendingPatch: true });
+  // After patch:2 completes, next pending item is exclusive cancel -> hasPending() === true, hasPendingPatch() === false!
+  assert.deepEqual(hasPatchSnapshots[1], { after: '2', hasPending: true, hasPendingPatch: false });
+  // After patch:4 completes, queue is empty -> both false
+  assert.deepEqual(hasPatchSnapshots[2], { after: '4', hasPending: false, hasPendingPatch: false });
+
+  // C3-5: Behavioral check that refresh() records preFetchState (captured BEFORE GET /api/slicer/state),
+  // so an SSE advancing state_rev during the GET is NOT erroneously marked as already handled.
+  let curState = {
+    active_plate_id: 'pl_1',
+    selected_printer_id: 'x1c_1',
+    assembly_project_id: 'proj_1',
+    server_boot_id: 'boot_1',
+    state_rev: 20,
+  };
+  let releaseStateGet = null;
+  let stateGets = 0;
+  const ui = createSettingsUI({
+    $: () => null,
+    getState: () => curState,
+    getSelectedPartInfo: () => null,
+    apiGet: async (url) => {
+      if (url.startsWith('/api/slicer/schema')) {
+        return { ok: true, tabs: [], fields: [{ key: 'wall_loops', label: 'Walls', scopes: ['project'], tier: 'essential' }], presets: [] };
+      }
+      stateGets += 1;
+      if (stateGets === 1) {
+        await new Promise((r) => { releaseStateGet = r; });
+      }
+      return { ok: true, plate_num: 1, project: { wall_loops: '2' }, project_modified: [], preset_defaults: { wall_loops: '2' }, sliced: true };
+    },
+    apiPost: async () => ({ ok: true, state: { ...curState, state_rev: curState.state_rev + 1 } }),
+    toast: () => {},
+    onStateUpdated: (st) => { curState = st; },
+  });
+
+  ui.setVisible(true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stateGets, 1);
+  // Advance curState to rev 21 BEFORE the rev-20 GET finishes
+  curState = { ...curState, state_rev: 21 };
+  releaseStateGet();
+  await new Promise((r) => setTimeout(r, 10));
+  // Now notify onWorkspaceStateChanged for rev 21 -> must NOT be dropped as duplicate echo!
+  ui.onWorkspaceStateChanged(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stateGets, 2, 'rev 21 arrived during rev 20 fetch; preFetchState capture must ensure rev 21 still refreshes');
+
+  // C3-4, C3-5, C3-6 static source guards in settings_ui.js
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const settingsSrc = fs.readFileSync(path.join(webDir, 'settings_ui.js'), 'utf8');
+  assert.match(settingsSrc, /const preFetchState\s*=\s*getState\(\);/);
+  assert.match(settingsSrc, /recordHandledStateRev\(preFetchState\);/);
+  assert.match(settingsSrc, /let pendingExternalRefresh\s*=\s*false;/);
+  assert.match(settingsSrc, /if\s*\(!isDuplicateStateEcho\(st\)\)\s*pendingExternalRefresh\s*=\s*true;/);
+  assert.match(settingsSrc, /!writeQueue\.hasPendingPatch\(\)/);
+  assert.match(settingsSrc, /const editsToRevert\s*=\s*new Map\(sessionEdits\);/);
+  assert.match(settingsSrc, /const presetBackupToRevert\s*=\s*sessionPresetBackup;/);
+  assert.match(settingsSrc, /if\s*\(sessionEdits\.get\(rId\)\s*===\s*rec\)/);
+}
+
 console.log('WEB_MODULES_TESTS_PASS');

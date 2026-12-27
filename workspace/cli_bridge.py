@@ -16,6 +16,23 @@ class _CliParseError(ValueError):
 
 
 class _BridgeArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs["add_help"] = False
+        super().__init__(*args, **kwargs)
+
+    def add_subparsers(self, **kwargs):
+        kwargs.setdefault("parser_class", _BridgeArgumentParser)
+        return super().add_subparsers(**kwargs)
+
+    def _print_message(self, message, file=None):
+        return None
+
+    def print_help(self, file=None):
+        raise _CliParseError("help output is disabled in bridge mode")
+
+    def print_usage(self, file=None):
+        raise _CliParseError("usage output is disabled in bridge mode")
+
     def error(self, message):
         raise _CliParseError(message)
 
@@ -391,7 +408,7 @@ def register_workspace_subcommands(wsub):
     p.add_argument("--no-pack", action="store_true")
     p.add_argument("--spacing", type=float, default=4.0)
     p.add_argument("--brim", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--port", type=int)
 
     p = plsub.add_parser("move-parts", help="move part(s) to another plate (or 'new')")
@@ -681,7 +698,7 @@ def register_fleet_command(sub):
     p.add_argument("--mapping", help="optional JSON array (or path) of AMS slot mappings")
     p.add_argument("--no-level", action="store_true")
     p.add_argument("--timelapse", action="store_true")
-    p.add_argument("--dry-run", action="store_true", help="validate and prepare print job without sending to printer")
+    p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="validate and prepare print job without sending to printer")
     p.add_argument("--port", type=int)
 
     p = fpsub.add_parser("cancel", help="cancel an active workspace print job")
@@ -713,10 +730,64 @@ def register_fleet_command(sub):
 def build_parser():
     """Build a standalone parser for `workspace ...` and `fleet ...` commands (used in-process by bam-agent-mcp)."""
     p = _BridgeArgumentParser(prog="agentctl", add_help=False)
+    p.add_argument("--dry-run", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
     register_workspace_command(sub)
     register_fleet_command(sub)
     return p
+
+
+def _dry_run_allowed_workspace(a):
+    """Allow --dry-run only on read-only workspace queries and commands with real dry-run support."""
+    wcmd = a.ws_cmd
+    if wcmd in ("see", "render"):
+        return True
+    if wcmd == "palette":
+        return not a.apply
+    if wcmd == "project":
+        pc = a.proj_cmd
+        if pc in ("details", "aux", "recent", "fs-list"):
+            return True
+        if pc == "fs-favorites":
+            return not a.add and not a.remove
+        return False
+    if wcmd == "assembly":
+        ac = a.asm_cmd
+        if ac in ("meta", "subparts", "features"):
+            return True
+        if ac == "groups":
+            return a.set_groups is None
+        if ac == "hidden-subregions":
+            return a.set_items is None
+        return False
+    if wcmd == "plate":
+        return a.pl_cmd in (
+            "list", "meta", "violations", "layer-gcode",
+            "settings", "settings-schema", "settings-state",
+            "duplicate",
+        )
+    if wcmd == "pins":
+        return a.pin_cmd == "list"
+    return False
+
+
+def _dry_run_allowed_fleet(a):
+    """Allow --dry-run only on read-only fleet queries and commands with real dry-run support."""
+    fcmd = a.fl_cmd
+    if fcmd == "printer":
+        pc = a.fpr_cmd
+        if pc in ("list", "overview", "capabilities", "status", "dashboard", "camera"):
+            return True
+        if pc == "auto-power":
+            return a.config is None
+        if pc == "videos":
+            return not a.mode
+        return False
+    if fcmd == "filaments":
+        return a.ffi_cmd in ("list", "profiles")
+    if fcmd == "print":
+        return a.ffp_cmd in ("context", "job", "history", "history-detail", "start")
+    return False
 
 
 def dispatch_argv(argv):
@@ -754,6 +825,8 @@ handle_workspace_extended = handle_workspace
 
 
 def _handle_workspace_impl(a):
+    if bool(getattr(a, "dry_run", False)) and not _dry_run_allowed_workspace(a):
+        return {"ok": False, "error": "--dry-run is not supported for this mutating command", "exit_code": 64}
     port = getattr(a, "port", None)
     wcmd = a.ws_cmd
 
@@ -1207,7 +1280,7 @@ def _handle_workspace_impl(a):
                     "auto_pack": not a.no_pack,
                     "spacing_mm": a.spacing,
                     "add_brim": bool(a.brim),
-                    "dry_run": bool(a.dry_run),
+                    "dry_run": bool(getattr(a, "dry_run", False)),
                 },
                 port=port, timeout=60,
             )
@@ -1378,6 +1451,8 @@ def handle_fleet(a):
 
 
 def _handle_fleet_impl(a):
+    if bool(getattr(a, "dry_run", False)) and not _dry_run_allowed_fleet(a):
+        return {"ok": False, "error": "--dry-run is not supported for this mutating command", "exit_code": 64}
     port = getattr(a, "port", None)
     fcmd = a.fl_cmd
 
@@ -1494,7 +1569,7 @@ def _handle_fleet_impl(a):
                 "printer_id": a.printer_id,
                 "bed_leveling": not a.no_level,
                 "timelapse": bool(a.timelapse),
-                "dry_run": bool(a.dry_run),
+                "dry_run": bool(getattr(a, "dry_run", False)),
             }
             if a.mapping:
                 m = _parse_json_arg(a.mapping, "mapping")

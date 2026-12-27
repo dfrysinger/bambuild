@@ -476,6 +476,55 @@ class McpServerTest(unittest.TestCase):
             finally:
                 mcp.AGENTCTL = old
 
+    def test_serve_survives_in_process_exception_and_blocks_help_stdout_corruption(self):
+        import contextlib
+        from workspace import cli_bridge
+
+        # C3-3: fleet_printer action="status", printer_id="--help" MUST write ZERO non-JSON-RPC bytes to sys.stdout
+        reqs_help = "\n".join([
+            json.dumps({
+                "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                "params": {"name": "fleet_printer", "arguments": {"action": "status", "printer_id": "--help"}},
+            }),
+            json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"}),
+        ]) + "\n"
+        out_help = io.StringIO()
+        stray_stdout = io.StringIO()
+        stray_stderr = io.StringIO()
+        with contextlib.redirect_stdout(stray_stdout), contextlib.redirect_stderr(stray_stderr):
+            mcp.serve(io.StringIO(reqs_help), out_help)
+        self.assertEqual(stray_stdout.getvalue(), "", "in-process argparse must never write plain text to stdout")
+        self.assertEqual(stray_stderr.getvalue(), "", "in-process argparse must never write plain text to stderr")
+        lines = out_help.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        r101, r102 = [json.loads(ln) for ln in lines]
+        self.assertEqual(r101["id"], 101)
+        self.assertTrue(r101["result"]["isError"])
+        err_payload = json.loads(r101["result"]["content"][0]["text"])
+        self.assertFalse(err_payload["ok"])
+        self.assertEqual(err_payload["exit_code"], 64)
+        self.assertEqual(r102, {"jsonrpc": "2.0", "id": 102, "result": {}})
+
+        # C3-2: unexpected exception inside in-process cli_bridge.dispatch_argv must NEVER kill serve()
+        reqs_exc = "\n".join([
+            json.dumps({
+                "jsonrpc": "2.0", "id": 201, "method": "tools/call",
+                "params": {"name": "fleet_printer", "arguments": {"action": "overview"}},
+            }),
+            json.dumps({"jsonrpc": "2.0", "id": 202, "method": "ping"}),
+        ]) + "\n"
+        out_exc = io.StringIO()
+        with mock.patch.object(cli_bridge, "dispatch_argv", side_effect=RuntimeError("boom in bridge")):
+            mcp.serve(io.StringIO(reqs_exc), out_exc)
+        r201, r202 = [json.loads(ln) for ln in out_exc.getvalue().splitlines()]
+        self.assertEqual(r201["id"], 201)
+        self.assertTrue(r201["result"]["isError"])
+        p201 = json.loads(r201["result"]["content"][0]["text"])
+        self.assertFalse(p201["ok"])
+        self.assertEqual(p201["exit_code"], 6)
+        self.assertIn("in-process dispatch error: boom in bridge", p201["error"])
+        self.assertEqual(r202, {"jsonrpc": "2.0", "id": 202, "result": {}})
+
 
 if __name__ == "__main__":
     unittest.main()
