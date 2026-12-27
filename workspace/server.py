@@ -3196,6 +3196,7 @@ class WorkspaceHub:
             solved = assembly_geom.solve_lay_flat(
                 buffers.get(p["id"]), part_meta=p,
                 face_idx=body.get("face_idx"), direction=body.get("direction"),
+                drop_to_bed=(target_world == "print"),
             )
             tf = solved["transform"]
             if target_world == "print":

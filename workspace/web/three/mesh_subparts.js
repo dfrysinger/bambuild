@@ -282,7 +282,7 @@ function pointInTri2D(px, pz, ax, az, bx, bz, cx, cz) {
  * directly around the tapped triangle. Only fires when the part itself is >= 3mm tall and the tapped
  * spot lies on a thin <= 0.65mm bed-level slab whose top face terminates cleanly at the body wall.
  */
-function tryExtractThinBedTab(geom, topo, seedTri, hiddenMask) {
+export function tryExtractThinBedTab(geom, topo, seedTri, hiddenMask) {
   if (topo.height < 3.0) return null;
   const arr = geom.attributes.position.array;
   const yBase = topo.minY;

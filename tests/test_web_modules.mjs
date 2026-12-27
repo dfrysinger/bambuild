@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acceptRevision,
   escHtml,
@@ -34,6 +35,12 @@ import {
   buildGcodeChapters,
   summarizeMoveChapter,
 } from '../workspace/web/gcode_inspector.js';
+import {
+  getMeshTopology,
+  tryExtractThinBedTab,
+  pickSubRegionAtTri,
+} from '../workspace/web/three/mesh_subparts.js';
+import { sanitizeRichHtml } from '../workspace/web/project_details.js';
 
 // 1. shared/utils.js — escaping & sanitization
 {
@@ -442,6 +449,381 @@ import {
     expandAssemblySelectionIds(['p5_a'], metaParts, groups, { drilledObjKey: '5:0' }).sort(),
     ['p5_a', 'p5_b'],
   );
+}
+
+// 7. three/mesh_subparts.js — disconnected shells, thin bed-tab extraction, flat face vs curved region
+{
+  const pushTri = (out, a, b, c) => {
+    out.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  };
+  const pushBox = (out, x0, y0, z0, x1, y1, z1) => {
+    const v = [
+      [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1],
+      [x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1],
+    ];
+    // Three.js Y-up outward CCW faces
+    // Bottom (-Y)
+    pushTri(out, v[0], v[1], v[2]); pushTri(out, v[0], v[2], v[3]);
+    // Top (+Y)
+    pushTri(out, v[4], v[6], v[5]); pushTri(out, v[4], v[7], v[6]);
+    // Front (+Z)
+    pushTri(out, v[3], v[2], v[6]); pushTri(out, v[3], v[6], v[7]);
+    // Back (-Z)
+    pushTri(out, v[0], v[5], v[1]); pushTri(out, v[0], v[4], v[5]);
+    // Left (-X)
+    pushTri(out, v[0], v[3], v[7]); pushTri(out, v[0], v[7], v[4]);
+    // Right (+X)
+    pushTri(out, v[1], v[5], v[6]); pushTri(out, v[1], v[6], v[2]);
+  };
+  const makeGeom = (coords) => {
+    const arr = new Float32Array(coords);
+    return { attributes: { position: { array: arr, count: arr.length / 3 } } };
+  };
+
+  // 7a. Disconnected shells: main 20x20x20 cube (12 tris) + secondary 5x2x5 shell (12 tris)
+  const twoCoords = [];
+  pushBox(twoCoords, 0, 0, 0, 20, 20, 20);       // tris 0..11 (main shell, tied -> first wins)
+  pushBox(twoCoords, 0, 20, 0, 20, 30, 20);      // tris 12..23 (welded to main shell -> 24 tris)
+  pushBox(twoCoords, 35, 0, 0, 40, 2, 5);        // tris 24..35 (disconnected 12-tri shell)
+  const twoGeom = makeGeom(twoCoords);
+  const twoTopo = getMeshTopology(twoGeom);
+  assert.equal(twoTopo.shellCounts.length, 2, 'Expected 2 disconnected shells');
+  const secPick = pickSubRegionAtTri(twoGeom, 25);
+  assert.equal(secPick.kind, 'shell');
+  assert.equal(secPick.canHide, true);
+  assert.equal(secPick.tris.length, 12);
+
+  // 7b. Thin bed-level tab boolean-merged onto a taller main body (single connected shell!)
+  const tabCoords = [];
+  // Tall main body [0,20] x [0,15] x [0,20] with split right face so tab welds along x=20, y=0
+  pushBox(tabCoords, 0, 0, 0, 20, 15, 20);       // tris 0..11
+  pushBox(tabCoords, 0, 15, 0, 20, 25, 20);      // tris 12..23 (extra body tris so tab < 45%)
+  pushBox(tabCoords, 0, 25, 0, 20, 35, 20);      // tris 24..35
+  const tabStartTri = tabCoords.length / 9;
+  // Thin 0.4mm bed tab protruding from x=20..28, y=0..0.4, z=0..20 (shares corners (20,0,0) & (20,0,20) -> 1 shell!)
+  pushBox(tabCoords, 20, 0, 0, 28, 0.4, 20);     // tris 36..47; top face (+Y) is tris 38, 39
+  const tabGeom = makeGeom(tabCoords);
+  const tabTopo = getMeshTopology(tabGeom);
+  assert.equal(tabTopo.shellCounts.length, 1, 'Boolean-merged tab must belong to single connected shell');
+  const directTab = tryExtractThinBedTab(tabGeom, tabTopo, tabStartTri + 2, null);
+  assert.ok(directTab, 'tryExtractThinBedTab must extract thin bed-level tab');
+  assert.equal(directTab.kind, 'tab');
+  assert.equal(directTab.tris.length, 12, 'Tab extraction should isolate the 12 tab triangles cleanly');
+  const pickTab = pickSubRegionAtTri(tabGeom, tabStartTri + 2);
+  assert.equal(pickTab.kind, 'tab');
+  assert.equal(pickTab.canHide, true);
+  assert.equal(pickTab.tris.length, 12);
+
+  // 7c. Flat planar face vs curved region segmentation on a 24-segment cylinder (r=2mm, h=2mm)
+  const cylCoords = [];
+  const segs = 24;
+  const rCyl = 2.0;
+  const hCyl = 2.0;
+  const topC = [0, hCyl, 0];
+  const botC = [0, 0, 0];
+  const ringTop = [];
+  const ringBot = [];
+  for (let k = 0; k < segs; k++) {
+    const ang = (2 * Math.PI * k) / segs;
+    const x = rCyl * Math.cos(ang);
+    const z = rCyl * Math.sin(ang);
+    ringTop.push([x, hCyl, z]);
+    ringBot.push([x, 0, z]);
+  }
+  const topCapStart = cylCoords.length / 9;
+  for (let k = 0; k < segs; k++) {
+    const kn = (k + 1) % segs;
+    pushTri(cylCoords, topC, ringTop[kn], ringTop[k]); // +Y outward
+  }
+  const botCapStart = cylCoords.length / 9;
+  for (let k = 0; k < segs; k++) {
+    const kn = (k + 1) % segs;
+    pushTri(cylCoords, botC, ringBot[k], ringBot[kn]); // -Y outward
+  }
+  const wallStart = cylCoords.length / 9;
+  for (let k = 0; k < segs; k++) {
+    const kn = (k + 1) % segs;
+    pushTri(cylCoords, ringBot[k], ringTop[k], ringTop[kn]); // radially outward
+    pushTri(cylCoords, ringBot[k], ringTop[kn], ringBot[kn]);
+  }
+  const cylGeom = makeGeom(cylCoords);
+  const flatPick = pickSubRegionAtTri(cylGeom, topCapStart);
+  assert.equal(flatPick.kind, 'face', 'Cylinder flat cap must segment as planar face');
+  assert.equal(flatPick.tris.length, segs, 'Flat cap must contain exactly the 24 top-cap triangles');
+
+  const curvedPick = pickSubRegionAtTri(cylGeom, wallStart);
+  assert.equal(curvedPick.kind, 'region', 'Smooth cylinder wall must segment as curved region');
+  assert.equal(curvedPick.tris.length, segs * 2, 'Curved region must span all 48 wall tris without bleeding into flat caps');
+  assert.ok(curvedPick.tris.every((ti) => ti >= wallStart), 'Curved wall must not bleed into flat cap triangles');
+}
+
+// 8. project_details.js — sanitizeRichHtml strips XSS payloads while preserving safe HTML
+{
+  // Minimal faithful HTML DOMParser shim for Node (only installed when running headless outside browser)
+  const VOID_TAGS = new Set(['BR', 'HR', 'IMG', 'INPUT', 'META', 'LINK', 'SOURCE']);
+  const RAW_TAGS = new Set(['SCRIPT', 'STYLE']);
+  class MiniDOMParser {
+    parseFromString(html) {
+      const makeEl = (tagName, attrs = {}) => ({
+        nodeType: 1,
+        tagName: tagName.toUpperCase(),
+        childNodes: [],
+        getAttribute(name) {
+          const k = String(name || '').toLowerCase();
+          return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+        },
+      });
+      const makeText = (textContent) => ({ nodeType: 3, textContent });
+      const body = makeEl('BODY');
+      const stack = [body];
+      let i = 0;
+      const s = String(html || '');
+      const n = s.length;
+      while (i < n) {
+        const lt = s.indexOf('<', i);
+        if (lt === -1) {
+          if (i < n) stack[stack.length - 1].childNodes.push(makeText(s.slice(i)));
+          break;
+        }
+        if (lt > i) {
+          stack[stack.length - 1].childNodes.push(makeText(s.slice(i, lt)));
+        }
+        if (s.startsWith('<!--', lt)) {
+          const endC = s.indexOf('-->', lt + 4);
+          i = endC === -1 ? n : endC + 3;
+          continue;
+        }
+        const gt = s.indexOf('>', lt + 1);
+        if (gt === -1) {
+          stack[stack.length - 1].childNodes.push(makeText(s.slice(lt)));
+          break;
+        }
+        const rawTag = s.slice(lt + 1, gt).trim();
+        i = gt + 1;
+        if (!rawTag) continue;
+        if (rawTag.startsWith('/')) {
+          const closeName = rawTag.slice(1).trim().toUpperCase();
+          for (let k = stack.length - 1; k >= 1; k--) {
+            if (stack[k].tagName === closeName) {
+              stack.length = k;
+              break;
+            }
+          }
+          continue;
+        }
+        const selfClose = rawTag.endsWith('/');
+        const tagBody = selfClose ? rawTag.slice(0, -1).trim() : rawTag;
+        const nameMatch = /^([A-Za-z][A-Za-z0-9:-]*)/.exec(tagBody);
+        if (!nameMatch) continue;
+        const tagName = nameMatch[1].toUpperCase();
+        const attrStr = tagBody.slice(nameMatch[0].length);
+        const attrs = {};
+        const attrRe = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4] ?? '';
+        }
+        const el = makeEl(tagName, attrs);
+        stack[stack.length - 1].childNodes.push(el);
+        if (RAW_TAGS.has(tagName) && !selfClose) {
+          const closeRe = new RegExp(`</${tagName}\\s*>`, 'i');
+          const rest = s.slice(i);
+          const cm = closeRe.exec(rest);
+          if (cm) {
+            if (cm.index > 0) el.childNodes.push(makeText(rest.slice(0, cm.index)));
+            i += cm.index + cm[0].length;
+          } else {
+            if (rest) el.childNodes.push(makeText(rest));
+            i = n;
+          }
+          continue;
+        }
+        if (!selfClose && !VOID_TAGS.has(tagName)) {
+          stack.push(el);
+        }
+      }
+      return { body };
+    }
+  }
+
+  const prevDOMParser = globalThis.DOMParser;
+  if (typeof globalThis.DOMParser === 'undefined') {
+    globalThis.DOMParser = MiniDOMParser;
+  }
+  try {
+    // Dangerous payloads MUST be stripped completely
+    const xss = [
+      '<p onclick="alert(1)">Safe <strong>bold</strong></p>',
+      '<script>alert("xss")</script>',
+      '<img src="https://example.com/ok.png" onerror="alert(2)" alt="Part" />',
+      '<a href="javascript:alert(3)">BadLink</a>',
+      '<svg onload="alert(4)"><circle r="5"/></svg>',
+      '<iframe src="https://evil.test/embed"></iframe>',
+      '<ul><li>Step 1</li><li><a href="https://makerworld.com/models/1">Guide</a></li></ul>',
+    ].join('');
+    const out = sanitizeRichHtml(xss);
+    assert.doesNotMatch(out, /<script/i, 'Must strip <script> tags');
+    assert.doesNotMatch(out, /alert\(/i, 'Must strip script bodies and event handlers');
+    assert.doesNotMatch(out, /onerror\s*=/i, 'Must strip onerror attribute');
+    assert.doesNotMatch(out, /onclick\s*=/i, 'Must strip onclick attribute');
+    assert.doesNotMatch(out, /javascript:/i, 'Must strip javascript: URLs');
+    assert.doesNotMatch(out, /<svg/i, 'Must strip <svg> tags');
+    assert.doesNotMatch(out, /<iframe/i, 'Must strip <iframe> tags');
+
+    // Safe HTML MUST be preserved cleanly
+    assert.match(out, /<p>Safe <strong>bold<\/strong><\/p>/);
+    assert.match(out, /<ul><li>Step 1<\/li><li><a href="https:\/\/makerworld\.com\/models\/1" target="_blank" rel="noopener noreferrer">Guide<\/a><\/li><\/ul>/);
+    assert.match(out, /<img src="https:\/\/example\.com\/ok\.png" alt="Part" loading="lazy" \/>/);
+    assert.match(out, /BadLink/, 'Unsafe link keeps plain text without href');
+
+    // Plain text fallback escapes HTML & splits paragraphs
+    assert.equal(
+      sanitizeRichHtml('Line 1 & "quoted"\nLine 2\n\nPara 2'),
+      '<p>Line 1 &amp; &quot;quoted&quot;<br>Line 2</p><p>Para 2</p>',
+    );
+  } finally {
+    if (prevDOMParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = prevDOMParser;
+  }
+}
+
+// 9. three/snap_geometry.js — real vendored Three.js in Node: hole alignment, 1-hole hinge vs 2-hole lock, slot centering
+{
+  const repoWebDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const threeVendorUrl = pathToFileURL(path.join(repoWebDir, 'vendor', 'three.module.min.js')).href;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'three') {
+        return { url: threeVendorUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const THREE = await import('three');
+  const {
+    findHoleAlignments,
+    findSharedHingePivots,
+    computeSlotCenterGap,
+  } = await import('../workspace/web/three/snap_geometry.js');
+
+  // 9a. findHoleAlignments: 2-hole constellation rotated 90 deg + translated recovers exact spinDeg & (x, y)
+  const holesA = [
+    { u: 0, v: 0, r: 3.0 },
+    { u: 20, v: 0, r: 3.0 },
+  ];
+  const holesB = [
+    { u: 10, v: 5, r: 3.0 },
+    { u: 10, v: 25, r: 3.0 },
+  ];
+  const alns2 = findHoleAlignments(holesA, holesB, 0, 0, 0);
+  assert.ok(alns2.length >= 1, 'Expected 2-hole alignment result');
+  assert.equal(alns2[0].count, 2);
+  assert.ok(Math.abs(alns2[0].spinDeg - 90) < 0.1 || Math.abs(alns2[0].spinDeg + 90) < 0.1);
+  // Check that applying (spinDeg, x, y) maps holesA onto holesB within < 0.05 mm
+  const rad0 = (alns2[0].spinDeg * Math.PI) / 180;
+  for (const ha of holesA) {
+    const ru = ha.u * Math.cos(rad0) - ha.v * Math.sin(rad0) + alns2[0].x;
+    const rv = ha.u * Math.sin(rad0) + ha.v * Math.cos(rad0) + alns2[0].y;
+    const minErr = Math.min(...holesB.map((hb) => Math.hypot(ru - hb.u, rv - hb.v)));
+    assert.ok(minErr < 0.05, `Aligned hole (${ru}, ${rv}) missed target by ${minErr}`);
+  }
+
+  // 1-hole fallback
+  const alns1 = findHoleAlignments([{ u: 2, v: 3, r: 3.0 }], [{ u: 12, v: 8, r: 3.0 }], 0, 0, 0);
+  assert.equal(alns1[0].count, 1);
+  assert.equal(alns1[0].x, 10);
+  assert.equal(alns1[0].y, 5);
+
+  // Helper: build a CAD-space (Z-up) plate with 16-segment circular through-holes, converted to Three.js Y-up Mesh
+  // Note: bam-studio convention: Three.js (x, y, z) = CAD (x, z, -y)
+  const buildPlateMeshThree = (z0, z1, holes, cellSize = 20, segs = 16) => {
+    const halfS = cellSize * 0.5;
+    const pos = [];
+    const pushCadTri = (a, b, c) => {
+      // Convert CAD (x, y, z) -> Three.js (x, z, -y)
+      pos.push(a[0], a[2], -a[1], b[0], b[2], -b[1], c[0], c[2], -c[1]);
+    };
+    const pushCadQuad = (a, b, c, d) => {
+      pushCadTri(a, b, c);
+      pushCadTri(a, c, d);
+    };
+    for (const [cx, cy, r] of holes) {
+      const outer = [];
+      const inner = [];
+      for (let k = 0; k < segs; k++) {
+        const ang = (2 * Math.PI * k) / segs;
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const sc = halfS / Math.max(Math.abs(ca), Math.abs(sa));
+        outer.push([cx + ca * sc, cy + sa * sc]);
+        inner.push([cx + r * ca, cy + r * sa]);
+      }
+      for (let k = 0; k < segs; k++) {
+        const kn = (k + 1) % segs;
+        const ot0 = [outer[k][0], outer[k][1], z1], ot1 = [outer[kn][0], outer[kn][1], z1];
+        const ob0 = [outer[k][0], outer[k][1], z0], ob1 = [outer[kn][0], outer[kn][1], z0];
+        const it0 = [inner[k][0], inner[k][1], z1], it1 = [inner[kn][0], inner[kn][1], z1];
+        const ib0 = [inner[k][0], inner[k][1], z0], ib1 = [inner[kn][0], inner[kn][1], z0];
+        pushCadQuad(ot0, ot1, it1, it0); // +Z top
+        pushCadQuad(ob0, ib0, ib1, ob1); // -Z bottom
+        pushCadQuad(it0, it1, ib1, ib0); // bore wall
+        pushCadQuad(ob0, ob1, ot1, ot0); // outer wall
+      }
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geom.computeVertexNormals();
+    const mesh = new THREE.Mesh(geom);
+    mesh.updateMatrixWorld(true);
+    return mesh;
+  };
+
+  // 9b. findSharedHingePivots: 1-hole contacting pair -> hinge; 2-hole contacting pair -> rigid lock (empty!)
+  const base1Mesh = buildPlateMeshThree(0, 4, [[10, 10, 3.0]]);
+  const arm1Mesh = buildPlateMeshThree(4.2, 8.2, [[10, 10, 3.0]]);
+  const pivots1 = findSharedHingePivots([arm1Mesh], [{ meshes: [base1Mesh] }]);
+  assert.equal(pivots1.length, 1, '1-hole contacting plate pair must yield exactly 1 hinge pivot');
+  assert.ok(Math.abs(pivots1[0].pivotCad[0] - 10) < 0.15);
+  assert.ok(Math.abs(pivots1[0].pivotCad[1] - 10) < 0.15);
+  assert.ok(Math.abs(pivots1[0].radius - 3.0) < 0.1);
+  assert.ok(Math.abs(pivots1[0].axisCad.z) > 0.99);
+
+  const base2Mesh = buildPlateMeshThree(0, 4, [[10, 10, 3.0], [30, 10, 3.0]]);
+  const arm2Mesh = buildPlateMeshThree(4.0, 8.0, [[10, 10, 3.0], [30, 10, 3.0]]);
+  const pivots2 = findSharedHingePivots([arm2Mesh], [{ meshes: [base2Mesh] }]);
+  assert.equal(pivots2.length, 0, '2-hole contacting plate pair is a rigid lock, not a 1-DOF hinge');
+
+  const farMesh = buildPlateMeshThree(24, 28, [[10, 10, 3.0]]);
+  const pivotsFar = findSharedHingePivots([farMesh], [{ meshes: [base1Mesh] }]);
+  assert.equal(pivotsFar.length, 0, 'Distant non-contacting plate pair must not yield a hinge');
+
+  // 9c. computeSlotCenterGap: fork/clevis (inner slot 10.6mm) straddling solid tongue (10.0mm) -> +0.3mm center gap
+  const makeBoxMeshThree = (cx, cy, cz, sx, sy, sz) => {
+    const geom = new THREE.BoxGeometry(sx, sy, sz);
+    const mesh = new THREE.Mesh(geom);
+    mesh.position.set(cx, cy, cz);
+    mesh.updateMatrixWorld(true);
+    return mesh;
+  };
+  // Fork A has two cheeks along X: left cheek x in [-8, -5.3] (inner wall at x=-5.3, normal +X),
+  // right cheek x in [5.3, 8] (inner wall at x=+5.3, normal -X) -> inner slotWidth = 10.6mm!
+  const forkLeft = makeBoxMeshThree(-6.65, 10, 0, 2.7, 20, 20);
+  const forkRight = makeBoxMeshThree(6.65, 10, 0, 2.7, 20, 20);
+  // Solid tongue B has width 10.0mm along X: x in [-5, +5] (left wall at x=-5, normal -X; right wall at x=+5, normal +X)
+  const tongueB = makeBoxMeshThree(0, 10, 0, 10.0, 20, 20);
+  const gap = computeSlotCenterGap(
+    [forkLeft, forkRight], new THREE.Vector3(-5.3, 10, 0), new THREE.Vector3(1, 0, 0),
+    [tongueB], new THREE.Vector3(-5.0, 10, 0), new THREE.Vector3(-1, 0, 0),
+  );
+  assert.ok(Math.abs(gap - 0.3) < 1e-4, `Expected symmetric slot center gap 0.3mm, got ${gap}`);
+
+  // Two solid blocks (no opposing slot) -> 0mm gap
+  const solidA = makeBoxMeshThree(-10, 10, 0, 10, 20, 20);
+  const gapNone = computeSlotCenterGap(
+    [solidA], new THREE.Vector3(-5, 10, 0), new THREE.Vector3(1, 0, 0),
+    [tongueB], new THREE.Vector3(-5, 10, 0), new THREE.Vector3(-1, 0, 0),
+  );
+  assert.equal(gapNone, 0, 'Non-slot solid-to-solid contact must return 0 center gap');
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

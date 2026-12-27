@@ -1388,44 +1388,253 @@ def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
     return {"ok": True, "out_3mf": out_3mf, "parts": len(obj_xmls), "colors": len(unique_fils)}
 
 
+def _mesh_delta_matrix(part_meta):
+    """Return 4x4 delta matrix `asm_mat * inv(buf_mat)` if `part_meta` has a live pose delta, else None."""
+    if not isinstance(part_meta, dict):
+        return None
+    cur_m = part_meta.get("asm_mat")
+    buf_m = part_meta.get("buf_mat")
+    if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
+        if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
+            inv_b = threemf.mat_inv(buf_m)
+            if inv_b is not None:
+                return threemf.mat_mul(cur_m, inv_b)
+    return None
+
+
+def unpack_world_triangles(buf, part_meta=None, max_tris=None, include_pcol=False):
+    """Unpack a binary mesh buffer (`<II` + Float32 verts + optional Uint32 indices + optional `PCOL`)
+    into world-mm triangles `(p0, p1, p2)` (or `(p0, p1, p2, (r, g, b))` when `include_pcol=True` and
+    a `PCOL` chunk is present), applying live `asm_mat * inv(buf_mat)` transforms from `part_meta`.
+
+    When `max_tris` is set and the triangle count exceeds `max_tris`, evenly strides triangles.
+    """
+    if not buf or len(buf) < 8:
+        return []
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    v_end = 8 + nv * 12
+    if nv <= 0 or len(buf) < v_end:
+        return []
+
+    rel = _mesh_delta_matrix(part_meta)
+    verts = array.array("f")
+    verts.frombytes(buf[8:v_end])
+    if rel is not None:
+        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+
+        def _vtx(i):
+            b = i * 3
+            x, y, z = verts[b], verts[b + 1], verts[b + 2]
+            return (
+                m0 * x + m1 * y + m2 * z + m3,
+                m4 * x + m5 * y + m6 * z + m7,
+                m8 * x + m9 * y + m10 * z + m11,
+            )
+    else:
+        def _vtx(i):
+            b = i * 3
+            return (verts[b], verts[b + 1], verts[b + 2])
+
+    i_end = v_end + (ni * 4 if ni > 0 else 0)
+    pcol_off = None
+    pcol_n = 0
+    if include_pcol and len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
+        pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
+        if len(buf) >= i_end + 8 + pcol_n * 3:
+            pcol_off = i_end + 8
+
+    tris = []
+    if ni > 0 and len(buf) >= i_end:
+        idxs = array.array("I")
+        idxs.frombytes(buf[v_end:i_end])
+        n_tris = ni // 3
+        step = max(1, n_tris // max_tris) if (max_tris and n_tris > max_tris) else 1
+        for ti in range(0, n_tris, step):
+            b = ti * 3
+            i0, i1, i2 = idxs[b], idxs[b + 1], idxs[b + 2]
+            if i0 < nv and i1 < nv and i2 < nv:
+                if pcol_off is not None and ti < pcol_n:
+                    co = pcol_off + ti * 3
+                    tris.append((_vtx(i0), _vtx(i1), _vtx(i2), (buf[co], buf[co + 1], buf[co + 2])))
+                else:
+                    tris.append((_vtx(i0), _vtx(i1), _vtx(i2)))
+    else:
+        n_tris = nv // 3
+        step = max(1, n_tris // max_tris) if (max_tris and n_tris > max_tris) else 1
+        for ti in range(0, n_tris, step):
+            b = ti * 3
+            if pcol_off is not None and ti < pcol_n:
+                co = pcol_off + ti * 3
+                tris.append((_vtx(b), _vtx(b + 1), _vtx(b + 2), (buf[co], buf[co + 1], buf[co + 2])))
+            else:
+                tris.append((_vtx(b), _vtx(b + 1), _vtx(b + 2)))
+    return tris
+
+
+def read_3mf_parts_for_layout(path, plate_num, bed_mm=None):
+    """Load a plate's parts with compact 2D/3D triangle projections for layout & thumbnail rendering."""
+    asm = load(path, plate_num=plate_num, bed_mm=bed_mm)
+    with zipfile.ZipFile(path, "r") as z:
+        names = set(z.namelist())
+        cfg = {}
+        if "Metadata/project_settings.config" in names:
+            try:
+                cfg = json.loads(z.read("Metadata/project_settings.config"))
+            except ValueError:
+                pass
+        fil_types = cfg.get("filament_type") or []
+        ms_root = ET.fromstring(z.read("Metadata/model_settings.config")) if "Metadata/model_settings.config" in names else None
+
+    obj_flags = {}
+    obj_names = {}
+    if ms_root is not None:
+        for obj in ms_root.findall("object"):
+            oid = str(obj.get("id") or "")
+            obj_flags[oid] = {
+                "hidden": threemf.get_meta(obj, "bam_hidden") == "true",
+                "parked": threemf.get_meta(obj, "bam_parked") == "true",
+            }
+            nm = threemf.get_meta(obj, "name")
+            if nm:
+                obj_names[oid] = str(nm)
+
+    # Group multi-mesh sub-parts that share the same 3MF `object_id` into ONE rigid build-plate
+    # layout object! In Bambu Studio, multi-color painted/assembled models share one <build><item>
+    # and MUST move, pack, and transform together as a single rigid unit.
+    grouped = {}
+    group_order = []
+    buffers = asm["buffers"]
+    for p in asm["parts"]:
+        oid = str(p.get("object_id") or "")
+        key = oid if oid else p["id"]
+        ext = p.get("extruder")
+        mat = fil_types[ext - 1] if (ext and 1 <= ext <= len(fil_types)) else "PLA"
+        flags = obj_flags.get(oid) or {}
+        raw_tris = unpack_world_triangles(buffers.get(p["id"]), part_meta=p)
+        tris_2d = []
+        tris_3d = []
+        if raw_tris:
+            large_tris = []
+            small_tris = []
+            large_3d = []
+            small_3d = []
+            for p0, p1, p2 in raw_tris:
+                x0, y0, z0 = p0
+                x1, y1, z1 = p1
+                x2, y2, z2 = p2
+                ax, ay, az_ = x1 - x0, y1 - y0, z1 - z0
+                bx, by, bz = x2 - x0, y2 - y0, z2 - z0
+                cx = ay * bz - az_ * by
+                cy = az_ * bx - ax * bz
+                cz = ax * by - ay * bx
+                a3_sq = cx * cx + cy * cy + cz * cz
+                if a3_sq >= 0.0004:
+                    tri3 = [p0, p1, p2]
+                    if a3_sq >= 0.25:
+                        large_3d.append(tri3)
+                    else:
+                        small_3d.append(tri3)
+                area2 = abs(cz)
+                if area2 < 0.01:
+                    continue
+                tri = [(x0, y0), (x1, y1), (x2, y2)]
+                if area2 >= 0.5:
+                    large_tris.append(tri)
+                else:
+                    small_tris.append(tri)
+            if len(small_tris) > 4000:
+                s_step = max(1, len(small_tris) // 4000)
+                small_tris = small_tris[::s_step]
+            if len(small_3d) > 6000:
+                s3_step = max(1, len(small_3d) // 6000)
+                small_3d = small_3d[::s3_step]
+            tris_2d = large_tris + small_tris
+            tris_3d = large_3d + small_3d
+
+        col_hex = str(p.get("color_hex") or "#60708A")
+        if key not in grouped:
+            rec = dict(p)
+            if oid and oid in obj_names:
+                rec["name"] = obj_names[oid]
+            rec["part_ids"] = [p["id"]]
+            rec["material"] = str(mat)
+            rec["colors"] = [col_hex]
+            rec["multi_color"] = False
+            rec["hidden"] = bool(flags.get("hidden"))
+            rec["parked"] = bool(flags.get("parked"))
+            rec["triangles_2d"] = list(tris_2d)
+            rec["subparts"] = [{"triangles_2d": tris_2d, "triangles_3d": tris_3d, "color_hex": col_hex}]
+            grouped[key] = rec
+            group_order.append(key)
+        else:
+            rec = grouped[key]
+            rec["part_ids"].append(p["id"])
+            if col_hex not in rec["colors"]:
+                rec["colors"].append(col_hex)
+                rec["multi_color"] = len(rec["colors"]) > 1
+            pb = p.get("bbox")
+            rb = rec.get("bbox")
+            if pb and rb and len(pb) == 6 and len(rb) == 6:
+                ub = [
+                    min(rb[0], pb[0]), min(rb[1], pb[1]), min(rb[2], pb[2]),
+                    max(rb[3], pb[3]), max(rb[4], pb[4]), max(rb[5], pb[5]),
+                ]
+                rec["bbox"] = ub
+                rec["center"] = [
+                    round((ub[0] + ub[3]) * 0.5, 3),
+                    round((ub[1] + ub[4]) * 0.5, 3),
+                    round((ub[2] + ub[5]) * 0.5, 3),
+                ]
+                rec["size"] = [
+                    round(ub[3] - ub[0], 3),
+                    round(ub[4] - ub[1], 3),
+                    round(ub[5] - ub[2], 3),
+                ]
+            rec["triangles_2d"].extend(tris_2d)
+            rec["subparts"].append({"triangles_2d": tris_2d, "triangles_3d": tris_3d, "color_hex": col_hex})
+
+    out = []
+    for k in group_order:
+        rec = grouped[k]
+        t2 = rec["triangles_2d"]
+        if len(t2) > 6000:
+            step = max(1, len(t2) // 6000)
+            rec["triangles_2d"] = t2[::step]
+        out.append(rec)
+    return out
+
+
 def analyze_mesh_subparts(buf, part_meta=None):
     """Decompose a binary assembly mesh buffer into connected triangle shells.
 
-    Returns shell metadata including `seed_tri`, `n_tris`, `bbox`, `size_mm`,
+    Returns shell metadata including `seed_tri`, `n_tris`, `bbox`, `center`, `size_mm`,
     `is_main_shell`, `likely_support`, and a ready-to-persist `hide_item` dict
-    compatible with `/api/assembly/hidden-subregions`.
+    compatible with `/api/assembly/hidden-subregions`. Applies live `asm_mat` transforms.
     """
     if not buf or len(buf) < 8:
         return {"ok": False, "error": "empty mesh buffer", "shells": []}
-    n_verts, n_idxs = struct.unpack_from("<II", buf, 0)
-    if n_verts <= 0:
-        return {"ok": True, "n_tris": 0, "shell_count": 0, "shells": []}
-    v_bytes = n_verts * 12
-    verts = array.array("f")
-    verts.frombytes(buf[8:8 + v_bytes])
-    if n_idxs > 0:
-        idxs = array.array("I")
-        idxs.frombytes(buf[8 + v_bytes:8 + v_bytes + n_idxs * 4])
-        n_tris = n_idxs // 3
-    else:
-        idxs = None
-        n_tris = n_verts // 3
+    tris = unpack_world_triangles(buf, part_meta=part_meta)
+    n_tris = len(tris)
     if n_tris <= 0:
         return {"ok": True, "n_tris": 0, "shell_count": 0, "shells": []}
 
-    # Weld coincident vertices at 0.02 mm so split-normal meshes connect cleanly
+    # Weld coincident world vertices at 0.02 mm so split-normal meshes connect cleanly
     weld_map = {}
-    v_weld = [0] * n_verts
+    tri_weld = []
     next_w = 0
-    for vi in range(n_verts):
-        o = vi * 3
-        k = (round(verts[o] * 50.0), round(verts[o + 1] * 50.0), round(verts[o + 2] * 50.0))
-        wid = weld_map.get(k)
-        if wid is None:
-            wid = next_w
-            weld_map[k] = wid
-            next_w += 1
-        v_weld[vi] = wid
+    for p0, p1, p2 in tris:
+        w = []
+        for vx, vy, vz in (p0, p1, p2):
+            k = (round(vx * 50.0), round(vy * 50.0), round(vz * 50.0))
+            wid = weld_map.get(k)
+            if wid is None:
+                wid = next_w
+                weld_map[k] = wid
+                next_w += 1
+            w.append(wid)
+        tri_weld.append((w[0], w[1], w[2]))
 
     parent = list(range(next_w))
 
@@ -1443,30 +1652,20 @@ def analyze_mesh_subparts(buf, part_meta=None):
             else:
                 parent[ra] = rb
 
-    for ti in range(n_tris):
-        if idxs is not None:
-            i0, i1, i2 = idxs[ti * 3], idxs[ti * 3 + 1], idxs[ti * 3 + 2]
-        else:
-            i0, i1, i2 = ti * 3, ti * 3 + 1, ti * 3 + 2
-        w0, w1, w2 = v_weld[i0], v_weld[i1], v_weld[i2]
+    for w0, w1, w2 in tri_weld:
         _union(w0, w1)
         _union(w1, w2)
 
     comp = {}
-    for ti in range(n_tris):
-        if idxs is not None:
-            i0, i1, i2 = idxs[ti * 3], idxs[ti * 3 + 1], idxs[ti * 3 + 2]
-        else:
-            i0, i1, i2 = ti * 3, ti * 3 + 1, ti * 3 + 2
-        r = _find(v_weld[i0])
+    for ti, (p0, p1, p2) in enumerate(tris):
+        r = _find(tri_weld[ti][0])
         c = comp.get(r)
         if c is None:
-            x0, y0, z0 = verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]
+            x0, y0, z0 = p0
             c = [ti, 0, x0, y0, z0, x0, y0, z0]
             comp[r] = c
         c[1] += 1
-        for vi in (i0, i1, i2):
-            vx, vy, vz = verts[vi * 3], verts[vi * 3 + 1], verts[vi * 3 + 2]
+        for vx, vy, vz in (p0, p1, p2):
             if vx < c[2]:
                 c[2] = vx
             if vy < c[3]:
@@ -1500,6 +1699,7 @@ def analyze_mesh_subparts(buf, part_meta=None):
             "seed_tri": seed_tri,
             "n_tris": tri_cnt,
             "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
+            "center": [round((x0 + x1) * 0.5, 3), round((y0 + y1) * 0.5, 3), round((z0 + z1) * 0.5, 3)],
             "size_mm": [sx, sy, sz],
             "is_main_shell": is_main,
             "likely_support": likely_support,

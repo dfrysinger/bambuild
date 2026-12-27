@@ -1,13 +1,11 @@
 """Isometric 3D and 2D Pillow thumbnail rendering for build plates."""
-import array
 import hashlib
 import io
 import math
 import os
-import struct
 import zipfile
 
-from workspace import assembly, layout, threemf
+from workspace import assembly, layout
 
 
 def _thumb_cache_dir():
@@ -365,108 +363,27 @@ _render_plate_thumb_png = render_plate_thumb_png
 
 def _extract_part_triangles_3d(p, buf, large_cap=12000, small_cap=4000):
     """Extract area-filtered 3D triangles (with live `asm_mat` delta & `PCOL` vertex paint) from one part buffer."""
-    if not buf or len(buf) < 8:
+    # Pre-stride massive sculpts (>80k triangles) to ~50k candidates via shared unpacker
+    # while keeping CAD meshes intact.
+    raw_tris = assembly.unpack_world_triangles(buf, part_meta=p, max_tris=80000, include_pcol=True)
+    if not raw_tris:
         return []
-    nv, ni = struct.unpack_from("<II", buf, 0)
-    v_end = 8 + nv * 12
-    if len(buf) < v_end:
-        return []
-
-    rel = None
-    cur_m = p.get("asm_mat")
-    buf_m = p.get("buf_mat")
-    if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
-        if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
-            inv_b = threemf.mat_inv(buf_m)
-            if inv_b is not None:
-                rel = threemf.mat_mul(cur_m, inv_b)
-
-    verts = array.array("f")
-    verts.frombytes(buf[8:v_end])
-    if rel is not None:
-        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
-        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
-        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
-        def _vtx(idx):
-            b = idx * 3
-            x, y, z = verts[b], verts[b + 1], verts[b + 2]
-            return (
-                m0 * x + m1 * y + m2 * z + m3,
-                m4 * x + m5 * y + m6 * z + m7,
-                m8 * x + m9 * y + m10 * z + m11,
-            )
-    else:
-        def _vtx(idx):
-            b = idx * 3
-            return (verts[b], verts[b + 1], verts[b + 2])
-
-    i_end = v_end + (ni * 4 if ni > 0 else 0)
-    pcol_off = None
-    pcol_n = 0
-    if len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
-        pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
-        if len(buf) >= i_end + 8 + pcol_n * 3:
-            pcol_off = i_end + 8
-
     large_3d = []
     small_3d = []
-    if ni > 0 and len(buf) >= i_end:
-        idxs = array.array("I")
-        idxs.frombytes(buf[v_end:i_end])
-        n_tris = ni // 3
-        # On massive sculpts (>80k triangles, e.g. 3M-tri helmets), pre-stride to ~50k candidates
-        # so thumbnails render in <60ms instead of 3+ seconds while keeping CAD meshes (<80k) 100% intact.
-        scan_step = max(1, n_tris // 50000) if n_tris > 80000 else 1
-        for t_idx in range(0, n_tris, scan_step):
-            ti = t_idx * 3
-            i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
-            if i0 >= nv or i1 >= nv or i2 >= nv:
-                continue
-            p0 = _vtx(i0)
-            p1 = _vtx(i1)
-            p2 = _vtx(i2)
-            ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-            cx = ay * bz - az_ * by
-            cy = az_ * bx - ax * bz
-            cz = ax * by - ay * bx
-            a3_sq = cx * cx + cy * cy + cz * cz
-            if a3_sq < 0.0004:
-                continue
-            if pcol_off is not None and t_idx < pcol_n:
-                co = pcol_off + t_idx * 3
-                tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
-            else:
-                tri = (p0, p1, p2)
-            if a3_sq >= 0.25:
-                large_3d.append(tri)
-            else:
-                small_3d.append(tri)
-    else:
-        n_tris = nv // 3
-        scan_step = max(1, n_tris // 50000) if n_tris > 80000 else 1
-        for t_idx in range(0, n_tris, scan_step):
-            v0 = t_idx * 3
-            p0 = _vtx(v0)
-            p1 = _vtx(v0 + 1)
-            p2 = _vtx(v0 + 2)
-            ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-            cx = ay * bz - az_ * by
-            cy = az_ * bx - ax * bz
-            cz = ax * by - ay * bx
-            a3_sq = cx * cx + cy * cy + cz * cz
-            if a3_sq < 0.0004:
-                continue
-            if pcol_off is not None and t_idx < pcol_n:
-                co = pcol_off + t_idx * 3
-                tri = (p0, p1, p2, (buf[co], buf[co + 1], buf[co + 2]))
-            else:
-                tri = (p0, p1, p2)
-            if a3_sq >= 0.25:
-                large_3d.append(tri)
-            else:
-                small_3d.append(tri)
+    for tri in raw_tris:
+        p0, p1, p2 = tri[0], tri[1], tri[2]
+        ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+        cx = ay * bz - az_ * by
+        cy = az_ * bx - ax * bz
+        cz = ax * by - ay * bx
+        a3_sq = cx * cx + cy * cy + cz * cz
+        if a3_sq < 0.0004:
+            continue
+        if a3_sq >= 0.25:
+            large_3d.append(tri)
+        else:
+            small_3d.append(tri)
 
     if len(large_3d) > large_cap:
         l_step = max(1, len(large_3d) // large_cap)
@@ -540,46 +457,15 @@ def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None)
     """Render a zoomed-in isometric 3D PNG thumbnail directly from a .3mf/.stl/.obj file."""
     ap = os.path.abspath(os.path.expanduser(path))
     if ap.lower().endswith(".3mf"):
-        if parts_reader is None:
-            from workspace.plate_ops import _read_3mf_parts_for_layout
-            parts_reader = _read_3mf_parts_for_layout
-        objs = parts_reader(ap, plate_num)
+        reader = parts_reader or assembly.read_3mf_parts_for_layout
+        objs = reader(ap, plate_num)
         return render_plate_thumb_png(objs, size=size)
     asm = assembly.load(ap, plate_num=plate_num)
     parts = asm.get("parts") or []
     buffers = asm.get("buffers") or {}
     objs = []
     for p in parts:
-        buf = buffers.get(p["id"])
-        t3 = []
-        if buf and len(buf) >= 8:
-            nv, ni = struct.unpack_from("<II", buf, 0)
-            v_end = 8 + nv * 12
-            if len(buf) >= v_end:
-                verts = array.array("f")
-                verts.frombytes(buf[8:v_end])
-                if ni > 0 and len(buf) >= v_end + ni * 4:
-                    idxs = array.array("I")
-                    idxs.frombytes(buf[v_end:v_end + ni * 4])
-                    step = max(1, (ni // 3) // 1800)
-                    for ti in range(0, ni - 2, 3 * step):
-                        i0, i1, i2 = idxs[ti], idxs[ti + 1], idxs[ti + 2]
-                        if i0 < nv and i1 < nv and i2 < nv:
-                            t3.append([
-                                (verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]),
-                                (verts[i1 * 3], verts[i1 * 3 + 1], verts[i1 * 3 + 2]),
-                                (verts[i2 * 3], verts[i2 * 3 + 1], verts[i2 * 3 + 2]),
-                            ])
-                else:
-                    nt = nv // 3
-                    step = max(1, nt // 1800)
-                    for ti in range(0, nt, step):
-                        b = ti * 9
-                        t3.append([
-                            (verts[b], verts[b + 1], verts[b + 2]),
-                            (verts[b + 3], verts[b + 4], verts[b + 5]),
-                            (verts[b + 6], verts[b + 7], verts[b + 8]),
-                        ])
+        t3 = assembly.unpack_world_triangles(buffers.get(p["id"]), part_meta=p, max_tris=1800)
         objs.append({
             "hidden": bool(p.get("hidden")),
             "bbox": p.get("bbox"),

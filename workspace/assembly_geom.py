@@ -5,11 +5,9 @@ buffers (`<II` header + Float32 vertices + optional Uint32 indices) with live `a
 deltas so LLMs and CLI scripts can inspect planar faces/holes, lay parts flat, mate faces
 flush with concentric hole alignment, and swing 1-DOF hinges without a browser tab.
 """
-import array
 import math
-import struct
 
-from workspace import threemf
+from workspace import assembly
 
 
 def _v_sub(a, b):
@@ -98,61 +96,7 @@ def _quat_rotate_vec(q, v):
 
 def _unpack_world_triangles(buf, part_meta=None, max_tris=60000):
     """Return list of `(p0, p1, p2)` CAD-space triangles applying live `asm_mat` delta."""
-    if not buf or len(buf) < 8:
-        return []
-    nv, ni = struct.unpack_from("<II", buf, 0)
-    v_end = 8 + nv * 12
-    if nv <= 0 or len(buf) < v_end:
-        return []
-
-    rel = None
-    meta = part_meta if isinstance(part_meta, dict) else {}
-    cur_m = meta.get("asm_mat")
-    buf_m = meta.get("buf_mat")
-    if cur_m and buf_m and len(cur_m) == 16 and len(buf_m) == 16:
-        if any(abs(a - b) > 1e-6 for a, b in zip(cur_m, buf_m)):
-            inv_b = threemf.mat_inv(buf_m)
-            if inv_b is not None:
-                rel = threemf.mat_mul(cur_m, inv_b)
-
-    verts = array.array("f")
-    verts.frombytes(buf[8:v_end])
-    if rel is not None:
-        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
-        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
-        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
-
-        def _vtx(i):
-            b = i * 3
-            x, y, z = verts[b], verts[b + 1], verts[b + 2]
-            return (
-                m0 * x + m1 * y + m2 * z + m3,
-                m4 * x + m5 * y + m6 * z + m7,
-                m8 * x + m9 * y + m10 * z + m11,
-            )
-    else:
-        def _vtx(i):
-            b = i * 3
-            return (verts[b], verts[b + 1], verts[b + 2])
-
-    tris = []
-    if ni > 0 and len(buf) >= v_end + ni * 4:
-        idxs = array.array("I")
-        idxs.frombytes(buf[v_end:v_end + ni * 4])
-        n_tris = ni // 3
-        step = max(1, n_tris // max_tris) if n_tris > max_tris else 1
-        for ti in range(0, n_tris, step):
-            b = ti * 3
-            i0, i1, i2 = idxs[b], idxs[b + 1], idxs[b + 2]
-            if i0 < nv and i1 < nv and i2 < nv:
-                tris.append((_vtx(i0), _vtx(i1), _vtx(i2)))
-    else:
-        n_tris = nv // 3
-        step = max(1, n_tris // max_tris) if n_tris > max_tris else 1
-        for ti in range(0, n_tris, step):
-            b = ti * 3
-            tris.append((_vtx(b), _vtx(b + 1), _vtx(b + 2)))
-    return tris
+    return assembly.unpack_world_triangles(buf, part_meta=part_meta, max_tris=max_tris)
 
 
 def _direction_label(n):
@@ -357,11 +301,22 @@ def extract_part_features(buf, part_meta=None, max_faces=12):
     faces = []
     all_holes = []
     for idx_f, m in enumerate(merged[:max_faces]):
+        fx0 = fy0 = fz0 = float("inf")
+        fx1 = fy1 = fz1 = float("-inf")
+        for p0, p1, p2 in m["tris"]:
+            for px, py, pz in (p0, p1, p2):
+                if px < fx0: fx0 = px
+                if py < fy0: fy0 = py
+                if pz < fz0: fz0 = pz
+                if px > fx1: fx1 = px
+                if py > fy1: fy1 = py
+                if pz > fz1: fz1 = pz
         loops = _detect_face_circular_loops(m["tris"], m["n"], m["c"])
         f_rec = {
             "face_idx": idx_f,
             "normal": [round(m["n"][0], 5), round(m["n"][1], 5), round(m["n"][2], 5)],
             "centroid": [round(m["c"][0], 3), round(m["c"][1], 3), round(m["c"][2], 3)],
+            "bbox": [round(fx0, 3), round(fy0, 3), round(fz0, 3), round(fx1, 3), round(fy1, 3), round(fz1, 3)],
             "area_mm2": round(m["area"], 2),
             "direction": _direction_label(m["n"]),
             "holes": loops,
@@ -400,8 +355,12 @@ _DIR_VECTORS = {
 }
 
 
-def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None):
-    """Compute quaternion & pivot to rotate a chosen face flat onto CAD -Z (build plate)."""
+def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None, drop_to_bed=False):
+    """Compute quaternion & pivot to rotate a chosen face flat onto CAD -Z (build plate).
+
+    When `drop_to_bed=True`, rotates the part's world vertices by the computed quaternion about
+    `pivot` and sets `dz_mm = -min_z` so the part seats flush at `Z = 0.0`.
+    """
     feat = extract_part_features(buf, part_meta=part_meta, max_faces=16)
     if not feat.get("ok") or not feat.get("faces"):
         raise ValueError("no planar faces found on part")
@@ -428,6 +387,19 @@ def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None):
 
     n_cur = tuple(chosen["normal"])
     q = _quat_from_unit_vectors(n_cur, (0.0, 0.0, -1.0))
+    pivot = tuple(feat["center"])
+    dz_mm = 0.0
+    if drop_to_bed:
+        tris = assembly.unpack_world_triangles(buf, part_meta=part_meta, max_tris=60000)
+        min_z = float("inf")
+        for p0, p1, p2 in tris:
+            for pt in (p0, p1, p2):
+                rz = pivot[2] + _quat_rotate_vec(q, _v_sub(pt, pivot))[2]
+                if rz < min_z:
+                    min_z = rz
+        if min_z != float("inf"):
+            dz_mm = round(-min_z, 4)
+
     return {
         "ok": True,
         "face_idx": chosen["face_idx"],
@@ -441,7 +413,7 @@ def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None):
             "pivot": feat["center"],
             "dx_mm": 0.0,
             "dy_mm": 0.0,
-            "dz_mm": 0.0,
+            "dz_mm": dz_mm,
         },
     }
 
@@ -553,62 +525,169 @@ def solve_mate_faces(
     }
 
 
-def detect_hinges(parts_with_bufs, moving_part_ids):
-    """Detect coaxial 1-DOF shared bolt-hole hinge axes between moving parts and stationary neighbors."""
+def _faces_contact_score(fa, fb, max_gap_mm=1.5, min_opp_dot=-0.985):
+    """Return `(signed_sep, score)` if opposing planar faces `(fa, fb)` contact front-to-front, else None."""
+    na = _v_norm(tuple(fa["normal"]))
+    nb = _v_norm(tuple(fb["normal"]))
+    if _v_dot(na, nb) > min_opp_dot:
+        return None
+    signed_sep = _v_dot(_v_sub(tuple(fa["centroid"]), tuple(fb["centroid"])), nb)
+    if signed_sep < -0.08 or signed_sep > float(max_gap_mm):
+        return None
+    ba = fa.get("bbox")
+    bb = fb.get("bbox")
+    if not ba or not bb or len(ba) < 6 or len(bb) < 6:
+        return None
+    if (
+        ba[3] < bb[0] - 2.5 or ba[0] > bb[3] + 2.5
+        or ba[4] < bb[1] - 2.5 or ba[1] > bb[4] + 2.5
+        or ba[5] < bb[2] - 2.5 or ba[2] > bb[5] + 2.5
+    ):
+        return None
+    ov_x = max(0.0, min(ba[3], bb[3]) - max(ba[0], bb[0]))
+    ov_y = max(0.0, min(ba[4], bb[4]) - max(ba[1], bb[1]))
+    ov_z = max(0.0, min(ba[5], bb[5]) - max(ba[2], bb[2]))
+    dims = sorted((ov_x, ov_y, ov_z), reverse=True)
+    ov_area = dims[0] * dims[1]
+    if ov_area < 4.0:
+        return None
+    sep = abs(signed_sep)
+    score = ov_area / (1.0 + sep * 4.0) + min(float(fa.get("area_mm2") or 0.0), float(fb.get("area_mm2") or 0.0)) * 0.15
+    return sep, score
+
+
+def _match_face_holes(fa, fb, axis_n, max_dr=0.45, max_radial_err=0.85):
+    """Match concentric circular holes between two faces along `axis_n` within tight JS-parity tolerances."""
+    ha_list = [h for h in (fa.get("holes") or ()) if h.get("kind") == "hole"] or list(fa.get("holes") or ())
+    hb_list = [h for h in (fb.get("holes") or ()) if h.get("kind") == "hole"] or list(fb.get("holes") or ())
+    if not ha_list or not hb_list:
+        return []
+    matches = []
+    used_b = set()
+    for ha in ha_list:
+        ca = tuple(ha["center"])
+        best_j = None
+        best_err = max_radial_err
+        for j, hb in enumerate(hb_list):
+            if j in used_b:
+                continue
+            if abs(ha["radius_mm"] - hb["radius_mm"]) > max_dr:
+                continue
+            diff = _v_sub(tuple(hb["center"]), ca)
+            axial = _v_dot(diff, axis_n)
+            perp = _v_sub(diff, _v_scale(axis_n, axial))
+            radial_err = math.sqrt(_v_dot(perp, perp))
+            if radial_err <= best_err:
+                best_err = radial_err
+                best_j = j
+        if best_j is not None:
+            used_b.add(best_j)
+            matches.append((ha, hb_list[best_j], best_err))
+    return matches
+
+
+def detect_hinges(parts_with_bufs, moving_part_ids, require_contact=True, max_gap_mm=1.5):
+    """Detect coaxial 1-DOF shared bolt-hole hinge axes between moving parts and stationary neighbors.
+
+    Matches `snap_geometry.js:findSharedHingePivots` semantics when `require_contact=True`:
+      - Requires opposing front-to-front contacting faces (`gap <= max_gap_mm`, default 1.5 mm).
+      - Uses tight tolerances (`dr <= 0.45 mm`, `radial_err <= 0.85 mm`).
+      - Enforces strictly 1 matched hole per contacting face pair (2+ aligned holes = rigid lock).
+    """
     move_set = set(moving_part_ids or ())
     if not move_set:
         return []
-    moving_holes = []
-    other_holes = []
+    moving_feats = []
+    other_feats = []
     for p, buf in parts_with_bufs:
         if not buf or p.get("hidden"):
             continue
-        feat = extract_part_features(buf, part_meta=p, max_faces=10)
-        for h in feat.get("holes") or ():
-            rec = dict(h, part_id=feat["part_id"], part_name=feat["name"])
-            if p.get("id") in move_set:
-                moving_holes.append(rec)
-            else:
-                other_holes.append(rec)
+        feat = extract_part_features(buf, part_meta=p, max_faces=12)
+        if not feat.get("ok"):
+            continue
+        if p.get("id") in move_set:
+            moving_feats.append(feat)
+        else:
+            other_feats.append(feat)
 
     hinges = []
-    for ha in moving_holes:
-        ca = tuple(ha["center"])
-        aa = _v_norm(tuple(ha["axis"]))
-        for hb in other_holes:
-            cb = tuple(hb["center"])
-            ab = _v_norm(tuple(hb["axis"]))
-            if abs(_v_dot(aa, ab)) < 0.96:
-                continue
-            if abs(ha["radius_mm"] - hb["radius_mm"]) > 0.75:
-                continue
-            diff = _v_sub(cb, ca)
-            axial = _v_dot(diff, aa)
-            perp = _v_sub(diff, _v_scale(aa, axial))
-            radial_err = math.sqrt(_v_dot(perp, perp))
-            if radial_err <= 1.5 and abs(axial) <= 45.0:
-                mid = _v_add(ca, _v_scale(diff, 0.5))
-                # Deduplicate near-identical hinge axes
-                dup = False
-                for ex in hinges:
-                    ex_p = tuple(ex["pivot"])
-                    ex_a = tuple(ex["axis"])
-                    if abs(_v_dot(aa, ex_a)) > 0.97:
-                        d2 = _v_sub(mid, ex_p)
-                        p2 = _v_sub(d2, _v_scale(ex_a, _v_dot(d2, ex_a)))
-                        if math.sqrt(_v_dot(p2, p2)) <= 2.0:
-                            dup = True
-                            break
-                if not dup:
-                    hinges.append({
-                        "hinge_idx": len(hinges),
-                        "pivot": [round(mid[0], 3), round(mid[1], 3), round(mid[2], 3)],
-                        "axis": [round(aa[0], 5), round(aa[1], 5), round(aa[2], 5)],
-                        "radius_mm": round((ha["radius_mm"] + hb["radius_mm"]) * 0.5, 3),
-                        "radial_err_mm": round(radial_err, 3),
-                        "moving_part_id": ha["part_id"],
-                        "target_part_id": hb["part_id"],
-                    })
+
+    def _add_hinge(mid, axis_v, radius_mm, radial_err, gap_mm, moving_pid, target_pid):
+        for ex in hinges:
+            ex_p = tuple(ex["pivot"])
+            ex_a = tuple(ex["axis"])
+            if abs(_v_dot(axis_v, ex_a)) > 0.97:
+                d2 = _v_sub(mid, ex_p)
+                p2 = _v_sub(d2, _v_scale(ex_a, _v_dot(d2, ex_a)))
+                if math.sqrt(_v_dot(p2, p2)) <= 1.5:
+                    return
+        hinges.append({
+            "hinge_idx": len(hinges),
+            "pivot": [round(mid[0], 3), round(mid[1], 3), round(mid[2], 3)],
+            "axis": [round(axis_v[0], 5), round(axis_v[1], 5), round(axis_v[2], 5)],
+            "radius_mm": round(radius_mm, 3),
+            "radial_err_mm": round(radial_err, 3),
+            "gap_mm": round(gap_mm, 3),
+            "moving_part_id": moving_pid,
+            "target_part_id": target_pid,
+        })
+
+    if require_contact:
+        for mf in moving_feats:
+            for tf in other_feats:
+                best_pair = None
+                for fa in mf.get("faces") or ():
+                    for fb in tf.get("faces") or ():
+                        hit = _faces_contact_score(fa, fb, max_gap_mm=max_gap_mm)
+                        if hit is not None:
+                            sep, score = hit
+                            if best_pair is None or score > best_pair[0]:
+                                best_pair = (score, sep, fa, fb)
+                if best_pair is None:
+                    continue
+                _, sep, fa, fb = best_pair
+                nb = _v_norm(tuple(fb["normal"]))
+                matches = _match_face_holes(fa, fb, nb, max_dr=0.45, max_radial_err=0.85)
+                # Strictly 1 matched hole per contacting face pair (2+ = rigid multi-bolt lock)
+                if len(matches) != 1:
+                    continue
+                ha, hb, radial_err = matches[0]
+                ca = tuple(ha["center"])
+                cb = tuple(hb["center"])
+                mid = _v_add(ca, _v_scale(_v_sub(cb, ca), 0.5))
+                _add_hinge(
+                    mid, nb,
+                    (ha["radius_mm"] + hb["radius_mm"]) * 0.5,
+                    radial_err, sep,
+                    mf["part_id"], tf["part_id"],
+                )
+        return hinges
+
+    # Explicit non-contact mode (`require_contact=False`): coaxial holes within 45 mm axial span
+    for mf in moving_feats:
+        for tf in other_feats:
+            for fa in mf.get("faces") or ():
+                na = _v_norm(tuple(fa["normal"]))
+                for fb in tf.get("faces") or ():
+                    nb = _v_norm(tuple(fb["normal"]))
+                    if abs(_v_dot(na, nb)) < 0.985:
+                        continue
+                    axial_gap = abs(_v_dot(_v_sub(tuple(fa["centroid"]), tuple(fb["centroid"])), nb))
+                    if axial_gap > 45.0:
+                        continue
+                    matches = _match_face_holes(fa, fb, nb, max_dr=0.45, max_radial_err=0.85)
+                    if len(matches) != 1:
+                        continue
+                    ha, hb, radial_err = matches[0]
+                    ca = tuple(ha["center"])
+                    cb = tuple(hb["center"])
+                    mid = _v_add(ca, _v_scale(_v_sub(cb, ca), 0.5))
+                    _add_hinge(
+                        mid, nb,
+                        (ha["radius_mm"] + hb["radius_mm"]) * 0.5,
+                        radial_err, axial_gap,
+                        mf["part_id"], tf["part_id"],
+                    )
     return hinges
 
 
