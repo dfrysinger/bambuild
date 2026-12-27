@@ -467,6 +467,16 @@ export function createAssemblyTools(opts) {
     return (1 - identityDot) > 1e-5 || Math.abs(poseDz) > 1e-3;
   }
 
+  function syncPoseGizmoVisibility() {
+    const view = viewForWorld(poseWorld);
+    if (!view) return;
+    if (!poseDockOpen || poseLayFlatPick || !posePartIds.length) {
+      view.hideTransformGizmo?.();
+    } else {
+      view.showTransformGizmo?.(posePartIds, { showZLift: poseWorld === 'assembly' });
+    }
+  }
+
   function openPoseDock(ids, world = null) {
     const st = getState();
     const targetWorld = world || (st?.world === 'print' ? 'print' : 'assembly');
@@ -489,7 +499,7 @@ export function createAssemblyTools(opts) {
     posePivotCad = computeGroupCenterCadForWorld(expanded, targetWorld);
     poseDockOpen = true;
     view.selectParts(expanded);
-    view.showTransformGizmo?.(expanded, { showZLift: targetWorld === 'assembly' });
+    syncPoseGizmoVisibility();
     $('sel-float-chip')?.classList.add('hidden');
     onRenderPrintSelectionUI?.();
     renderPoseDock();
@@ -593,6 +603,7 @@ export function createAssemblyTools(opts) {
     if (!poseDockOpen || !poseLayFlatPick) return;
     if (!hit || !hit.normalCad) {
       poseLayFlatPick = false;
+      syncPoseGizmoVisibility();
       renderPoseDock();
       return;
     }
@@ -608,6 +619,7 @@ export function createAssemblyTools(opts) {
     poseQuat.premultiply(qFlat).normalize();
     poseLayFlatPick = false;
     applyLivePosePreview();
+    syncPoseGizmoVisibility();
     renderPoseDock();
     onSnapChanged?.();
     toast('Laid face flat', 1200);
@@ -637,6 +649,7 @@ export function createAssemblyTools(opts) {
     dock.querySelector('#ap-done').onclick = () => commitPoseAndClose();
     dock.querySelector('#ap-lay-flat').onclick = () => {
       poseLayFlatPick = !poseLayFlatPick;
+      syncPoseGizmoVisibility();
       renderPoseDock();
       if (poseLayFlatPick) toast('Tap a face to lay flat', 1400);
     };
@@ -645,6 +658,7 @@ export function createAssemblyTools(opts) {
       const qFlip = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
       poseQuat.premultiply(qFlip).normalize();
       applyLivePosePreview();
+      syncPoseGizmoVisibility();
       renderPoseDock();
       onSnapChanged?.();
     };
@@ -654,6 +668,7 @@ export function createAssemblyTools(opts) {
         poseQuat.identity();
         poseDz = 0;
         applyLivePosePreview();
+        syncPoseGizmoVisibility();
         renderPoseDock();
         onSnapChanged?.();
         toast('Reset rotation', 1100);
@@ -661,6 +676,9 @@ export function createAssemblyTools(opts) {
         const tgts = buildObjectTargetsForWorld(posePartIds, 'assembly');
         closePoseDock({ revert: true });
         await commitAssembleTransforms(tgts.map((t) => ({ ...t, reset: true })), 'Reset part pose');
+      } else {
+        syncPoseGizmoVisibility();
+        renderPoseDock();
       }
     };
   }
