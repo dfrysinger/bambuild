@@ -1055,9 +1055,12 @@ export function bindViewportInput() {
           const hasRot = (1 - Math.abs(qTotal.w)) > 1e-7;
           const du = solved.x - ctx.initU;
           const dv = solved.y - ctx.initV;
+          const targetGap = Number(ctx.centerGap) || 0;
           const dn = pulledOffWall
             ? rawN
-            : (nav.contactUseBedRay ? 0 : ((solved.snapKey || solved.spinDeg != null) ? -ctx.initGap : 0));
+            : ((solved.snapKey || solved.spinDeg != null)
+              ? (targetGap - ctx.initGap)
+              : (nav.contactUseBedRay ? 0 : 0));
           const dCad = ctx.uAxis.clone().multiplyScalar(du)
             .addScaledVector(ctx.vAxis, dv)
             .addScaledVector(ctx.nBCad, dn);

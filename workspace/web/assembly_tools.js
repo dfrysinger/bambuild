@@ -8,6 +8,7 @@ import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
   computeSmartMateRotationRad,
+  computeSlotCenterGap,
   projectHullBoundsCad,
   projectCirclesCad,
   projectSeamsCad,
@@ -793,7 +794,7 @@ export function createAssemblyTools(opts) {
   }
   initSnapRotHandle();
 
-  function computeOneShotMateTransform(pickA, pickB, profA, profB, mode) {
+  function computeOneShotMateTransform(pickA, pickB, profA, profB, mode, movingIds = [], targetIds = []) {
     const pA = new THREE.Vector3(...pickA.pointCad);
     const pB = new THREE.Vector3(...pickB.pointCad);
     if (mode === 'point') {
@@ -904,7 +905,16 @@ export function createAssemblyTools(opts) {
       }
     }
 
+    // Automatic Width-Mate / Tongue-in-Cheek centering: if mating a fork/slot onto a tongue,
+    // split the clearance evenly on BOTH sides instead of slamming one cheek to 0.0mm!
+    const meshesA = (movingIds || []).map((id) => asmView.partMeshes.get(id)?.mesh).filter((m) => m && m.visible);
+    const meshesB = (targetIds || []).map((id) => asmView.partMeshes.get(id)?.mesh).filter((m) => m && m.visible);
+    const slotGap = (meshesA.length && meshesB.length && pickA.pointWorld && pickA.normalWorld && pickB.pointWorld && pickB.normalWorld)
+      ? computeSlotCenterGap(meshesA, pickA.pointWorld, pickA.normalWorld, meshesB, pickB.pointWorld, pickB.normalWorld)
+      : 0;
+
     const d = pB.clone()
+      .addScaledVector(nB, slotGap)
       .addScaledVector(uAxis, slideU)
       .addScaledVector(vAxis, slideV)
       .sub(pA);
@@ -915,6 +925,7 @@ export function createAssemblyTools(opts) {
       dy: d.y,
       dz: d.z,
       lockedHoles,
+      centeredSlot: slotGap > 0.01,
     };
   }
 
@@ -957,7 +968,7 @@ export function createAssemblyTools(opts) {
     const profB = mode === 'face'
       ? (asmView.analyzeSnapFace?.(targetIds, hit.pointWorld, hit.normalWorld) || null)
       : null;
-    const tf = computeOneShotMateTransform(pickA, hit, profA, profB, mode);
+    const tf = computeOneShotMateTransform(pickA, hit, profA, profB, mode, movingIds, targetIds);
     const tgts = buildObjectTargets(movingIds);
     const payload = tgts.map((t) => ({
       ...t,
@@ -974,7 +985,9 @@ export function createAssemblyTools(opts) {
       ? 'Snapped point-to-point'
       : (tf.lockedHoles >= 2
         ? `Mated faces · locked ${tf.lockedHoles} holes`
-        : (tf.lockedHoles === 1 ? 'Mated faces · aligned hole' : 'Mated faces — drag to position'));
+        : (tf.lockedHoles === 1
+          ? (tf.centeredSlot ? 'Centered in slot · aligned hole' : 'Mated faces · aligned hole')
+          : (tf.centeredSlot ? 'Centered in slot' : 'Mated faces — drag to position')));
     await commitAssembleTransforms(payload, msg);
   }
 

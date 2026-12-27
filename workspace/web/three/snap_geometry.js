@@ -1021,6 +1021,97 @@ export function findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm = 
 }
 
 /**
+ * Measure whether a face (pointWorld, normalWorld) on `meshes` has an opposing parallel wall
+ * directly in front of it (a slot/clevis cheek pair -> `slotWidth`) and/or directly behind it
+ * (a solid tongue/tab thickness -> `solidWidth`).
+ */
+function measureOpposingParallelWidths(meshes, pointWorld, normalWorld) {
+  if (!meshes?.length || !pointWorld || !normalWorld) return { slotWidth: null, solidWidth: null };
+  const n0 = normalWorld.clone().normalize();
+  const ref = Math.abs(n0.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+  const uW = new THREE.Vector3().crossVectors(n0, ref).normalize();
+  const vW = new THREE.Vector3().crossVectors(n0, uW).normalize();
+
+  // First find the 2D tangent bounds of the tapped face patch itself so we only match overlapping opposing walls!
+  const faces = extractMajorFlatFacesWorld(meshes, 24);
+  if (!faces.length) return { slotWidth: null, solidWidth: null };
+
+  const projectBox2D = (box) => {
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    const pt = new THREE.Vector3();
+    for (const bx of [box.min.x, box.max.x]) {
+      for (const by of [box.min.y, box.max.y]) {
+        for (const bz of [box.min.z, box.max.z]) {
+          pt.set(bx - pointWorld.x, by - pointWorld.y, bz - pointWorld.z);
+          const u = pt.dot(uW);
+          const v = pt.dot(vW);
+          if (u < minU) minU = u; if (u > maxU) maxU = u;
+          if (v < minV) minV = v; if (v > maxV) maxV = v;
+        }
+      }
+    }
+    return { minU, maxU, minV, maxV };
+  };
+
+  let selfFace = null;
+  let bestSelfDist = Infinity;
+  for (const f of faces) {
+    if (f.normalWorld.dot(n0) < 0.985) continue;
+    const dPlane = Math.abs(f.pointWorld.clone().sub(pointWorld).dot(n0));
+    if (dPlane > 0.35) continue;
+    const dPt = f.pointWorld.distanceTo(pointWorld);
+    if (dPt < bestSelfDist) {
+      bestSelfDist = dPt;
+      selfFace = f;
+    }
+  }
+  const self2D = selfFace ? projectBox2D(selfFace.box) : null;
+
+  let slotWidth = null;
+  let solidWidth = null;
+  for (const f of faces) {
+    if (f.normalWorld.dot(n0) > -0.985) continue;
+    const signedD = f.pointWorld.clone().sub(pointWorld).dot(n0);
+    const absD = Math.abs(signedD);
+    if (absD < 0.8 || absD > 35.0) continue;
+    if (self2D) {
+      const f2D = projectBox2D(f.box);
+      const ovU = Math.min(self2D.maxU, f2D.maxU) - Math.max(self2D.minU, f2D.minU);
+      const ovV = Math.min(self2D.maxV, f2D.maxV) - Math.max(self2D.minV, f2D.minV);
+      if (ovU < 2.0 || ovV < 2.0) continue;
+    }
+    if (signedD > 0) {
+      if (slotWidth == null || absD < slotWidth) slotWidth = absD;
+    } else if (solidWidth == null || absD < solidWidth) {
+      solidWidth = absD;
+    }
+  }
+  return { slotWidth, solidWidth };
+}
+
+/**
+ * Generalizable Width-Mate / Tongue-in-Cheek centering:
+ * If one part has an inner fork/slot (`slotWidth`) and the mating part has a solid tongue (`solidWidth`)
+ * with tight print clearance (`0.02 .. 2.5 mm`), return `+0.5 * (slotWidth - solidWidth)` along target
+ * normal `nB` so BOTH cheek gaps are dead-even! Otherwise returns `0`.
+ */
+export function computeSlotCenterGap(meshesA, pointWorldA, normalWorldA, meshesB, pointWorldB, normalWorldB) {
+  const wA = measureOpposingParallelWidths(meshesA, pointWorldA, normalWorldA);
+  const wB = measureOpposingParallelWidths(meshesB, pointWorldB, normalWorldB);
+  // Case 1: Fork/cheeks on A straddling solid tongue on B
+  if (wA.slotWidth != null && wB.solidWidth != null && wB.slotWidth == null) {
+    const clr = wA.slotWidth - wB.solidWidth;
+    if (clr >= 0.02 && clr <= 2.5) return 0.5 * clr;
+  }
+  // Case 2: Solid tongue on A entering fork/cheeks on B
+  if (wA.solidWidth != null && wA.slotWidth == null && wB.slotWidth != null) {
+    const clr = wB.slotWidth - wA.solidWidth;
+    if (clr >= 0.02 && clr <= 2.5) return 0.5 * clr;
+  }
+  return 0;
+}
+
+/**
  * Build a complete unified mated-plane drag & snap context from a pair of contacting/mated faces.
  * Shared identically by normal Assembly drag (when touching a neighbor face) and Face-to-Face Snap!
  */
@@ -1090,6 +1181,7 @@ export function buildPlaneSnapContext(
   const initU = pADelta.dot(uAxis);
   const initV = pADelta.dot(vAxis);
   const initGap = pADelta.dot(nBCad);
+  const centerGap = computeSlotCenterGap(dragMeshes, pointWorldA, normalWorldA, targetMeshes, pointWorldB, normalWorldB);
 
   const cadVecToThree = (v) => new THREE.Vector3(v.x, v.z, -v.y).normalize();
   const planePointWorld = pointWorldB.clone();
@@ -1109,6 +1201,7 @@ export function buildPlaneSnapContext(
     initU,
     initV,
     initGap,
+    centerGap,
     planePointWorld,
     planeNormalWorld,
     uAxisWorld,

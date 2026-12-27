@@ -199,9 +199,10 @@ export class AssemblyView {
     this.underFillLight.position.set(150, -140, -110);
     this.scene.add(this.underFillLight);
 
-    // Ground plane + build-plate reference grid (slightly below y=0 so bottom chamfers never Z-fight)
+    // Ground plane + build-plate reference grid (slightly below y=0 so bottom chamfers never Z-fight;
+    // depthWrite: false so selection glow & sub-part highlights stay 100% plane-agnostic below y=0!)
     const groundGeo = new THREE.PlaneGeometry(800, 800);
-    const groundMat = new THREE.ShadowMaterial({ opacity: BACKDROPS.studio.shadowOp });
+    const groundMat = new THREE.ShadowMaterial({ opacity: BACKDROPS.studio.shadowOp, depthWrite: false });
     this.ground = new THREE.Mesh(groundGeo, groundMat);
     this.ground.rotation.x = -Math.PI / 2;
     this.ground.position.y = -0.15;
@@ -212,10 +213,11 @@ export class AssemblyView {
     this.grid = new THREE.GridHelper(256, 16, BACKDROPS.studio.gridA, BACKDROPS.studio.gridB);
     this.grid.position.y = -0.12;
     if (Array.isArray(this.grid.material)) {
-      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = 1.0; });
+      this.grid.material.forEach((m) => { m.transparent = true; m.opacity = 1.0; m.depthWrite = false; });
     } else if (this.grid.material) {
       this.grid.material.transparent = true;
       this.grid.material.opacity = 1.0;
+      this.grid.material.depthWrite = false;
     }
     this.scene.add(this.grid);
     this.scene.add(this.toolOverlayGroup);
