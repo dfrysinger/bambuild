@@ -16,6 +16,7 @@ export function createPlatesUI(ctx) {
     onAssemblySelectParts, describePartFilament, onPrintSelectionChanged,
     isMultiSelectMode, onSetMultiSelectMode,
     onOpenRotateGizmo, isRotateGizmoOpen, isSubPartMode, onOpenProjectDetails,
+    onCanvasModeChange, onCanvasModeExit,
   } = ctx;
 
   const packOpts = {
@@ -2341,6 +2342,8 @@ export function createPlatesUI(ctx) {
     onOpenRotateGizmo,
     isRotateGizmoOpen,
     isSubPartMode,
+    onCanvasModeChange,
+    onCanvasModeExit,
   });
 
   initPlatesToolbar();

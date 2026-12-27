@@ -16,6 +16,7 @@ import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 import {
   acceptRevision,
   assemblyObjKey,
+  createModeCoordinator,
   describeAssemblySelection,
   escHtml,
   expandAssemblySelectionIds,
@@ -56,18 +57,57 @@ let asmEditQueue = Promise.resolve();
 let pendingAsmEditCount = 0;
 let loadedPlateKey = null;
 let multiSelectMode = false;
+let activeCanvasMode = 'idle'; // 'idle' | 'multi_select' | 'subpart' | 'pose' | 'snap_face' | 'snap_point' | 'measure' | 'steps' | 'dup' | 'scale'
+
+const canvasMode = createModeCoordinator({
+  idle: 'idle',
+  handlers: {
+    multi_select: { exit: () => _exitMultiSelectMode() },
+    subpart: { exit: () => exitSubPartDrill() },
+    pose: { exit: () => asmTools?.closePoseDock?.({ revert: true }) },
+    snap_face: { exit: () => asmTools?.closeSnapMode?.() },
+    snap_point: { exit: () => asmTools?.closeSnapMode?.() },
+    measure: { exit: () => asmTools?.closeMeasureMode?.() },
+    steps: { exit: () => asmTools?.closeStepsMode?.() },
+    dup: { exit: () => platesUI?.closeDupDock?.(true) },
+    scale: { exit: () => platesUI?.closeScaleDock?.(true, { revert: true }) },
+  },
+});
+
+function setCanvasMode(nextMode, payload) {
+  activeCanvasMode = canvasMode.setMode(nextMode, payload);
+  return activeCanvasMode;
+}
+
+function exitCanvasMode(expectedMode = null, opts = undefined) {
+  activeCanvasMode = canvasMode.exitMode(expectedMode, opts);
+  return activeCanvasMode;
+}
+
+function _exitMultiSelectMode() {
+  if (!multiSelectMode) return;
+  multiSelectMode = false;
+  platesUI?.renderSelectionUI?.();
+  renderContextChip();
+}
 
 function setMultiSelectMode(on) {
   const next = Boolean(on);
   if (multiSelectMode === next) return;
-  multiSelectMode = next;
   if (next) {
+    setCanvasMode('multi_select');
+    multiSelectMode = true;
     filamentStudio?.closePopover?.();
     platesUI?.closeContextMenu?.();
     asmTools?.closeContextMenu?.();
+    platesUI?.renderSelectionUI?.();
+    renderContextChip();
+  } else {
+    multiSelectMode = false;
+    exitCanvasMode('multi_select');
+    platesUI?.renderSelectionUI?.();
+    renderContextChip();
   }
-  platesUI?.renderSelectionUI?.();
-  renderContextChip();
 }
 let loadedPrintSig = null;
 let loadedGeometrySig = null;
@@ -544,6 +584,7 @@ function applySavedHiddenSubRegions({ resetUndo = true } = {}) {
   if (resetUndo) {
     subPartSel = null;
     subPartDrillActive = false;
+    exitCanvasMode('subpart');
     subPartUndoStack = [];
     asmView.setSubRegionHighlight?.(null);
   }
@@ -566,6 +607,7 @@ function exitSubPartDrill() {
   if (!subPartDrillActive && !subPartSel) return;
   subPartDrillActive = false;
   subPartSel = null;
+  exitCanvasMode('subpart');
   asmView.setSubRegionHighlight?.(null);
   printView.setSubRegionHighlight?.(null);
   renderContextChip();
@@ -598,6 +640,7 @@ function enterSubPartAt(cx, cy, world = null) {
       return true;
     }
   }
+  setCanvasMode('subpart');
   subPartDrillActive = true;
   subPartSel = { ...reg, world: w };
   view.selectParts([reg.partId]);
@@ -669,6 +712,7 @@ function hideSelectedSubRegion() {
     persistHiddenSubRegionItems(saved);
     subPartDrillActive = false;
     subPartSel = null;
+    exitCanvasMode('subpart');
     asmView.setSubRegionHighlight?.(null);
     toast(`Hid ${label.toLowerCase()} (Assembly View only)`, 1500);
     renderContextChip();
@@ -1018,6 +1062,7 @@ function resetTransientCanvasUI({ clearPrintSel = false, clearAsmSel = false } =
   filamentStudio?.closePopover?.();
   closePinPopover({ skipRender: true });
   closeColorMenu();
+  exitCanvasMode();
   multiSelectMode = false;
   asmGroupDrillKey = null;
   exitSubPartDrill();
@@ -2428,7 +2473,7 @@ function updatePlateViewControls() {
   else updateSliceLegend();
   // Show G-code drawer only in sliced views (close cleanly when switching to Model view or while loading!)
   const showGcode = showSlicerRails && !railsPending && gcodeInspector.isOpen();
-  if (pv === '3d_sliced' && multiSelectMode) multiSelectMode = false;
+  if (pv === '3d_sliced' && activeCanvasMode === 'multi_select') setMultiSelectMode(false);
   $('gcode-panel').classList.toggle('hidden', !showGcode);
   $('stage').classList.toggle('gcode-open', showGcode);
   $('btn-gcode-toggle').classList.toggle('active', showGcode);
@@ -4286,6 +4331,8 @@ asmTools = createAssemblyTools({
   getDrilledObjKey: () => asmGroupDrillKey,
   isMultiSelectMode: () => multiSelectMode,
   isSubPartMode: () => subPartDrillActive,
+  onCanvasModeChange: (mode) => setCanvasMode(mode),
+  onCanvasModeExit: (mode) => exitCanvasMode(mode),
   onOpenColorPicker: (ids, anchorEl) => {
     const first = filamentStudio.describePartFilament(ids[0], 'assembly');
     const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);
@@ -4372,14 +4419,6 @@ window.addEventListener('keydown', async (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (subPartDrillActive) {
-      exitSubPartDrill();
-      return;
-    }
-    if (multiSelectMode) {
-      setMultiSelectMode(false);
-      return;
-    }
     const cmPop = $('color-menu-pop');
     if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
     if (settingsUI?.isCodeModalOpen?.()) { settingsUI.closeCodeModal(); return; }
@@ -4387,12 +4426,10 @@ window.addEventListener('keydown', async (e) => {
     if (projectDetailsUI?.isOpen?.()) { projectDetailsUI.close(); return; }
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
-    if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
-    if (platesUI?.isScaleDockOpen()) { platesUI.closeScaleDock(true, { revert: true }); return; }
-    if (asmTools?.isPoseDockOpen?.()) { asmTools.closePoseDock({ revert: true }); return; }
-    if (asmTools?.isSnapModeOpen?.()) { asmTools.closeSnapMode(); return; }
-    if (asmTools?.isMeasureOpen?.()) { asmTools.closeMeasureMode(); return; }
-    if (asmTools?.isStepsOpen?.()) { asmTools.closeStepsMode(); return; }
+    if (activeCanvasMode !== 'idle') {
+      exitCanvasMode();
+      return;
+    }
     asmTools?.closeContextMenu?.();
     platesUI?.closeContextMenu();
     if (pendingPin) { closePinPopover(); return; }
@@ -4672,6 +4709,8 @@ platesUI = createPlatesUI({
   onOpenRotateGizmo: (ids) => asmTools?.openPoseDock?.(ids, 'print'),
   isRotateGizmoOpen: () => Boolean(asmTools?.isPoseDockOpen?.()),
   isSubPartMode: () => subPartDrillActive,
+  onCanvasModeChange: (mode) => setCanvasMode(mode),
+  onCanvasModeExit: (mode) => exitCanvasMode(mode),
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
   onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;

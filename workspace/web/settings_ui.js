@@ -44,6 +44,87 @@ function formatPlateHeading(plateNum, name) {
   return `Plate ${plateNum} · ${clean}`;
 }
 
+export function computeSettingsProjectSig(st) {
+  if (!st) return '';
+  const pr = st.selected_printer_id || '';
+  let base = '';
+  if (st.assembly_project_id) {
+    base = `proj:${st.assembly_project_id}`;
+  } else {
+    const firstPlate = Array.isArray(st.plates) && st.plates.length ? st.plates[0] : null;
+    if (firstPlate?.file) base = `file:${firstPlate.file}`;
+    else if (st.project_name) base = `name:${st.project_name}`;
+    else if (st.active_plate_id) base = `pl:${st.active_plate_id}`;
+  }
+  return base ? `${base}|pr:${pr}` : '';
+}
+
+export function createSerializedWriteQueue(executeFn, { mergeMeta = null } = {}) {
+  const pending = [];
+  let running = false;
+
+  async function drain() {
+    if (running) return;
+    running = true;
+    try {
+      while (pending.length > 0) {
+        const item = pending.shift();
+        try {
+          const res = item.exclusive ? await item.exclusive() : await executeFn(item);
+          for (const r of item.resolvers) r.resolve(res);
+        } catch (err) {
+          for (const r of item.resolvers) r.reject(err);
+        }
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  function enqueue(targetKey, patch, meta = {}) {
+    return new Promise((resolve, reject) => {
+      if (running && targetKey != null) {
+        const existing = pending.find((p) => !p.exclusive && p.targetKey === targetKey);
+        if (existing) {
+          existing.patch = { ...existing.patch, ...patch };
+          existing.meta = mergeMeta ? mergeMeta(existing.meta, meta) : { ...existing.meta, ...meta };
+          existing.resolvers.push({ resolve, reject });
+          return;
+        }
+      }
+      pending.push({
+        targetKey,
+        patch: { ...patch },
+        meta,
+        exclusive: null,
+        resolvers: [{ resolve, reject }],
+      });
+      drain();
+    });
+  }
+
+  function runExclusive(fn) {
+    return new Promise((resolve, reject) => {
+      pending.push({
+        targetKey: null,
+        patch: null,
+        meta: null,
+        exclusive: fn,
+        resolvers: [{ resolve, reject }],
+      });
+      drain();
+    });
+  }
+
+  return {
+    enqueue,
+    runExclusive,
+    hasPending: () => pending.length > 0,
+    pendingCount: () => pending.length,
+    isBusy: () => running || pending.length > 0,
+  };
+}
+
 export function createSettingsUI({
   $,
   getState,
@@ -78,6 +159,14 @@ export function createSettingsUI({
   let awaitingSliceComplete = false;
   let suppressWorkspaceRefresh = false;
   let refreshSeq = 0;
+  let inFlightCommits = 0;
+  let lastHandledStateRev = -1;
+  let lastHandledBootId = null;
+  let lastHandledSig = '';
+  let lastHandledPlateId = null;
+  let pendingExternalForceSchema = false;
+  let searchTimer = null;
+  const batchPreModInfo = new Map(); // rowId -> { target, key, info }
 
   const fieldByKey = new Map();
   const tabLabelById = new Map();
@@ -95,13 +184,33 @@ export function createSettingsUI({
   }
 
   function computeProjectSig() {
-    const st = getState();
-    if (!st) return '';
-    if (st.assembly_project_id) return `proj:${st.assembly_project_id}`;
-    const firstPlate = Array.isArray(st.plates) && st.plates.length ? st.plates[0] : null;
-    if (firstPlate?.file) return `file:${firstPlate.file}`;
-    if (st.project_name) return `name:${st.project_name}`;
-    return st.active_plate_id ? `pl:${st.active_plate_id}` : '';
+    return computeSettingsProjectSig(getState());
+  }
+
+  function recordHandledStateRev(st) {
+    if (!st) return;
+    const rev = st.state_rev;
+    if (typeof rev !== 'number' || !Number.isFinite(rev)) return;
+    const bootId = st.server_boot_id ? String(st.server_boot_id) : null;
+    if (bootId && lastHandledBootId && bootId !== lastHandledBootId) {
+      lastHandledStateRev = rev;
+    } else if (rev > lastHandledStateRev) {
+      lastHandledStateRev = rev;
+    }
+    if (bootId) lastHandledBootId = bootId;
+    lastHandledSig = computeSettingsProjectSig(st);
+    lastHandledPlateId = st.active_plate_id || null;
+  }
+
+  function isDuplicateStateEcho(st) {
+    if (!st) return false;
+    const rev = st.state_rev;
+    if (typeof rev !== 'number' || !Number.isFinite(rev) || lastHandledStateRev < 0) return false;
+    const bootId = st.server_boot_id ? String(st.server_boot_id) : null;
+    if (bootId && lastHandledBootId && bootId !== lastHandledBootId) return false;
+    if (computeSettingsProjectSig(st) !== lastHandledSig) return false;
+    if ((st.active_plate_id || null) !== lastHandledPlateId) return false;
+    return rev <= lastHandledStateRev;
   }
 
   function syncSessionLifecycle() {
@@ -601,6 +710,7 @@ export function createSettingsUI({
     } finally {
       if (seq === refreshSeq) {
         loading = false;
+        recordHandledStateRev(getState());
         syncSessionLifecycle();
         if (onAfterStateLoaded) onAfterStateLoaded();
         render({ scrollSnap: capturedSnap });
@@ -625,6 +735,107 @@ export function createSettingsUI({
     return { target: def, rowId: null };
   }
 
+  function mergeWriteMeta(prev, next) {
+    const mergedPre = new Map(prev?.preModInfo || []);
+    for (const rId of (next?.clearedRevertRowIds || [])) {
+      mergedPre.delete(rId);
+    }
+    for (const [rId, entry] of (next?.preModInfo || [])) {
+      const prevEntry = mergedPre.get(rId);
+      mergedPre.set(rId, prevEntry ? { ...prevEntry, explicitReset: entry.explicitReset } : entry);
+    }
+    return {
+      plId: next?.plId || prev?.plId,
+      effTarget: next?.effTarget || prev?.effTarget,
+      scrollSnap: next?.scrollSnap || prev?.scrollSnap || null,
+      successToast: next?.successToast ?? prev?.successToast ?? null,
+      preModInfo: mergedPre,
+      clearedRevertRowIds: [...new Set([...(prev?.clearedRevertRowIds || []), ...(next?.clearedRevertRowIds || [])])],
+    };
+  }
+
+  const writeQueue = createSerializedWriteQueue(async (item) => {
+    const { plId, effTarget, scrollSnap, successToast, preModInfo, clearedRevertRowIds } = item.meta;
+    const patchObj = item.patch;
+    inFlightCommits += 1;
+    try {
+      const body = {
+        plate_id: plId,
+        scope: effTarget.scope,
+        settings: patchObj,
+      };
+      if (effTarget.scope === 'plate' && effTarget.plate_num != null) {
+        body.plate_num = Number(effTarget.plate_num);
+      }
+      if (effTarget.scope === 'object' || effTarget.scope === 'part') {
+        body.object_id = String(effTarget.object_id);
+      }
+      if (effTarget.scope === 'part' && effTarget.part_id != null) {
+        body.part_id = String(effTarget.part_id);
+      }
+      const res = await apiPost('/api/plates/settings', body);
+      if (res?.state) {
+        recordHandledStateRev(res.state);
+        suppressWorkspaceRefresh = true;
+        try {
+          onStateUpdated?.(res.state);
+        } finally {
+          suppressWorkspaceRefresh = false;
+        }
+      }
+      for (const rId of (clearedRevertRowIds || [])) {
+        batchPreModInfo.delete(rId);
+      }
+      for (const [rId, entry] of (preModInfo || [])) {
+        if (!batchPreModInfo.has(rId)) {
+          batchPreModInfo.set(rId, entry);
+        } else {
+          batchPreModInfo.get(rId).explicitReset = entry.explicitReset;
+        }
+      }
+      if (!writeQueue.hasPending()) {
+        const finalPreMod = new Map(batchPreModInfo);
+        batchPreModInfo.clear();
+        const forceSchema = pendingExternalForceSchema;
+        pendingExternalForceSchema = false;
+        await refresh({
+          forceSchema,
+          scrollSnap,
+          onAfterStateLoaded: () => {
+            for (const [rId, info] of finalPreMod.entries()) {
+              const stillMod = isModifiedForTarget(info.key, info.target);
+              if (!stillMod) {
+                revertedRows.set(rId, {
+                  target: { ...info.target },
+                  key: info.key,
+                  prevValue: info.prevValue,
+                  sectionTitle: info.sectionTitle,
+                  focusOid: info.focusOid,
+                  showInRegular: info.explicitReset,
+                  showInMod: true,
+                  reason: info.explicitReset ? 'reverted to default' : 'matches default',
+                });
+              } else {
+                revertedRows.delete(rId);
+              }
+            }
+          },
+        });
+        if (successToast) toast(successToast, 1400);
+      }
+    } catch (err) {
+      batchPreModInfo.clear();
+      toast(`Setting update failed: ${err.message}`, 2400);
+      await refresh({ scrollSnap });
+    } finally {
+      inFlightCommits = Math.max(0, inFlightCommits - 1);
+      if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
+        pendingExternalForceSchema = false;
+        refresh({ forceSchema: true });
+      }
+    }
+  }, { mergeMeta: mergeWriteMeta });
+
   async function commitPatch(patchObj, {
     target = null,
     anchorRowId = null,
@@ -648,12 +859,14 @@ export function createSettingsUI({
 
     // Snapshot pre-patch modified state so we can show Undo inline or as a Mod placeholder if removed
     const preModInfo = new Map();
+    const clearedRevertRowIds = [];
     for (const [k, nextVal] of Object.entries(patchObj)) {
       const rId = makeRowId(effTarget, k);
       if (trackRevert && isModifiedForTarget(k, effTarget)) {
         const meta = sectionMeta || inferSectionMeta(effTarget, k);
-        preModInfo.set(k, {
-          rowId: rId,
+        preModInfo.set(rId, {
+          target: { ...effTarget },
+          key: k,
           prevValue: cloneVal(getValueForTarget(k, effTarget)),
           explicitReset: nextVal === null,
           sectionTitle: meta.title,
@@ -661,6 +874,7 @@ export function createSettingsUI({
         });
       } else if (nextVal !== null) {
         revertedRows.delete(rId);
+        clearedRevertRowIds.push(rId);
       }
     }
 
@@ -668,57 +882,15 @@ export function createSettingsUI({
       recordSessionEditBeforePatch(effTarget, patchObj);
     }
 
-    try {
-      const body = {
-        plate_id: plId,
-        scope: effTarget.scope,
-        settings: patchObj,
-      };
-      if (effTarget.scope === 'plate' && effTarget.plate_num != null) {
-        body.plate_num = Number(effTarget.plate_num);
-      }
-      if (effTarget.scope === 'object' || effTarget.scope === 'part') {
-        body.object_id = String(effTarget.object_id);
-      }
-      if (effTarget.scope === 'part' && effTarget.part_id != null) {
-        body.part_id = String(effTarget.part_id);
-      }
-      const res = await apiPost('/api/plates/settings', body);
-      if (res?.state) {
-        suppressWorkspaceRefresh = true;
-        try {
-          onStateUpdated?.(res.state);
-        } finally {
-          suppressWorkspaceRefresh = false;
-        }
-      }
-      await refresh({
-        scrollSnap,
-        onAfterStateLoaded: () => {
-          for (const [k, info] of preModInfo.entries()) {
-            const stillMod = isModifiedForTarget(k, effTarget);
-            if (!stillMod) {
-              revertedRows.set(info.rowId, {
-                target: { ...effTarget },
-                key: k,
-                prevValue: info.prevValue,
-                sectionTitle: info.sectionTitle,
-                focusOid: info.focusOid,
-                showInRegular: info.explicitReset,
-                showInMod: true,
-                reason: info.explicitReset ? 'reverted to default' : 'matches default',
-              });
-            } else {
-              revertedRows.delete(info.rowId);
-            }
-          }
-        },
-      });
-      if (successToast) toast(successToast, 1400);
-    } catch (err) {
-      toast(`Setting update failed: ${err.message}`, 2400);
-      await refresh({ scrollSnap });
-    }
+    const targetKey = `${plId}|${effTarget.scope}|${effTarget.plate_num ?? ''}|${effTarget.object_id ?? ''}|${effTarget.part_id ?? ''}`;
+    await writeQueue.enqueue(targetKey, patchObj, {
+      plId,
+      effTarget: { ...effTarget },
+      scrollSnap,
+      successToast,
+      preModInfo,
+      clearedRevertRowIds,
+    });
   }
 
   async function undoRevertedRow(rowId) {
@@ -736,42 +908,53 @@ export function createSettingsUI({
   async function applyPreset(presetId, keepOverrides = true) {
     const plId = activePlateId();
     if (!plId || !presetId) return;
-    const scrollSnap = captureScrollState($('settings-panel-host'));
-    if (!sessionPresetBackup && slicerState?.preset_id && slicerState.preset_id !== presetId) {
-      const snapProj = {};
-      for (const k of (slicerState.project_modified || [])) {
-        if (slicerState.project && k in slicerState.project) {
-          snapProj[k] = cloneVal(slicerState.project[k]);
+    await writeQueue.runExclusive(async () => {
+      const scrollSnap = captureScrollState($('settings-panel-host'));
+      if (!sessionPresetBackup && slicerState?.preset_id && slicerState.preset_id !== presetId) {
+        const snapProj = {};
+        for (const k of (slicerState.project_modified || [])) {
+          if (slicerState.project && k in slicerState.project) {
+            snapProj[k] = cloneVal(slicerState.project[k]);
+          }
         }
+        sessionPresetBackup = {
+          presetId: slicerState.preset_id,
+          projectOverrides: snapProj,
+        };
+      } else if (sessionPresetBackup && sessionPresetBackup.presetId === presetId) {
+        sessionPresetBackup = null;
       }
-      sessionPresetBackup = {
-        presetId: slicerState.preset_id,
-        projectOverrides: snapProj,
-      };
-    } else if (sessionPresetBackup && sessionPresetBackup.presetId === presetId) {
-      sessionPresetBackup = null;
-    }
 
-    try {
-      const res = await apiPost('/api/slicer/preset', {
-        plate_id: plId,
-        preset_id: presetId,
-        keep_overrides: keepOverrides,
-      });
-      if (res?.state) {
-        suppressWorkspaceRefresh = true;
-        try {
-          onStateUpdated?.(res.state);
-        } finally {
-          suppressWorkspaceRefresh = false;
+      inFlightCommits += 1;
+      try {
+        const res = await apiPost('/api/slicer/preset', {
+          plate_id: plId,
+          preset_id: presetId,
+          keep_overrides: keepOverrides,
+        });
+        if (res?.state) {
+          recordHandledStateRev(res.state);
+          suppressWorkspaceRefresh = true;
+          try {
+            onStateUpdated?.(res.state);
+          } finally {
+            suppressWorkspaceRefresh = false;
+          }
+        }
+        pendingExternalForceSchema = false;
+        await refresh({ forceSchema: true, scrollSnap });
+        toast('Switched preset', 1500);
+      } catch (err) {
+        toast(`Preset switch failed: ${err.message}`, 2400);
+        await refresh({ scrollSnap });
+      } finally {
+        inFlightCommits = Math.max(0, inFlightCommits - 1);
+        if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
+          pendingExternalForceSchema = false;
+          refresh({ forceSchema: true });
         }
       }
-      await refresh({ forceSchema: true, scrollSnap });
-      toast('Switched preset', 1500);
-    } catch (err) {
-      toast(`Preset switch failed: ${err.message}`, 2400);
-      await refresh({ scrollSnap });
-    }
+    });
   }
 
   async function cancelSessionEdits() {
@@ -779,72 +962,83 @@ export function createSettingsUI({
     if (!total) return;
     const plId = activePlateId();
     if (!plId) return;
-    const scrollSnap = captureScrollState($('settings-panel-host'));
+    await writeQueue.runExclusive(async () => {
+      const scrollSnap = captureScrollState($('settings-panel-host'));
 
-    try {
-      let lastState = null;
+      inFlightCommits += 1;
+      try {
+        let lastState = null;
 
-      // 1. If preset was changed during this unsliced session, restore original preset + its original overrides
-      if (sessionPresetBackup) {
-        const bak = sessionPresetBackup;
-        const pRes = await apiPost('/api/slicer/preset', {
-          plate_id: plId,
-          preset_id: bak.presetId,
-          keep_overrides: false,
-        });
-        if (pRes?.state) lastState = pRes.state;
-        if (bak.projectOverrides && Object.keys(bak.projectOverrides).length) {
-          const ovRes = await apiPost('/api/plates/settings', {
+        // 1. If preset was changed during this unsliced session, restore original preset + its original overrides
+        if (sessionPresetBackup) {
+          const bak = sessionPresetBackup;
+          const pRes = await apiPost('/api/slicer/preset', {
             plate_id: plId,
-            scope: 'project',
-            settings: bak.projectOverrides,
+            preset_id: bak.presetId,
+            keep_overrides: false,
           });
-          if (ovRes?.state) lastState = ovRes.state;
+          if (pRes?.state) lastState = pRes.state;
+          if (bak.projectOverrides && Object.keys(bak.projectOverrides).length) {
+            const ovRes = await apiPost('/api/plates/settings', {
+              plate_id: plId,
+              scope: 'project',
+              settings: bak.projectOverrides,
+            });
+            if (ovRes?.state) lastState = ovRes.state;
+          }
+        }
+
+        // 2. Group remaining per-key session edits by target scope and revert in batches
+        const batches = new Map();
+        for (const rec of sessionEdits.values()) {
+          if (sessionPresetBackup && rec.target.scope === 'project') continue;
+          const bKey = `${rec.target.scope}|${rec.target.plate_num ?? ''}|${rec.target.object_id ?? ''}|${rec.target.part_id ?? ''}`;
+          let batch = batches.get(bKey);
+          if (!batch) {
+            batch = { target: rec.target, settings: {} };
+            batches.set(bKey, batch);
+          }
+          batch.settings[rec.key] = rec.wasModified ? rec.origValue : null;
+        }
+
+        for (const { target, settings } of batches.values()) {
+          if (!Object.keys(settings).length) continue;
+          const body = { plate_id: plId, scope: target.scope, settings };
+          if (target.scope === 'plate' && target.plate_num != null) body.plate_num = Number(target.plate_num);
+          if (target.scope === 'object' || target.scope === 'part') body.object_id = String(target.object_id);
+          if (target.scope === 'part' && target.part_id != null) body.part_id = String(target.part_id);
+          const r = await apiPost('/api/plates/settings', body);
+          if (r?.state) lastState = r.state;
+        }
+
+        const forceSchema = Boolean(sessionPresetBackup) || pendingExternalForceSchema;
+        pendingExternalForceSchema = false;
+        sessionEdits.clear();
+        sessionPresetBackup = null;
+        revertedRows.clear();
+
+        if (lastState) {
+          recordHandledStateRev(lastState);
+          suppressWorkspaceRefresh = true;
+          try {
+            onStateUpdated?.(lastState);
+          } finally {
+            suppressWorkspaceRefresh = false;
+          }
+        }
+        await refresh({ forceSchema, scrollSnap });
+        toast(`Cancelled ${total} unsliced change${total === 1 ? '' : 's'}`, 1600);
+      } catch (err) {
+        toast(`Cancel failed: ${err.message}`, 2400);
+        await refresh({ scrollSnap });
+      } finally {
+        inFlightCommits = Math.max(0, inFlightCommits - 1);
+        if (inFlightCommits === 0 && pendingExternalForceSchema && !writeQueue.hasPending()) {
+          pendingExternalForceSchema = false;
+          refresh({ forceSchema: true });
         }
       }
-
-      // 2. Group remaining per-key session edits by target scope and revert in batches
-      const batches = new Map();
-      for (const rec of sessionEdits.values()) {
-        if (sessionPresetBackup && rec.target.scope === 'project') continue;
-        const bKey = `${rec.target.scope}|${rec.target.plate_num ?? ''}|${rec.target.object_id ?? ''}|${rec.target.part_id ?? ''}`;
-        let batch = batches.get(bKey);
-        if (!batch) {
-          batch = { target: rec.target, settings: {} };
-          batches.set(bKey, batch);
-        }
-        batch.settings[rec.key] = rec.wasModified ? rec.origValue : null;
-      }
-
-      for (const { target, settings } of batches.values()) {
-        if (!Object.keys(settings).length) continue;
-        const body = { plate_id: plId, scope: target.scope, settings };
-        if (target.scope === 'plate' && target.plate_num != null) body.plate_num = Number(target.plate_num);
-        if (target.scope === 'object' || target.scope === 'part') body.object_id = String(target.object_id);
-        if (target.scope === 'part' && target.part_id != null) body.part_id = String(target.part_id);
-        const r = await apiPost('/api/plates/settings', body);
-        if (r?.state) lastState = r.state;
-      }
-
-      const forceSchema = Boolean(sessionPresetBackup);
-      sessionEdits.clear();
-      sessionPresetBackup = null;
-      revertedRows.clear();
-
-      if (lastState) {
-        suppressWorkspaceRefresh = true;
-        try {
-          onStateUpdated?.(lastState);
-        } finally {
-          suppressWorkspaceRefresh = false;
-        }
-      }
-      await refresh({ forceSchema, scrollSnap });
-      toast(`Cancelled ${total} unsliced change${total === 1 ? '' : 's'}`, 1600);
-    } catch (err) {
-      toast(`Cancel failed: ${err.message}`, 2400);
-      await refresh({ scrollSnap });
-    }
+    });
   }
 
   async function resetSection(target, keys, label, focusOid = null) {
@@ -947,105 +1141,7 @@ export function createSettingsUI({
     );
   }
 
-  function render({ resetScroll = false, scrollSnap = null } = {}) {
-    const host = $('settings-panel-host');
-    if (!host) return;
-    const prevSnap = resetScroll ? null : (scrollSnap || captureScrollState(host));
-
-    const st = getState();
-    const sel = selectedObj();
-
-    if (!st?.active_plate_id) {
-      host.innerHTML = `<div class="ss-empty muted">Open a .3mf project to view and edit slicer settings.</div>`;
-      return;
-    }
-    if (!schema || !slicerState) {
-      host.innerHTML = `<div class="ss-empty muted">${loading ? 'Loading slicer settings…' : 'Settings unavailable for this file.'}</div>`;
-      return;
-    }
-
-    // If user deselected a part while in Part scope, gracefully drop back to Project
-    if (scope === 'object' && sel?.object_id == null) {
-      scope = 'project';
-    }
-
-    const projModCount = countModifiedForScope('project');
-    const plateModCount = countModifiedForScope('plate');
-    const objModCount = sel?.object_id != null ? countModifiedForScope('object') : 0;
-    const globalModCount = countGlobalModified();
-
-    const curTarget = defaultTargetForScope(scope);
-    const allScopeFields = scopeFields(scope);
-    const q = searchQuery.trim().toLowerCase();
-
-    // Determine available category subtabs for active scope (when browsing normally)
-    const availTabs = [];
-    if (scope !== 'plate') {
-      const hasEss = allScopeFields.some((f) => f.tier === 'essential');
-      if (hasEss) availTabs.push({ id: 'essentials', label: 'Essentials' });
-      for (const t of (schema.tabs || [])) {
-        if (t.id === 'essentials') continue;
-        if (allScopeFields.some((f) => f.tab === t.id)) {
-          availTabs.push(t);
-        }
-      }
-      if (!availTabs.some((t) => t.id === activeTab)) {
-        activeTab = availTabs[0]?.id || 'essentials';
-      }
-    }
-
-    // Row 1: Universal Search (searches across all tabs, tiers, and scopes)
-    const searchHtml = (
-      `<div class="ss-search-wrap">`
-      + `<input id="ss-search-inp" type="search" class="ss-search-inp" placeholder="Search all ${schema.field_count || 500}+ settings…" value="${escHtml(searchQuery)}" />`
-      + (searchQuery ? `<button type="button" id="ss-search-clear" class="ss-search-clear" aria-label="Clear search">×</button>` : '')
-      + `</div>`
-    );
-
-    // Row 2: Top-level Base Process Preset (root baseline for Project -> Plate -> Part)
-    let presetHtml = '';
-    if (Array.isArray(schema.presets) && schema.presets.length) {
-      const curPreset = slicerState.preset_id || '';
-      const hasCur = schema.presets.some((p) => p.id === curPreset);
-      const opts = hasCur || !curPreset
-        ? schema.presets
-        : [{ id: curPreset, label: curPreset.replace(/\s*@BBL.*$/, '') }, ...schema.presets];
-      presetHtml = (
-        `<div class="ss-preset-row">`
-        + `<label class="ss-preset-lbl" for="ss-preset-sel">Preset</label>`
-        + `<select id="ss-preset-sel" class="ss-select ss-preset-sel">`
-        + opts.map((p) => `<option value="${escHtml(p.id)}"${p.id === curPreset ? ' selected' : ''}>${escHtml(p.label)}</option>`).join('')
-        + `</select>`
-        + `</div>`
-      );
-    }
-
-    // Row 3: Primary Scope Switcher (Project / Plate / Part) + Global Mod (N) & Adv chips
-    const partLbl = sel?.name ? (sel.name.length > 12 ? `${sel.name.slice(0, 11)}…` : sel.name) : 'Part';
-    const partDis = sel?.object_id == null ? ' disabled title="Select a part on the plate to edit Part overrides"' : '';
-    const scopeRowHtml = (
-      `<div class="ss-scope-row">`
-      + `<div class="ss-scope-seg" role="tablist" aria-label="Settings scope">`
-      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'project' ? ' active' : ''}" data-scope="project">Project${projModCount ? ` <em>${projModCount}</em>` : ''}</button>`
-      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'plate' ? ' active' : ''}" data-scope="plate">Plate${plateModCount ? ` <em>${plateModCount}</em>` : ''}</button>`
-      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'object' ? ' active' : ''}" data-scope="object"${partDis}>${escHtml(partLbl)}${objModCount ? ` <em>${objModCount}</em>` : ''}</button>`
-      + `</div>`
-      + `<button type="button" id="ss-btn-mod" class="ss-chip${modifiedOnly ? ' active' : ''}" title="Show all modified settings across Project, Plates, and Parts">Mod (${globalModCount})</button>`
-      + (!modifiedOnly && scope !== 'plate' ? `<button type="button" id="ss-btn-adv" class="ss-chip${showAdvanced ? ' active' : ''}" title="Include advanced settings">Adv</button>` : '')
-      + `</div>`
-    );
-
-    // Row 4: Horizontally scrollable Category Subtabs
-    let tabsHtml = '';
-    if (!q && !modifiedOnly && scope !== 'plate' && availTabs.length > 1) {
-      tabsHtml = (
-        `<div class="ss-cat-tabs" role="tablist" aria-label="Settings categories">`
-        + availTabs.map((t) => `<button type="button" class="ss-cat-tab${t.id === activeTab ? ' active' : ''}" data-tab="${escHtml(t.id)}">${escHtml(t.label)}</button>`).join('')
-        + `</div>`
-      );
-    }
-
-    // Build scroll body content
+  function buildScrollBodyHtml(curTarget, allScopeFields, q) {
     let bodyHtml = '';
 
     if (modifiedOnly) {
@@ -1185,6 +1281,127 @@ export function createSettingsUI({
       ? `<div class="ss-ver-foot">Bambu Studio ${escHtml(schema.studio_version)}${schema.printer_model ? ` · ${escHtml(schema.printer_model)}` : ''}</div>`
       : '';
 
+    return bodyHtml + verFooterHtml;
+  }
+
+  function updateSearchBodyOnly() {
+    if (!visible || !schema || !slicerState) return;
+    const host = $('settings-panel-host');
+    const body = host?.querySelector('#ss-scroll-body');
+    if (!body) {
+      render({ resetScroll: true });
+      return;
+    }
+    const q = searchQuery.trim().toLowerCase();
+    const curTarget = defaultTargetForScope(scope);
+    const allScopeFields = scopeFields(scope);
+    host.querySelector('#ss-search-clear')?.classList.toggle('hidden', !searchQuery);
+    host.querySelector('.ss-cat-tabs')?.classList.toggle('hidden', Boolean(q));
+    body.innerHTML = buildScrollBodyHtml(curTarget, allScopeFields, q);
+    body.scrollTop = 0;
+  }
+
+  function render({ resetScroll = false, scrollSnap = null } = {}) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    const host = $('settings-panel-host');
+    if (!host) return;
+    const prevSnap = resetScroll ? null : (scrollSnap || captureScrollState(host));
+
+    const st = getState();
+    const sel = selectedObj();
+
+    if (!st?.active_plate_id) {
+      host.innerHTML = `<div class="ss-empty muted">Open a .3mf project to view and edit slicer settings.</div>`;
+      return;
+    }
+    if (!schema || !slicerState) {
+      host.innerHTML = `<div class="ss-empty muted">${loading ? 'Loading slicer settings…' : 'Settings unavailable for this file.'}</div>`;
+      return;
+    }
+
+    // If user deselected a part while in Part scope, gracefully drop back to Project
+    if (scope === 'object' && sel?.object_id == null) {
+      scope = 'project';
+    }
+
+    const projModCount = countModifiedForScope('project');
+    const plateModCount = countModifiedForScope('plate');
+    const objModCount = sel?.object_id != null ? countModifiedForScope('object') : 0;
+    const globalModCount = countGlobalModified();
+
+    const curTarget = defaultTargetForScope(scope);
+    const allScopeFields = scopeFields(scope);
+    const q = searchQuery.trim().toLowerCase();
+
+    // Determine available category subtabs for active scope (when browsing normally)
+    const availTabs = [];
+    if (scope !== 'plate') {
+      const hasEss = allScopeFields.some((f) => f.tier === 'essential');
+      if (hasEss) availTabs.push({ id: 'essentials', label: 'Essentials' });
+      for (const t of (schema.tabs || [])) {
+        if (t.id === 'essentials') continue;
+        if (allScopeFields.some((f) => f.tab === t.id)) {
+          availTabs.push(t);
+        }
+      }
+      if (!availTabs.some((t) => t.id === activeTab)) {
+        activeTab = availTabs[0]?.id || 'essentials';
+      }
+    }
+
+    // Row 1: Universal Search (searches across all tabs, tiers, and scopes)
+    const searchHtml = (
+      `<div class="ss-search-wrap">`
+      + `<input id="ss-search-inp" type="search" class="ss-search-inp" placeholder="Search all ${schema.field_count || 500}+ settings…" value="${escHtml(searchQuery)}" />`
+      + `<button type="button" id="ss-search-clear" class="ss-search-clear${searchQuery ? '' : ' hidden'}" aria-label="Clear search">×</button>`
+      + `</div>`
+    );
+
+    // Row 2: Top-level Base Process Preset (root baseline for Project -> Plate -> Part)
+    let presetHtml = '';
+    if (Array.isArray(schema.presets) && schema.presets.length) {
+      const curPreset = slicerState.preset_id || '';
+      const hasCur = schema.presets.some((p) => p.id === curPreset);
+      const opts = hasCur || !curPreset
+        ? schema.presets
+        : [{ id: curPreset, label: curPreset.replace(/\s*@BBL.*$/, '') }, ...schema.presets];
+      presetHtml = (
+        `<div class="ss-preset-row">`
+        + `<label class="ss-preset-lbl" for="ss-preset-sel">Preset</label>`
+        + `<select id="ss-preset-sel" class="ss-select ss-preset-sel">`
+        + opts.map((p) => `<option value="${escHtml(p.id)}"${p.id === curPreset ? ' selected' : ''}>${escHtml(p.label)}</option>`).join('')
+        + `</select>`
+        + `</div>`
+      );
+    }
+
+    // Row 3: Primary Scope Switcher (Project / Plate / Part) + Global Mod (N) & Adv chips
+    const partLbl = sel?.name ? (sel.name.length > 12 ? `${sel.name.slice(0, 11)}…` : sel.name) : 'Part';
+    const partDis = sel?.object_id == null ? ' disabled title="Select a part on the plate to edit Part overrides"' : '';
+    const scopeRowHtml = (
+      `<div class="ss-scope-row">`
+      + `<div class="ss-scope-seg" role="tablist" aria-label="Settings scope">`
+      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'project' ? ' active' : ''}" data-scope="project">Project${projModCount ? ` <em>${projModCount}</em>` : ''}</button>`
+      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'plate' ? ' active' : ''}" data-scope="plate">Plate${plateModCount ? ` <em>${plateModCount}</em>` : ''}</button>`
+      + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'object' ? ' active' : ''}" data-scope="object"${partDis}>${escHtml(partLbl)}${objModCount ? ` <em>${objModCount}</em>` : ''}</button>`
+      + `</div>`
+      + `<button type="button" id="ss-btn-mod" class="ss-chip${modifiedOnly ? ' active' : ''}" title="Show all modified settings across Project, Plates, and Parts">Mod (${globalModCount})</button>`
+      + (!modifiedOnly && scope !== 'plate' ? `<button type="button" id="ss-btn-adv" class="ss-chip${showAdvanced ? ' active' : ''}" title="Include advanced settings">Adv</button>` : '')
+      + `</div>`
+    );
+
+    // Row 4: Horizontally scrollable Category Subtabs (toggled hidden during search without header teardown)
+    let tabsHtml = '';
+    if (!modifiedOnly && scope !== 'plate' && availTabs.length > 1) {
+      tabsHtml = (
+        `<div class="ss-cat-tabs${q ? ' hidden' : ''}" role="tablist" aria-label="Settings categories">`
+        + availTabs.map((t) => `<button type="button" class="ss-cat-tab${t.id === activeTab ? ' active' : ''}" data-tab="${escHtml(t.id)}">${escHtml(t.label)}</button>`).join('')
+        + `</div>`
+      );
+    }
+
+    const scrollBodyHtml = buildScrollBodyHtml(curTarget, allScopeFields, q);
     const stale = slicerState.sliced === false;
     const cancelCount = pendingCancelCount();
 
@@ -1195,7 +1412,7 @@ export function createSettingsUI({
       + scopeRowHtml
       + tabsHtml
       + `</div>`
-      + `<div id="ss-scroll-body" class="ss-scroll-body">${bodyHtml}${verFooterHtml}</div>`
+      + `<div id="ss-scroll-body" class="ss-scroll-body">${scrollBodyHtml}</div>`
       + `<div class="ss-footer">`
       + `<button type="button" id="ss-btn-cancel" class="mini ss-cancel-btn${cancelCount ? ' active' : ''}"${cancelCount ? '' : ' disabled'} title="Undo only the changes you made since the last slice">${cancelCount ? `Cancel (${cancelCount})` : 'Cancel'}</button>`
       + `<button type="button" id="ss-btn-reslice" class="mini ss-reslice-btn${stale ? ' stale' : ''}">${stale ? 'Re-slice Plate' : 'Sliced ✓'}</button>`
@@ -1220,25 +1437,29 @@ export function createSettingsUI({
     });
 
     const sInp = host.querySelector('#ss-search-inp');
+    const clearBtn = host.querySelector('#ss-search-clear');
     if (sInp) {
       sInp.addEventListener('input', () => {
-        const pos = sInp.selectionStart;
         searchQuery = sInp.value;
-        render({ resetScroll: true });
-        const nextInp = $('settings-panel-host')?.querySelector('#ss-search-inp');
-        if (nextInp) {
-          nextInp.focus();
-          if (pos != null) nextInp.setSelectionRange(pos, pos);
-        }
+        clearBtn?.classList.toggle('hidden', !searchQuery);
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          searchTimer = null;
+          updateSearchBodyOnly();
+        }, 120);
       });
     }
 
-    const clearBtn = host.querySelector('#ss-search-clear');
     if (clearBtn) {
       clearBtn.onclick = () => {
+        clearTimeout(searchTimer);
+        searchTimer = null;
         searchQuery = '';
-        render({ resetScroll: true });
-        $('settings-panel-host')?.querySelector('#ss-search-inp')?.focus();
+        if (sInp) {
+          sInp.value = '';
+          sInp.focus();
+        }
+        updateSearchBodyOnly();
       };
     }
 
@@ -1386,7 +1607,12 @@ export function createSettingsUI({
 
   function setVisible(on) {
     visible = Boolean(on);
-    if (visible) refresh();
+    if (!visible) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    } else {
+      refresh();
+    }
   }
 
   function onSelectionChanged() {
@@ -1398,10 +1624,17 @@ export function createSettingsUI({
 
   function onWorkspaceStateChanged(forceSchema = false) {
     if (suppressWorkspaceRefresh) return;
+    const st = getState();
     if (!visible) {
       syncSessionLifecycle();
       return;
     }
+    if (inFlightCommits > 0) {
+      if (forceSchema) pendingExternalForceSchema = true;
+      return;
+    }
+    if (!forceSchema && isDuplicateStateEcho(st)) return;
+    recordHandledStateRev(st);
     refresh({ forceSchema });
   }
 

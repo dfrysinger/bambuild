@@ -4,6 +4,7 @@
 // this._onWindowBlur cleanup in AssemblyView.dispose().
 
 import * as THREE from 'three';
+import { cadToWorld, cadQuatToThree, radialSnapStepDeg, snapAngleDeg } from '../shared/cad_coords.js';
 
 export function bindViewportInput() {
   const dom = this.renderer.domElement;
@@ -978,9 +979,9 @@ export function bindViewportInput() {
 
       const distPx = Math.hypot(dx, dy);
       // Match the exact pixel radii of #z-rot-rings (.r45 = 140px/2, .r15 = 260px/2, .r1 = outer)
-      const snap = distPx < 70 ? 45 : (distPx < 130 ? 15 : 1);
+      const snap = radialSnapStepDeg(distPx);
       const rawDeg = (nav.accumRad * 180) / Math.PI;
-      const snappedDeg = Math.round(rawDeg / snap) * snap;
+      const snappedDeg = snapAngleDeg(rawDeg, snap);
       if (snappedDeg !== nav.lastDeg) {
         if (nav.isTouch && snap >= 15 && navigator.vibrate) navigator.vibrate(7);
         nav.lastDeg = snappedDeg;
@@ -1076,12 +1077,12 @@ export function bindViewportInput() {
           });
           nav.lastContactTf = { dx: dCad.x, dy: dCad.y, dz: dCad.z, quatCad, pivotCad };
           if (nav.startPins?.length) {
-            const { cx, cy, cz } = this.originOffset;
-            const pivotW = new THREE.Vector3(pivotCad[0] - cx, pivotCad[2] - cz, -(pivotCad[1] - cy));
-            const qThree = hasRot
-              ? new THREE.Quaternion(qTotal.x, qTotal.z, -qTotal.y, qTotal.w).normalize()
-              : new THREE.Quaternion();
-            const dW = new THREE.Vector3(dCad.x, dCad.z, -dCad.y);
+            const pw = cadToWorld(pivotCad[0], pivotCad[1], pivotCad[2], this.originOffset);
+            const pivotW = new THREE.Vector3(pw.x, pw.y, pw.z);
+            const qt = hasRot ? cadQuatToThree(qTotal.x, qTotal.y, qTotal.z, qTotal.w) : null;
+            const qThree = qt ? new THREE.Quaternion(qt.x, qt.y, qt.z, qt.w) : new THREE.Quaternion();
+            const dw = cadToWorld(dCad.x, dCad.y, dCad.z);
+            const dW = new THREE.Vector3(dw.x, dw.y, dw.z);
             for (const sp of nav.startPins) {
               const off = sp.pos.clone().sub(pivotW).applyQuaternion(qThree);
               sp.mesh.position.copy(pivotW).add(off).add(dW);

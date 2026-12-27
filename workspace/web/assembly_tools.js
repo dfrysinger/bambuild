@@ -4,6 +4,7 @@
 //   Tier 3: BambuStudio `Metadata/assembly_step.json` Build Guide Step Player
 import * as THREE from 'three';
 import { escHtml as escapeHtml, safeCssColor, describeAssemblySelection, expandAssemblySelectionIds } from './shared/utils.js';
+import { worldToCad, radialSnapStepDeg, snapAngleDeg } from './shared/cad_coords.js';
 import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
@@ -23,6 +24,7 @@ export function createAssemblyTools(opts) {
     onOpenColorPicker, onJumpToPlate,
     renderContextChip, onRenderAssemblyPanels, onRenderPrintSelectionUI,
     enqueueAsmEdit, onSnapChanged, getDrilledObjKey, isMultiSelectMode, isSubPartMode,
+    onCanvasModeChange, onCanvasModeExit,
   } = opts;
 
   // Universal 3-Axis Rotate / Lay Flat / Z-Lift Gizmo state (works in Assembly & Print Model views!)
@@ -113,11 +115,11 @@ export function createAssemblyTools(opts) {
     const view = viewForWorld(world);
     const sp = view?._computePartsWorldSphere?.(partIds);
     if (sp?.center && view?.originOffset) {
-      const { cx, cy, cz } = view.originOffset;
+      const c = worldToCad(sp.center.x, sp.center.y, sp.center.z, view.originOffset);
       return [
-        +(sp.center.x + cx).toFixed(3),
-        +(-sp.center.z + cy).toFixed(3),
-        +(sp.center.y + cz).toFixed(3),
+        +c.x.toFixed(3),
+        +c.y.toFixed(3),
+        +c.z.toFixed(3),
       ];
     }
     const meta = metaForWorld(world);
@@ -492,7 +494,10 @@ export function createAssemblyTools(opts) {
     const view = viewForWorld(targetWorld);
     const expanded = expandObjectIdsForWorld(ids && ids.length ? ids : [...view.selectedIds], targetWorld);
     if (!expanded.length) return;
-    closeAllModes({ keep: 'pose' });
+    if (poseDockOpen) closePoseDock({ revert: true });
+    closeContextMenu();
+    if (onCanvasModeChange) onCanvasModeChange('pose');
+    else closeAllModes({ keep: 'pose' });
     poseWorld = targetWorld;
     posePartIds = expanded;
     poseQuat = new THREE.Quaternion();
@@ -512,10 +517,11 @@ export function createAssemblyTools(opts) {
   }
 
   function closePoseDock({ revert = true } = {}) {
+    if (!poseDockOpen) return;
+    poseDockOpen = false;
     const view = viewForWorld(poseWorld);
     if (revert && view) view.revertAssemblePreview();
     view?.hideTransformGizmo?.();
-    poseDockOpen = false;
     poseLayFlatPick = false;
     posePartIds = [];
     poseQuat = new THREE.Quaternion();
@@ -524,6 +530,7 @@ export function createAssemblyTools(opts) {
     poseDragBaseQuat = null;
     $('asm-pose-dock')?.classList.add('hidden');
     $('z-rot-hud')?.classList.add('hidden');
+    onCanvasModeExit?.('pose');
     renderContextChip?.();
     onRenderPrintSelectionUI?.();
     onSnapChanged?.();
@@ -698,8 +705,13 @@ export function createAssemblyTools(opts) {
       toast('Snap alignment is available on .3mf projects', 2200);
       return;
     }
-    closeAllModes({ keep: 'snap' });
-    snapMode = mode === 'point' ? 'point' : 'face';
+    const nextSnap = mode === 'point' ? 'point' : 'face';
+    const nextCanvasMode = nextSnap === 'point' ? 'snap_point' : 'snap_face';
+    if (snapMode) closeSnapMode();
+    closeContextMenu();
+    if (onCanvasModeChange) onCanvasModeChange(nextCanvasMode);
+    else closeAllModes({ keep: 'snap' });
+    snapMode = nextSnap;
     snapMovingIds = preselectedIds?.length ? expandAsmObjectIds(preselectedIds) : [];
     snapPickA = null;
     snapProfileA = null;
@@ -720,13 +732,16 @@ export function createAssemblyTools(opts) {
   }
 
   function closeSnapMode() {
+    if (!snapMode) return;
+    const prevMode = snapMode === 'point' ? 'snap_point' : 'snap_face';
+    snapMode = null;
     asmView.clearToolOverlay();
     asmView.clearDragSnapGuides?.();
-    snapMode = null;
     snapMovingIds = [];
     snapPickA = null;
     snapProfileA = null;
     $('asm-snap-bar')?.classList.add('hidden');
+    onCanvasModeExit?.(prevMode);
     renderContextChip?.();
     updateSnapRotHandle();
     onSnapChanged?.();
@@ -915,11 +930,10 @@ export function createAssemblyTools(opts) {
       const dx = e.clientX - snapRotState.cx;
       const dy = e.clientY - snapRotState.cy;
       const r = Math.hypot(dx, dy);
-      const snap = r < 70 ? 45 : (r < 130 ? 15 : 1);
+      const snap = radialSnapStepDeg(r);
       if (rings) rings.dataset.snap = String(snap);
       const rawDeg = -snapRotState.camSign * ((Math.atan2(dy, dx) - snapRotState.a0) * 180 / Math.PI);
-      const snapped = Math.round(rawDeg / snap) * snap;
-      const norm = ((snapped + 180) % 360 + 360) % 360 - 180;
+      const norm = snapAngleDeg(rawDeg, snap, { normalize: true });
       snapRotState.deg = norm;
       snapRotState.snap = snap;
       if (hud) {
@@ -1222,7 +1236,9 @@ export function createAssemblyTools(opts) {
     if (measureOpen) {
       closeMeasureMode();
     } else {
-      closeAllModes({ keep: 'measure' });
+      closeContextMenu();
+      if (onCanvasModeChange) onCanvasModeChange('measure');
+      else closeAllModes({ keep: 'measure' });
       measureOpen = true;
       measureA = null;
       measureB = null;
@@ -1232,12 +1248,14 @@ export function createAssemblyTools(opts) {
   }
 
   function closeMeasureMode() {
+    if (!measureOpen) return;
     measureOpen = false;
     measureA = null;
     measureB = null;
     asmView.clearToolOverlay();
     printView.clearToolOverlay();
     $('measure-bar')?.classList.add('hidden');
+    onCanvasModeExit?.('measure');
     syncHudToolButtons();
   }
 
@@ -1359,7 +1377,9 @@ export function createAssemblyTools(opts) {
       toast('No parts available for Assembly Steps', 1800);
       return;
     }
-    closeAllModes({ keep: 'steps' });
+    closeContextMenu();
+    if (onCanvasModeChange) onCanvasModeChange('steps');
+    else closeAllModes({ keep: 'steps' });
     stepsList = list;
     stepIdx = 0;
     stepsOpen = true;
@@ -1373,6 +1393,7 @@ export function createAssemblyTools(opts) {
     stepsOpen = false;
     asmView.clearStepVisibility(getState()?.hidden_parts || []);
     $('asm-steps-bar')?.classList.add('hidden');
+    onCanvasModeExit?.('steps');
     syncHudToolButtons();
     renderContextChip?.();
   }

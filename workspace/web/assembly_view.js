@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { reportTelemetry, setTelemetryBreadcrumb, recordRenderFrame } from './telemetry.js';
 import { expandRigidObjectIds, translateCameraTargetRigid } from './shared/utils.js';
+import { cadToWorld, worldToCad, cadQuatToThree } from './shared/cad_coords.js';
 import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry.js';
 import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
@@ -1403,10 +1404,10 @@ export class AssemblyView {
   }
 
   _cadToWorld(xMm, yMm, zMm = 0) {
-    const { cx, cy, cz } = this.originOffset;
     const adx = this.buildPlateMode ? (this.sliceAlign?.dx || 0) : 0;
     const ady = this.buildPlateMode ? (this.sliceAlign?.dy || 0) : 0;
-    return new THREE.Vector3((xMm + adx) - cx, zMm - cz, -((yMm + ady) - cy));
+    const w = cadToWorld(xMm + adx, yMm + ady, zMm, this.originOffset);
+    return new THREE.Vector3(w.x, w.y, w.z);
   }
 
   focusCadBbox(bbox, zMm = 0, animate = true) {
@@ -3717,16 +3718,17 @@ export class AssemblyView {
       const nMat = new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld);
       nW = h.face.normal.clone().applyMatrix3(nMat).normalize();
     }
-    const { cx, cy, cz } = this.originOffset;
+    const pCad = worldToCad(ptW.x, ptW.y, ptW.z, this.originOffset);
+    const nCad = worldToCad(nW.x, nW.y, nW.z);
     const pointCad = [
-      +(ptW.x + cx).toFixed(3),
-      +(-ptW.z + cy).toFixed(3),
-      +(ptW.y + cz).toFixed(3),
+      +pCad.x.toFixed(3),
+      +pCad.y.toFixed(3),
+      +pCad.z.toFixed(3),
     ];
     const normalCad = [
-      +nW.x.toFixed(5),
-      +(-nW.z).toFixed(5),
-      +nW.y.toFixed(5),
+      +nCad.x.toFixed(5),
+      +nCad.y.toFixed(5),
+      +nCad.z.toFixed(5),
     ];
     return {
       partId,
@@ -3870,16 +3872,17 @@ export class AssemblyView {
       const nMat = new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld);
       nW = h.face.normal.clone().applyMatrix3(nMat).normalize();
     }
-    const { cx, cy, cz } = this.originOffset;
+    const pCad = worldToCad(ptW.x, ptW.y, ptW.z, this.originOffset);
+    const nCad = worldToCad(nW.x, nW.y, nW.z);
     const pointCad = [
-      +(ptW.x + cx).toFixed(3),
-      +(-ptW.z + cy).toFixed(3),
-      +(ptW.y + cz).toFixed(3),
+      +pCad.x.toFixed(3),
+      +pCad.y.toFixed(3),
+      +pCad.z.toFixed(3),
     ];
     const normalCad = [
-      +nW.x.toFixed(5),
-      +(-nW.z).toFixed(5),
-      +nW.y.toFixed(5),
+      +nCad.x.toFixed(5),
+      +nCad.y.toFixed(5),
+      +nCad.z.toFixed(5),
     ];
     return {
       partId,
@@ -4272,14 +4275,15 @@ export class AssemblyView {
       const centerW = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
       this._asmPreviewOrigin = { entries, centerW };
     }
-    const { cx, cy, cz } = this.originOffset;
-    const pivotW = Array.isArray(pivotCad) && pivotCad.length >= 3
-      ? new THREE.Vector3(pivotCad[0] - cx, pivotCad[2] - cz, -(pivotCad[1] - cy))
-      : this._asmPreviewOrigin.centerW.clone();
+    let pivotW = this._asmPreviewOrigin.centerW.clone();
+    if (Array.isArray(pivotCad) && pivotCad.length >= 3) {
+      const pw = cadToWorld(pivotCad[0], pivotCad[1], pivotCad[2], this.originOffset);
+      pivotW = new THREE.Vector3(pw.x, pw.y, pw.z);
+    }
     let qThree = new THREE.Quaternion();
     if (Array.isArray(quatCad) && quatCad.length >= 4) {
-      // CAD Z-up -> Three.js Y-up quaternion map: (cx, cy, cz, cw) -> (cx, cz, -cy, cw)
-      qThree.set(quatCad[0], quatCad[2], -quatCad[1], quatCad[3]).normalize();
+      const qt = cadQuatToThree(quatCad[0], quatCad[1], quatCad[2], quatCad[3]);
+      qThree.set(qt.x, qt.y, qt.z, qt.w);
     } else if (Math.abs(rxDeg) > 1e-6 || Math.abs(ryDeg) > 1e-6 || Math.abs(rzDeg) > 1e-6) {
       // Match server order: Rz * Ry * Rx in CAD Z-up
       const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), THREE.MathUtils.degToRad(rxDeg));
@@ -4287,8 +4291,8 @@ export class AssemblyView {
       const qz = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(rzDeg));
       qThree.copy(qz).multiply(qy).multiply(qx);
     }
-    // CAD delta (dx, dy, dz) -> Three.js (dx, dz, -dy)
-    const dW = new THREE.Vector3(Number(dx) || 0, Number(dz) || 0, -(Number(dy) || 0));
+    const dw = cadToWorld(Number(dx) || 0, Number(dy) || 0, Number(dz) || 0);
+    const dW = new THREE.Vector3(dw.x, dw.y, dw.z);
     for (const [sid, orig] of this._asmPreviewOrigin.entries) {
       const rec = this.partMeshes.get(sid);
       if (!rec) continue;

@@ -2,6 +2,7 @@
 // Owns Z-rotate floating handle, part context menu, Duplicate ×N dock, Scale dock,
 // multi-part bulk chip actions, and bed violation bar + 3D violation highlights.
 import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
+import { radialSnapStepDeg, snapAngleDeg } from './shared/cad_coords.js';
 import { apiPost } from './shared/api.js';
 
 export function createPlateCanvasTools(opts) {
@@ -14,6 +15,7 @@ export function createPlateCanvasTools(opts) {
     setSelectMode, enqueuePlateTransform, evaluateLiveViolations, onViolationsSynced,
     onSwitchToModel, onOpenColorPicker, isMultiSelectMode, onSetMultiSelectMode,
     onOpenRotateGizmo, isRotateGizmoOpen, isSubPartMode,
+    onCanvasModeChange, onCanvasModeExit,
   } = opts;
 
   let dupBarOpen = false;
@@ -327,10 +329,10 @@ export function createPlateCanvasTools(opts) {
       const dx = e.clientX - zRotState.cx;
       const dy = e.clientY - zRotState.cy;
       const r = Math.hypot(dx, dy);
-      // Outward-precision radial snap: inner < 70px -> 45°, mid 70..130px -> 15°, outer > 130px -> 1°
-      const snap = r < 70 ? 45 : (r < 130 ? 15 : 1);
+      // Outward-precision radial snap: inner < 70px -> 45°, mid 70..130px -> 15°, outer >= 130px -> 1°
+      const snap = radialSnapStepDeg(r);
       const rawDeg = -((Math.atan2(dy, dx) - zRotState.a0) * 180 / Math.PI);
-      const snapped = Math.round(rawDeg / snap) * snap;
+      const snapped = snapAngleDeg(rawDeg, snap);
       zRotState.deg = snapped;
       zRotState.snap = snap;
       printView.setLivePartRotation(zRotState.ids, snapped);
@@ -518,9 +520,11 @@ export function createPlateCanvasTools(opts) {
   }
 
   function openDupDock(ids) {
-    if (scaleBarOpen) closeScaleDock(true, { revert: true });
     dupPrevSelected = ids && ids.length ? [...ids] : [...printView.selectedIds];
     if (!dupPrevSelected.length) return;
+    closeContextMenu();
+    if (onCanvasModeChange) onCanvasModeChange('dup');
+    else if (scaleBarOpen) closeScaleDock(true, { revert: true });
     dupBarOpen = true;
     $('sel-float-chip')?.classList.add('hidden');
     renderSelectionUI();
@@ -528,9 +532,11 @@ export function createPlateCanvasTools(opts) {
   }
 
   function closeDupDock(returnToSelection = true) {
+    if (!dupBarOpen) return;
     dupBarOpen = false;
     printView.clearDuplicateGhosts();
     $('dup-dock')?.classList.add('hidden');
+    onCanvasModeExit?.('dup');
     if (!returnToSelection) {
       printView.selectParts([]);
     }
@@ -735,9 +741,11 @@ export function createPlateCanvasTools(opts) {
   }
 
   function openScaleDock(ids) {
-    if (dupBarOpen) closeDupDock(true);
     scaleSelectedIds = ids && ids.length ? [...ids] : [...printView.selectedIds];
     if (!scaleSelectedIds.length) return;
+    closeContextMenu();
+    if (onCanvasModeChange) onCanvasModeChange('scale');
+    else if (dupBarOpen) closeDupDock(true);
     scalePct = 100;
     scaleX = 1.0;
     scaleY = 1.0;
@@ -750,6 +758,7 @@ export function createPlateCanvasTools(opts) {
   }
 
   function closeScaleDock(returnToSelection = true, { revert = true } = {}) {
+    if (!scaleBarOpen) return;
     if (revert && scaleSelectedIds.length) {
       printView.setLivePartScale(scaleSelectedIds, 1.0, 1.0, 1.0);
     }
@@ -760,6 +769,7 @@ export function createPlateCanvasTools(opts) {
     scaleZ = 1.0;
     scaleUniform = true;
     $('scale-dock')?.classList.add('hidden');
+    onCanvasModeExit?.('scale');
     if (!returnToSelection) {
       printView.selectParts([]);
     }

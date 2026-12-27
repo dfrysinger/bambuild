@@ -266,6 +266,57 @@ export function translateCameraTargetRigid(camPos, target, nextTarget) {
   };
 }
 
+export function createModeCoordinator({ idle = 'idle', handlers = {} } = {}) {
+  let active = idle;
+  let transitioning = false;
+
+  function setMode(nextMode, payload) {
+    const target = nextMode || idle;
+    if (transitioning) return active;
+    if (target === active && payload === undefined) return active;
+    transitioning = true;
+    const prev = active;
+    try {
+      if (prev !== idle && prev !== target) {
+        active = idle;
+        handlers[prev]?.exit?.({ nextMode: target, prevMode: prev });
+      }
+      active = target;
+      if (target !== idle) {
+        handlers[target]?.enter?.(payload, { prevMode: prev });
+      }
+    } finally {
+      transitioning = false;
+    }
+    return active;
+  }
+
+  function exitMode(expectedMode = null, opts = undefined) {
+    if (expectedMode && active !== expectedMode) return active;
+    if (active === idle || transitioning) return active;
+    transitioning = true;
+    const prev = active;
+    try {
+      active = idle;
+      handlers[prev]?.exit?.({ nextMode: idle, prevMode: prev, ...(opts || {}) });
+    } finally {
+      transitioning = false;
+    }
+    return active;
+  }
+
+  return {
+    getMode: () => active,
+    isMode: (m) => active === m,
+    isIdle: () => active === idle,
+    setMode,
+    exitMode,
+    register(mode, handler) {
+      handlers[mode] = handler;
+    },
+  };
+}
+
 export function showToast(msg, opts = 2400) {
   if (typeof document === 'undefined') return;
   const el = document.getElementById('toast');

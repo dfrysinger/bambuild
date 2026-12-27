@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   acceptRevision,
+  createModeCoordinator,
   escHtml,
   expandRigidObjectIds,
   expandAssemblySelectionIds,
@@ -16,6 +17,18 @@ import {
   fmtBytes,
   fmtRelTime,
 } from '../workspace/web/shared/utils.js';
+import {
+  cadToWorld,
+  worldToCad,
+  cadQuatToThree,
+  radialSnapStepDeg,
+  snapAngleDeg,
+} from '../workspace/web/shared/cad_coords.js';
+import {
+  computeSettingsProjectSig,
+  createSerializedWriteQueue,
+  createSettingsUI,
+} from '../workspace/web/settings_ui.js';
 import {
   recordRenderFrame,
   getRenderTelemetrySnapshot,
@@ -824,6 +837,222 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
     [tongueB], new THREE.Vector3(-5, 10, 0), new THREE.Vector3(-1, 0, 0),
   );
   assert.equal(gapNone, 0, 'Non-slot solid-to-solid contact must return 0 center gap');
+}
+
+// 10. Slice R5: shared/cad_coords.js — exact CAD<->Three roundtrip, quaternion mapping, & radial snap
+{
+  const origin = { cx: 128, cy: 128, cz: 0 };
+  const samples = [
+    [128, 128, 0],
+    [0, 0, 0],
+    [256, 180.5, 42.25],
+    [-15.75, 99.125, -3.5],
+  ];
+  for (const [x, y, z] of samples) {
+    const w = cadToWorld(x, y, z, origin);
+    assert.equal(w.x, x - origin.cx);
+    assert.equal(w.y, z - origin.cz);
+    assert.equal(w.z, origin.cy - y);
+    const back = worldToCad(w.x, w.y, w.z, origin);
+    assert.ok(Math.abs(back.x - x) < 1e-9, `x roundtrip mismatch: ${back.x} vs ${x}`);
+    assert.ok(Math.abs(back.y - y) < 1e-9, `y roundtrip mismatch: ${back.y} vs ${y}`);
+    assert.ok(Math.abs(back.z - z) < 1e-9, `z roundtrip mismatch: ${back.z} vs ${z}`);
+  }
+  // Without origin (direction/delta vectors)
+  const dirW = cadToWorld(1, 2, 3);
+  assert.deepEqual(dirW, { x: 1, y: 3, z: -2 });
+  assert.deepEqual(worldToCad(dirW.x, dirW.y, dirW.z), { x: 1, y: 2, z: 3 });
+
+  // cadQuatToThree: 90° around CAD +Z -> 90° around Three +Y
+  const s45 = Math.SQRT1_2;
+  const qThreeZ = cadQuatToThree(0, 0, s45, s45);
+  assert.ok(Math.abs(qThreeZ.x) < 1e-9);
+  assert.ok(Math.abs(qThreeZ.y - s45) < 1e-9);
+  assert.ok(Math.abs(qThreeZ.z) < 1e-9);
+  assert.ok(Math.abs(qThreeZ.w - s45) < 1e-9);
+
+  // 90° around CAD +Y -> 90° around Three -Z (and normalizes non-unit input)
+  const qThreeY = cadQuatToThree(0, 2, 0, 2);
+  assert.ok(Math.abs(qThreeY.x) < 1e-9);
+  assert.ok(Math.abs(qThreeY.y) < 1e-9);
+  assert.ok(Math.abs(qThreeY.z + s45) < 1e-9);
+  assert.ok(Math.abs(qThreeY.w - s45) < 1e-9);
+
+  // Zero-length fallback -> identity quaternion
+  assert.deepEqual(cadQuatToThree(0, 0, 0, 0), { x: 0, y: 0, z: 0, w: 1 });
+
+  // Radial snap-ring thresholds (inner < 70 -> 45°, mid 70..130 -> 15°, outer >= 130 -> 1°)
+  assert.equal(radialSnapStepDeg(30), 45);
+  assert.equal(radialSnapStepDeg(69.9), 45);
+  assert.equal(radialSnapStepDeg(70), 15);
+  assert.equal(radialSnapStepDeg(100), 15);
+  assert.equal(radialSnapStepDeg(130), 1);
+  assert.equal(radialSnapStepDeg(160), 1);
+
+  // snapAngleDeg (plain and normalized to (-180, 180])
+  assert.equal(snapAngleDeg(23, 45), 45);
+  assert.equal(snapAngleDeg(-22, 45), 0);
+  assert.equal(snapAngleDeg(37, 15), 30);
+  assert.equal(snapAngleDeg(38, 15), 45);
+  assert.equal(snapAngleDeg(210, 45, { normalize: true }), -135);
+  assert.equal(snapAngleDeg(-210, 45, { normalize: true }), 135);
+}
+
+// 11. Slice R5: settings_ui.js — createSerializedWriteQueue strict ordering & coalescing
+{
+  const commits = [];
+  let inFlight = 0;
+  let maxConcurrency = 0;
+  let serverVal = null;
+
+  const queue = createSerializedWriteQueue(async (item) => {
+    inFlight += 1;
+    maxConcurrency = Math.max(maxConcurrency, inFlight);
+    const delayMs = item.patch.wall_loops === '2' ? 40 : 2; // Request 1 intentionally much slower!
+    await new Promise((r) => setTimeout(r, delayMs));
+    serverVal = item.patch.wall_loops;
+    commits.push({ ...item.patch });
+    inFlight -= 1;
+    return serverVal;
+  });
+
+  // Rapid stepper burst: 2 -> 3 -> 4 (plus unrelated key on same target coalesced into pending batch)
+  const p1 = queue.enqueue('pl_1|project|||', { wall_loops: '2' });
+  const p2 = queue.enqueue('pl_1|project|||', { wall_loops: '3', sparse_infill_density: '20%' });
+  const p3 = queue.enqueue('pl_1|project|||', { wall_loops: '4' });
+  const results = await Promise.all([p1, p2, p3]);
+
+  assert.equal(maxConcurrency, 1, 'Write queue must never execute overlapping commits concurrently');
+  assert.equal(commits.length, 2, 'Queued 3 and 4 must coalesce into a single follow-up commit');
+  assert.deepEqual(commits[0], { wall_loops: '2' });
+  assert.deepEqual(commits[1], { wall_loops: '4', sparse_infill_density: '20%' });
+  assert.equal(serverVal, '4', 'Final server value must be 4, never clobbered by slower request');
+  assert.deepEqual(results, ['2', '4', '4']);
+
+  // Exclusive barrier waits for queued commits and runs strictly in order
+  const order = [];
+  const q2 = createSerializedWriteQueue(async (item) => {
+    await new Promise((r) => setTimeout(r, 15));
+    order.push(`patch:${item.patch.k}`);
+  });
+  const a = q2.enqueue('t1', { k: '1' });
+  const b = q2.runExclusive(async () => { order.push('barrier'); });
+  const c = q2.enqueue('t1', { k: '2' });
+  await Promise.all([a, b, c]);
+  assert.deepEqual(order, ['patch:1', 'barrier', 'patch:2']);
+}
+
+// 12. Slice R5: shared/utils.js — createModeCoordinator flat transitions & re-entrancy safety
+{
+  const log = [];
+  const coord = createModeCoordinator({
+    idle: 'idle',
+    handlers: {
+      pose: {
+        enter: () => log.push('pose:enter'),
+        exit: () => {
+          log.push('pose:exit');
+          // Re-entrant exitMode inside exit hook must be a safe no-op
+          coord.exitMode('pose');
+        },
+      },
+      snap_face: {
+        enter: () => log.push('snap_face:enter'),
+        exit: () => log.push('snap_face:exit'),
+      },
+    },
+  });
+
+  assert.equal(coord.getMode(), 'idle');
+  assert.equal(coord.isIdle(), true);
+
+  coord.setMode('pose');
+  assert.equal(coord.getMode(), 'pose');
+  assert.equal(coord.isMode('pose'), true);
+
+  // Entering snap_face from pose MUST invoke pose.exit strictly before snap_face.enter
+  coord.setMode('snap_face');
+  assert.equal(coord.getMode(), 'snap_face');
+  assert.deepEqual(log, ['pose:enter', 'pose:exit', 'snap_face:enter']);
+
+  // Mismatched expectedMode is ignored
+  coord.exitMode('pose');
+  assert.equal(coord.getMode(), 'snap_face');
+
+  // Entering 'idle' cleanly exits active mode
+  coord.setMode('idle');
+  assert.equal(coord.getMode(), 'idle');
+  assert.equal(coord.isIdle(), true);
+  assert.deepEqual(log, ['pose:enter', 'pose:exit', 'snap_face:enter', 'snap_face:exit']);
+}
+
+// 13. Slice R5: settings_ui.js — printer-aware project sig, SSE echo deduplication, & zero dup snap-ring math
+{
+  const sigX1C = computeSettingsProjectSig({
+    assembly_project_id: 'proj_abc',
+    selected_printer_id: 'x1c_1',
+  });
+  const sigA1M = computeSettingsProjectSig({
+    assembly_project_id: 'proj_abc',
+    selected_printer_id: 'a1mini_1',
+  });
+  assert.notEqual(sigX1C, sigA1M, 'computeSettingsProjectSig must distinguish printers to invalidate preset backups');
+  assert.match(sigX1C, /x1c_1/);
+  assert.match(sigA1M, /a1mini_1/);
+
+  // Behavioral check: SSE state echo during & after commit with same state_rev does NOT trigger double refresh()
+  let curState = {
+    active_plate_id: 'pl_1',
+    selected_printer_id: 'x1c_1',
+    assembly_project_id: 'proj_1',
+    server_boot_id: 'boot_1',
+    state_rev: 10,
+  };
+  let stateGets = 0;
+  const ui = createSettingsUI({
+    $: () => null,
+    getState: () => curState,
+    getSelectedPartInfo: () => null,
+    apiGet: async (url) => {
+      if (url.startsWith('/api/slicer/schema')) {
+        return { ok: true, tabs: [], fields: [{ key: 'wall_loops', label: 'Walls', scopes: ['project'], tier: 'essential' }], presets: [] };
+      }
+      stateGets += 1;
+      return { ok: true, plate_num: 1, project: { wall_loops: '2' }, project_modified: [], preset_defaults: { wall_loops: '2' }, sliced: true };
+    },
+    apiPost: async () => ({ ok: true, state: { ...curState, state_rev: curState.state_rev + 1 } }),
+    toast: () => {},
+    onStateUpdated: (st) => { curState = st; },
+  });
+  ui.setVisible(true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stateGets, 1, 'Initial setVisible(true) loads slicer state once');
+
+  // External SSE arrives at rev 11 -> refreshes once
+  curState = { ...curState, state_rev: 11 };
+  ui.onWorkspaceStateChanged(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stateGets, 2, 'New external state_rev 11 triggers refresh');
+
+  // Duplicate SSE echo at rev 11 -> ignored!
+  ui.onWorkspaceStateChanged(false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stateGets, 2, 'Duplicate SSE echo at same state_rev 11 must be ignored');
+
+  // Verify settings_ui.js debounces search (120ms) & updates #ss-scroll-body partially,
+  // and that radial snap math is deduplicated to shared/cad_coords.js
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const settingsSrc = fs.readFileSync(path.join(webDir, 'settings_ui.js'), 'utf8');
+  assert.match(settingsSrc, /updateSearchBodyOnly/);
+  assert.match(settingsSrc, /,\s*120\s*\)/);
+  assert.match(settingsSrc, /inFlightCommits/);
+  assert.match(settingsSrc, /lastHandledStateRev/);
+
+  for (const rel of ['assembly_tools.js', 'plate_canvas_tools.js', 'three/viewport_input.js']) {
+    const src = fs.readFileSync(path.join(webDir, rel), 'utf8');
+    assert.match(src, /\bradialSnapStepDeg\b/, `${rel} must import radialSnapStepDeg from shared/cad_coords.js`);
+    assert.doesNotMatch(src, /<\s*70\s*\?\s*45\s*:/, `${rel} must not duplicate inline 45/15/1 radial snap ternary`);
+  }
 }
 
 console.log('WEB_MODULES_TESTS_PASS');
