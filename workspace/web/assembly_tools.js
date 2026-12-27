@@ -3,7 +3,7 @@
 //   Tier 2: Face-to-Face & Point-to-Point Snap + Universal 3D Measure Tool (Assembly & Model)
 //   Tier 3: BambuStudio `Metadata/assembly_step.json` Build Guide Step Player
 import * as THREE from 'three';
-import { escHtml as escapeHtml, safeCssColor, describeAssemblySelection } from './shared/utils.js';
+import { escHtml as escapeHtml, safeCssColor, describeAssemblySelection, expandAssemblySelectionIds } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
@@ -22,7 +22,7 @@ export function createAssemblyTools(opts) {
     onStateUpdated, onReloadAssembly, onCommitPrintTransform,
     onOpenColorPicker, onJumpToPlate,
     renderContextChip, onRenderAssemblyPanels, onRenderPrintSelectionUI,
-    enqueueAsmEdit, onSnapChanged, isMultiSelectMode, isSubPartMode,
+    enqueueAsmEdit, onSnapChanged, getDrilledObjKey, isMultiSelectMode, isSubPartMode,
   } = opts;
 
   // Universal 3-Axis Rotate / Lay Flat / Z-Lift Gizmo state (works in Assembly & Print Model views!)
@@ -75,18 +75,13 @@ export function createAssemblyTools(opts) {
   function expandObjectIdsForWorld(ids, world = 'assembly') {
     const meta = metaForWorld(world);
     const parts = meta?.parts || [];
-    const wantKeys = new Set();
-    const out = new Set(ids || []);
-    for (const sid of out) {
-      const p = parts.find((x) => x.id === sid);
-      if (p?.object_id != null) wantKeys.add(`${p.object_id}:${p.instance_id ?? 0}`);
+    if (world === 'assembly') {
+      const st = getState();
+      const groups = st?.assembly_is_project && Array.isArray(st?.assembly_groups) ? st.assembly_groups : [];
+      const drilledObjKey = getDrilledObjKey?.() || null;
+      return expandAssemblySelectionIds(ids, parts, groups, { drilledObjKey });
     }
-    for (const p of parts) {
-      if (p?.object_id != null && wantKeys.has(`${p.object_id}:${p.instance_id ?? 0}`)) {
-        out.add(p.id);
-      }
-    }
-    return [...out];
+    return expandAssemblySelectionIds(ids, parts, []);
   }
 
   function expandAsmObjectIds(ids) {

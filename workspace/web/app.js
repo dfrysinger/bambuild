@@ -407,7 +407,7 @@ function updateUndoRedoBtns() {
       const canSessionUndo = Boolean(state?.assembly_is_project && state?.can_undo);
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
       const canPoseUndo = Boolean(asmTools?.hasActivePosePreview?.());
-      const canSubUndo = subPartUndoStack.length > 0;
+      const canSubUndo = !state?.assembly_is_project && subPartUndoStack.length > 0;
       if (u) u.disabled = !(canPoseUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
       if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
     }
@@ -496,22 +496,24 @@ async function persistHiddenSubRegionItems(items) {
   const clean = Array.isArray(items) ? items : [];
   if (state?.assembly_is_project) {
     state.hidden_subregions = clean;
-    try {
-      const r = await fetch('/api/assembly/hidden-subregions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plate_id: state?.active_plate_id || null, items: clean }),
-      });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.state) {
-          state = { ...(state || {}), ...d.state };
-          advanceContiguousStateRev(d.state);
-          renderSaveStatusBar();
-          updateUndoRedoBtns();
+    await enqueueAsmEdit(async () => {
+      try {
+        const r = await fetch('/api/assembly/hidden-subregions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plate_id: state?.active_plate_id || null, items: clean }),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          if (d.state) {
+            state = { ...(state || {}), ...d.state };
+            advanceContiguousStateRev(d.state);
+            renderSaveStatusBar();
+            updateUndoRedoBtns();
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    });
     return;
   }
   const key = subRegionStorageKey();
@@ -659,7 +661,9 @@ function hideSelectedSubRegion() {
   const oid = metaP?.object_id != null ? String(metaP.object_id) : partId;
   const iid = Number(metaP?.instance_id ?? 0);
   if (asmView.hideSubRegionTriangles?.(partId, tris)) {
-    subPartUndoStack.push({ partId, oid, iid, seedTri, tris, label, nTris });
+    if (!state?.assembly_is_project) {
+      subPartUndoStack.push({ partId, oid, iid, seedTri, tris, label, nTris });
+    }
     const saved = getSavedSubRegionItems();
     saved.push({ oid, iid, seed_tri: seedTri, n_tris: nTris, part_id: partId });
     persistHiddenSubRegionItems(saved);
@@ -1015,17 +1019,20 @@ function resetTransientCanvasUI({ clearPrintSel = false, clearAsmSel = false } =
   closePinPopover({ skipRender: true });
   closeColorMenu();
   multiSelectMode = false;
+  asmGroupDrillKey = null;
   exitSubPartDrill();
+  printView.cancelActiveInput?.();
+  asmView.cancelActiveInput?.();
   asmTools?.closeAllModes?.();
   platesUI?.resetTransientTools?.();
   printView.hideTransformGizmo?.();
   asmView.hideTransformGizmo?.();
   if (clearPrintSel) {
-    printView.clearSubRegionSelection?.();
+    printView.setSubRegionHighlight?.(null);
     printView.selectParts?.([]);
   }
   if (clearAsmSel) {
-    asmView.clearSubRegionSelection?.();
+    asmView.setSubRegionHighlight?.(null);
     asmView.selectParts?.([]);
   }
   $('sel-float-chip')?.classList.add('hidden');
@@ -3887,28 +3894,32 @@ for (const id of [
   installTouchScrollGuard($(id));
 }
 installTouchScrollGuard(document);
-$('btn-undo').onclick = () => {
-  if (asmTools?.hasActivePosePreview?.()) {
+async function triggerUndo(isRedo = false) {
+  if (!isRedo && asmTools?.hasActivePosePreview?.()) {
     asmTools.cancelPosePreview();
-  } else if (state?.world === 'print') {
-    platesUI?.doPlateUndo?.(pendingPlateEditPromise);
-  } else if (subPartUndoStack.length > 0) {
-    undoHiddenSubRegion();
-  } else if (undoStack.length > 0) {
-    doUndo();
-  } else if (state?.assembly_is_project && state?.can_undo) {
-    platesUI?.doPlateUndo?.(asmEditQueue);
+    return;
   }
-};
-$('btn-redo').onclick = () => {
   if (state?.world === 'print') {
-    platesUI?.doPlateRedo?.(pendingPlateEditPromise);
-  } else if (redoStack.length > 0) {
-    doRedo();
-  } else if (state?.assembly_is_project && state?.can_redo) {
-    platesUI?.doPlateRedo?.(asmEditQueue);
+    if (isRedo) await platesUI?.doPlateRedo?.(pendingPlateEditPromise);
+    else await platesUI?.doPlateUndo?.(pendingPlateEditPromise);
+    return;
   }
-};
+  if (!isRedo && !state?.assembly_is_project && subPartUndoStack.length > 0) {
+    undoHiddenSubRegion();
+    return;
+  }
+  if (isRedo ? redoStack.length > 0 : undoStack.length > 0) {
+    if (isRedo) doRedo();
+    else doUndo();
+    return;
+  }
+  if (state?.assembly_is_project && (isRedo ? state?.can_redo : state?.can_undo)) {
+    if (isRedo) await platesUI?.doPlateRedo?.(asmEditQueue);
+    else await platesUI?.doPlateUndo?.(asmEditQueue);
+  }
+}
+$('btn-undo').onclick = () => { triggerUndo(false); };
+$('btn-redo').onclick = () => { triggerUndo(true); };
 $('btn-save-retry')?.addEventListener('click', async () => {
   if (saveRetryInFlight) return;
   saveRetryInFlight = true;
@@ -4272,6 +4283,7 @@ asmTools = createAssemblyTools({
   onRenderPrintSelectionUI: () => platesUI?.renderSelectionUI?.(),
   enqueueAsmEdit,
   onSnapChanged: () => updateUndoRedoBtns(),
+  getDrilledObjKey: () => asmGroupDrillKey,
   isMultiSelectMode: () => multiSelectMode,
   isSubPartMode: () => subPartDrillActive,
   onOpenColorPicker: (ids, anchorEl) => {
@@ -4411,16 +4423,7 @@ window.addEventListener('keydown', async (e) => {
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
-    if (!e.shiftKey && asmTools?.hasActivePosePreview?.()) {
-      asmTools.cancelPosePreview();
-    } else if (state?.world === 'print') {
-      if (e.shiftKey) await platesUI?.doPlateRedo();
-      else await platesUI?.doPlateUndo();
-    } else if (!e.shiftKey && subPartUndoStack.length > 0) {
-      undoHiddenSubRegion();
-    } else {
-      if (e.shiftKey) doRedo(); else doUndo();
-    }
+    await triggerUndo(e.shiftKey);
     return;
   }
   if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {

@@ -599,6 +599,7 @@ class PlateWorkingSession:
         self.undo_stack = []        # list of entry dicts ({kind, label, ...})
         self.redo_stack = []        # list of entry dicts ({kind, label, ...})
         self._snap_seq = 0
+        self.session_uid = uuid.uuid4().hex[:8]
         self.revision = 1
         self.geometry_rev = 1       # increments ONLY on structural mesh/object/plate changes
         self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
@@ -745,6 +746,7 @@ class PlateWorkingSession:
                 return
             payload = {
                 "v": 1,
+                "session_uid": str(self.session_uid or ""),
                 "revision": int(self.revision),
                 "geometry_rev": int(self.geometry_rev),
                 "layout_rev": int(self.layout_rev),
@@ -776,6 +778,9 @@ class PlateWorkingSession:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 return
+            suid = str(data.get("session_uid") or "").strip()
+            if suid:
+                self.session_uid = suid
             self.undo_stack = [x for x in (self._deserialize_history_entry(e) for e in (data.get("undo") or ())) if x][-MAX_UNDO_DEPTH:]
             self.redo_stack = [x for x in (self._deserialize_history_entry(e) for e in (data.get("redo") or ())) if x][-MAX_UNDO_DEPTH:]
             self._snap_seq = max(self._snap_seq, int(data.get("snap_seq") or 0))

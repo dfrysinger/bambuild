@@ -83,6 +83,7 @@ export function bindViewportInput() {
 
   const resetNav = () => {
     clearLongPress();
+    clearSingleTap();
     if (this._nav?.mode === 'pin_drag' || this._movingPinId) {
       this.clearMovingPin();
       this.clearPinPreview();
@@ -1519,6 +1520,7 @@ export function bindViewportInput() {
       endPointer(e, true);
     }
   });
+  this._resetViewportNav = resetNav;
   this._onWindowBlur = resetNav;
   window.addEventListener('blur', this._onWindowBlur);
 

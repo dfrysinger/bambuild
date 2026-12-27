@@ -3284,7 +3284,12 @@ export class AssemblyView {
         const rec = this.partMeshes.get(sid);
         if (!rec) continue;
         const oidKey = rec.meta?.object_id != null ? String(rec.meta.object_id) : `part:${sid}`;
-        entries.set(sid, { oidKey, pos: rec.mesh.position.clone(), rotY: rec.mesh.rotation.y });
+        entries.set(sid, {
+          oidKey,
+          pos: rec.mesh.position.clone(),
+          quat: rec.mesh.quaternion.clone(),
+          rotY: rec.mesh.rotation.y,
+        });
         const box = groupBoxes.get(oidKey) || new THREE.Box3();
         box.expandByObject(rec.mesh);
         groupBoxes.set(oidKey, box);
@@ -3327,6 +3332,29 @@ export class AssemblyView {
     if (Math.abs(angleDeg) < 1e-6) {
       this._liveRotOrigin = null;
     }
+    this._updatePinScales();
+    this._refreshSelectionBoxes();
+    this._syncViolationOverlayTransforms();
+    if (this.renderer?.shadowMap?.enabled) this.renderer.shadowMap.needsUpdate = true;
+    this.markDirty(2);
+  }
+
+  revertLivePartRotation() {
+    const origState = this._liveRotOrigin;
+    if (!origState) return;
+    for (const [sid, orig] of origState.entries) {
+      const rec = this.partMeshes.get(sid);
+      if (!rec) continue;
+      rec.mesh.position.copy(orig.pos);
+      if (orig.quat) rec.mesh.quaternion.copy(orig.quat);
+      else rec.mesh.rotation.y = orig.rotY;
+    }
+    for (const sp of (origState.attachedPins || [])) {
+      if (!sp?.mesh) continue;
+      sp.mesh.position.copy(sp.pos);
+      if (sp.normal) this._applyPinNormal(sp.mesh, sp.normal);
+    }
+    this._liveRotOrigin = null;
     this._updatePinScales();
     this._refreshSelectionBoxes();
     this._syncViolationOverlayTransforms();
@@ -4368,6 +4396,23 @@ export class AssemblyView {
     this.markDirty(3);
   }
 
+  cancelActiveInput() {
+    if (this._singleTapTimer) {
+      clearTimeout(this._singleTapTimer);
+      this._singleTapTimer = null;
+    }
+    if (this._longPressTimer) {
+      clearTimeout(this._longPressTimer);
+      this._longPressTimer = null;
+    }
+    this._holdPartId = null;
+    if (typeof this._resetViewportNav === 'function') {
+      this._resetViewportNav();
+    } else if (typeof this._onWindowBlur === 'function') {
+      this._onWindowBlur();
+    }
+  }
+
   dispose() {
     this._disposed = true;
     this._loadGen = (this._loadGen || 0) + 1;
@@ -4386,12 +4431,14 @@ export class AssemblyView {
       window.removeEventListener('blur', this._onWindowBlur);
       this._onWindowBlur = null;
     }
+    this._resetViewportNav = null;
     for (const tk of ['_dragResRestoreTimer', '_singleTapTimer', '_longPressTimer', '_pivotHideTimer']) {
       if (this[tk]) {
         clearTimeout(this[tk]);
         this[tk] = null;
       }
     }
+    try { this.setSubRegionHighlight?.(null); } catch (_) {}
     try { this.clearSlice3D?.(); } catch (_) {}
     try { this.clearRegionPatch?.(); } catch (_) {}
     try { this.clearViolationHighlight?.(); } catch (_) {}
@@ -4428,6 +4475,8 @@ export class AssemblyView {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }
       for (const g of sharedPinGeoSet) g?.dispose?.();
+      this.transformGizmo?.dispose?.();
+      this.transformGizmo = null;
       this.bambuPlate?.dispose?.();
       this.bambuPlate = null;
       this._pinGeos = null;

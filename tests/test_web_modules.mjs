@@ -7,6 +7,7 @@ import {
   acceptRevision,
   escHtml,
   expandRigidObjectIds,
+  expandAssemblySelectionIds,
   translateCameraTargetRigid,
   safeCssColor,
   safeClassToken,
@@ -380,6 +381,67 @@ import {
     `Expected exactly 3 acceptRevision(stateRevTracker, ...) sites (advanceContiguousStateRev, applyRemoteState, handleLoaded), got ${directCalls.length}`,
   );
   assert.match(appSrc, /function advanceContiguousStateRev\(st\)/);
+}
+
+// 6. Slice R2 regression guards (unified undo, phantom cleanup removal, AssemblyView cleanup, rigid groups)
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+
+  // Zero phantom clearSubRegionSelection calls anywhere in workspace/web
+  const scanJs = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === 'vendor') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...scanJs(full));
+      else if (ent.name.endsWith('.js')) out.push(full);
+    }
+    return out;
+  };
+  for (const fp of scanJs(webDir)) {
+    const src = fs.readFileSync(fp, 'utf8');
+    assert.doesNotMatch(src, /\bclearSubRegionSelection\b/, `Phantom clearSubRegionSelection found in ${fp}`);
+  }
+
+  // AssemblyView exports real revertLivePartRotation() and cancelActiveInput(), and disposes transformGizmo + _subRegionOverlay
+  const avSrc = fs.readFileSync(path.join(webDir, 'assembly_view.js'), 'utf8');
+  assert.match(avSrc, /\brevertLivePartRotation\(\)\s*\{/);
+  assert.match(avSrc, /\bcancelActiveInput\(\)\s*\{/);
+  assert.match(avSrc, /this\.transformGizmo\?\.dispose\?\.\(\);/);
+  assert.match(avSrc, /this\.setSubRegionHighlight\?\.\(null\);/);
+
+  // app.js unifies Undo/Redo through triggerUndo, prevents .3mf subPartUndoStack double-undo, and resets drill/input
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  assert.match(appSrc, /async function triggerUndo\(isRedo = false\)/);
+  assert.match(appSrc, /\$\('btn-undo'\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*triggerUndo\(false\);\s*\};/);
+  assert.match(appSrc, /\$\('btn-redo'\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*triggerUndo\(true\);\s*\};/);
+  assert.match(appSrc, /await triggerUndo\(e\.shiftKey\);/);
+  assert.match(appSrc, /if\s*\(!state\?\.assembly_is_project\)\s*\{\s*\n\s*subPartUndoStack\.push\(/);
+  assert.match(appSrc, /asmGroupDrillKey\s*=\s*null;/);
+  assert.match(appSrc, /printView\.cancelActiveInput\?\.\(\);/);
+  assert.match(appSrc, /asmView\.cancelActiveInput\?\.\(\);/);
+
+  // assembly_tools.js delegates rigid-group expansion to expandAssemblySelectionIds with drilledObjKey
+  const atSrc = fs.readFileSync(path.join(webDir, 'assembly_tools.js'), 'utf8');
+  assert.match(atSrc, /\bexpandAssemblySelectionIds\b/);
+  assert.match(atSrc, /\bgetDrilledObjKey\b/);
+
+  // Behavioral check of expandAssemblySelectionIds with rigid groups + drilledObjKey
+  const metaParts = [
+    { id: 'p5_a', object_id: '5', instance_id: 0 },
+    { id: 'p5_b', object_id: '5', instance_id: 0 },
+    { id: 'p6_a', object_id: '6', instance_id: 0 },
+    { id: 'p7_a', object_id: '7', instance_id: 0 },
+  ];
+  const groups = [{ id: 'g1', name: 'G1', members: [{ oid: '5', iid: 0 }, { oid: '6', iid: 0 }] }];
+  assert.deepEqual(
+    expandAssemblySelectionIds(['p5_a'], metaParts, groups).sort(),
+    ['p5_a', 'p5_b', 'p6_a'],
+  );
+  assert.deepEqual(
+    expandAssemblySelectionIds(['p5_a'], metaParts, groups, { drilledObjKey: '5:0' }).sort(),
+    ['p5_a', 'p5_b'],
+  );
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

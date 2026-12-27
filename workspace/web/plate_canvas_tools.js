@@ -347,7 +347,7 @@ export function createPlateCanvasTools(opts) {
       zRotState = null;
       if (rings) rings.classList.add('hidden');
       if (hud) hud.classList.add('hidden');
-      if (Math.abs(st.deg) > 0.1) {
+      if (e.type !== 'pointercancel' && Math.abs(st.deg) > 0.1) {
         const selObjs = getSelectedObjects(st.ids);
         const transforms = selObjs.length
           ? selObjs.map((o) => ({ part_id: o.part_ids[0], object_id: o.object_id, rot_z_deg: st.deg }))
@@ -383,7 +383,7 @@ export function createPlateCanvasTools(opts) {
           enqueuePlateTransform(transforms, { rollbackFn, errPrefix: 'Rotate failed' });
         }
       } else {
-        printView.setLivePartRotation(st.ids, 0);
+        printView.revertLivePartRotation?.();
         evaluateLiveViolations?.();
       }
       renderSelectionUI();

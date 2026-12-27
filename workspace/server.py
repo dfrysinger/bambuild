@@ -575,10 +575,12 @@ class WorkspaceHub:
             base_sig = (act_pl.get("_base_file_sig") if act_pl else None) or self._file_sig(src_key) or self._file_sig(f_cur)
             geo_rev = int(sess.geometry_rev) if sess else 1
             layout_rev = int(sess.layout_rev) if sess else 0
+            sess_uid = str(getattr(sess, "session_uid", "") or "") if sess else ""
+            sess_tag = f":s{sess_uid}" if sess_uid else ""
             if st.get("assembly_is_project") and base_sig:
                 asm_geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 st["assembly_geo_sig"] = f"{base_sig}:asm{asm_geo_suffix}"
-                st["assembly_sig"] = f"{st['assembly_geo_sig']}:l{layout_rev}"
+                st["assembly_sig"] = f"{st['assembly_geo_sig']}{sess_tag}:l{layout_rev}"
             else:
                 fsig = self._file_sig(st.get("assembly_file"))
                 st["assembly_geo_sig"] = fsig
@@ -589,7 +591,7 @@ class WorkspaceHub:
                 geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
                 st["geometry_sig"] = geo_sig
-                st["print_sig"] = f"{geo_sig}:l{layout_rev}"
+                st["print_sig"] = f"{geo_sig}{sess_tag}:l{layout_rev}"
             else:
                 st["geometry_sig"] = ""
                 st["print_sig"] = ""
@@ -852,8 +854,9 @@ class WorkspaceHub:
             proj_pins = pins_by_proj.get(proj_id) or []
             geo_rev = int(sess.geometry_rev) if sess else 1
             layout_rev = int(sess.layout_rev) if sess else 0
+            sess_uid = str(getattr(sess, "session_uid", "") or "") if sess else ""
             fsig = self._file_sig(work_file)
-            asm_thumb_sig = f"asm:{proj_id}:{fsig}:g{geo_rev}:l{layout_rev}"
+            asm_thumb_sig = f"asm:{proj_id}:{fsig}:s{sess_uid}:g{geo_rev}:l{layout_rev}"
             total_objs = sum(int(pl.get("object_count") or 0) for pl in pls)
             out.append({
                 "id": proj_id,
@@ -1970,7 +1973,7 @@ class WorkspaceHub:
                     "prediction_s": ps.get("prediction_s"),
                     "weight_g": ps.get("weight_g"),
                     "object_count": ps.get("object_count"),
-                    "_base_file_sig": self._file_sig(ap),
+                    "_base_file_sig": self._file_sig(canonical_src) or self._file_sig(ap),
                     "_loaded_mesh": None,
                     "_parsed_slice": None,
                     "_lint_report": None,
@@ -2885,6 +2888,7 @@ class WorkspaceHub:
         return (
             "project",
             asm_f,
+            str(getattr(sess, "session_uid", "") or "") if sess else "",
             int(sess.geometry_rev) if sess else 1,
             int(sess.layout_rev) if sess else 0,
             "" if sess else self._file_sig(asm_f),
@@ -2925,6 +2929,7 @@ class WorkspaceHub:
                 sig = (
                     "project",
                     other_file,
+                    str(getattr(sess, "session_uid", "") or "") if sess else "",
                     int(sess.geometry_rev) if sess else 1,
                     int(sess.layout_rev) if sess else 0,
                     "" if sess else self._file_sig(other_file),
@@ -3012,6 +3017,7 @@ class WorkspaceHub:
                     pl["id"],
                     pl_file,
                     pl_num,
+                    str(getattr(sess, "session_uid", "") or "") if sess else "",
                     int(sess.geometry_rev) if sess else 1,
                     int(sess.layout_rev) if sess else 0,
                     "" if sess else self._file_sig(pl_file),
@@ -3155,6 +3161,31 @@ class WorkspaceHub:
                 None,
             )
 
+        groups = []
+        if target_world != "print" and not bool(body.get("skip_group")):
+            with self.lock:
+                asm_f, _, _, is_explicit = self._active_assembly_source_locked()
+                sess_g = self._session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
+                if sess_g is not None:
+                    groups = sess_g.get_assembly_groups()
+
+        def _group_member_keys(oid, iid):
+            s_oid = str(oid or "")
+            n_iid = int(iid or 0)
+            for g in groups:
+                members = g.get("members") or ()
+                if any(str(m.get("oid") or "") == s_oid and int(m.get("iid") or 0) == n_iid for m in members):
+                    return [(str(m.get("oid") or ""), int(m.get("iid") or 0)) for m in members if m.get("oid")]
+            return [(s_oid, n_iid)]
+
+        def _find_part_by_key(oid, iid):
+            s_oid = str(oid or "")
+            n_iid = int(iid or 0)
+            return next(
+                (p for p in parts if str(p.get("object_id") or "") == s_oid and int(p.get("instance_id") or 0) == n_iid),
+                None,
+            )
+
         if op == "lay_flat":
             ref = body.get("part_id")
             if not ref:
@@ -3194,9 +3225,20 @@ class WorkspaceHub:
                 align_holes=bool(body.get("align_holes", True)),
             )
             tfs = [solved["transform"]]
-            # Optionally carry rigid sibling part_ids along with the moving part
+            mp_key = (str(mp.get("object_id")), int(mp.get("instance_id") or 0))
+            tp_key = (str(tp.get("object_id")), int(tp.get("instance_id") or 0))
+            seen_keys = {mp_key}
+            # Auto-carry rigid assembly group siblings along with the moving part (unless skip_group=True)
+            for gk in _group_member_keys(*mp_key):
+                if gk in seen_keys or gk == tp_key:
+                    continue
+                gp = _find_part_by_key(*gk)
+                if not gp:
+                    continue
+                seen_keys.add(gk)
+                tfs.append(dict(solved["transform"], object_id=gk[0], instance_id=gk[1], part_id=gp["id"]))
+            # Optionally carry explicit rigid sibling part_ids along with the moving part
             extra_ids = body.get("move_with_part_ids") or []
-            seen_keys = {(str(mp.get("object_id")), int(mp.get("instance_id") or 0))}
             for eref in extra_ids:
                 ep = _find_part(eref)
                 if not ep:
@@ -3224,6 +3266,14 @@ class WorkspaceHub:
                 if k not in seen_k:
                     seen_k.add(k)
                     targets.append(p)
+                for gk in _group_member_keys(*k):
+                    if gk in seen_k:
+                        continue
+                    gp = _find_part_by_key(*gk)
+                    if not gp:
+                        continue
+                    seen_k.add(gk)
+                    targets.append(gp)
             pivot = body.get("pivot")
             axis = body.get("axis")
             if not (pivot and axis):
@@ -3314,8 +3364,10 @@ class WorkspaceHub:
             if ai is not None and ai.get("offset") is not None:
                 p["assemble_offset"] = [round(float(v), 3) for v in ai["offset"][:3]]
 
-            # Also sync per-part filament/color from XML so Undo/Redo of color changes stays instant
+            # Also sync per-part filament/color and hidden/parked flags from XML so Undo/Redo stays instant
             om = ms_parts.get(oid) or {}
+            p["hidden"] = bool(om.get("hidden"))
+            p["parked"] = bool(om.get("parked"))
             spid = str(p.get("part_id") or "")
             sm = (om.get("parts") or {}).get(spid) or {}
             ext = sm.get("extruder") if sm.get("extruder") is not None else om.get("extruder")
@@ -3639,6 +3691,19 @@ class WorkspaceHub:
             "selected_printer_id": self.orchestrator.selected_printer_id,
         }
 
+    def _build_assembly_prev_snap_locked(self, pl, pn, pins_before):
+        prev_mesh = pl.get("_loaded_mesh") or (
+            self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
+        )
+        if prev_mesh is not None:
+            self._ensure_mesh_poses(prev_mesh)
+        return {
+            "mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None,
+            "pins": pins_before,
+            "plate_num": pn,
+            "assembly_only": True,
+        }
+
     def assembly_edit(self, op, body):
         """Mutate Bambu Studio `<assemble>` poses, groups, or hidden sub-regions in the active project's working .3mf."""
         if op not in ("transform", "hidden_subregions", "groups"):
@@ -3647,8 +3712,15 @@ class WorkspaceHub:
         if op == "hidden_subregions":
             items = body.get("items") or []
             with self.lock:
-                sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
+                import copy as _copy
+                pins_before = _copy.deepcopy(self.state.get("pins") or [])
+                sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+                pn = int(body.get("plate_num") or pl["plate_num"])
+                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
+                rev_before = sess.revision
                 res = sess.set_hidden_subregions(items, defer_disk=True)
+                if sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
                 self._sync_project_assembly_from_xml_locked(sess)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
@@ -3660,8 +3732,15 @@ class WorkspaceHub:
         if op == "groups":
             groups = body.get("groups") or []
             with self.lock:
-                sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
+                import copy as _copy
+                pins_before = _copy.deepcopy(self.state.get("pins") or [])
+                sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+                pn = int(body.get("plate_num") or pl["plate_num"])
+                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
+                rev_before = sess.revision
                 res = sess.set_assembly_groups(groups, defer_disk=True)
+                if sess.revision != rev_before:
+                    sess.attach_top_undo_meta(prev_snap)
                 self._sync_project_assembly_from_xml_locked(sess)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
@@ -3679,20 +3758,12 @@ class WorkspaceHub:
             pins_before = _copy.deepcopy(self.state.get("pins") or [])
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
-            prev_mesh = pl.get("_loaded_mesh") or (
-                self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
-            )
-            if prev_mesh is not None:
-                self._ensure_mesh_poses(prev_mesh)
-            prev_snap = (
-                {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before, "plate_num": pn}
-                if prev_mesh is not None else None
-            )
+            prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
             rev_before = sess.revision
             res = sess.transform_assemble(
                 transforms, known_parts=known_parts, defer_disk=True, reset_all=reset_all,
             )
-            if prev_snap is not None and sess.revision != rev_before:
+            if sess.revision != rev_before:
                 sess.attach_top_undo_meta(prev_snap)
             if not self._sync_project_assembly_from_xml_locked(sess):
                 self._project_assembly_cache = None
@@ -4754,8 +4825,16 @@ class WorkspaceHub:
         self, op, sess, pl, res, pref_pn, preloaded_meshes,
         fast_xml_mode, fast_xml_mesh, fast_xml_all_plates,
         old_plate_id_by_pnum, pins_before_edit,
+        fast_xml_assembly_only=False,
     ):
         """Finalize in-memory plate state & pin transforms under `self.lock` after a plate edit."""
+        if fast_xml_mode and fast_xml_assembly_only:
+            self._sync_project_assembly_from_xml_locked(sess)
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+            res["can_undo"] = bool(sess.undo_stack)
+            res["can_redo"] = bool(sess.redo_stack)
+            return []
         if fast_xml_mode:
             self._sync_project_assembly_from_xml_locked(sess)
         elif not self._sync_project_assembly_from_xml_locked(sess):
@@ -4800,6 +4879,7 @@ class WorkspaceHub:
             fast_xml_mesh = None
             fast_xml_mode = False
             fast_xml_all_plates = False
+            fast_xml_assembly_only = False
             prev_mesh = pl.get("_loaded_mesh") or (
                 self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
             )
@@ -5094,7 +5174,13 @@ class WorkspaceHub:
                 if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
                     xf = self.cross_file_undo.pop()
                 pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
-                cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                top_meta = sess.undo_stack[-1].get("meta") if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
+                top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                cur_meta = (
+                    {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                    if top_asm_only
+                    else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                )
                 res = sess.undo(current_meta=cur_meta, defer_disk=True)
                 if not res.get("ok"):
                     return res
@@ -5103,7 +5189,10 @@ class WorkspaceHub:
                     self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
                 elif pin_snap is not None:
                     self.state["pins"] = pin_snap
-                if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
+                    fast_xml_mode = True
+                    fast_xml_assembly_only = True
+                elif res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
                     fast_xml_mesh = restored_meta["mesh"]
                     fast_xml_mode = True
                 elif res.get("kind") == "xml" and not xf:
@@ -5126,14 +5215,23 @@ class WorkspaceHub:
                             self.plates.append(restored)
                 pref_pn = pn
             elif op == "redo":
-                cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                top_meta = sess.redo_stack[-1].get("meta") if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
+                top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                cur_meta = (
+                    {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                    if top_asm_only
+                    else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                )
                 res = sess.redo(current_meta=cur_meta, defer_disk=True)
                 if not res.get("ok"):
                     return res
                 restored_meta = res.pop("restored_meta", None)
                 if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
                     self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
-                if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
+                    fast_xml_mode = True
+                    fast_xml_assembly_only = True
+                elif res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
                     fast_xml_mesh = restored_meta["mesh"]
                     fast_xml_mode = True
                 elif res.get("kind") == "xml":
@@ -5147,6 +5245,7 @@ class WorkspaceHub:
                     op, sess, pl, res, pref_pn, preloaded_meshes,
                     fast_xml_mode, fast_xml_mesh, fast_xml_all_plates,
                     old_plate_id_by_pnum, pins_before_edit,
+                    fast_xml_assembly_only=fast_xml_assembly_only,
                 )
 
         if post_flush_sess is not None:
@@ -5158,6 +5257,7 @@ class WorkspaceHub:
                     op, sess, pl, res, pref_pn, preloaded_meshes,
                     fast_xml_mode, fast_xml_mesh, fast_xml_all_plates,
                     old_plate_id_by_pnum, pins_before_edit,
+                    fast_xml_assembly_only=fast_xml_assembly_only,
                 )
 
         # Cancel any obsolete background slice jobs for edited plates (terminating stale CLI processes)

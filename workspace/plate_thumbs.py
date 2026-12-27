@@ -11,7 +11,7 @@ from workspace import assembly, layout, threemf
 
 
 def _thumb_cache_dir():
-    base = os.environ.get("BAM_WORK_DIR") or os.path.expanduser("~/.cache/bambu-workspace/work")
+    base = os.environ.get("BAM_WORK_DIR") or os.path.expanduser("~/.bam-agent/work")
     return os.path.join(os.path.abspath(os.path.expanduser(base)), "_thumb_cache")
 
 
@@ -24,14 +24,18 @@ def disk_thumb_get(cache_key):
             with open(p, "rb") as fh:
                 data = fh.read()
             if data and data.startswith(b"\x89PNG\r\n\x1a\n"):
+                try:
+                    os.utime(p, None)
+                except OSError:
+                    pass
                 return data
     except Exception:
         pass
     return None
 
 
-def disk_thumb_put(cache_key, png_bytes):
-    """Atomically persist a rendered thumbnail PNG to disk cache."""
+def disk_thumb_put(cache_key, png_bytes, max_entries=200):
+    """Atomically persist a rendered thumbnail PNG to disk cache with mtime LRU pruning."""
     if not png_bytes or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return
     try:
@@ -43,6 +47,25 @@ def disk_thumb_put(cache_key, png_bytes):
         with open(tmp, "wb") as fh:
             fh.write(png_bytes)
         os.replace(tmp, dst)
+        if max_entries and max_entries > 0:
+            pngs = []
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.name.endswith(".png") and entry.is_file():
+                        try:
+                            st = entry.stat()
+                            pngs.append((st.st_mtime_ns, entry.name, entry.path))
+                        except OSError:
+                            pass
+            if len(pngs) > max_entries:
+                pngs.sort()
+                for _, _, old_path in pngs[:len(pngs) - max_entries]:
+                    if old_path == dst:
+                        continue
+                    try:
+                        os.remove(old_path)
+                    except OSError:
+                        pass
     except Exception:
         pass
 

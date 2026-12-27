@@ -14,7 +14,7 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from gui import slicer
-from workspace import assembly, layout, plate_ops, server
+from workspace import assembly, layout, plate_ops, plate_thumbs, server
 
 
 def _make_multi_subpart_3mf(path, plate1_xy=(128.0, 128.0), plate2_xy=None):
@@ -2082,6 +2082,373 @@ class PlateTransformAndPinTests(unittest.TestCase):
             proj_png = hub.assembly_thumb(project_id=st["projects"][0]["id"])
             self.assertIsNotNone(proj_png)
             self.assertTrue(proj_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_assembly_groups_and_hidden_subregions_roundtrip_and_fast_undo(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "groups_subregions.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(80.0, 128.0), plate2_xy=(180.0, 128.0))
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                cancel_calls = []
+                hub.orchestrator.cancel_slice = lambda **kw: cancel_calls.append(kw)
+                hub.open_file(src, world="print", resume_working=False)
+
+                # Prime assembly cache and simulate an already-sliced active plate
+                asm0 = hub.assembly_meta()
+                self.assertGreaterEqual(len(asm0["parts"]), 2)
+                pl = hub.plates[0]
+                pl["has_gcode"] = True
+                pl["_parsed_slice"] = {"file": "fake.gcode"}
+                hub.state["has_slice"] = True
+
+                # 1. Persist Rigid Group to .3mf
+                groups_payload = [{
+                    "id": "grp_1",
+                    "name": "Base + Plate2",
+                    "members": [{"oid": "5", "iid": 0}, {"oid": "6", "iid": 0}],
+                }]
+                res_grp = hub.assembly_edit("groups", {"groups": groups_payload})
+                self.assertTrue(res_grp["ok"])
+                self.assertEqual(res_grp["state"]["assembly_groups"], groups_payload)
+
+                # 2. Persist hidden sub-region to .3mf
+                sub_payload = [{"oid": "5", "iid": 0, "seed_tri": 2, "n_tris": 12, "part_id": asm0["parts"][0]["id"]}]
+                res_sub = hub.assembly_edit("hidden_subregions", {"items": sub_payload})
+                self.assertTrue(res_sub["ok"])
+                self.assertEqual(res_sub["state"]["hidden_subregions"], sub_payload)
+
+                # Flush to working.3mf and verify disk XML roundtrip via fresh session read
+                sess = hub._session_for_file_locked(pl["file"])
+                self.assertIsNotNone(sess)
+                sess.flush_to_disk(wait=True)
+                with zipfile.ZipFile(sess.working_path, "r") as zf:
+                    ms_txt = zf.read("Metadata/model_settings.config").decode("utf-8")
+                self.assertIn("bam_assembly_groups", ms_txt)
+                self.assertIn("bam_hidden_subregions", ms_txt)
+
+                reopened = plate_ops.PlateWorkingSession(sess.working_path, work_root=os.environ["BAM_WORK_DIR"])
+                self.assertEqual(reopened.get_assembly_groups(), groups_payload)
+                self.assertEqual(reopened.get_hidden_subregions(), sub_payload)
+
+                # 3. Undo both hidden_subregions and groups via fast XML prev_snap path:
+                #    zero blocking flush_to_disk, zero cancel_slice, and slice state preserved!
+                flush_calls = []
+                orig_flush = sess.flush_to_disk
+
+                def _spy_flush(*a, **kw):
+                    flush_calls.append((a, kw))
+                    return orig_flush(*a, **kw)
+
+                sess.flush_to_disk = _spy_flush
+                cancel_calls.clear()
+
+                u1 = hub.plate_edit("undo", {})
+                self.assertTrue(u1["ok"])
+                self.assertEqual(u1["state"]["hidden_subregions"], [])
+                self.assertEqual(u1["state"]["assembly_groups"], groups_payload)
+                self.assertEqual(flush_calls, [], "Undo of hidden_subregions must not trigger blocking flush")
+                self.assertEqual(cancel_calls, [], "Undo of hidden_subregions must not cancel plate slices")
+                self.assertTrue(pl["has_gcode"])
+                self.assertIsNotNone(pl["_parsed_slice"])
+
+                u2 = hub.plate_edit("undo", {})
+                self.assertTrue(u2["ok"])
+                self.assertEqual(u2["state"]["assembly_groups"], [])
+                self.assertEqual(u2["state"]["hidden_subregions"], [])
+                self.assertEqual(flush_calls, [], "Undo of groups must not trigger blocking flush")
+                self.assertEqual(cancel_calls, [], "Undo of groups must not cancel plate slices")
+                self.assertTrue(pl["has_gcode"])
+
+                # 4. Redo both cleanly on the same fast path
+                r1 = hub.plate_edit("redo", {})
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["state"]["assembly_groups"], groups_payload)
+                r2 = hub.plate_edit("redo", {})
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["state"]["hidden_subregions"], sub_payload)
+                self.assertEqual(flush_calls, [])
+                self.assertEqual(cancel_calls, [])
+
+                # 5. _sync_project_assembly_from_xml_locked also syncs hidden & parked flags
+                sess.flush_to_disk = orig_flush
+                hub.plate_edit("visibility", {"plate_id": pl["id"], "part_ids": ["5"], "hidden": True})
+                asm_hid = hub.assembly_meta()
+                p5s = [p for p in asm_hid["parts"] if str(p.get("object_id")) == "5"]
+                self.assertTrue(p5s and all(p.get("hidden") is True for p in p5s))
+                hub.plate_edit("undo", {})
+                asm_vis = hub.assembly_meta()
+                p5s_vis = [p for p in asm_vis["parts"] if str(p.get("object_id")) == "5"]
+                self.assertTrue(p5s_vis and all(p.get("hidden") is False for p in p5s_vis))
+                sess.flush_to_disk(wait=True)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
+    def test_session_uid_rotates_on_fresh_reopen_and_persists_on_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "reopen_cache.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                def _new_hub():
+                    h = server.WorkspaceHub()
+                    h._schedule_save_session = lambda immediate=False: None
+                    h.broadcast = lambda *a, **kw: None
+                    h.orchestrator.cancel_slice = lambda **kw: None
+                    return h
+
+                # Session 1: fresh open + edit (layout_rev=2)
+                h1 = _new_hub()
+                h1.open_file(src, world="print", resume_working=False)
+                pl1_id = h1.plates[0]["id"]
+                h1.assembly_edit("transform", {
+                    "transforms": [{"object_id": "5", "instance_id": 0, "dz_mm": 10.0}],
+                })
+                sess1 = h1._session_for_file_locked(h1.plates[0]["file"])
+                sess1.flush_to_disk(wait=True)
+                st1 = h1.snapshot_state()
+                with h1.lock:
+                    ak1 = h1._assembly_thumb_key_locked()
+                uid1 = sess1.session_uid
+                self.assertEqual(len(uid1), 8)
+                self.assertEqual(st1["layout_rev"], 2)
+                self.assertIn(f":s{uid1}:", st1["assembly_sig"])
+                self.assertIn(f":s{uid1}:", st1["print_sig"])
+                self.assertIn(uid1, ak1)
+                # Populate assembly & part thumbs on disk
+                t1 = h1.assembly_thumb()
+                self.assertTrue(t1 and t1.startswith(b"\x89PNG\r\n\x1a\n"))
+                p_id = h1.assembly_meta()["parts"][0]["id"]
+                pt1 = h1.part_thumb("assembly", [p_id])
+                self.assertTrue(pt1 and pt1.startswith(b"\x89PNG\r\n\x1a\n"))
+                pt1_key = next(iter(h1._part_thumb_cache.keys()))
+
+                # Normal restart (resume_working=True): preserves session_uid & cache keys!
+                h2 = _new_hub()
+                h2.open_file(src, world="print", plate_id=pl1_id, resume_working=True)
+                sess2 = h2._session_for_file_locked(h2.plates[0]["file"])
+                st2 = h2.snapshot_state()
+                with h2.lock:
+                    ak2 = h2._assembly_thumb_key_locked()
+                self.assertIsNotNone(sess2)
+                self.assertEqual(sess2.session_uid, uid1)
+                self.assertEqual(st2["layout_rev"], 2)
+                self.assertEqual(st2["assembly_sig"], st1["assembly_sig"])
+                self.assertEqual(st2["print_sig"], st1["print_sig"])
+                self.assertEqual(ak2, ak1)
+
+                # Fresh re-open (clear working copy / resume_working=False) + identical layout_rev=2 edit:
+                # MUST rotate session_uid and produce distinct assembly_sig, print_sig, and thumb cache keys!
+                plate_ops.clear_working_copy_for_source(src, work_root=os.environ["BAM_WORK_DIR"])
+                h3 = _new_hub()
+                h3.open_file(src, world="print", plate_id=pl1_id, resume_working=False)
+                h3.assembly_edit("transform", {
+                    "transforms": [{"object_id": "5", "instance_id": 0, "dz_mm": 25.0}],
+                })
+                sess3 = h3._session_for_file_locked(h3.plates[0]["file"])
+                st3 = h3.snapshot_state()
+                with h3.lock:
+                    ak3 = h3._assembly_thumb_key_locked()
+                uid3 = sess3.session_uid
+                self.assertEqual(st3["layout_rev"], 2)
+                self.assertNotEqual(uid3, uid1)
+                self.assertNotEqual(st3["assembly_sig"], st1["assembly_sig"])
+                self.assertNotEqual(st3["print_sig"], st1["print_sig"])
+                self.assertNotEqual(ak3, ak1)
+                p_id3 = h3.assembly_meta()["parts"][0]["id"]
+                pt3 = h3.part_thumb("assembly", [p_id3])
+                self.assertTrue(pt3 and pt3.startswith(b"\x89PNG\r\n\x1a\n"))
+                pt3_key = next(iter(h3._part_thumb_cache.keys()))
+                self.assertNotEqual(pt3_key, pt1_key)
+                sess3.flush_to_disk(wait=True)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
+    def test_assembly_mate_expands_rigid_groups_and_respects_skip_group(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "rigid_group_mate.3mf")
+            # Build a 3-object 3MF: oid=5 (moving A), oid=6 (rigid group sibling B), oid=7 (stationary target C)
+            cube_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="-10" y="-10" z="0"/><vertex x="10" y="-10" z="0"/>
+          <vertex x="10" y="10" z="0"/><vertex x="-10" y="10" z="0"/>
+          <vertex x="-10" y="-10" z="10"/><vertex x="10" y="-10" z="10"/>
+          <vertex x="10" y="10" z="10"/><vertex x="-10" y="10" z="10"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/>
+          <triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/>
+          <triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/>
+          <triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/>
+          <triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/>
+          <triangle v1="3" v2="0" v3="4"/><triangle v1="3" v2="4" v3="7"/>
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+</model>
+"""
+            root_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter"
+  xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+  xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="5" type="model"><components><component p:path="/3D/Objects/sub.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+    <object id="6" type="model"><components><component p:path="/3D/Objects/sub.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+    <object id="7" type="model"><components><component p:path="/3D/Objects/sub.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+  </resources>
+  <build>
+    <item objectid="5" transform="1 0 0 0 1 0 0 0 1 40 100 0"/>
+    <item objectid="6" transform="1 0 0 0 1 0 0 0 1 70 100 0"/>
+    <item objectid="7" transform="1 0 0 0 1 0 0 0 1 180 140 0"/>
+  </build>
+</model>
+"""
+            ms_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <object id="5"><metadata key="name" value="cube_a"/><metadata key="extruder" value="1"/><part id="1" subtype="normal_part"><metadata key="name" value="cube_a"/></part></object>
+  <object id="6"><metadata key="name" value="cube_b"/><metadata key="extruder" value="1"/><part id="1" subtype="normal_part"><metadata key="name" value="cube_b"/></part></object>
+  <object id="7"><metadata key="name" value="cube_c"/><metadata key="extruder" value="1"/><part id="1" subtype="normal_part"><metadata key="name" value="cube_c"/></part></object>
+  <plate>
+    <metadata key="plater_id" value="1"/><metadata key="plater_name" value="Plate 1"/>
+    <model_instance><metadata key="object_id" value="5"/><metadata key="instance_id" value="0"/></model_instance>
+    <model_instance><metadata key="object_id" value="6"/><metadata key="instance_id" value="0"/></model_instance>
+    <model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance>
+  </plate>
+</config>
+"""
+            with zipfile.ZipFile(src, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("3D/3dmodel.model", root_xml)
+                z.writestr("3D/Objects/sub.model", cube_xml)
+                z.writestr("Metadata/model_settings.config", ms_xml)
+                z.writestr("Metadata/project_settings.config", json.dumps({"filament_colour": ["#FF0000"], "filament_type": ["PLA"]}))
+
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+                hub.open_file(src, world="print", resume_working=False)
+
+                hub.assembly_edit("groups", {
+                    "groups": [{"id": "grp_ab", "name": "A+B", "members": [{"oid": "5", "iid": 0}, {"oid": "6", "iid": 0}]}],
+                })
+
+                def _centers():
+                    am = hub.assembly_meta()
+                    return {str(p["object_id"]): tuple(p["center"]) for p in am["parts"]}
+
+                def _dist(a, b):
+                    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+                c0 = _centers()
+                d0_ab = _dist(c0["5"], c0["6"])
+                self.assertAlmostEqual(d0_ab, 30.0, places=1)
+
+                # mate_faces on oid=5 against oid=7 must carry rigid group sibling oid=6 together!
+                m_res = hub.assembly_mate({
+                    "op": "mate_faces",
+                    "moving_part_id": "5",
+                    "target_part_id": "7",
+                    "moving_face_idx": 0,
+                    "target_face_idx": 0,
+                })
+                self.assertTrue(m_res["ok"])
+                c1 = _centers()
+                self.assertGreater(_dist(c0["5"], c1["5"]), 10.0)
+                self.assertGreater(_dist(c0["6"], c1["6"]), 10.0, "Rigid group sibling oid=6 must move with oid=5")
+                self.assertAlmostEqual(_dist(c0["7"], c1["7"]), 0.0, places=2)
+                self.assertAlmostEqual(_dist(c1["5"], c1["6"]), d0_ab, places=1)
+
+                # hinge_rotate on oid=5 must rotate both oid=5 and oid=6 together rigidly!
+                h_res = hub.assembly_mate({
+                    "op": "hinge_rotate",
+                    "part_id": "5",
+                    "pivot": [180.0, 140.0, 5.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "angle_deg": 90.0,
+                })
+                self.assertTrue(h_res["ok"])
+                c2 = _centers()
+                self.assertGreater(_dist(c1["6"], c2["6"]), 5.0, "Rigid group sibling oid=6 must hinge-rotate with oid=5")
+                self.assertAlmostEqual(_dist(c2["5"], c2["6"]), d0_ab, places=1)
+
+                # skip_group=True moves ONLY oid=5 without moving oid=6
+                h_skip = hub.assembly_mate({
+                    "op": "hinge_rotate",
+                    "part_id": "5",
+                    "pivot": [100.0, 100.0, 5.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "angle_deg": 45.0,
+                    "skip_group": True,
+                })
+                self.assertTrue(h_skip["ok"])
+                c3 = _centers()
+                self.assertGreater(_dist(c2["5"], c3["5"]), 1.0)
+                self.assertAlmostEqual(_dist(c2["6"], c3["6"]), 0.0, places=2)
+                for s in hub.plate_sessions.values():
+                    s.flush_to_disk(wait=True)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
+    def test_disk_thumb_put_prunes_oldest_files_above_max_entries(self):
+        png_stub = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        orig_work = os.environ.get("BAM_WORK_DIR")
+        try:
+            # Verify default _thumb_cache_dir aligns with plate_ops (~/.bam-agent/work)
+            os.environ.pop("BAM_WORK_DIR", None)
+            self.assertEqual(
+                plate_thumbs._thumb_cache_dir(),
+                os.path.join(os.path.abspath(os.path.expanduser("~/.bam-agent/work")), "_thumb_cache"),
+            )
+
+            with tempfile.TemporaryDirectory() as td:
+                os.environ["BAM_WORK_DIR"] = td
+                cache_dir = plate_thumbs._thumb_cache_dir()
+                # Write 8 thumbnails with explicit increasing mtimes and max_entries=5
+                import hashlib
+                base_ns = 1_700_000_000_000_000_000
+                for idx in range(8):
+                    key = ("thumb_prune_test", idx)
+                    plate_thumbs.disk_thumb_put(key, png_stub + bytes([idx]), max_entries=5)
+                    h = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()
+                    p = os.path.join(cache_dir, f"{h}.png")
+                    os.utime(p, ns=(base_ns + idx * 1_000_000_000, base_ns + idx * 1_000_000_000))
+                # Trigger one more put with max_entries=5 so pruning runs with deterministic mtimes
+                key_last = ("thumb_prune_test", 8)
+                plate_thumbs.disk_thumb_put(key_last, png_stub + b"\x08", max_entries=5)
+
+                remaining = [f for f in os.listdir(cache_dir) if f.endswith(".png")]
+                self.assertEqual(len(remaining), 5)
+                # Oldest entries (0..3) pruned; newest (4..8) preserved
+                for old_idx in range(4):
+                    self.assertIsNone(plate_thumbs.disk_thumb_get(("thumb_prune_test", old_idx)))
+                for new_idx in range(4, 9):
+                    self.assertIsNotNone(plate_thumbs.disk_thumb_get(("thumb_prune_test", new_idx)))
+        finally:
+            if orig_work is None:
+                os.environ.pop("BAM_WORK_DIR", None)
+            else:
+                os.environ["BAM_WORK_DIR"] = orig_work
 
 
 if __name__ == "__main__":
