@@ -80,6 +80,24 @@ def _split_csv(raw):
 def register_workspace_subcommands(wsub):
     """Attach `project`, `assembly`, `plate`, and `pins` subcommands onto `agentctl workspace`."""
 
+    # --- workspace render ---
+    rn = wsub.add_parser("render", help="render a headless 3D PNG of Assembly or Print Plate from any angle (or 2x2 contact sheet)")
+    rn.add_argument("--out", required=True, help="output PNG path")
+    rn.add_argument("--world", choices=["assembly", "print"])
+    rn.add_argument("--plate-id")
+    rn.add_argument("--view", default="iso", choices=["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom", "contact_sheet"])
+    rn.add_argument("--azim", type=float, help="custom azimuth angle in degrees")
+    rn.add_argument("--elev", type=float, help="custom elevation angle in degrees")
+    rn.add_argument("--cam-pos", help="explicit camera position x,y,z")
+    rn.add_argument("--cam-target", help="explicit camera target x,y,z")
+    rn.add_argument("--part-ids", help="optional comma-separated part IDs or names to isolate & frame")
+    rn.add_argument("--explode", type=float, default=0.0, help="explode factor 0.0..1.5")
+    rn.add_argument("--width", type=int, default=960)
+    rn.add_argument("--height", type=int, default=720)
+    rn.add_argument("--no-pins", action="store_true")
+    rn.add_argument("--no-grid", action="store_true")
+    rn.add_argument("--port", type=int)
+
     # --- workspace project ---
     pr = wsub.add_parser("project", help="project details, attachments, recent list, lifecycle, and filesystem")
     psub = pr.add_subparsers(dest="proj_cmd", required=True)
@@ -92,6 +110,24 @@ def register_workspace_subcommands(wsub):
     p.add_argument("path", help="relative path inside 3MF (from `project details`)")
     p.add_argument("--project-id", help="optional project ID")
     p.add_argument("--out", required=True, help="destination file path")
+    p.add_argument("--port", type=int)
+
+    p = psub.add_parser("set-details", help="write Title, Description, Designer, License, ProfileDescription into .3mf")
+    p.add_argument("--updates", required=True, help="JSON object (or path) of metadata fields to set")
+    p.add_argument("--project-id", help="optional project ID")
+    p.add_argument("--port", type=int)
+
+    p = psub.add_parser("put-aux", help="write/attach a doc, BOM, image, or rendered 3D view into Auxiliaries/ inside .3mf")
+    p.add_argument("path", help="target path under Auxiliaries/ (e.g. Auxiliaries/Assembly Guide/guide.md)")
+    p.add_argument("--text", help="UTF-8 text/Markdown/HTML/CSV content")
+    p.add_argument("--source", help="local file path to embed")
+    p.add_argument("--render-view", help="JSON object or preset name (e.g. 'iso', 'contact_sheet') to render 3D PNG and attach directly")
+    p.add_argument("--project-id", help="optional project ID")
+    p.add_argument("--port", type=int)
+
+    p = psub.add_parser("delete-aux", help="delete an Auxiliaries/ attachment from .3mf")
+    p.add_argument("path", help="path under Auxiliaries/ to delete")
+    p.add_argument("--project-id", help="optional project ID")
     p.add_argument("--port", type=int)
 
     p = psub.add_parser("recent", help="list recently opened projects")
@@ -138,6 +174,42 @@ def register_workspace_subcommands(wsub):
 
     p = asub.add_parser("subparts", help="decompose assembly part(s) into connected triangle shells for semantic hiding")
     p.add_argument("--part-id", help="specific part ID or name (omit for all assembly parts)")
+    p.add_argument("--port", type=int)
+
+    p = asub.add_parser("features", help="extract planar faces, circular bolt holes, and optional 1-DOF hinges")
+    p.add_argument("--part-id", help="specific part ID or name (omit for all visible parts)")
+    p.add_argument("--hinges-for", help="comma-separated part ID(s) to detect shared coaxial hinge axes against neighbors")
+    p.add_argument("--world", choices=["assembly", "print"], default="assembly")
+    p.add_argument("--plate-id")
+    p.add_argument("--port", type=int)
+
+    p = asub.add_parser("lay-flat", help="rotate a part so a chosen planar face sits flat on CAD -Z")
+    p.add_argument("--part-id", required=True, help="part ID, name, or object_id")
+    p.add_argument("--face-idx", type=int, help="face index from `features` (default 0 = largest flat face)")
+    p.add_argument("--direction", help="cardinal direction (+x,-x,+y,-y,+z,-z,top,bottom,front,back,left,right) or nx,ny,nz")
+    p.add_argument("--world", choices=["assembly", "print"], default="assembly")
+    p.add_argument("--plate-id")
+    p.add_argument("--port", type=int)
+
+    p = asub.add_parser("mate-faces", help="mate a planar face of moving part flush against target part face (auto-keying concentric holes)")
+    p.add_argument("--moving-part", required=True, help="moving part ID or name")
+    p.add_argument("--target-part", required=True, help="stationary target part ID or name")
+    p.add_argument("--moving-face", type=int, default=0)
+    p.add_argument("--target-face", type=int, default=0)
+    p.add_argument("--twist-deg", type=float, default=0.0)
+    p.add_argument("--offset-mm", type=float, default=0.0)
+    p.add_argument("--no-align-holes", action="store_true")
+    p.add_argument("--move-with", help="optional comma-separated rigid sibling part IDs to carry along")
+    p.add_argument("--plate-id")
+    p.add_argument("--port", type=int)
+
+    p = asub.add_parser("hinge-rotate", help="rotate part(s) around a detected 1-DOF coaxial hinge axis (or explicit pivot+axis)")
+    p.add_argument("--part-ids", required=True, help="comma-separated moving part ID(s)")
+    p.add_argument("--angle-deg", type=float, required=True, help="rotation angle in degrees")
+    p.add_argument("--hinge-idx", type=int, default=0, help="detected hinge index from `features --hinges-for`")
+    p.add_argument("--pivot", help="optional explicit pivot x,y,z")
+    p.add_argument("--axis", help="optional explicit axis nx,ny,nz")
+    p.add_argument("--plate-id")
     p.add_argument("--port", type=int)
 
     p = asub.add_parser("transform", help="move, rotate, or reset parts in Assembly View (.3mf <assemble> poses)")
@@ -303,6 +375,26 @@ def register_workspace_subcommands(wsub):
     p.add_argument("layer", type=int, help="1-based layer number")
     p.add_argument("--port", type=int)
 
+    p = plsub.add_parser("settings", help="read Bambu Studio slicer settings (project_settings.config or per-object overrides)")
+    p.add_argument("--plate-id")
+    p.add_argument("--query", help="substring filter on setting keys (e.g. 'support', 'infill', 'seam', 'temp')")
+    p.add_argument("--keys", help="comma-separated exact setting keys")
+    p.add_argument("--object-id", help="optional object ID to read per-object overrides")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("settings-set", help="patch any Bambu Studio slicer setting(s) with Undo/Redo")
+    p.add_argument("--settings", required=True, help="JSON object (or path) of key->value pairs (null removes key)")
+    p.add_argument("--plate-id")
+    p.add_argument("--object-id", help="optional object ID for per-object overrides")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("lay-flat", help="lay a print-plate part flat onto the build plate using a chosen planar face")
+    p.add_argument("--part-id", required=True)
+    p.add_argument("--face-idx", type=int)
+    p.add_argument("--direction")
+    p.add_argument("--plate-id")
+    p.add_argument("--port", type=int)
+
     # --- workspace pins ---
     pn = wsub.add_parser("pins", help="list, add, update, or delete shared 3D/slice annotation pins")
     pnsub = pn.add_subparsers(dest="pin_cmd", required=True)
@@ -314,6 +406,7 @@ def register_workspace_subcommands(wsub):
     p.add_argument("--x", type=float, required=True)
     p.add_argument("--y", type=float, required=True)
     p.add_argument("--z", type=float)
+    p.add_argument("--title", default="")
     p.add_argument("--note", default="")
     p.add_argument("--author", default="agent")
     p.add_argument("--mode", choices=["assembly", "print", "slice"])
@@ -323,12 +416,20 @@ def register_workspace_subcommands(wsub):
     p.add_argument("--part-id")
     p.add_argument("--port", type=int)
 
-    p = pnsub.add_parser("update", help="update an existing pin's note or coordinates")
+    p = pnsub.add_parser("update", help="update an existing pin's title, note, resolved status, or coordinates")
     p.add_argument("pin_id", help="pin ID")
+    p.add_argument("--title")
     p.add_argument("--note")
+    p.add_argument("--resolved", choices=["true", "false"])
     p.add_argument("--x", type=float)
     p.add_argument("--y", type=float)
     p.add_argument("--z", type=float)
+    p.add_argument("--port", type=int)
+
+    p = pnsub.add_parser("comment", help="append a threaded comment onto an existing pin")
+    p.add_argument("pin_id", help="pin ID")
+    p.add_argument("--text", required=True, help="comment text")
+    p.add_argument("--author", default="agent")
     p.add_argument("--port", type=int)
 
     p = pnsub.add_parser("delete", help="delete a pin by ID")
@@ -350,6 +451,10 @@ def register_fleet_command(sub):
     p.add_argument("--start", action="store_true")
 
     p = prsub.add_parser("overview", help="live multi-printer status summary across the fleet")
+    p.add_argument("--port", type=int)
+    p.add_argument("--start", action="store_true")
+
+    p = prsub.add_parser("capabilities", help="list canonical printer models, specs, AMS types, and bed types")
     p.add_argument("--port", type=int)
     p.add_argument("--start", action="store_true")
 
@@ -497,6 +602,45 @@ def _handle_workspace_extended_impl(a):
     port = getattr(a, "port", None)
     wcmd = a.ws_cmd
 
+    if wcmd == "render":
+        err = _ensure_ws(port=port)
+        if err:
+            return err
+        q = _qs({
+            "world": a.world,
+            "plate_id": a.plate_id,
+            "view": a.view,
+            "azim": a.azim,
+            "elev": a.elev,
+            "cam_pos": a.cam_pos,
+            "cam_target": a.cam_target,
+            "part_ids": a.part_ids,
+            "explode": a.explode,
+            "width": a.width,
+            "height": a.height,
+            "pins": "0" if a.no_pins else "1",
+            "grid": "0" if a.no_grid else "1",
+        })
+        code, raw, _ = ws_client.req_bytes("GET", "/api/render/3d" + q, port=port, timeout=60)
+        if code != 200 or not raw:
+            try:
+                j = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+            except ValueError:
+                j = {}
+            return {"ok": False, "error": j.get("error") or ("HTTP %s" % code), "exit_code": 4}
+        dest = os.path.abspath(os.path.expanduser(a.out))
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        with open(dest, "wb") as fh:
+            fh.write(raw)
+        return {
+            "ok": True,
+            "image": dest,
+            "view": a.view,
+            "world": a.world,
+            "bytes": len(raw),
+            "exit_code": 0,
+        }
+
     if wcmd == "project":
         pc = a.proj_cmd
         if pc == "details":
@@ -525,6 +669,25 @@ def _handle_workspace_extended_impl(a):
                 "bytes": len(raw),
                 "exit_code": 0,
             }
+        if pc == "set-details":
+            upd = _parse_json_arg(a.updates, "updates")
+            if not isinstance(upd, dict) or not upd:
+                return {"ok": False, "error": "--updates must be a non-empty JSON object", "exit_code": 64}
+            return _call_json("POST", "/api/project/details", {"project_id": a.project_id, "updates": upd}, port=port)
+        if pc == "put-aux":
+            body = {"path": a.path, "project_id": a.project_id}
+            if a.render_view:
+                rv_s = a.render_view.strip()
+                body["render_view"] = _parse_json_arg(rv_s, "render_view") if rv_s.startswith("{") else {"view": rv_s}
+            elif a.source:
+                body["source_path"] = os.path.abspath(os.path.expanduser(a.source))
+            elif a.text is not None:
+                body["text"] = a.text
+            else:
+                return {"ok": False, "error": "provide --text, --source, or --render-view", "exit_code": 64}
+            return _call_json("POST", "/api/project/aux", body, port=port, timeout=60)
+        if pc == "delete-aux":
+            return _call_json("DELETE", "/api/project/aux", {"path": a.path, "project_id": a.project_id}, port=port)
         if pc == "recent":
             return _call_json("GET", "/api/projects/recent", port=port, auto_start=bool(a.start))
         if pc == "open":
@@ -568,6 +731,45 @@ def _handle_workspace_extended_impl(a):
             return _call_json("GET", "/api/assembly/meta", port=port, timeout=60)
         if ac == "subparts":
             return _call_json("GET", "/api/assembly/subparts" + _qs({"part_id": a.part_id}), port=port, timeout=60)
+        if ac == "features":
+            q = _qs({"part_id": a.part_id, "hinges_for": a.hinges_for, "world": a.world, "plate_id": a.plate_id})
+            return _call_json("GET", "/api/assembly/features" + q, port=port, timeout=60)
+        if ac == "lay-flat":
+            body = {"op": "lay_flat", "part_id": a.part_id, "world": a.world, "plate_id": a.plate_id}
+            if a.face_idx is not None:
+                body["face_idx"] = a.face_idx
+            if a.direction:
+                d_s = a.direction.strip()
+                body["direction"] = [float(x) for x in d_s.split(",")] if "," in d_s else d_s
+            return _call_json("POST", "/api/assembly/mate", body, port=port, timeout=60)
+        if ac == "mate-faces":
+            body = {
+                "op": "mate_faces",
+                "moving_part_id": a.moving_part,
+                "target_part_id": a.target_part,
+                "moving_face_idx": a.moving_face,
+                "target_face_idx": a.target_face,
+                "twist_deg": a.twist_deg,
+                "offset_mm": a.offset_mm,
+                "align_holes": not a.no_align_holes,
+                "plate_id": a.plate_id,
+            }
+            if a.move_with:
+                body["move_with_part_ids"] = _split_csv(a.move_with)
+            return _call_json("POST", "/api/assembly/mate", body, port=port, timeout=60)
+        if ac == "hinge-rotate":
+            body = {
+                "op": "hinge_rotate",
+                "part_ids": _split_csv(a.part_ids),
+                "angle_deg": a.angle_deg,
+                "hinge_idx": a.hinge_idx,
+                "plate_id": a.plate_id,
+            }
+            if a.pivot:
+                body["pivot"] = [float(x) for x in a.pivot.split(",")]
+            if a.axis:
+                body["axis"] = [float(x) for x in a.axis.split(",")]
+            return _call_json("POST", "/api/assembly/mate", body, port=port, timeout=60)
         if ac == "transform":
             tfs = _parse_json_arg(a.transforms, "transforms") if a.transforms else []
             if not tfs and not a.reset_all:
@@ -729,6 +931,22 @@ def _handle_workspace_extended_impl(a):
             return _call_json("POST", "/api/slice/prioritize", {"plate_id": a.plate_id}, port=port)
         if pc == "layer-gcode":
             return _call_json("GET", "/api/slice/layer/%d/gcode" % int(a.layer), port=port)
+        if pc == "settings":
+            q = _qs({"plate_id": a.plate_id, "query": a.query, "keys": a.keys, "object_id": a.object_id})
+            return _call_json("GET", "/api/plates/settings" + q, port=port)
+        if pc == "settings-set":
+            s_obj = _parse_json_arg(a.settings, "settings")
+            if not isinstance(s_obj, dict) or not s_obj:
+                return {"ok": False, "error": "--settings must be a non-empty JSON object", "exit_code": 64}
+            return _call_json("POST", "/api/plates/settings", {"plate_id": a.plate_id, "object_id": a.object_id, "settings": s_obj}, port=port)
+        if pc == "lay-flat":
+            body = {"op": "lay_flat", "part_id": a.part_id, "world": "print", "plate_id": a.plate_id}
+            if a.face_idx is not None:
+                body["face_idx"] = a.face_idx
+            if a.direction:
+                d_s = a.direction.strip()
+                body["direction"] = [float(x) for x in d_s.split(",")] if "," in d_s else d_s
+            return _call_json("POST", "/api/assembly/mate", body, port=port, timeout=60)
 
     if wcmd == "pins":
         pc = a.pin_cmd
@@ -738,7 +956,7 @@ def _handle_workspace_extended_impl(a):
                 return res
             return {"ok": True, "pins": res.get("pins") or [], "exit_code": 0}
         if pc == "add":
-            body = {"x": a.x, "y": a.y, "note": a.note, "author": a.author}
+            body = {"x": a.x, "y": a.y, "title": a.title, "note": a.note, "author": a.author}
             if a.z is not None:
                 body["z"] = a.z
             if a.mode:
@@ -754,8 +972,12 @@ def _handle_workspace_extended_impl(a):
             return _call_json("POST", "/api/pins", body, port=port)
         if pc == "update":
             body = {}
+            if a.title is not None:
+                body["title"] = a.title
             if a.note is not None:
                 body["note"] = a.note
+            if a.resolved is not None:
+                body["resolved"] = (a.resolved == "true")
             if a.x is not None:
                 body["x"] = a.x
             if a.y is not None:
@@ -763,6 +985,13 @@ def _handle_workspace_extended_impl(a):
             if a.z is not None:
                 body["z"] = a.z
             return _call_json("POST", "/api/pins/" + urllib.parse.quote(a.pin_id, safe=""), body, port=port)
+        if pc == "comment":
+            return _call_json(
+                "POST",
+                "/api/pins/%s/comments" % urllib.parse.quote(a.pin_id, safe=""),
+                {"text": a.text, "author": a.author},
+                port=port,
+            )
         if pc == "delete":
             return _call_json("DELETE", "/api/pins/" + urllib.parse.quote(a.pin_id, safe=""), port=port)
 
@@ -803,6 +1032,8 @@ def _handle_fleet_impl(a):
             return _call_json("GET", "/api/printers", port=port, auto_start=bool(a.start))
         if pc == "overview":
             return _call_json("GET", "/api/printers/overview", port=port, auto_start=bool(a.start))
+        if pc == "capabilities":
+            return _call_json("GET", "/api/printers/capabilities", port=port, auto_start=bool(a.start))
         pid_enc = urllib.parse.quote(a.printer_id, safe="")
         if pc == "select":
             return _call_json("POST", "/api/printers/%s/select" % pid_enc, {"wake": not a.no_wake}, port=port)

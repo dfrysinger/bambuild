@@ -38,6 +38,7 @@ if REPO not in sys.path:
 from gcode_inspect import lint as gc_lint, parser as gc_parser, view as gc_view
 from workspace import (
     assembly,
+    assembly_geom,
     auto_power,
     filaments,
     http_routes,
@@ -2400,14 +2401,15 @@ class WorkspaceHub:
         patch = {}
         focus = dict(body.get("focus") or {})
         for fk in ("finding_id", "part_id", "part_name", "point", "bbox", "z", "radius", "view_dir",
-                   "seg", "move", "seam", "seam_index", "layer"):
+                   "seg", "move", "seam", "seam_index", "layer",
+                   "view_preset", "panel", "printer_id", "pin_id", "hud_visible", "camera_3d"):
             if fk in body and fk not in focus:
                 focus[fk] = body[fk]
         if "move" in focus and "seg" not in focus:
             focus["seg"] = focus["move"]
 
         for sk in ("world", "plate_id", "plate_view", "layer", "seg_in_layer", "color_mode",
-                   "show_seams", "below_mode", "top_2d", "gcode_open", "note"):
+                   "show_seams", "below_mode", "top_2d", "gcode_open", "explode", "camera_3d", "note"):
             if sk in body:
                 patch[sk] = body[sk]
         if "seg" in focus and "seg_in_layer" not in patch:
@@ -2491,6 +2493,8 @@ class WorkspaceHub:
                 "side": str(pin_data.get("side") or ""),
                 "title": str(pin_data.get("title") or ""),
                 "note": str(pin_data.get("note") or ""),
+                "comments": list(pin_data.get("comments") or ()),
+                "resolved": bool(pin_data.get("resolved", False)),
                 "at": time.strftime("%H:%M:%S"),
             }
             self.state["pins"].append(pin)
@@ -2513,6 +2517,8 @@ class WorkspaceHub:
             for k in ("title", "note", "side", "part_name"):
                 if k in patch:
                     target[k] = str(patch[k] or "")
+            if "resolved" in patch:
+                target["resolved"] = bool(patch["resolved"])
             if "part_id" in patch:
                 target["part_id"] = patch["part_id"]
             for k in ("x", "y", "z"):
@@ -2553,6 +2559,30 @@ class WorkspaceHub:
         self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
         return dict(target), st
+
+    def add_pin_comment(self, pin_id, text, author="agent"):
+        """Append a threaded comment to an existing pin and broadcast updated state."""
+        txt = str(text or "").strip()
+        if not txt:
+            raise ValueError("comment text is required")
+        with self.lock:
+            target = next((p for p in self.state["pins"] if p["id"] == pin_id), None)
+            if target is None:
+                return None, None, self.snapshot_state()
+            comments = list(target.get("comments") or ())
+            comment = {
+                "id": "C%d" % (len(comments) + 1),
+                "author": str(author or "agent"),
+                "text": txt,
+                "at": time.strftime("%H:%M:%S"),
+            }
+            comments.append(comment)
+            target["comments"] = comments
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self._schedule_save_session(immediate=True)
+        self.broadcast("state", st)
+        return comment, dict(target), st
 
     def delete_pin(self, pin_id):
         with self.lock:
@@ -3038,6 +3068,151 @@ class WorkspaceHub:
             out_parts.append(info)
         return {"ok": True, "part_count": len(out_parts), "parts": out_parts}
 
+    def assembly_features(self, part_id=None, hinges_for=None, world=None, plate_id=None):
+        """Extract planar faces, circular bolt holes, and optional 1-DOF shared hinge axes."""
+        target_world = world or "assembly"
+        a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
+        if not a:
+            return {"ok": False, "error": "no 3D model or assembly loaded"}
+        parts = list(a.get("parts") or ())
+        buffers = a.get("buffers") or {}
+
+        def _find_part(ref):
+            return next(
+                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
+                None,
+            )
+
+        res = {"ok": True, "world": target_world}
+        if part_id:
+            target = _find_part(part_id)
+            if not target:
+                return {"ok": False, "error": "part not found: %s" % part_id}
+            res.update(assembly_geom.extract_part_features(buffers.get(target["id"]), part_meta=target))
+        else:
+            feats = []
+            for p in parts:
+                if p.get("hidden"):
+                    continue
+                feats.append(assembly_geom.extract_part_features(buffers.get(p["id"]), part_meta=p, max_faces=8))
+            res["part_count"] = len(feats)
+            res["parts"] = feats
+
+        if hinges_for:
+            h_ids = []
+            for ref in (hinges_for if isinstance(hinges_for, (list, tuple)) else [hinges_for]):
+                found = _find_part(ref)
+                if found:
+                    h_ids.append(found["id"])
+            res["hinges"] = assembly_geom.detect_hinges([(p, buffers.get(p["id"])) for p in parts], h_ids)
+        return res
+
+    def assembly_mate(self, body):
+        """Semantic 3D geometry operations: lay_flat, mate_faces, or hinge_rotate, persisted to .3mf."""
+        body = body if isinstance(body, dict) else {}
+        op = str(body.get("op") or "").strip().lower()
+        target_world = str(body.get("world") or "assembly").strip().lower()
+        plate_id = body.get("plate_id")
+        a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
+        if not a:
+            raise ValueError("no 3D model or assembly loaded")
+        parts = list(a.get("parts") or ())
+        buffers = a.get("buffers") or {}
+
+        def _find_part(ref):
+            return next(
+                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
+                None,
+            )
+
+        if op == "lay_flat":
+            ref = body.get("part_id")
+            if not ref:
+                raise ValueError("part_id is required for lay_flat")
+            p = _find_part(ref)
+            if not p:
+                raise ValueError("part not found: %s" % ref)
+            solved = assembly_geom.solve_lay_flat(
+                buffers.get(p["id"]), part_meta=p,
+                face_idx=body.get("face_idx"), direction=body.get("direction"),
+            )
+            tf = solved["transform"]
+            if target_world == "print":
+                applied = self.plate_edit("transform", {"plate_id": plate_id, "transforms": [tf]})
+            else:
+                applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": [tf]})
+            return {"ok": True, "op": "lay_flat", "world": target_world, "solved": solved, "applied": applied}
+
+        if op == "mate_faces":
+            m_ref = body.get("moving_part_id")
+            t_ref = body.get("target_part_id")
+            if not m_ref or not t_ref:
+                raise ValueError("moving_part_id and target_part_id are required for mate_faces")
+            mp = _find_part(m_ref)
+            tp = _find_part(t_ref)
+            if not mp:
+                raise ValueError("moving part not found: %s" % m_ref)
+            if not tp:
+                raise ValueError("target part not found: %s" % t_ref)
+            solved = assembly_geom.solve_mate_faces(
+                buffers.get(mp["id"]), mp,
+                buffers.get(tp["id"]), tp,
+                moving_face_idx=int(body.get("moving_face_idx") or 0),
+                target_face_idx=int(body.get("target_face_idx") or 0),
+                twist_deg=float(body.get("twist_deg") or 0.0),
+                offset_mm=float(body.get("offset_mm") or 0.0),
+                align_holes=bool(body.get("align_holes", True)),
+            )
+            tfs = [solved["transform"]]
+            # Optionally carry rigid sibling part_ids along with the moving part
+            extra_ids = body.get("move_with_part_ids") or []
+            seen_keys = {(str(mp.get("object_id")), int(mp.get("instance_id") or 0))}
+            for eref in extra_ids:
+                ep = _find_part(eref)
+                if not ep:
+                    continue
+                ek = (str(ep.get("object_id")), int(ep.get("instance_id") or 0))
+                if ek in seen_keys:
+                    continue
+                seen_keys.add(ek)
+                tfs.append(dict(solved["transform"], object_id=ek[0], instance_id=ek[1], part_id=ep["id"]))
+            applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": tfs})
+            return {"ok": True, "op": "mate_faces", "solved": solved, "applied": applied}
+
+        if op == "hinge_rotate":
+            refs = body.get("part_ids") or ([body["part_id"]] if body.get("part_id") else [])
+            if not refs:
+                raise ValueError("part_id or part_ids required for hinge_rotate")
+            angle_deg = float(body.get("angle_deg") or 0.0)
+            targets = []
+            seen_k = set()
+            for ref in refs:
+                p = _find_part(ref)
+                if not p:
+                    raise ValueError("part not found: %s" % ref)
+                k = (str(p.get("object_id")), int(p.get("instance_id") or 0))
+                if k not in seen_k:
+                    seen_k.add(k)
+                    targets.append(p)
+            pivot = body.get("pivot")
+            axis = body.get("axis")
+            if not (pivot and axis):
+                hinges = assembly_geom.detect_hinges(
+                    [(p, buffers.get(p["id"])) for p in parts], [p["id"] for p in targets]
+                )
+                if not hinges:
+                    raise ValueError("no coaxial hinge axis detected (pass explicit pivot and axis)")
+                h_idx = int(body.get("hinge_idx") or 0)
+                if not (0 <= h_idx < len(hinges)):
+                    raise ValueError("hinge_idx %d out of range (0..%d)" % (h_idx, len(hinges) - 1))
+                pivot = hinges[h_idx]["pivot"]
+                axis = hinges[h_idx]["axis"]
+            solved = assembly_geom.solve_hinge_rotate(pivot, axis, angle_deg, targets)
+            applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": solved["transforms"]})
+            return {"ok": True, "op": "hinge_rotate", "solved": solved, "applied": applied}
+
+        raise ValueError("unsupported assembly mate op: %r (use lay_flat, mate_faces, or hinge_rotate)" % op)
+
     def _sync_project_assembly_from_xml_locked(self, sess):
         """Sync cached project assembly poses & colors directly from in-memory session XML in <1ms.
 
@@ -3215,6 +3390,97 @@ class WorkspaceHub:
         if not path:
             return None
         return project_meta.read_project_aux(path, rel_path)
+
+    def update_project_details(self, updates, project_id=None):
+        """Write Title, Description, Designer, License, ProfileDescription, etc. into working.3mf."""
+        with self.lock:
+            path, _, matching, _, target_pid = self._resolve_project_source_locked(project_id)
+            if not path:
+                raise ValueError("no active project")
+            pl_id = matching[0]["id"] if matching else self.state.get("active_plate_id")
+            sess, _ = self._ensure_plate_session_locked(pl_id)
+            res = sess.set_project_metadata(updates, defer_disk=True)
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        res["details"] = self.project_details(project_id=target_pid)
+        return res
+
+    def put_project_aux(self, rel_path, data_bytes, project_id=None):
+        """Attach or replace an `Auxiliaries/...` doc or image in the project's working .3mf."""
+        with self.lock:
+            path, _, matching, _, target_pid = self._resolve_project_source_locked(project_id)
+            if not path:
+                raise ValueError("no active project")
+            pl_id = matching[0]["id"] if matching else self.state.get("active_plate_id")
+            sess, _ = self._ensure_plate_session_locked(pl_id)
+        # Perform atomic ZIP rewrite outside HUB.lock (lock ordering invariant)
+        res = sess.put_project_aux(rel_path, data_bytes)
+        with self.lock:
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        res["project_id"] = target_pid or ""
+        return res
+
+    def delete_project_aux(self, rel_path, project_id=None):
+        """Remove an `Auxiliaries/...` file from the project's working .3mf."""
+        with self.lock:
+            path, _, matching, _, target_pid = self._resolve_project_source_locked(project_id)
+            if not path:
+                raise ValueError("no active project")
+            pl_id = matching[0]["id"] if matching else self.state.get("active_plate_id")
+            sess, _ = self._ensure_plate_session_locked(pl_id)
+        res = sess.delete_project_aux(rel_path)
+        with self.lock:
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        res["project_id"] = target_pid or ""
+        return res
+
+    def get_slicer_settings(self, plate_id=None, query=None, keys=None, object_id=None):
+        """Read Bambu Studio project_settings.config or per-object model_settings.config settings."""
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(plate_id)
+            res = sess.get_slicer_settings(query=query, keys=keys, object_id=object_id)
+            res["plate_id"] = pl["id"]
+        return res
+
+    def update_slicer_settings(self, body):
+        """Patch any Bambu Studio slicer setting(s) in working.3mf with Undo/Redo & cache invalidation."""
+        body = body if isinstance(body, dict) else {}
+        settings = body.get("settings")
+        object_id = body.get("object_id")
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            res = sess.update_slicer_settings(settings, object_id=object_id, defer_disk=True)
+            for x in self.plates:
+                if x.get("file") == sess.working_path:
+                    x["sliced"] = False
+                    x["slice_summary"] = None
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        res["plate_id"] = pl["id"]
+        res["state"] = st
+        return res
+
+    def printer_capabilities_matrix(self):
+        """Return canonical printer models, capabilities, AMS types, and canonical bed types."""
+        return {
+            "ok": True,
+            "models": printers.PRINTER_MODEL_CAPABILITIES,
+            "ams_types": printers.AMS_TYPE_NAMES,
+            "rack_slot_counts": printers.RACK_SLOT_COUNTS,
+            "bed_types": list(plate_ops.BED_TYPES),
+            "configured_printers": self.printer_mgr.list_public(),
+            "selected_printer_id": self.orchestrator.selected_printer_id,
+        }
 
     def assembly_edit(self, op, body):
         """Mutate Bambu Studio `<assemble>` poses, groups, or hidden sub-regions in the active project's working .3mf."""
@@ -3543,6 +3809,92 @@ class WorkspaceHub:
                 slot["png"] = png_bytes
                 slot["event"].set()
 
+    def _get_print_mesh_data(self, plate_id=None):
+        """Return loaded print plate mesh dict (`parts` + `buffers`), loading on demand if needed."""
+        with self.lock:
+            pl = (
+                next((x for x in self.plates if x["id"] == plate_id), None)
+                if plate_id
+                else next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            )
+            if not pl:
+                return self.print_loaded_mesh
+            mesh = pl.get("_loaded_mesh")
+            if mesh is None and self.state.get("active_plate_id") == pl["id"]:
+                mesh = self.print_loaded_mesh
+            if mesh is not None:
+                return mesh
+            fpath = pl.get("file")
+            pnum = pl.get("plate_num") or 1
+            sess = self._session_for_file_locked(fpath)
+            xml_ov = sess.get_xml_overrides() if sess is not None else None
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+        if not fpath or not os.path.isfile(fpath):
+            return None
+        return assembly.load(fpath, plate_num=pnum, bed_mm=bed_mm, xml_overrides=xml_ov)
+
+    def render_3d_view(
+        self,
+        world=None,
+        plate_id=None,
+        view="iso",
+        azim_deg=None,
+        elev_deg=None,
+        camera_pos=None,
+        camera_target=None,
+        width=960,
+        height=720,
+        part_ids=None,
+        explode=0.0,
+        show_pins=True,
+        show_grid=True,
+    ):
+        """Render a headless 3D shaded PNG of the active Assembly or Print Plate from any angle."""
+        with self.lock:
+            st = self.snapshot_state()
+            target_world = world or st.get("world") or "assembly"
+            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM) if target_world == "print" else None
+            pins = list(st.get("pins") or ()) if show_pins else []
+        if target_world == "print":
+            asm_data = self._get_print_mesh_data(plate_id=plate_id)
+            active_pid = plate_id or st.get("active_plate_id")
+            pins = [p for p in pins if p.get("plate_id") == active_pid]
+        else:
+            asm_data = self._ensure_project_assembly()
+            pins = [p for p in pins if p.get("mode") == "assembly"]
+        if not asm_data:
+            return None
+        if str(view or "").lower() == "contact_sheet":
+            return plate_thumbs.render_contact_sheet_png(
+                asm_data,
+                width=width,
+                height=height,
+                part_ids=part_ids,
+                explode=explode,
+                bed_mm=bed_mm,
+                show_grid=show_grid,
+                pins=pins,
+            )
+        lbl = f"{target_world.upper()} · {str(view or 'custom').upper()}"
+        return plate_thumbs.render_3d_view_png(
+            asm_data,
+            view=view,
+            azim_deg=azim_deg,
+            elev_deg=elev_deg,
+            camera_pos=camera_pos,
+            camera_target=camera_target,
+            width=width,
+            height=height,
+            part_ids=part_ids,
+            explode=explode,
+            bed_mm=bed_mm,
+            show_grid=show_grid,
+            pins=pins,
+            label=lbl,
+        )
+
     def request_live_capture(self, timeout_s=4.0):
         """Ask the connected browser to capture its exact current <canvas> PNG; fallback to headless PNG."""
         with self.lock:
@@ -3575,6 +3927,21 @@ class WorkspaceHub:
             buf = io.BytesIO()
             im.save(buf, format="PNG")
             return buf.getvalue(), st, "headless-fallback"
+        # Headless 3D fallback for Assembly View or Print Model View when no browser tab is connected
+        cam = st.get("camera_3d") or {}
+        png_3d = self.render_3d_view(
+            world=st.get("world") or ("assembly" if st.get("mode") == "assembly" else "print"),
+            plate_id=st.get("active_plate_id"),
+            view="iso",
+            camera_pos=cam.get("pos"),
+            camera_target=cam.get("target"),
+            width=960,
+            height=720,
+            explode=float(st.get("explode") or 0.0),
+            show_pins=True,
+        )
+        if png_3d:
+            return png_3d, st, "headless-3d-fallback"
         return None, st, "no-browser-connected"
 
     # --- Phase 1: Working-Copy Plate Operations, Speculative Slicing & Print Drawer API ---

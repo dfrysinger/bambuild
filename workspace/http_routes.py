@@ -478,6 +478,45 @@ class Handler(BaseHTTPRequestHandler):
                 cc = "private, max-age=3600, immutable" if qs.get("v") else "no-store"
                 self._send_bytes(200, png, "image/png", cache_control=cc)
             return
+        if p == "/api/render/3d":
+            try:
+                world_q = (qs.get("world", [""])[0] or "").strip() or None
+                pl_q = (qs.get("plate_id", [""])[0] or "").strip() or None
+                view_q = (qs.get("view", ["iso"])[0] or "iso").strip()
+                az_q = float(qs["azim"][0]) if "azim" in qs and qs["azim"][0] != "" else None
+                el_q = float(qs["elev"][0]) if "elev" in qs and qs["elev"][0] != "" else None
+                cam_p = [float(x) for x in qs["cam_pos"][0].split(",")] if qs.get("cam_pos", [""])[0] else None
+                cam_t = [float(x) for x in qs["cam_target"][0].split(",")] if qs.get("cam_target", [""])[0] else None
+                w_q = int(qs.get("width", ["960"])[0] or 960)
+                h_q = int(qs.get("height", ["720"])[0] or 720)
+                pids_raw = (qs.get("part_ids", [""])[0] or "").strip()
+                pids_q = [x.strip() for x in pids_raw.split(",") if x.strip()] if pids_raw else None
+                exp_q = float(qs.get("explode", ["0"])[0] or 0.0)
+                pins_q = (qs.get("pins", ["1"])[0] not in ("0", "false", "no"))
+                grid_q = (qs.get("grid", ["1"])[0] not in ("0", "false", "no"))
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": "invalid render parameters: %s" % exc})
+                return
+            png = hub.render_3d_view(
+                world=world_q,
+                plate_id=pl_q,
+                view=view_q,
+                azim_deg=az_q,
+                elev_deg=el_q,
+                camera_pos=cam_p,
+                camera_target=cam_t,
+                width=w_q,
+                height=h_q,
+                part_ids=pids_q,
+                explode=exp_q,
+                show_pins=pins_q,
+                show_grid=grid_q,
+            )
+            if png is None:
+                self._send_json(404, {"ok": False, "error": "no 3D model or assembly loaded"})
+            else:
+                self._send_bytes(200, png, "image/png", cache_control="no-store")
+            return
         if p == "/api/parts/thumb":
             scope_q = qs.get("scope", ["plate"])[0]
             pl_q = qs.get("plate_id", [None])[0]
@@ -498,6 +537,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/assembly/subparts":
             pid_q = (qs.get("part_id", [""])[0] or "").strip() or None
             res = hub.assembly_subparts(part_id=pid_q)
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
+        if p == "/api/assembly/features":
+            pid_q = (qs.get("part_id", [""])[0] or "").strip() or None
+            hf_raw = (qs.get("hinges_for", [""])[0] or "").strip()
+            hf_q = [x.strip() for x in hf_raw.split(",") if x.strip()] if hf_raw else None
+            w_q = (qs.get("world", [""])[0] or "").strip() or None
+            pl_q = (qs.get("plate_id", [""])[0] or "").strip() or None
+            res = hub.assembly_features(part_id=pid_q, hinges_for=hf_q, world=w_q, plate_id=pl_q)
             self._send_json(200 if res.get("ok") else 404, res)
             return
         if p.startswith("/api/assembly/mesh/"):
@@ -575,6 +623,20 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/plates/violations":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             self._send_json(200, {"ok": True, "violations": hub.get_plate_violations(pl_id)})
+            return
+        if p == "/api/plates/settings":
+            pl_id = (qs.get("plate_id", [""])[0] or None)
+            q_s = (qs.get("query", [""])[0] or None)
+            keys_raw = (qs.get("keys", [""])[0] or "").strip()
+            keys_q = [x.strip() for x in keys_raw.split(",") if x.strip()] if keys_raw else None
+            oid_q = (qs.get("object_id", [""])[0] or "").strip() or None
+            try:
+                self._send_json(200, hub.get_slicer_settings(plate_id=pl_id, query=q_s, keys=keys_q, object_id=oid_q))
+            except (KeyError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/printers/capabilities":
+            self._send_json(200, hub.printer_capabilities_matrix())
             return
         if p == "/api/printers":
             self._send_json(200, {
@@ -815,6 +877,49 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 self._send_json(200, hub.rename_project(body.get("project_id"), body.get("name")))
                 return
+            if p == "/api/project/details":
+                body = self._read_json()
+                updates = body.get("updates") if isinstance(body.get("updates"), dict) else {
+                    k: v for k, v in body.items() if k != "project_id"
+                }
+                self._send_json(200, hub.update_project_details(updates, project_id=body.get("project_id")))
+                return
+            if p == "/api/project/aux":
+                body = self._read_json()
+                rel_path = body.get("path")
+                if not rel_path:
+                    raise ValueError("path is required (e.g. Auxiliaries/Assembly Guide/guide.md)")
+                if body.get("render_view"):
+                    rv = body["render_view"] if isinstance(body["render_view"], dict) else {"view": str(body["render_view"])}
+                    data_bytes = hub.render_3d_view(
+                        world=rv.get("world"),
+                        plate_id=rv.get("plate_id"),
+                        view=rv.get("view", "iso"),
+                        azim_deg=rv.get("azim_deg"),
+                        elev_deg=rv.get("elev_deg"),
+                        camera_pos=rv.get("camera_pos"),
+                        camera_target=rv.get("camera_target"),
+                        width=int(rv.get("width") or 960),
+                        height=int(rv.get("height") or 720),
+                        part_ids=rv.get("part_ids"),
+                        explode=float(rv.get("explode") or 0.0),
+                        show_pins=bool(rv.get("show_pins", False)),
+                        show_grid=bool(rv.get("show_grid", True)),
+                    )
+                    if not data_bytes:
+                        raise ValueError("failed to render 3D view for attachment")
+                elif body.get("content_b64") is not None:
+                    data_bytes = base64.b64decode(str(body["content_b64"]))
+                elif body.get("source_path"):
+                    sp = os.path.abspath(os.path.expanduser(str(body["source_path"])))
+                    with open(sp, "rb") as fh:
+                        data_bytes = fh.read()
+                elif body.get("text") is not None:
+                    data_bytes = str(body["text"]).encode("utf-8")
+                else:
+                    raise ValueError("provide text, content_b64, source_path, or render_view")
+                self._send_json(200, hub.put_project_aux(rel_path, data_bytes, project_id=body.get("project_id")))
+                return
             if p == "/api/fs/favorites":
                 body = self._read_json()
                 self._send_json(200, hub.fs_add_favorite(body.get("path"), label=body.get("label")))
@@ -835,6 +940,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/assembly/groups":
                 self._send_json(200, hub.assembly_edit("groups", self._read_json()))
+                return
+            if p == "/api/assembly/mate":
+                self._send_json(200, hub.assembly_mate(self._read_json()))
+                return
+            if p == "/api/plates/settings":
+                self._send_json(200, hub.update_slicer_settings(self._read_json()))
                 return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))
@@ -1026,6 +1137,15 @@ class Handler(BaseHTTPRequestHandler):
                 pin = hub.add_pin(body)
                 self._send_json(200, {"ok": True, "pin": pin, "state": hub.snapshot_state()})
                 return
+            if p.startswith("/api/pins/") and p.endswith("/comments"):
+                pid = urllib.parse.unquote(p[len("/api/pins/"):-len("/comments")])
+                body = self._read_json()
+                comment, pin, st = hub.add_pin_comment(pid, body.get("text"), author=body.get("author") or "agent")
+                if pin is None:
+                    self._send_json(404, {"ok": False, "error": "pin not found"})
+                    return
+                self._send_json(200, {"ok": True, "comment": comment, "pin": pin, "state": st})
+                return
             if p.startswith("/api/pins/"):
                 pid = urllib.parse.unquote(p.rsplit("/", 1)[-1])
                 body = self._read_json()
@@ -1124,6 +1244,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/projects/recent":
                 body = self._read_json()
                 self._send_json(200, hub.remove_recent_project(body.get("path")))
+                return
+            if u.path == "/api/project/aux":
+                body = self._read_json()
+                self._send_json(200, hub.delete_project_aux(body.get("path"), project_id=body.get("project_id")))
                 return
             if u.path.startswith("/api/pins/"):
                 pid = u.path.rsplit("/", 1)[-1]

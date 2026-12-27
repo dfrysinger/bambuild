@@ -29,6 +29,7 @@ ALL_AMS_SLOTS = (
     "B1", "B2", "B3", "B4",
     "C1", "C2", "C3", "C4",
     "D1", "D2", "D3", "D4",
+    "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9",
     "HT1", "HT2", "HT3", "HT4", "HT5", "HT6", "HT7", "HT8",
 )
 SPEEDS = ("silent", "standard", "sport", "ludicrous")
@@ -328,12 +329,42 @@ TOOLS = [
     },
     {
         "name": "workspace_see",
-        "description": "Capture and return an inline PNG of exactly what the user is currently seeing in the shared interactive workspace (zoomed 2D slice or rotated 3D colored assembly), along with canonical state JSON (layer, zoom bbox, 3D camera, selected part, shared pins, and chosen color palette).",
+        "description": "Capture and return an inline PNG of exactly what the user is currently seeing in the shared interactive workspace (zoomed 2D slice or rotated 3D colored assembly; automatically falls back to headless 3D/2D rendering if no browser tab is open), along with canonical state JSON.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "out_path": {"type": "string", "description": "Optional path to also save the captured PNG on disk."},
                 "timeout_s": {"type": "number", "minimum": 0.5, "maximum": 30, "default": 4.0},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": READ_ONLY,
+    },
+    {
+        "name": "workspace_render",
+        "description": "Headlessly render a shaded 3D PNG of the active Assembly or Print Plate from ANY camera angle (named preset, custom azimuth/elevation, explicit camera_pos/target, or a 2x2 'contact_sheet' showing ISO|FRONT|RIGHT|TOP) and return it as an inline PNG. Never requires a browser tab.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "world": {"type": "string", "enum": ["assembly", "print"], "description": "World to render (defaults to active world)."},
+                "plate_id": {"type": "string", "description": "Optional plate ID when world='print'."},
+                "view": {
+                    "type": "string",
+                    "enum": ["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom", "contact_sheet"],
+                    "default": "iso",
+                    "description": "Camera angle preset or 'contact_sheet' (2x2 multi-angle sheet).",
+                },
+                "azim_deg": {"type": "number", "description": "Custom azimuth angle in degrees."},
+                "elev_deg": {"type": "number", "description": "Custom elevation angle in degrees."},
+                "camera_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "camera_target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "part_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of part IDs or names to isolate & frame."},
+                "explode": {"type": "number", "minimum": 0, "maximum": 1.5, "default": 0.0, "description": "Explode amount for assembly step diagrams."},
+                "width": {"type": "integer", "minimum": 240, "maximum": 2000, "default": 960},
+                "height": {"type": "integer", "minimum": 180, "maximum": 2000, "default": 720},
+                "show_pins": {"type": "boolean", "default": True},
+                "show_grid": {"type": "boolean", "default": True},
+                "out_path": {"type": "string", "description": "Optional path to also save the rendered PNG on disk."},
             },
             "additionalProperties": False,
         },
@@ -366,6 +397,11 @@ TOOLS = [
                 "explode": {"type": "number", "minimum": 0, "maximum": 1},
                 "camera_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "camera_target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "view_preset": {"type": "string", "enum": ["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom"], "description": "Snap user's 3D camera smoothly to a standard angle."},
+                "panel": {"type": "string", "enum": ["none", "project_details", "printer_dashboard", "history", "print_dialog"], "description": "Open or close a workspace UI panel/modal in the user's browser."},
+                "printer_id": {"type": "string", "description": "Printer ID when panel='printer_dashboard'."},
+                "pin_id": {"type": "string", "description": "Focus and open a specific pin's comment popover (e.g. 'P1')."},
+                "hud": {"type": "boolean", "description": "Show (true) or hide (false) the canvas HUD overlay."},
                 "pin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 3, "description": "Drop an agent pin at [x, y] (slice) or [x, y, z] (3D)."},
                 "note": {"type": "string", "description": "Toast/pin note shown in the workspace."},
             },
@@ -389,17 +425,21 @@ TOOLS = [
     },
     {
         "name": "workspace_project",
-        "description": "Inspect and manage bam-studio projects: read MakerWorld/3MF project details (description, BOM, images, summary), fetch embedded Auxiliaries/Metadata attachments (images returned inline), list/open/close/rename/revert projects, and browse local project folders/favorites.",
+        "description": "Inspect, author, and manage bam-studio projects: read or write MakerWorld/3MF project details (Title, Description, Designer, License, ProfileDescription), read/attach/delete embedded Auxiliaries/ docs, BOMs, assembly guides, or freshly rendered 3D step images (images returned inline), list/open/close/rename/revert projects, and browse local folders/favorites.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["details", "aux", "recent", "open", "close", "rename", "revert", "fs_list", "fs_favorites"],
+                    "enum": ["details", "set_details", "aux", "put_aux", "delete_aux", "recent", "open", "close", "rename", "revert", "fs_list", "fs_favorites"],
                     "description": "Project operation to perform.",
                 },
                 "project_id": {"type": "string", "description": "Optional project ID (defaults to active project)."},
-                "path": {"type": "string", "description": "File path (for open/fs_list), relative 3MF path (for aux), or folder path (for fs_favorites add/remove)."},
+                "updates": {"type": "object", "description": "Metadata key->value updates for set_details (Title, Description, Designer, License, Copyright, ProfileTitle, ProfileDescription, Origin)."},
+                "path": {"type": "string", "description": "File path (for open/fs_list), relative 3MF path (for aux/put_aux/delete_aux, e.g. 'Auxiliaries/Assembly Guide/guide.md'), or folder path (for fs_favorites)."},
+                "text": {"type": "string", "description": "UTF-8 text/Markdown/HTML/CSV content to write into the .3mf (for put_aux)."},
+                "source_path": {"type": "string", "description": "Local file path to embed into Auxiliaries/ (for put_aux)."},
+                "render_view": {"type": "object", "description": "Render a 3D PNG on the fly and attach directly into Auxiliaries/ (for put_aux; e.g. {view:'iso', explode:0.4})."},
                 "name": {"type": "string", "description": "New project display name (for rename)."},
                 "world": {"type": "string", "enum": ["print", "assembly"], "default": "print", "description": "Initial world (for open)."},
                 "append": {"type": "boolean", "default": True, "description": "Append plates instead of replacing (for open)."},
@@ -417,16 +457,32 @@ TOOLS = [
     },
     {
         "name": "workspace_assembly",
-        "description": "Inspect and edit 3D Assembly View (.3mf non-destructive): read assembly part graph/poses (`meta`), decompose parts into connected shells to discover built-in supports (`subparts`), move/rotate/reset `<assemble>` poses (`transform`/`reset`), read or set rigid assembly groups (`groups`), read or set hidden sub-regions (`hidden_subregions`), and persist part filament colors (`color`).",
+        "description": "Inspect and edit 3D Assembly View (.3mf non-destructive): read assembly part graph (`meta`), decompose connected shells to find built-in supports (`subparts`), extract planar faces/bolt holes/hinges (`features`), semantically lay parts flat (`lay_flat`), mate faces flush with concentric hole alignment (`mate_faces`), swing 1-DOF hinges (`hinge_rotate`), move/rotate/reset poses (`transform`/`reset`), manage rigid groups (`groups`), hide/show sub-regions (`hidden_subregions`), and persist part colors (`color`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["meta", "subparts", "transform", "reset", "groups", "hidden_subregions", "color"],
+                    "enum": ["meta", "subparts", "features", "lay_flat", "mate_faces", "hinge_rotate", "transform", "reset", "groups", "hidden_subregions", "color"],
                     "description": "Assembly operation to perform.",
                 },
-                "part_id": {"type": "string", "description": "Specific assembly part ID or name (for subparts)."},
+                "part_id": {"type": "string", "description": "Specific part ID or name (for subparts/features/lay_flat)."},
+                "hinges_for": {"type": "array", "items": {"type": "string"}, "description": "Part ID(s) to detect shared coaxial hinge axes against neighbors (for features)."},
+                "world": {"type": "string", "enum": ["assembly", "print"], "default": "assembly", "description": "Target world (for features/lay_flat)."},
+                "face_idx": {"type": "integer", "minimum": 0, "description": "Face index from features (for lay_flat)."},
+                "direction": {"type": "string", "description": "Cardinal face direction e.g. '+z','-z','+x','-x','top','bottom','front','back' (for lay_flat)."},
+                "moving_part_id": {"type": "string", "description": "Moving part ID or name (for mate_faces)."},
+                "target_part_id": {"type": "string", "description": "Stationary target part ID or name (for mate_faces)."},
+                "moving_face_idx": {"type": "integer", "minimum": 0, "default": 0},
+                "target_face_idx": {"type": "integer", "minimum": 0, "default": 0},
+                "twist_deg": {"type": "number", "default": 0.0},
+                "offset_mm": {"type": "number", "default": 0.0},
+                "align_holes": {"type": "boolean", "default": True},
+                "move_with_part_ids": {"type": "array", "items": {"type": "string"}, "description": "Rigid sibling part IDs to carry along (for mate_faces)."},
+                "angle_deg": {"type": "number", "description": "Hinge rotation angle in degrees (for hinge_rotate)."},
+                "hinge_idx": {"type": "integer", "minimum": 0, "default": 0},
+                "pivot": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "axis": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "plate_id": {"type": "string", "description": "Optional plate ID."},
                 "transforms": {
                     "type": "array",
@@ -446,7 +502,7 @@ TOOLS = [
                 "part_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Target part IDs (for color).",
+                    "description": "Target part IDs (for color or hinge_rotate).",
                 },
                 "hex": {"type": "string", "description": "Hex color e.g. '#E03C31' (for color)."},
                 "material": {"type": "string", "description": "Material e.g. 'PLA', 'PETG', 'TPU' (for color)."},
@@ -460,7 +516,7 @@ TOOLS = [
     },
     {
         "name": "workspace_plate",
-        "description": "Manage and edit Print Plates in the live workspace: list/select/create/delete/merge/consolidate plates, transform/duplicate/move/hide/recolor/delete parts, set bed type or prime tower, inspect violations, run Auto-Fix, undo/redo/flush edits, queue/cancel/prioritize background slices, and read raw layer G-code.",
+        "description": "Manage and edit Print Plates and ALL Bambu Studio slicer settings in the live workspace: list/select/create/delete/merge/consolidate plates, transform/lay_flat/duplicate/move/hide/recolor/delete parts, read/patch ANY project or per-object slicer setting (`settings_get`/`settings_set`), set bed type or prime tower, inspect violations, run Auto-Fix, undo/redo/flush, queue/cancel/prioritize slices, and read raw layer G-code.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -468,17 +524,25 @@ TOOLS = [
                     "type": "string",
                     "enum": [
                         "list", "meta", "select", "create", "delete", "merge", "consolidate",
-                        "transform", "duplicate", "move_parts", "visibility", "color", "delete_parts",
+                        "transform", "lay_flat", "duplicate", "move_parts", "visibility", "color", "delete_parts",
                         "bed_type", "prime_tower", "violations", "autofix", "undo", "redo", "flush",
                         "slice", "slice_cancel", "slice_prioritize", "layer_gcode",
+                        "settings_get", "settings_set",
                     ],
                 },
                 "plate_id": {"type": "string", "description": "Plate ID (e.g. 'pl_1')."},
                 "plate_ids": {"type": "array", "items": {"type": "string"}, "description": "Plate IDs (for delete/consolidate)."},
                 "source_plate_id": {"type": "string", "description": "Source plate ID (for merge)."},
                 "target_plate_id": {"type": "string", "description": "Target plate ID or 'new' (for merge/move_parts)."},
+                "part_id": {"type": "string", "description": "Part ID or name (for lay_flat)."},
+                "face_idx": {"type": "integer", "minimum": 0, "description": "Face index (for lay_flat)."},
+                "direction": {"type": "string", "description": "Face direction e.g. '+z','-z','front' (for lay_flat)."},
                 "part_ids": {"type": "array", "items": {"type": "string"}, "description": "Part IDs (for duplicate/move_parts/visibility/color/delete_parts/consolidate)."},
                 "transforms": {"type": "array", "items": {"type": "object"}, "description": "Part transform objects (for transform)."},
+                "query": {"type": "string", "description": "Substring filter on slicer setting keys e.g. 'support', 'infill', 'seam', 'temp' (for settings_get)."},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Exact slicer setting keys to read (for settings_get)."},
+                "object_id": {"type": "string", "description": "Optional object ID to read/write per-object overrides (for settings_get/settings_set)."},
+                "settings": {"type": "object", "description": "Key->value slicer settings to patch in project_settings.config or model_settings.config (for settings_set; null removes key)."},
                 "name": {"type": "string", "description": "New plate name (for create)."},
                 "count": {"type": "integer", "minimum": 1, "default": 2, "description": "Total desired copies (for duplicate)."},
                 "hidden": {"type": "boolean", "description": "Hide (true) or show (false) parts (for visibility)."},
@@ -511,16 +575,19 @@ TOOLS = [
     },
     {
         "name": "workspace_pins",
-        "description": "List, add, update, or delete shared 3D/slice annotation pins in the workspace.",
+        "description": "List, add, update, comment on, resolve, or delete shared 3D/slice annotation pins in the workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "add", "update", "delete"]},
-                "pin_id": {"type": "string", "description": "Pin ID (for update/delete)."},
+                "action": {"type": "string", "enum": ["list", "add", "update", "comment", "delete"]},
+                "pin_id": {"type": "string", "description": "Pin ID (for update/comment/delete)."},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "z": {"type": "number"},
+                "title": {"type": "string"},
                 "note": {"type": "string"},
+                "text": {"type": "string", "description": "Threaded comment text (for comment)."},
+                "resolved": {"type": "boolean", "description": "Mark pin thread resolved/open (for update)."},
                 "author": {"type": "string", "default": "agent"},
                 "mode": {"type": "string", "enum": ["assembly", "print", "slice"]},
                 "plate_id": {"type": "string"},
@@ -535,13 +602,13 @@ TOOLS = [
     },
     {
         "name": "fleet_printer",
-        "description": "Multi-printer fleet discovery, selection, dashboards, smart plugs, auto-power, per-printer controls (pause/resume/stop/light/speed/temp/plug), camera snapshots (inline JPEG), and recorded videos.",
+        "description": "Multi-printer fleet discovery, capabilities matrix (all printer models, bed sizes, dual-nozzle, cameras, AMS topologies, canonical bed types), selection, dashboards, smart plugs, auto-power, per-printer controls (pause/resume/stop/light/speed/temp/plug), camera snapshots (inline JPEG), and recorded videos.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "overview", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "control", "videos"],
+                    "enum": ["list", "overview", "capabilities", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "control", "videos"],
                 },
                 "printer_id": {"type": "string", "description": "Printer ID (required for all actions except list/overview)."},
                 "wake": {"type": "boolean", "default": True, "description": "Wake printer smart plug when selecting (for select)."},
@@ -1001,6 +1068,54 @@ def build_argv(name, args):
         os.close(fd)
         argv += ["--out", path]
         return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
+    if name == "workspace_render":
+        argv = ["workspace", "render"]
+        if args.get("world"):
+            if args["world"] not in ("assembly", "print"):
+                raise ValueError("world must be 'assembly' or 'print'")
+            argv += ["--world", args["world"]]
+        if args.get("plate_id"):
+            argv += ["--plate-id", str(args["plate_id"])]
+        if args.get("view"):
+            v = str(args["view"]).lower()
+            if v not in ("iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom", "contact_sheet"):
+                raise ValueError("invalid view preset: %r" % v)
+            argv += ["--view", v]
+        if args.get("azim_deg") is not None:
+            argv += ["--azim", str(float(_require_num(args, "azim_deg")))]
+        if args.get("elev_deg") is not None:
+            argv += ["--elev", str(float(_require_num(args, "elev_deg")))]
+        if args.get("camera_pos"):
+            cp = args["camera_pos"]
+            if not isinstance(cp, list) or len(cp) != 3:
+                raise ValueError("camera_pos must be [x, y, z]")
+            argv += ["--cam-pos", ",".join(str(v) for v in cp)]
+        if args.get("camera_target"):
+            ct = args["camera_target"]
+            if not isinstance(ct, list) or len(ct) != 3:
+                raise ValueError("camera_target must be [x, y, z]")
+            argv += ["--cam-target", ",".join(str(v) for v in ct)]
+        if args.get("part_ids"):
+            argv += ["--part-ids", ",".join(_require_str_list(args, "part_ids"))]
+        if args.get("explode") is not None:
+            argv += ["--explode", str(float(_require_num(args, "explode")))]
+        if args.get("width") is not None:
+            argv += ["--width", str(_require_pos_int(args, "width"))]
+        if args.get("height") is not None:
+            argv += ["--height", str(_require_pos_int(args, "height"))]
+        if args.get("show_pins") is False:
+            argv.append("--no-pins")
+        if args.get("show_grid") is False:
+            argv.append("--no-grid")
+        out_path = args.get("out_path")
+        if out_path:
+            dest = os.path.abspath(os.path.expanduser(str(out_path)))
+            argv += ["--out", dest]
+            return argv, {"path": dest, "temp": False, "mime": "image/png", "key": "image"}
+        fd, dest = tempfile.mkstemp(prefix="bam-agent-3d-", suffix=".png")
+        os.close(fd)
+        argv += ["--out", dest]
+        return argv, {"path": dest, "temp": True, "mime": "image/png", "key": "image"}
     if name == "workspace_point":
         argv = ["workspace", "point"]
         if args.get("world"):
@@ -1059,6 +1174,16 @@ def build_argv(name, args):
             argv += ["--camera-pos", ",".join(str(v) for v in args["camera_pos"])]
         if args.get("camera_target"):
             argv += ["--camera-target", ",".join(str(v) for v in args["camera_target"])]
+        if args.get("view_preset"):
+            argv += ["--view-preset", str(args["view_preset"])]
+        if args.get("panel"):
+            argv += ["--panel", str(args["panel"])]
+        if args.get("printer_id"):
+            argv += ["--printer-id", str(args["printer_id"])]
+        if args.get("pin_id"):
+            argv += ["--pin-id", str(args["pin_id"])]
+        if args.get("hud") is not None:
+            argv += ["--hud", "true" if args["hud"] else "false"]
         if args.get("pin"):
             argv += ["--pin", ",".join(str(v) for v in args["pin"])]
         if args.get("note") is not None:
@@ -1079,6 +1204,34 @@ def build_argv(name, args):
         act = _require_str(args, "action")
         if act == "details":
             argv = ["workspace", "project", "details"]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "set_details":
+            upd = args.get("updates")
+            if not isinstance(upd, dict) or not upd:
+                raise ValueError("updates must be a non-empty object")
+            argv = ["workspace", "project", "set-details", "--updates", json.dumps(upd)]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "put_aux":
+            rel_p = _require_str(args, "path")
+            argv = ["workspace", "project", "put-aux", rel_p]
+            if args.get("render_view") is not None:
+                rv = args["render_view"]
+                argv += ["--render-view", json.dumps(rv) if isinstance(rv, dict) else str(rv)]
+            elif args.get("source_path"):
+                argv += ["--source", os.path.abspath(os.path.expanduser(str(args["source_path"])))]
+            elif args.get("text") is not None:
+                argv += ["--text", str(args["text"])]
+            else:
+                raise ValueError("provide text, source_path, or render_view for put_aux")
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "delete_aux":
+            argv = ["workspace", "project", "delete-aux", _require_str(args, "path")]
             if args.get("project_id"):
                 argv += ["--project-id", str(args["project_id"])]
             return argv, None
@@ -1157,6 +1310,78 @@ def build_argv(name, args):
             argv = ["workspace", "assembly", "subparts"]
             if args.get("part_id"):
                 argv += ["--part-id", str(args["part_id"])]
+            return argv, None
+        if act == "features":
+            argv = ["workspace", "assembly", "features"]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
+            if args.get("hinges_for"):
+                argv += ["--hinges-for", ",".join(_require_str_list(args, "hinges_for"))]
+            if args.get("world"):
+                argv += ["--world", str(args["world"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "lay_flat":
+            argv = ["workspace", "assembly", "lay-flat", "--part-id", _require_str(args, "part_id")]
+            if args.get("face_idx") is not None:
+                fi = args["face_idx"]
+                if isinstance(fi, bool) or not isinstance(fi, int) or fi < 0:
+                    raise ValueError("face_idx must be a non-negative integer")
+                argv += ["--face-idx", str(fi)]
+            if args.get("direction"):
+                argv += ["--direction", str(args["direction"])]
+            if args.get("world"):
+                argv += ["--world", str(args["world"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "mate_faces":
+            argv = [
+                "workspace", "assembly", "mate-faces",
+                "--moving-part", _require_str(args, "moving_part_id"),
+                "--target-part", _require_str(args, "target_part_id"),
+            ]
+            if args.get("moving_face_idx") is not None:
+                argv += ["--moving-face", str(int(args["moving_face_idx"]))]
+            if args.get("target_face_idx") is not None:
+                argv += ["--target-face", str(int(args["target_face_idx"]))]
+            if args.get("twist_deg") is not None:
+                argv += ["--twist-deg", str(float(_require_num(args, "twist_deg")))]
+            if args.get("offset_mm") is not None:
+                argv += ["--offset-mm", str(float(_require_num(args, "offset_mm")))]
+            if args.get("align_holes") is False:
+                argv.append("--no-align-holes")
+            if args.get("move_with_part_ids"):
+                argv += ["--move-with", ",".join(_require_str_list(args, "move_with_part_ids"))]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "hinge_rotate":
+            pids = args.get("part_ids")
+            if isinstance(pids, list) and pids:
+                pid_csv = ",".join(_require_str_list(args, "part_ids"))
+            else:
+                pid_csv = _require_str(args, "part_id")
+            argv = [
+                "workspace", "assembly", "hinge-rotate",
+                "--part-ids", pid_csv,
+                "--angle-deg", str(float(_require_num(args, "angle_deg"))),
+            ]
+            if args.get("hinge_idx") is not None:
+                argv += ["--hinge-idx", str(int(args["hinge_idx"]))]
+            if args.get("pivot"):
+                pv = args["pivot"]
+                if not isinstance(pv, list) or len(pv) != 3:
+                    raise ValueError("pivot must be [x, y, z]")
+                argv += ["--pivot", ",".join(str(v) for v in pv)]
+            if args.get("axis"):
+                ax = args["axis"]
+                if not isinstance(ax, list) or len(ax) != 3:
+                    raise ValueError("axis must be [nx, ny, nz]")
+                argv += ["--axis", ",".join(str(v) for v in ax)]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
             return argv, None
         if act == "transform":
             tfs = args.get("transforms")
@@ -1368,6 +1593,39 @@ def build_argv(name, args):
             return ["workspace", "plate", "slice-prioritize", "--plate-id", _require_str(args, "plate_id")], None
         if act == "layer_gcode":
             return ["workspace", "plate", "layer-gcode", str(_require_pos_int(args, "layer"))], None
+        if act == "settings_get":
+            argv = ["workspace", "plate", "settings"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("query"):
+                argv += ["--query", str(args["query"])]
+            if args.get("keys"):
+                argv += ["--keys", ",".join(_require_str_list(args, "keys"))]
+            if args.get("object_id"):
+                argv += ["--object-id", str(args["object_id"])]
+            return argv, None
+        if act == "settings_set":
+            s_obj = args.get("settings")
+            if not isinstance(s_obj, dict) or not s_obj:
+                raise ValueError("settings must be a non-empty object")
+            argv = ["workspace", "plate", "settings-set", "--settings", json.dumps(s_obj)]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("object_id"):
+                argv += ["--object-id", str(args["object_id"])]
+            return argv, None
+        if act == "lay_flat":
+            argv = ["workspace", "plate", "lay-flat", "--part-id", _require_str(args, "part_id")]
+            if args.get("face_idx") is not None:
+                fi = args["face_idx"]
+                if isinstance(fi, bool) or not isinstance(fi, int) or fi < 0:
+                    raise ValueError("face_idx must be a non-negative integer")
+                argv += ["--face-idx", str(fi)]
+            if args.get("direction"):
+                argv += ["--direction", str(args["direction"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
         raise ValueError("invalid workspace_plate action: %r" % act)
     if name == "workspace_pins":
         act = _require_str(args, "action")
@@ -1377,6 +1635,8 @@ def build_argv(name, args):
             argv = ["workspace", "pins", "add", "--x", str(_require_num(args, "x")), "--y", str(_require_num(args, "y"))]
             if args.get("z") is not None:
                 argv += ["--z", str(_require_num(args, "z"))]
+            if args.get("title") is not None:
+                argv += ["--title", str(args["title"])]
             if args.get("note") is not None:
                 argv += ["--note", str(args["note"])]
             if args.get("author"):
@@ -1394,8 +1654,14 @@ def build_argv(name, args):
             return argv, None
         if act == "update":
             argv = ["workspace", "pins", "update", _require_str(args, "pin_id")]
+            if args.get("title") is not None:
+                argv += ["--title", str(args["title"])]
             if args.get("note") is not None:
                 argv += ["--note", str(args["note"])]
+            if args.get("resolved") is not None:
+                if not isinstance(args["resolved"], bool):
+                    raise ValueError("resolved must be a boolean")
+                argv += ["--resolved", "true" if args["resolved"] else "false"]
             if args.get("x") is not None:
                 argv += ["--x", str(_require_num(args, "x"))]
             if args.get("y") is not None:
@@ -1403,12 +1669,17 @@ def build_argv(name, args):
             if args.get("z") is not None:
                 argv += ["--z", str(_require_num(args, "z"))]
             return argv, None
+        if act == "comment":
+            argv = ["workspace", "pins", "comment", _require_str(args, "pin_id"), "--text", _require_str(args, "text")]
+            if args.get("author"):
+                argv += ["--author", str(args["author"])]
+            return argv, None
         if act == "delete":
             return ["workspace", "pins", "delete", _require_str(args, "pin_id")], None
         raise ValueError("invalid workspace_pins action: %r" % act)
     if name == "fleet_printer":
         act = _require_str(args, "action")
-        if act in ("list", "overview"):
+        if act in ("list", "overview", "capabilities"):
             argv = ["fleet", "printer", act]
             if args.get("auto_start") is True:
                 argv.append("--start")

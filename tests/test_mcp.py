@@ -36,7 +36,7 @@ def test_initialize_ping_and_tools_list():
         "printer_status", "printer_job", "printer_hms", "printer_dry_status",
         "printer_ams_get", "printer_camera", "printer_file_info", "printer_slice",
         "printer_lint", "printer_slice_diff", "printer_layer_view",
-        "workspace_open", "workspace_see", "workspace_point", "workspace_palette",
+        "workspace_open", "workspace_see", "workspace_render", "workspace_point", "workspace_palette",
         "workspace_project", "workspace_assembly", "workspace_plate", "workspace_pins",
         "fleet_printer", "fleet_filaments", "fleet_print",
         "makerworld_info", "makerworld_download", "makerworld_parts", "makerworld_remix",
@@ -146,6 +146,33 @@ def test_build_argv_and_validation():
     )
     assert mcp.build_argv("fleet_print", {"action": "pick_ams", "plate_id": "pl_1", "model_idx": 0, "slot": "A3"}) == (
         ["fleet", "print", "pick-ams", "--slot", "A3", "--model-idx", "0", "--plate-id", "pl_1"], None
+    )
+    rn_argv, rn_meta = mcp.build_argv("workspace_render", {"view": "contact_sheet", "world": "assembly", "explode": 0.4, "out_path": "/tmp/rn.png"})
+    assert rn_argv == ["workspace", "render", "--world", "assembly", "--view", "contact_sheet", "--explode", "0.4", "--out", os.path.abspath("/tmp/rn.png")]
+    assert rn_meta == {"path": os.path.abspath("/tmp/rn.png"), "temp": False, "mime": "image/png", "key": "image"}
+    assert mcp.build_argv("workspace_point", {"view_preset": "top", "panel": "project_details", "hud": False}) == (
+        ["workspace", "point", "--view-preset", "top", "--panel", "project_details", "--hud", "false"], None
+    )
+    assert mcp.build_argv("workspace_project", {"action": "set_details", "updates": {"Title": "V2"}}) == (
+        ["workspace", "project", "set-details", "--updates", '{"Title": "V2"}'], None
+    )
+    assert mcp.build_argv("workspace_project", {"action": "put_aux", "path": "Auxiliaries/Assembly Guide/step1.png", "render_view": {"view": "iso"}}) == (
+        ["workspace", "project", "put-aux", "Auxiliaries/Assembly Guide/step1.png", "--render-view", '{"view": "iso"}'], None
+    )
+    assert mcp.build_argv("workspace_assembly", {"action": "mate_faces", "moving_part_id": "p1", "target_part_id": "p2", "twist_deg": 90}) == (
+        ["workspace", "assembly", "mate-faces", "--moving-part", "p1", "--target-part", "p2", "--twist-deg", "90.0"], None
+    )
+    assert mcp.build_argv("workspace_assembly", {"action": "hinge_rotate", "part_ids": ["p1"], "angle_deg": 35}) == (
+        ["workspace", "assembly", "hinge-rotate", "--part-ids", "p1", "--angle-deg", "35.0"], None
+    )
+    assert mcp.build_argv("workspace_plate", {"action": "settings_set", "settings": {"layer_height": "0.16"}}) == (
+        ["workspace", "plate", "settings-set", "--settings", '{"layer_height": "0.16"}'], None
+    )
+    assert mcp.build_argv("workspace_pins", {"action": "comment", "pin_id": "P1", "text": "Fixed!"}) == (
+        ["workspace", "pins", "comment", "P1", "--text", "Fixed!"], None
+    )
+    assert mcp.build_argv("fleet_printer", {"action": "capabilities"}) == (
+        ["fleet", "printer", "capabilities"], None
     )
     assert mcp.build_argv("makerworld_info", {"model": "https://makerworld.com/models/3709942"}) == (
         ["makerworld", "info", "https://makerworld.com/models/3709942"], None

@@ -22,7 +22,7 @@ import {
   safeClassToken,
   showToast as toast,
 } from './shared/utils.js';
-import { apiGet } from './shared/api.js';
+import { apiGet, apiPost } from './shared/api.js';
 import {
   CACHE_SCHEMA_VER,
   blobCache,
@@ -1345,6 +1345,8 @@ function openPinPopover(pin) {
   $('pin-pop-delete').classList.toggle('hidden', !isExisting);
   $('pin-title-input').value = pin.title || pin.part_name || '';
   $('pin-note-input').value = pin.note || '';
+  renderPinComments(pin);
+  $('pin-reply-row')?.classList.toggle('hidden', !isExisting);
   const isSlicedPin = pin.mode === 'slice' || (pin.plate_view === '3d_sliced' && pin.layer != null);
   $('pin-coords').textContent = isSlicedPin
     ? `L${pin.layer} · (${pin.x}, ${pin.y})`
@@ -1408,6 +1410,47 @@ function openPinPopover(pin) {
     anchorNow(sx, sy);
   }
   return { finalX: sx, finalY: sy, shiftX, shiftY };
+}
+
+function renderPinComments(pin) {
+  const box = $('pin-comments');
+  if (!box) return;
+  const cmts = Array.isArray(pin?.comments) ? pin.comments : [];
+  if (!cmts.length) {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    return;
+  }
+  box.innerHTML = cmts.map((c) => {
+    const isAgent = c.author === 'agent';
+    return `<div class="pin-cmt-row${isAgent ? ' agent' : ''}">`
+      + `<div class="pin-cmt-meta"><span>${escHtml(c.author || 'user')}</span><span>${escHtml(c.at || '')}</span></div>`
+      + `<div class="pin-cmt-text">${escHtml(c.text || '')}</div>`
+      + `</div>`;
+  }).join('');
+  box.classList.remove('hidden');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function submitPinReply() {
+  const inp = $('pin-reply-input');
+  if (!pendingPin?.id || !inp) return;
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  try {
+    const d = await apiPost(`/api/pins/${encodeURIComponent(pendingPin.id)}/comments`, { text, author: 'human' });
+    if (d?.pin) {
+      pendingPin = { ...pendingPin, ...d.pin };
+      renderPinComments(pendingPin);
+    }
+    if (d?.state) {
+      if (state) state.pins = d.state.pins;
+      renderPins();
+    }
+  } catch (err) {
+    toast(`Comment failed: ${err.message}`, 2000);
+  }
 }
 
 async function dropAndCreatePin(view, pinDraft) {
@@ -3352,6 +3395,58 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
 async function applyRemoteFocus(focus, st) {
   if (!focus) return;
   if (focus.seq) lastAppliedFocusSeq = focus.seq;
+  if (typeof focus.hud_visible === 'boolean') {
+    setHudHidden(!focus.hud_visible);
+  }
+  if (focus.panel) {
+    const pnl = String(focus.panel).toLowerCase();
+    if (pnl === 'none' || pnl === 'close') {
+      projectDetailsUI?.close?.();
+      dashboardUI?.close?.();
+      historyUI?.close?.();
+      printUI?.closeModal?.();
+      closePinPopover();
+    } else if (pnl === 'project_details') {
+      projectDetailsUI?.open?.(st?.assembly_project_id || null);
+    } else if (pnl === 'printer_dashboard') {
+      dashboardUI?.open?.(focus.printer_id || st?.selected_printer_id || null);
+    } else if (pnl === 'history') {
+      historyUI?.open?.();
+    } else if (pnl === 'print_dialog') {
+      printUI?.openPrintModal?.();
+    }
+  }
+  if (focus.view_preset) {
+    const presetDirs = {
+      iso: [0.75, 0.58, 0.85],
+      iso_front: [0.75, 0.58, 0.85],
+      iso_back: [-0.75, 0.58, -0.85],
+      iso_left: [-0.85, 0.58, 0.75],
+      iso_right: [0.85, 0.58, -0.75],
+      front: [0, 0.12, 1],
+      back: [0, 0.12, -1],
+      right: [1, 0.12, 0],
+      left: [-1, 0.12, 0],
+      top: [0, 1, 0.01],
+      bottom: [0, -1, 0.01],
+    };
+    const dir = presetDirs[String(focus.view_preset).toLowerCase()];
+    if (dir) active3DView().snapView(dir, true, true);
+  }
+  if (focus.camera_3d && (focus.camera_3d.pos || focus.camera_3d.target)) {
+    active3DView().setCameraState(focus.camera_3d);
+  }
+  if (focus.pin_id && Array.isArray(state?.pins)) {
+    const pin = state.pins.find((p) => p.id === focus.pin_id);
+    if (pin) {
+      if (pin.x != null && pin.y != null) {
+        active3DView().focusCadPoint(pin.x, pin.y, pin.z ?? 0, focus.radius || 22, null, true);
+      }
+      const proj = active3DView().projectPinToClient?.(pin);
+      openPinPopover({ ...pin, screenX: proj?.x, screenY: proj?.y });
+      return;
+    }
+  }
   if (focus.finding_id && sliceMeta?.lint?.findings) {
     const f = sliceMeta.lint.findings.find((x) => x.id === focus.finding_id);
     if (f) {
@@ -3842,6 +3937,13 @@ $('chk-3d-seams').onchange = () => {
 $('pin-pop-close').onclick = () => closePinPopover();
 $('pin-pop-done').onclick = () => closePinPopover();
 $('pin-pop-delete').onclick = deletePendingPin;
+if ($('pin-reply-send')) $('pin-reply-send').onclick = submitPinReply;
+if ($('pin-reply-input')) {
+  $('pin-reply-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitPinReply(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePinPopover(); }
+  });
+}
 $('pin-title-input').addEventListener('input', schedulePendingPinEdit);
 $('pin-note-input').addEventListener('input', schedulePendingPinEdit);
 $('pin-title-input').addEventListener('blur', flushPendingPinEdit);

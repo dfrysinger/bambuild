@@ -2880,3 +2880,208 @@ class PlateWorkingSession:
             "affected_plates": sorted(affected_plates),
             "revision": rev,
         }
+
+    # ==================== PROJECT DOCS, AUXILIARIES & SLICER SETTINGS ====================
+
+    _WRITABLE_PROJECT_META_KEYS = frozenset({
+        "Title", "Designer", "DesignerUserId", "License", "Copyright",
+        "ProfileTitle", "ProfileDescription", "Description",
+        "CreationDate", "ModificationDate", "Application", "Origin",
+    })
+
+    def set_project_metadata(self, updates, defer_disk=True):
+        """Update Bambu Studio / MakerWorld `<metadata name="...">` tags in `3D/3dmodel.model`."""
+        if not isinstance(updates, dict) or not updates:
+            raise ValueError("updates must be a non-empty object")
+        model_root, _, _, _, _ = self._read_xml_state()
+        if model_root is None:
+            raise ValueError("3D/3dmodel.model missing")
+
+        ns_prefix = ""
+        if model_root.tag.startswith("{") and "}" in model_root.tag:
+            ns_prefix = model_root.tag[:model_root.tag.index("}") + 1]
+        meta_tag = ns_prefix + "metadata"
+
+        existing = {}
+        for el in list(model_root):
+            if threemf.local_tag(el.tag) == "metadata":
+                nm = el.get("name") or ""
+                if nm:
+                    existing[nm] = el
+
+        changed_keys = []
+        for raw_k, raw_v in updates.items():
+            k = str(raw_k or "").strip()
+            if k not in self._WRITABLE_PROJECT_META_KEYS:
+                raise ValueError("unsupported project metadata key: %r" % k)
+            val = "" if raw_v is None else str(raw_v)
+            el = existing.get(k)
+            if el is None:
+                el = ET.Element(meta_tag, {"name": k})
+                model_root.insert(0, el)
+                existing[k] = el
+            el.text = val
+            changed_keys.append(k)
+
+        # Stamp ModificationDate automatically unless caller set it explicitly
+        if "ModificationDate" not in updates:
+            today = time.strftime("%Y-%m-%d")
+            el_m = existing.get("ModificationDate")
+            if el_m is None:
+                el_m = ET.Element(meta_tag, {"name": "ModificationDate"})
+                model_root.insert(0, el_m)
+            el_m.text = today
+
+        rev = self._commit_xml(
+            "Update project metadata",
+            model_root=model_root,
+            invalidate_plates=None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {"ok": True, "updated_keys": changed_keys, "revision": rev}
+
+    def put_project_aux(self, rel_path, data_bytes):
+        """Write or replace an `Auxiliaries/...` file inside working.3mf atomically."""
+        from workspace import project_meta
+        norm = project_meta._normalize_aux_rel_path(rel_path)
+        if not norm or not norm.startswith("Auxiliaries/"):
+            raise ValueError("aux path must be under Auxiliaries/ (e.g. Auxiliaries/Assembly Guide/guide.md)")
+        if not isinstance(data_bytes, (bytes, bytearray)):
+            raise ValueError("data_bytes must be bytes")
+        if len(data_bytes) > 48 * 1024 * 1024:
+            raise ValueError("aux attachment exceeds 48 MB limit")
+
+        self.flush_to_disk(wait=True)
+        self._push_undo("Attach %s" % os.path.basename(norm))
+        tmp_dst = "%s.aux.%s.tmp" % (self.working_path, uuid.uuid4().hex[:8])
+        try:
+            _atomic_rewrite_3mf(self.working_path, tmp_dst, {norm: bytes(data_bytes)})
+            with self._io_lock:
+                os.replace(tmp_dst, self.working_path)
+                self._xml_cache = None
+                self.revision += 1
+                self._save_history_locked()
+                rev = self.revision
+        finally:
+            if os.path.isfile(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+        return {"ok": True, "path": norm, "bytes": len(data_bytes), "revision": rev}
+
+    def delete_project_aux(self, rel_path):
+        """Remove an `Auxiliaries/...` file from working.3mf atomically."""
+        from workspace import project_meta
+        norm = project_meta._normalize_aux_rel_path(rel_path)
+        if not norm or not norm.startswith("Auxiliaries/"):
+            raise ValueError("aux path must be under Auxiliaries/")
+
+        self.flush_to_disk(wait=True)
+        self._push_undo("Remove %s" % os.path.basename(norm))
+        tmp_dst = "%s.aux.%s.tmp" % (self.working_path, uuid.uuid4().hex[:8])
+        try:
+            _atomic_rewrite_3mf(self.working_path, tmp_dst, {}, drop_names={norm})
+            with self._io_lock:
+                os.replace(tmp_dst, self.working_path)
+                self._xml_cache = None
+                self.revision += 1
+                self._save_history_locked()
+                rev = self.revision
+        finally:
+            if os.path.isfile(tmp_dst):
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+        return {"ok": True, "deleted": norm, "revision": rev}
+
+    def get_slicer_settings(self, query=None, keys=None, object_id=None):
+        """Read project-level `Metadata/project_settings.config` or per-object `model_settings.config` overrides."""
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg = cfg if isinstance(cfg, dict) else {}
+        if object_id is not None and str(object_id).strip():
+            oid = str(object_id).strip()
+            obj_el = next((o for o in (ms_root.findall("object") if ms_root is not None else ()) if str(o.get("id") or "") == oid), None)
+            if obj_el is None:
+                raise ValueError("object %r not found in model_settings.config" % oid)
+            obj_meta = {}
+            for m in obj_el.findall("metadata"):
+                k = m.get("key")
+                if k:
+                    obj_meta[k] = m.get("value")
+            src = obj_meta
+            scope = "object"
+        else:
+            src = cfg
+            scope = "project"
+
+        out = {}
+        key_set = set(str(k) for k in keys) if keys else None
+        q_low = str(query or "").strip().lower()
+        for k, v in sorted(src.items()):
+            if key_set is not None and k not in key_set:
+                continue
+            if q_low and q_low not in k.lower():
+                continue
+            out[k] = v
+        return {
+            "ok": True,
+            "scope": scope,
+            "object_id": str(object_id) if object_id is not None else None,
+            "count": len(out),
+            "total_keys": len(src),
+            "settings": out,
+        }
+
+    def update_slicer_settings(self, settings, object_id=None, defer_disk=True):
+        """Patch any Bambu Studio slicer settings in project_settings.config or per-object model_settings.config."""
+        if not isinstance(settings, dict) or not settings:
+            raise ValueError("settings must be a non-empty JSON object")
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg = dict(cfg) if isinstance(cfg, dict) else {}
+        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)] if ms_root is not None else []
+
+        if object_id is not None and str(object_id).strip():
+            oid = str(object_id).strip()
+            obj_el = next((o for o in ms_root.findall("object") if str(o.get("id") or "") == oid), None)
+            if obj_el is None:
+                raise ValueError("object %r not found in model_settings.config" % oid)
+            updated_keys = []
+            for k, v in settings.items():
+                ks = str(k).strip()
+                if not ks:
+                    continue
+                if v is None:
+                    _del_meta(obj_el, ks)
+                else:
+                    _set_meta(obj_el, ks, str(v))
+                updated_keys.append(ks)
+            rev = self._commit_xml(
+                "Update object %s settings" % oid,
+                ms_root=ms_root,
+                invalidate_plates=plate_nums or None,
+                defer_disk=defer_disk,
+                structural=False,
+            )
+            return {"ok": True, "scope": "object", "object_id": oid, "updated_keys": updated_keys, "revision": rev}
+
+        updated_keys = []
+        for k, v in settings.items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            if v is None:
+                cfg.pop(ks, None)
+            else:
+                cfg[ks] = v
+            updated_keys.append(ks)
+        rev = self._commit_xml(
+            "Update slicer settings (%d key%s)" % (len(updated_keys), "" if len(updated_keys) == 1 else "s"),
+            cfg=cfg,
+            invalidate_plates=plate_nums or None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {"ok": True, "scope": "project", "updated_keys": updated_keys, "revision": rev}

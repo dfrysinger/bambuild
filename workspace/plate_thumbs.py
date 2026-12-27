@@ -613,3 +613,339 @@ def transform_obj_2d_for_thumb(obj, x_mm, y_mm, rot_z_deg=0.0):
 
 
 _transform_obj_2d_for_thumb = transform_obj_2d_for_thumb
+
+VIEW_PRESETS = {
+    "iso": (-38.0, 30.0),
+    "iso_front": (-38.0, 30.0),
+    "iso_back": (142.0, 30.0),
+    "iso_left": (-128.0, 30.0),
+    "iso_right": (52.0, 30.0),
+    "front": (-90.0, 6.0),
+    "back": (90.0, 6.0),
+    "right": (0.0, 6.0),
+    "left": (180.0, 6.0),
+    "top": (-90.0, 89.5),
+    "bottom": (-90.0, -89.5),
+}
+
+
+def _camera_basis(view="iso", azim_deg=None, elev_deg=None, camera_pos=None, camera_target=None):
+    """Return (rx,ry,rz), (ux,uy,uz), (vx,vy,vz) orthonormal basis where V points toward camera."""
+    if camera_pos and len(camera_pos) == 3:
+        tgt = camera_target if (camera_target and len(camera_target) == 3) else (0.0, 0.0, 0.0)
+        vx = float(camera_pos[0]) - float(tgt[0])
+        vy = float(camera_pos[1]) - float(tgt[1])
+        vz = float(camera_pos[2]) - float(tgt[2])
+        vlen = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if vlen > 1e-6:
+            vx, vy, vz = vx / vlen, vy / vlen, vz / vlen
+            # World Z-up (fallback Y-up when looking straight down/up Z)
+            upx, upy, upz = (0.0, 1.0, 0.0) if abs(vz) > 0.995 else (0.0, 0.0, 1.0)
+            # R = normalize(up x V)
+            rx = upy * vz - upz * vy
+            ry = upz * vx - upx * vz
+            rz = upx * vy - upy * vx
+            rlen = math.sqrt(rx * rx + ry * ry + rz * rz)
+            if rlen > 1e-6:
+                rx, ry, rz = rx / rlen, ry / rlen, rz / rlen
+                ux = vy * rz - vz * ry
+                uy = vz * rx - vx * rz
+                uz = vx * ry - vy * rx
+                return (rx, ry, rz), (ux, uy, uz), (vx, vy, vz)
+    p_az, p_el = VIEW_PRESETS.get(str(view or "iso").lower(), VIEW_PRESETS["iso"])
+    az = math.radians(float(azim_deg if azim_deg is not None else p_az))
+    el = math.radians(float(elev_deg if elev_deg is not None else p_el))
+    ca, sa = math.cos(az), math.sin(az)
+    ce, se = math.cos(el), math.sin(el)
+    return (-sa, ca, 0.0), (-ca * se, -sa * se, ce), (ca * ce, sa * ce, se)
+
+
+def render_3d_view_png(
+    asm_data,
+    view="iso",
+    azim_deg=None,
+    elev_deg=None,
+    camera_pos=None,
+    camera_target=None,
+    width=960,
+    height=720,
+    part_ids=None,
+    explode=0.0,
+    bg_rgb=(20, 24, 33),
+    bed_mm=None,
+    show_grid=True,
+    pins=None,
+    label=None,
+):
+    """Render a headless shaded 3D PNG of an assembly or print plate from any camera angle."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    if not asm_data:
+        return None
+
+    w = max(240, min(1600, int(width or 960)))
+    h = max(180, min(1600, int(height or 720)))
+    parts = asm_data.get("parts") or []
+    buffers = asm_data.get("buffers") or {}
+    id_set = set(part_ids) if part_ids else None
+    picked = [
+        p for p in parts
+        if not p.get("hidden") and buffers.get(p.get("id")) and (id_set is None or p.get("id") in id_set or p.get("name") in id_set)
+    ]
+    if not picked:
+        img = Image.new("RGB", (w, h), tuple(bg_rgb))
+        draw = ImageDraw.Draw(img)
+        draw.text((16, 16), label or "No visible 3D parts", fill=(180, 192, 210))
+        out_b = io.BytesIO()
+        img.save(out_b, format="PNG")
+        return out_b.getvalue()
+
+    # Compute assembly center & span for optional explode vector
+    asm_c = asm_data.get("center") or [0.0, 0.0, 0.0]
+    asm_bb = asm_data.get("bbox") or [0.0, 0.0, 0.0, 100.0, 100.0, 100.0]
+    asm_diag = math.sqrt(
+        (asm_bb[3] - asm_bb[0]) ** 2 + (asm_bb[4] - asm_bb[1]) ** 2 + (asm_bb[5] - asm_bb[2]) ** 2
+    )
+    exp_amt = max(0.0, min(1.5, float(explode or 0.0)))
+
+    small_cap = max(1800, min(8000, 28000 // max(1, len(picked))))
+    large_cap = max(4500, min(24000, 56000 // max(1, len(picked))))
+    raw_tris = []
+    for p in picked:
+        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
+        if not t3:
+            continue
+        col = _hex_to_rgb(p.get("color_hex"))
+        ox = oy = oz = 0.0
+        if exp_amt > 1e-4:
+            pbb = p.get("bbox") or asm_bb
+            pcx = (pbb[0] + pbb[3]) * 0.5
+            pcy = (pbb[1] + pbb[4]) * 0.5
+            pcz = (pbb[2] + pbb[5]) * 0.5
+            dx, dy, dz = pcx - asm_c[0], pcy - asm_c[1], pcz - asm_c[2]
+            dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dlen > 1e-3:
+                push = exp_amt * asm_diag * 0.35
+                ox, oy, oz = dx / dlen * push, dy / dlen * push, dz / dlen * push
+        for tri in t3:
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            c_rgb = tri[3] if len(tri) == 4 else col
+            if exp_amt > 1e-4:
+                p0 = (p0[0] + ox, p0[1] + oy, p0[2] + oz)
+                p1 = (p1[0] + ox, p1[1] + oy, p1[2] + oz)
+                p2 = (p2[0] + ox, p2[1] + oy, p2[2] + oz)
+            raw_tris.append((p0, p1, p2, c_rgb))
+
+    (rx, ry, rz), (ux, uy, uz), (vx, vy, vz) = _camera_basis(
+        view=view, azim_deg=azim_deg, elev_deg=elev_deg,
+        camera_pos=camera_pos, camera_target=camera_target,
+    )
+
+    # Studio lights relative to camera + world up so every angle (including back/bottom) is clearly lit
+    l1x = 0.52 * vx - 0.52 * rx + 0.68 * ux
+    l1y = 0.52 * vy - 0.52 * ry + 0.68 * uy
+    l1z = 0.52 * vz - 0.52 * rz + 0.68 * uz
+    l1n = math.sqrt(l1x * l1x + l1y * l1y + l1z * l1z) or 1.0
+    l1x, l1y, l1z = l1x / l1n, l1y / l1n, l1z / l1n
+
+    l2x = 0.45 * vx + 0.72 * rx + 0.52 * ux
+    l2y = 0.45 * vy + 0.72 * ry + 0.52 * uy
+    l2z = 0.45 * vz + 0.72 * rz + 0.52 * uz
+    l2n = math.sqrt(l2x * l2x + l2y * l2y + l2z * l2z) or 1.0
+    l2x, l2y, l2z = l2x / l2n, l2y / l2n, l2z / l2n
+
+    projected = []
+    min_u = min_v = float("inf")
+    max_u = max_v = float("-inf")
+
+    for p0, p1, p2, col in raw_tris:
+        x0, y0, z0 = p0
+        x1, y1, z1 = p1
+        x2, y2, z2 = p2
+        ax, ay, az_ = x1 - x0, y1 - y0, z1 - z0
+        bx, by, bz = x2 - x0, y2 - y0, z2 - z0
+        nx = ay * bz - az_ * by
+        ny = az_ * bx - ax * bz
+        nz = ax * by - ay * bx
+        nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nlen < 1e-8:
+            continue
+        inv_n = 1.0 / nlen
+        nx *= inv_n
+        ny *= inv_n
+        nz *= inv_n
+        ndv = nx * vx + ny * vy + nz * vz
+        if ndv <= 0.0:
+            continue
+
+        u0 = x0 * rx + y0 * ry + z0 * rz
+        v0 = x0 * ux + y0 * uy + z0 * uz
+        u1 = x1 * rx + y1 * ry + z1 * rz
+        v1 = x1 * ux + y1 * uy + z1 * uz
+        u2 = x2 * rx + y2 * ry + z2 * rz
+        v2 = x2 * ux + y2 * uy + z2 * uz
+
+        if u0 < min_u: min_u = u0
+        if u1 < min_u: min_u = u1
+        if u2 < min_u: min_u = u2
+        if u0 > max_u: max_u = u0
+        if u1 > max_u: max_u = u1
+        if u2 > max_u: max_u = u2
+        if v0 < min_v: min_v = v0
+        if v1 < min_v: min_v = v1
+        if v2 < min_v: min_v = v2
+        if v0 > max_v: max_v = v0
+        if v1 > max_v: max_v = v1
+        if v2 > max_v: max_v = v2
+
+        k_dot = max(0.0, nx * l1x + ny * l1y + nz * l1z)
+        f_dot = max(0.0, nx * l2x + ny * l2y + nz * l2z)
+        rim = (1.0 - min(1.0, ndv)) * 0.16
+        shade = 0.34 + 0.50 * k_dot + 0.24 * f_dot
+
+        r0, g0, b0 = col
+        luma = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+        dark_lift = max(0.0, (55.0 - luma) / 55.0) * 26.0
+        spec = rim * (32.0 + dark_lift * 0.8)
+        rr = min(255, int(r0 * shade + dark_lift * (0.45 + 0.55 * k_dot) + spec))
+        gg = min(255, int(g0 * shade + dark_lift * (0.48 + 0.55 * k_dot) + spec))
+        bb_c = min(255, int(b0 * shade + dark_lift * (0.55 + 0.55 * k_dot) + spec))
+
+        depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333
+        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c)))
+
+    # Include build-plate footprint in framing when bed_mm is passed without part_ids filter
+    if bed_mm and not id_set and len(bed_mm) >= 2:
+        bw, bh = float(bed_mm[0]), float(bed_mm[1])
+        for gx in (0.0, bw):
+            for gy in (0.0, bh):
+                gu = gx * rx + gy * ry
+                gv = gx * ux + gy * uy
+                if gu < min_u: min_u = gu
+                if gu > max_u: max_u = gu
+                if gv < min_v: min_v = gv
+                if gv > max_v: max_v = gv
+
+    ss_w, ss_h = w * 2, h * 2
+    img = Image.new("RGB", (ss_w, ss_h), tuple(bg_rgb))
+    draw = ImageDraw.Draw(img)
+
+    if max_u > min_u and max_v > min_v:
+        span_u = max(max_u - min_u, 1e-3)
+        span_v = max(max_v - min_v, 1e-3)
+        scale = min((ss_w * 0.84) / span_u, (ss_h * 0.84) / span_v)
+        cu = (min_u + max_u) * 0.5
+        cv = (min_v + max_v) * 0.5
+        half_w, half_h = ss_w * 0.5, ss_h * 0.5
+
+        def to_px(x, y, z=0.0):
+            u = x * rx + y * ry + z * rz
+            v = x * ux + y * uy + z * uz
+            return (half_w + (u - cu) * scale, half_h - (v - cv) * scale)
+
+        # Draw ground plate / subtle reference grid at z=0
+        if show_grid:
+            if bed_mm and len(bed_mm) >= 2:
+                bw, bh = float(bed_mm[0]), float(bed_mm[1])
+                plate_pts = [to_px(0, 0, 0), to_px(bw, 0, 0), to_px(bw, bh, 0), to_px(0, bh, 0)]
+                draw.polygon(plate_pts, fill=(32, 38, 50), outline=(74, 88, 112))
+                step = 32.0
+                x_g = step
+                while x_g < bw:
+                    draw.line([to_px(x_g, 0, 0), to_px(x_g, bh, 0)], fill=(44, 52, 68), width=2)
+                    x_g += step
+                y_g = step
+                while y_g < bh:
+                    draw.line([to_px(0, y_g, 0), to_px(bw, y_g, 0)], fill=(44, 52, 68), width=2)
+                    y_g += step
+            else:
+                z_base = float(asm_bb[2])
+                g_span = max(asm_bb[3] - asm_bb[0], asm_bb[4] - asm_bb[1], 40.0) * 0.7
+                gx0, gy0 = asm_c[0] - g_span, asm_c[1] - g_span
+                gx1, gy1 = asm_c[0] + g_span, asm_c[1] + g_span
+                for k in range(5):
+                    t = k / 4.0
+                    xk = gx0 + (gx1 - gx0) * t
+                    yk = gy0 + (gy1 - gy0) * t
+                    draw.line([to_px(xk, gy0, z_base), to_px(xk, gy1, z_base)], fill=(36, 42, 56), width=2)
+                    draw.line([to_px(gx0, yk, z_base), to_px(gx1, yk, z_base)], fill=(36, 42, 56), width=2)
+
+        projected.sort(key=lambda t: t[0])
+        for _, u0, v0, u1, v1, u2, v2, fill_rgb in projected:
+            pts = (
+                (half_w + (u0 - cu) * scale, half_h - (v0 - cv) * scale),
+                (half_w + (u1 - cu) * scale, half_h - (v1 - cv) * scale),
+                (half_w + (u2 - cu) * scale, half_h - (v2 - cv) * scale),
+            )
+            draw.polygon(pts, fill=fill_rgb)
+
+        # Draw optional 3D pin callouts
+        for pin in (pins or ()):
+            px, py = pin.get("x"), pin.get("y")
+            pz = pin.get("z") if pin.get("z") is not None else 0.0
+            if px is None or py is None:
+                continue
+            sx, sy = to_px(float(px), float(py), float(pz))
+            pcol = (56, 189, 248) if pin.get("author") == "agent" else (245, 158, 11)
+            r_dot = 12
+            draw.ellipse((sx - r_dot, sy - r_dot, sx + r_dot, sy + r_dot), fill=pcol, outline=(255, 255, 255), width=3)
+            pid_txt = str(pin.get("id") or "")
+            if pid_txt:
+                draw.text((sx + 16, sy - 10), pid_txt, fill=(240, 246, 255))
+
+    out = img.resize((w, h), Image.Resampling.LANCZOS)
+    if label:
+        od = ImageDraw.Draw(out)
+        od.rectangle((8, 8, 8 + len(label) * 7 + 16, 30), fill=(15, 19, 28))
+        od.text((16, 13), label, fill=(216, 228, 244))
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_contact_sheet_png(
+    asm_data,
+    views=("iso", "front", "right", "top"),
+    width=1280,
+    height=960,
+    part_ids=None,
+    explode=0.0,
+    bed_mm=None,
+    show_grid=True,
+    pins=None,
+):
+    """Render a 2x2 labeled multi-angle contact sheet PNG for rapid LLM spatial inspection."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    w = max(480, min(2000, int(width or 1280)))
+    h = max(360, min(2000, int(height or 960)))
+    cw, ch = w // 2, h // 2
+    sheet = Image.new("RGB", (w, h), (12, 15, 22))
+    positions = [(0, 0), (cw, 0), (0, ch), (cw, ch)]
+    for idx_v, vname in enumerate(list(views)[:4]):
+        cell_png = render_3d_view_png(
+            asm_data,
+            view=vname,
+            width=cw,
+            height=ch,
+            part_ids=part_ids,
+            explode=explode,
+            bed_mm=bed_mm,
+            show_grid=show_grid,
+            pins=pins,
+            label=str(vname).upper(),
+        )
+        if cell_png:
+            cell_im = Image.open(io.BytesIO(cell_png))
+            sheet.paste(cell_im, positions[idx_v])
+    draw = ImageDraw.Draw(sheet)
+    draw.line([(cw, 0), (cw, h)], fill=(48, 58, 76), width=2)
+    draw.line([(0, ch), (w, ch)], fill=(48, 58, 76), width=2)
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+

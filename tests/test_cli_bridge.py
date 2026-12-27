@@ -15,7 +15,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from workspace import assembly  # noqa: E402
+from workspace import assembly, assembly_geom, plate_ops, plate_thumbs, project_meta  # noqa: E402
 
 AGENTCTL = os.path.join(REPO_ROOT, "agentctl")
 
@@ -74,6 +74,14 @@ class _RecordingHandler(http.server.BaseHTTPRequestHandler):
             raw = b"\xff\xd8\xff\xe0MOCKJPG\xff\xd9"
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if u.path == "/api/render/3d":
+            raw = b"\x89PNG\r\n\x1a\nMOCK3DPNG"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -239,9 +247,148 @@ class CliBridgeTest(unittest.TestCase):
             rc, d = run_cli("workspace", "assembly", "groups", "--set", "{not-json")
             self.assertEqual(rc, 64)
             self.assertFalse(d["ok"])
+
+            # Headless 3D render, project write/aux, assembly features/mate/hinge, slicer settings, pin comments, capabilities
+            with tempfile.TemporaryDirectory() as td:
+                r_out = os.path.join(td, "sheet.png")
+                rc, d = run_cli("workspace", "render", "--view", "contact_sheet", "--explode", "0.3", "--out", r_out)
+                self.assertEqual(rc, 0)
+                self.assertTrue(os.path.isfile(r_out))
+
+            rc, d = run_cli("workspace", "project", "set-details", "--updates", '{"Title":"Updated Doc","Description":"<p>Assembly steps</p>"}')
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/project/details")
+
+            rc, d = run_cli("workspace", "project", "put-aux", "Auxiliaries/Assembly Guide/steps.md", "--text", "# Step 1")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/project/aux")
+            self.assertEqual(d["echo"]["text"], "# Step 1")
+
+            rc, d = run_cli("workspace", "assembly", "features", "--part-id", "p1_0", "--hinges-for", "p1_0")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/assembly/features")
+
+            rc, d = run_cli("workspace", "assembly", "mate-faces", "--moving-part", "p1", "--target-part", "p2", "--twist-deg", "90")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/assembly/mate")
+            self.assertEqual(d["echo"]["op"], "mate_faces")
+
+            rc, d = run_cli("workspace", "assembly", "hinge-rotate", "--part-ids", "p1", "--angle-deg", "45")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["echo"]["op"], "hinge_rotate")
+
+            rc, d = run_cli("workspace", "plate", "settings", "--query", "support")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/plates/settings")
+
+            rc, d = run_cli("workspace", "plate", "settings-set", "--settings", '{"sparse_infill_density":"25%"}')
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["echo"]["settings"]["sparse_infill_density"], "25%")
+
+            rc, d = run_cli("workspace", "pins", "comment", "P1", "--text", "Looks flush now!")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/pins/P1/comments")
+
+            rc, d = run_cli("fleet", "printer", "capabilities")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/printers/capabilities")
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_headless_3d_renderer_and_contact_sheet(self):
+        buf = _build_two_shell_buffer()
+        asm_data = {
+            "center": [15.0, 10.0, 10.0],
+            "bbox": [0.0, 0.0, 0.0, 31.0, 20.0, 20.0],
+            "parts": [{"id": "p1", "name": "Cube", "color_hex": "#3B82F6", "bbox": [0.0, 0.0, 0.0, 31.0, 20.0, 20.0]}],
+            "buffers": {"p1": buf},
+        }
+        png = plate_thumbs.render_3d_view_png(
+            asm_data, view="iso", width=320, height=240, explode=0.25,
+            pins=[{"id": "P1", "x": 10.0, "y": 10.0, "z": 20.0, "author": "agent"}],
+            label="ISO",
+        )
+        self.assertTrue(png and png.startswith(b"\x89PNG\r\n\x1a\n"))
+        sheet = plate_thumbs.render_contact_sheet_png(asm_data, width=640, height=480)
+        self.assertTrue(sheet and sheet.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_assembly_geom_features_lay_flat_mate_and_hinge(self):
+        buf = _build_two_shell_buffer()
+        meta = {"id": "p1", "name": "Cube", "object_id": "1", "instance_id": 0}
+        feat = assembly_geom.extract_part_features(buf, part_meta=meta)
+        self.assertTrue(feat["ok"])
+        self.assertGreaterEqual(len(feat["faces"]), 6)
+
+        lf = assembly_geom.solve_lay_flat(buf, part_meta=meta, direction="+x")
+        self.assertTrue(lf["ok"])
+        self.assertEqual(len(lf["transform"]["quat"]), 4)
+
+        # Mate Cube A's +Z face (normal +Z) flush against Cube B's +Z face (at z=20)
+        mate = assembly_geom.solve_mate_faces(buf, meta, buf, dict(meta, id="p2", object_id="2"), 0, 0)
+        self.assertTrue(mate["ok"])
+        self.assertEqual(len(mate["transform"]["quat"]), 4)
+
+        hinge = assembly_geom.solve_hinge_rotate([10.0, 10.0, 10.0], [0.0, 0.0, 1.0], 90.0, [meta])
+        self.assertTrue(hinge["ok"])
+        self.assertAlmostEqual(hinge["transforms"][0]["quat"][2], 0.707107, places=4)
+
+    def test_project_docs_aux_and_slicer_settings_roundtrip_on_real_3mf(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "sample.3mf")
+            model_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+                '<metadata name="Title">Old Title</metadata>'
+                '<resources><object id="1" type="model"><mesh>'
+                '<vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/></vertices>'
+                '<triangles><triangle v1="0" v2="1" v3="2"/></triangles>'
+                '</mesh></object></resources>'
+                '<build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 100 100 0"/></build>'
+                '</model>'
+            )
+            ms_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<config><object id="1"><metadata key="name" value="Block"/><metadata key="extruder" value="1"/></object>'
+                '<plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>'
+            )
+            cfg_json = json.dumps({"layer_height": "0.2", "sparse_infill_density": "15%", "enable_support": "0"})
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr("3D/3dmodel.model", model_xml)
+                z.writestr("Metadata/model_settings.config", ms_xml)
+                z.writestr("Metadata/project_settings.config", cfg_json)
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            # Update project metadata
+            r_meta = sess.set_project_metadata({"Title": "New Doc Title", "Description": "<p>Step 1: snap</p>"}, defer_disk=False)
+            self.assertTrue(r_meta["ok"])
+            det = project_meta.extract_project_details(sess.working_path, xml_overrides=sess.get_xml_overrides())
+            self.assertEqual(det["meta"]["Title"], "New Doc Title")
+            self.assertIn("Step 1: snap", det["meta"]["Description"])
+
+            # Attach & delete Auxiliaries guide
+            r_put = sess.put_project_aux("Auxiliaries/Assembly Guide/guide.md", b"# Assembly\nStep 1")
+            self.assertTrue(r_put["ok"])
+            det2 = project_meta.extract_project_details(sess.working_path)
+            self.assertEqual(len(det2["assembly_guides"]), 1)
+            raw_aux = project_meta.read_project_aux(sess.working_path, "Auxiliaries/Assembly Guide/guide.md")
+            self.assertEqual(raw_aux[0], b"# Assembly\nStep 1")
+            r_del = sess.delete_project_aux("Auxiliaries/Assembly Guide/guide.md")
+            self.assertTrue(r_del["ok"])
+            self.assertIsNone(project_meta.read_project_aux(sess.working_path, "Auxiliaries/Assembly Guide/guide.md"))
+
+            # Slicer settings read/patch + per-object override + Undo
+            s0 = sess.get_slicer_settings(query="infill")
+            self.assertEqual(s0["settings"]["sparse_infill_density"], "15%")
+            r_set = sess.update_slicer_settings({"sparse_infill_density": "30%", "enable_support": "1"}, defer_disk=False)
+            self.assertTrue(r_set["ok"])
+            self.assertEqual(sess.get_slicer_settings(keys=["sparse_infill_density"])["settings"]["sparse_infill_density"], "30%")
+            r_obj = sess.update_slicer_settings({"wall_loops": "4"}, object_id="1", defer_disk=False)
+            self.assertTrue(r_obj["ok"])
+            self.assertEqual(sess.get_slicer_settings(object_id="1")["settings"]["wall_loops"], "4")
+            sess.undo(defer_disk=False)
+            self.assertNotIn("wall_loops", sess.get_slicer_settings(object_id="1")["settings"])
 
 
 if __name__ == "__main__":

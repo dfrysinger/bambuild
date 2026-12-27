@@ -21,12 +21,12 @@ happened.
   agentctl lint FILE [--plate N] [--expect-plate smooth|textured] [--keepout x0,y0,x1,y1] [--baseline F]
   agentctl slice-diff OLD NEW [--plate N] [--no-lint]
   agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
-  agentctl workspace open FILE | see | point ... | palette ...
-  agentctl workspace project details|aux|recent|open|close|rename|revert|fs-list|fs-favorites
-  agentctl workspace assembly meta|subparts|transform|groups|hidden-subregions|color
-  agentctl workspace plate list|meta|select|create|delete|merge|consolidate|transform|duplicate|move-parts|visibility|color|delete-parts|bed-type|prime-tower|violations|autofix|undo|redo|flush|slice|slice-cancel|slice-prioritize|layer-gcode
-  agentctl workspace pins list|add|update|delete
-  agentctl fleet printer list|overview|select|status|dashboard|camera|wake|cycle-plug|auto-power|control|videos
+  agentctl workspace open FILE | see | render ... | point ... | palette ...
+  agentctl workspace project details|set-details|aux|put-aux|delete-aux|recent|open|close|rename|revert|fs-list|fs-favorites
+  agentctl workspace assembly meta|subparts|features|lay-flat|mate-faces|hinge-rotate|transform|groups|hidden-subregions|color
+  agentctl workspace plate list|meta|select|create|delete|merge|consolidate|transform|duplicate|move-parts|visibility|color|delete-parts|bed-type|prime-tower|violations|autofix|undo|redo|flush|slice|slice-cancel|slice-prioritize|layer-gcode|settings|settings-set|lay-flat
+  agentctl workspace pins list|add|update|comment|delete
+  agentctl fleet printer list|overview|capabilities|select|status|dashboard|camera|wake|cycle-plug|auto-power|control|videos
   agentctl fleet filaments list|profiles|spool|ams-override
   agentctl fleet print context|pick-ams|start|cancel|dismiss|job|history|history-detail
   agentctl makerworld info URL_OR_ID               MakerWorld metadata, print profiles, and plates
@@ -603,6 +603,11 @@ def main():
     w.add_argument("--explode", type=float, help="3D explode amount 0.0..1.0")
     w.add_argument("--camera-pos", help="3D camera pos x,y,z")
     w.add_argument("--camera-target", help="3D camera target x,y,z")
+    w.add_argument("--view-preset", choices=["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom"], help="Snap 3D camera to a standard angle")
+    w.add_argument("--panel", choices=["none", "project_details", "printer_dashboard", "history", "print_dialog"], help="Open or close a UI panel/modal")
+    w.add_argument("--printer-id", help="Printer ID when opening printer_dashboard panel")
+    w.add_argument("--pin-id", help="Focus and open a specific pin popover (e.g. P1)")
+    w.add_argument("--hud", choices=["true", "false"], help="Show or hide canvas HUD")
     w.add_argument("--pin", help="drop an agent pin at x,y (slice) or x,y,z (assembly)")
     w.add_argument("--note", help="short message/pin note shown to the user")
     w.add_argument("--port", type=int)
@@ -803,7 +808,7 @@ def main():
         except (OSError, ValueError) as e:
             out({"ok": False, "error": str(e), "exit_code": 4})
     if a.cmd == "workspace":
-        if a.ws_cmd in ("project", "assembly", "plate", "pins"):
+        if a.ws_cmd in ("render", "project", "assembly", "plate", "pins"):
             from workspace import cli_bridge
             out(cli_bridge.handle_workspace_extended(a))
         from workspace import client as ws_client
@@ -919,6 +924,22 @@ def main():
                     except ValueError:
                         out({"ok": False, "error": "camera-target must be x,y,z: %r" % a.camera_target, "exit_code": 64})
                 body["camera_3d"] = cam
+                use_focus = True
+            if a.view_preset:
+                body["view_preset"] = a.view_preset
+                use_focus = True
+            if a.panel:
+                body["panel"] = a.panel
+                use_focus = True
+            if a.printer_id:
+                body["printer_id"] = a.printer_id
+                use_focus = True
+            if a.pin_id:
+                body["pin_id"] = a.pin_id
+                use_focus = True
+            if a.hud:
+                body["hud_visible"] = (a.hud == "true")
+                use_focus = True
             pin_coords = None
             if a.pin:
                 try:
