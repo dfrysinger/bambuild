@@ -2404,5 +2404,6 @@ export function createPlatesUI(ctx) {
       return desiredPlateId || null;
     },
     updateZHandlePosition: canvasTools.updateZHandlePosition,
+    resetTransientTools: canvasTools.resetTransientTools,
   };
 }

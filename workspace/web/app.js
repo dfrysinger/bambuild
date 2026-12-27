@@ -1010,6 +1010,30 @@ function active3DView() {
 
 let lastHandledLoadedVersion = -1;
 
+function resetTransientCanvasUI({ clearPrintSel = false, clearAsmSel = false } = {}) {
+  filamentStudio?.closePopover?.();
+  closePinPopover({ skipRender: true });
+  closeColorMenu();
+  multiSelectMode = false;
+  exitSubPartDrill();
+  asmTools?.closeAllModes?.();
+  platesUI?.resetTransientTools?.();
+  printView.hideTransformGizmo?.();
+  asmView.hideTransformGizmo?.();
+  if (clearPrintSel) {
+    printView.clearSubRegionSelection?.();
+    printView.selectParts?.([]);
+  }
+  if (clearAsmSel) {
+    asmView.clearSubRegionSelection?.();
+    asmView.selectParts?.([]);
+  }
+  $('sel-float-chip')?.classList.add('hidden');
+  asmTools?.updateSnapRotHandle?.();
+  platesUI?.updateZHandlePosition?.();
+  settingsUI?.onSelectionChanged?.();
+}
+
 function resetPrintPlateContext({ keepViewMode = false } = {}) {
   cancelPendingPushState();
   scrubbers.resetContext();
@@ -1037,10 +1061,13 @@ function enterPlateTransition(targetPv, {
   sub = '',
 } = {}) {
   const nextPv = (targetPv === '3d_model') ? '3d_model' : '3d_sliced';
-  // Atomic pre-transition cleanup: close popovers without re-rendering stale pins,
+  const leavingAsm = Boolean(state && state.world !== 'print');
+  // Atomic pre-transition cleanup: clear all transient handles/docks/modes/popovers across worlds & plates,
   // clear 3D pins, clear WebGL ground shadow map, and guard Print button while loading.
-  closePinPopover({ skipRender: true });
-  closeColorMenu();
+  resetTransientCanvasUI({
+    clearPrintSel: clearPlateContext || nextPv === '3d_sliced',
+    clearAsmSel: leavingAsm,
+  });
   printView.setPins([]);
   if (clearPlateContext) {
     resetPrintPlateContext({ keepViewMode });
@@ -2587,18 +2614,17 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     }
   }
 
-  filamentStudio.closePopover();
-  closePinPopover();
-  closeColorMenu();
   const worldChanged = state.world !== world;
   if (worldChanged) {
-    asmTools?.closeAllModes?.();
+    resetTransientCanvasUI({
+      clearPrintSel: world === 'assembly',
+      clearAsmSel: world === 'print',
+    });
     setMobDrawer(null);
-  }
-  if (state.world !== world) {
-    multiSelectMode = false;
-    exitSubPartDrill();
-    asmTools?.closeAllModes?.();
+  } else {
+    filamentStudio.closePopover();
+    closePinPopover();
+    closeColorMenu();
   }
   state.world = world;
   const inAsm = world === 'assembly';
@@ -2729,6 +2755,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
     return;
   }
 
+  resetTransientCanvasUI({ clearAsmSel: true });
   undoStack = [];
   redoStack = [];
   updateUndoRedoBtns();
@@ -2857,6 +2884,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     let pm = (samePlateReload && sig && sig === loadedPrintSig) ? printMeta : null;
     if (!pm) {
       if (!samePlateReload) {
+        resetTransientCanvasUI({ clearPrintSel: true });
         deferredSyncMeta = null;
         printMeta = null;
         loadedPrintSig = null;

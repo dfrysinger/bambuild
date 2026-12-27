@@ -264,7 +264,18 @@ export function createPlateCanvasTools(opts) {
     const zHandle = $('z-rot-handle');
     if (!zHandle) return;
     const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
-    if (!inPrintModelView() || dupBarOpen || scaleBarOpen || pinPopOpen || isMultiSelectMode?.() || isRotateGizmoOpen?.() || isSubPartMode?.() || printView.selectedIds.size === 0 || zRotState) {
+    if (
+      !inPrintModelView()
+      || dupBarOpen
+      || scaleBarOpen
+      || pinPopOpen
+      || isMultiSelectMode?.()
+      || isRotateGizmoOpen?.()
+      || isSubPartMode?.()
+      || printView.partMeshes.size === 0
+      || printView.selectedIds.size === 0
+      || zRotState
+    ) {
       zHandle.classList.add('hidden');
       return;
     }
@@ -1139,12 +1150,27 @@ export function createPlateCanvasTools(opts) {
     }
   }
 
+  function resetTransientTools() {
+    if (zRotState) {
+      zRotState = null;
+      printView.revertLivePartRotation?.();
+    }
+    $('z-rot-handle')?.classList.add('hidden');
+    $('z-rot-rings')?.classList.add('hidden');
+    $('z-rot-hud')?.classList.add('hidden');
+    $('print-bulk-chip')?.classList.add('hidden');
+    if (dupBarOpen) closeDupDock(false);
+    if (scaleBarOpen) closeScaleDock(false, { revert: true });
+    closeContextMenu();
+  }
+
   initZRotateHandle();
   initBulkChipAndViolationBar();
 
   return {
     renderSelectionUI,
     updateZHandlePosition,
+    resetTransientTools,
     openContextMenu,
     closeContextMenu,
     openDupDock,

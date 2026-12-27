@@ -161,6 +161,16 @@ export function createAssemblyTools(opts) {
     if (keep !== 'snap' && snapMode) closeSnapMode({ revert: true });
     if (keep !== 'measure' && measureOpen) closeMeasureMode();
     if (keep !== 'steps' && stepsOpen) closeStepsMode();
+    if (keep === null) {
+      if (snapRotState) {
+        snapRotState = null;
+        asmView.revertAssemblePreview?.();
+      }
+      $('asm-snap-rot-handle')?.classList.add('hidden');
+      $('z-rot-rings')?.classList.add('hidden');
+      $('z-rot-hud')?.classList.add('hidden');
+      hideHingeHandles();
+    }
   }
 
   // ==================== TIER 1: ASSEMBLY PART CONTEXT MENU ====================
@@ -755,6 +765,7 @@ export function createAssemblyTools(opts) {
       && !pinPopOpen
       && !isMultiSelectMode?.()
       && !isSubPartMode?.()
+      && asmView.partMeshes.size > 0
       && asmView.selectedIds.size > 0
     );
     if (!showQuickRot) {
