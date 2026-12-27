@@ -2639,9 +2639,25 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   loadedAsmFile = st.assembly_file;
   loadedAsmKey = targetKey;
   loadedAsmGeoKey = targetGeoKey;
+  const partBufHash = new Map();
+  for (const p of (asmMeta.parts || [])) {
+    if (Array.isArray(p.buf_mat) && p.buf_mat.length >= 12) {
+      let h = 2166136261;
+      for (let i = 0; i < 12; i += 1) {
+        const s = String(Math.round(Number(p.buf_mat[i] || 0) * 10000));
+        for (let k = 0; k < s.length; k += 1) {
+          h = Math.imul(h ^ s.charCodeAt(k), 16777619);
+        }
+        h = Math.imul(h ^ 44, 16777619);
+      }
+      partBufHash.set(p.id, (h >>> 0).toString(36));
+    }
+  }
   const fetchPart = (pid) => {
-    const pk = geoSig ? `asm_mesh:${CACHE_SCHEMA_VER}:${geoSig}:${pid}` : '';
-    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, geoSig);
+    const bh = partBufHash.get(pid) || '';
+    const vTag = geoSig ? (bh ? `${geoSig}:${bh}` : geoSig) : bh;
+    const pk = vTag ? `asm_mesh:${CACHE_SCHEMA_VER}:${vTag}:${pid}` : '';
+    return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}`, vTag);
   };
   await asmView.loadAssembly(asmMeta, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);

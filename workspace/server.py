@@ -3114,6 +3114,8 @@ class WorkspaceHub:
             with self.lock:
                 sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
                 res = sess.set_hidden_subregions(items, defer_disk=True)
+                self._sync_project_assembly_from_xml_locked(sess)
+                self._sync_active_world_fields()
                 self._bump_state_rev_locked()
                 st = self.snapshot_state()
             res["state"] = st
