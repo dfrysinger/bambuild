@@ -30,6 +30,10 @@ import {
   createSettingsUI,
 } from '../workspace/web/settings_ui.js';
 import {
+  renderFieldControlHtml,
+  updateSlotArrayValue,
+} from '../workspace/web/settings_widgets.js';
+import {
   recordRenderFrame,
   getRenderTelemetrySnapshot,
   resetRenderTelemetry,
@@ -1053,6 +1057,57 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
     assert.match(src, /\bradialSnapStepDeg\b/, `${rel} must import radialSnapStepDeg from shared/cad_coords.js`);
     assert.doesNotMatch(src, /<\s*70\s*\?\s*45\s*:/, `${rel} must not duplicate inline 45/15/1 radial snap ternary`);
   }
+}
+
+// 14. Chunk 1 C1-1: settings_widgets.js — stride-aware variant-preserving array widgets
+{
+  // 1-filament x 2-variant array (P1S/X1C Standard + High Flow)
+  assert.deepEqual(
+    updateSlotArrayValue(['220', '220'], 1, 0, '235'),
+    ['235', '235'],
+    '1-fil x 2-var edit must preserve length 2 and update both variant entries',
+  );
+
+  // 2-filament x 2-variant array (length 4): edit logical slot 1 -> updates indices [2, 3], preserves slot 0 [0, 1]
+  assert.deepEqual(
+    updateSlotArrayValue(['220', '230', '240', '250'], 2, 1, '260'),
+    ['220', '230', '260', '260'],
+    '2-fil x 2-var edit on slot 1 must preserve length 4 and write across slot 1 variant slice',
+  );
+  assert.deepEqual(
+    updateSlotArrayValue(['220', '230', '240', '250'], 2, 0, '215'),
+    ['215', '215', '240', '250'],
+    '2-fil x 2-var edit on slot 0 must preserve length 4 and leave slot 1 untouched',
+  );
+
+  // Non-divisible length (3 elements for 2 slots): never truncate trailing element!
+  assert.deepEqual(
+    updateSlotArrayValue(['220', '230', '240'], 2, 1, '235'),
+    ['220', '235', '240'],
+    'non-divisible array edit must not drop trailing elements',
+  );
+
+  // Render checks: 2 filaments with 4-element variant array displays cur[i * stride] (220 and 240, NOT 220 and 230!)
+  const twoFils = [
+    { index: 0, slot_num: 1, color: '#ff0000', type: 'PLA', name: 'F1' },
+    { index: 1, slot_num: 2, color: '#0000ff', type: 'PETG', name: 'F2' },
+  ];
+  const filHtml = renderFieldControlHtml(
+    { key: 'nozzle_temperature', type: 'per_filament_array', elem_type: 'int', unit: '°C' },
+    ['220', '230', '240', '250'],
+    { filaments: twoFils, nozzleCount: 1 },
+  );
+  assert.match(filHtml, /data-idx="0"[^>]*value="220"/);
+  assert.match(filHtml, /data-idx="1"[^>]*value="240"/);
+
+  // Per-extruder widget with 2 nozzles x 2 variants (length 4) displays cur[i * stride] (0.8 and 1.2)
+  const extHtml = renderFieldControlHtml(
+    { key: 'retraction_length', type: 'per_extruder_array', elem_type: 'float', unit: 'mm' },
+    ['0.8', '0.9', '1.2', '1.3'],
+    { filaments: twoFils, nozzleCount: 2 },
+  );
+  assert.match(extHtml, /data-idx="0"[^>]*value="0\.8"/);
+  assert.match(extHtml, /data-idx="1"[^>]*value="1\.2"/);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

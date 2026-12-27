@@ -28,11 +28,13 @@ class HostPathDeniedError(ValueError):
     """Raised when an HTTP or hub path violates the host filesystem allow/deny policy."""
 
 
-def _is_within_root(path_str, root_str):
+def _is_within_root(path_str, root_str, *, case_insensitive=False):
     if not root_str:
         return False
+    p = path_str.casefold() if case_insensitive else path_str
+    r = root_str.casefold() if case_insensitive else root_str
     try:
-        return os.path.commonpath([root_str, path_str]) == root_str
+        return os.path.commonpath([r, p]) == r
     except ValueError:
         return False
 
@@ -69,16 +71,16 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
         os.path.realpath("/Library/Keychains"),
     )
     for denied in denied_dirs:
-        if _is_within_root(canon, denied):
+        if _is_within_root(canon, denied, case_insensitive=True):
             raise HostPathDeniedError("access denied for sensitive path")
 
     in_temp = any(_is_within_root(canon, r) for r in temp_roots)
     if not in_temp:
-        base_l = os.path.basename(canon).lower()
+        base_l = os.path.basename(canon).casefold()
         if base_l == ".env" or base_l.startswith(".env."):
             raise HostPathDeniedError("access denied for sensitive file")
         cfg_root = os.path.realpath(os.path.join(home, ".config"))
-        if _is_within_root(canon, cfg_root):
+        if _is_within_root(canon, cfg_root, case_insensitive=True):
             if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
                 raise HostPathDeniedError("access denied for sensitive credential file")
 
@@ -116,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
     _web_dir_getter = None
 
     def _check_origin(self):
-        """Reject cross-origin mutating requests while keeping same-origin, loopback, and non-browser CLI calls working."""
+        """Reject cross-origin (scheme/host/port) mutating requests while keeping same-origin, loopback, and CLI calls working."""
         origin = self.headers.get("Origin")
         if origin is None or not str(origin).strip():
             return True
@@ -124,17 +126,61 @@ class Handler(BaseHTTPRequestHandler):
         if raw_origin.lower() == "null":
             self._send_json(403, {"ok": False, "error": "forbidden origin"})
             return False
-        parsed = urllib.parse.urlsplit(raw_origin)
-        origin_host = (parsed.hostname or "").strip().lower()
-        if not origin_host:
+        try:
+            parsed = urllib.parse.urlsplit(raw_origin)
+            origin_scheme = (parsed.scheme or "").strip().lower()
+            origin_host = (parsed.hostname or "").strip().lower()
+            origin_port = parsed.port
+        except ValueError:
             self._send_json(403, {"ok": False, "error": "forbidden origin"})
             return False
-        if origin_host in self._LOOPBACK_HOSTS:
-            return True
+        if origin_scheme not in ("http", "https") or not origin_host:
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return False
+        origin_eff_port = origin_port if origin_port is not None else (443 if origin_scheme == "https" else 80)
+
+        xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if xfp in ("http", "https") and origin_scheme != xfp:
+            self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
+            return False
+
+        def _matches_target_host(raw_h):
+            if not raw_h:
+                return False
+            try:
+                hp = urllib.parse.urlsplit("//" + raw_h)
+                req_host = (hp.hostname or "").strip().lower()
+                req_port = hp.port
+            except ValueError:
+                return False
+            if not req_host:
+                return False
+            host_ok = (origin_host == req_host) or (
+                origin_host in self._LOOPBACK_HOSTS and req_host in self._LOOPBACK_HOSTS
+            )
+            if not host_ok:
+                return False
+            if req_port is not None:
+                return origin_eff_port == req_port
+            if xfp in ("http", "https"):
+                return origin_eff_port == (443 if xfp == "https" else 80)
+            return origin_eff_port == (443 if origin_scheme == "https" else 80)
+
         raw_host = (self.headers.get("Host") or "").strip()
-        req_host = (urllib.parse.urlsplit("//" + raw_host).hostname or "").strip().lower() if raw_host else ""
-        if req_host and origin_host == req_host:
+        if _matches_target_host(raw_host):
             return True
+
+        # Allow reverse-proxy / Tailscale Serve forwarding when backend Host is loopback
+        if raw_host:
+            try:
+                base_host = (urllib.parse.urlsplit("//" + raw_host).hostname or "").strip().lower()
+            except ValueError:
+                base_host = ""
+            if base_host in self._LOOPBACK_HOSTS:
+                xfh = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+                if xfh and _matches_target_host(xfh):
+                    return True
+
         self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
         return False
 
@@ -978,16 +1024,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/open":
                 body = self._read_json()
+                fp = _validate_hub_path(hub, body["file"], purpose="read")
                 st = hub.open_file(
-                    body["file"], mode=body.get("mode"), plate=body.get("plate"),
+                    fp, mode=body.get("mode"), plate=body.get("plate"),
                     world=body.get("world"), append_plate=bool(body.get("append_plate")),
                 )
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/projects/open":
                 body = self._read_json()
+                fp = _validate_hub_path(hub, body["path"], purpose="read")
                 st = hub.open_file(
-                    body["path"],
+                    fp,
                     world=body.get("world") or "print",
                     append_plate=bool(body.get("append", True)),
                     resume_working=bool(body.get("resume_working", True)),

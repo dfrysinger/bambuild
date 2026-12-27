@@ -8,7 +8,7 @@ diff maintenance, and process preset switching) live in one cohesive, acyclic mo
 import math
 
 from bambu_core import threemf
-from bambu_core.bambu_profiles import BED_TYPES
+from bambu_core.bambu_profiles import BED_TYPES, PROTECTED_HARDWARE_KEYS
 
 STRUCTURAL_XML_META_KEYS = frozenset({
     "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
@@ -17,11 +17,7 @@ STRUCTURAL_XML_META_KEYS = frozenset({
     "matrix", "mesh_stat", "bam_origin", "bam_parked", "bam_hidden",
 })
 
-PROTECTED_MACHINE_KEYS = frozenset({
-    "printer_model", "model_id", "bed_model", "printer_structure",
-    "printable_area", "printable_height", "bed_exclude_area",
-    "extruder_offset", "extruder_printable_area", "extruder_variant_list",
-})
+PROTECTED_MACHINE_KEYS = PROTECTED_HARDWARE_KEYS
 
 
 def validate_slicer_setting_write(key, value, scope):
@@ -111,6 +107,34 @@ def norm_setting_values_equal(a, b):
         sb = [str(x) for x in b]
         return bool(sb) and all(x == str(a) for x in sb)
     return str(a) == str(b)
+
+
+def filament_slot_slice(raw_val, slot_idx, n_fils, k_var=1):
+    """Extract a filament slot's full variant slice (length k_var when variant-expanded)."""
+    if isinstance(raw_val, list):
+        if k_var > 1 and n_fils > 0 and len(raw_val) == n_fils * k_var:
+            return [str(x) for x in raw_val[slot_idx * k_var : (slot_idx + 1) * k_var]]
+        if slot_idx < len(raw_val):
+            return [str(raw_val[slot_idx])]
+        return [str(raw_val[0])] if raw_val else [""]
+    return ["" if raw_val is None else str(raw_val)]
+
+
+def filament_slot_values_equal(slot_slice, preset_val):
+    """Compare a filament slot's variant slice against a preset default (variant-aware)."""
+    if isinstance(preset_val, list):
+        pv = [str(x) for x in preset_val]
+        if len(slot_slice) == len(pv):
+            return slot_slice == pv
+        if len(slot_slice) == 1:
+            return bool(pv) and slot_slice[0] == pv[0]
+        if len(pv) == 1:
+            return bool(slot_slice) and all(x == pv[0] for x in slot_slice)
+        if len(pv) >= len(slot_slice):
+            return slot_slice == pv[:len(slot_slice)]
+        return False
+    ps = "" if preset_val is None else str(preset_val)
+    return bool(slot_slice) and all(x == ps for x in slot_slice)
 
 
 def filament_slot_value(raw_val, slot_idx, n_fils, k_var=1):
@@ -238,8 +262,8 @@ def get_effective_slicer_state(
     for idx, fd in enumerate(fdefs):
         for k, dv in fd.items():
             if k in cfg and k not in pdefs and k not in mdefs:
-                sv = filament_slot_value(cfg[k], idx, max(len(fdefs), len(fids), 1), k_var=k_var)
-                if not norm_setting_values_equal(sv, dv):
+                ss = filament_slot_slice(cfg[k], idx, max(len(fdefs), len(fids), 1), k_var=k_var)
+                if not filament_slot_values_equal(ss, dv):
                     diff_set.add(k)
 
     plate_ov = {}
@@ -424,6 +448,7 @@ def update_slicer_settings(
         cat = _classify_project_key(ks, pdefs, fil_key_set, mdefs)
         existing = cfg.get(ks)
         if v is None:
+            preserve_diff_slots = set()
             # Reset restores true preset default and NEVER deletes the key via cfg.pop(ks, None)
             if cat == "process" and ks in pdefs:
                 dv = pdefs[ks]
@@ -436,7 +461,7 @@ def update_slicer_settings(
                 slot_count = max(n_fils, len(fdefs), 1)
                 use_kvar = k_var if (isinstance(existing, list) and k_var > 1 and len(existing) == slot_count * k_var) else 1
                 for idx in range(slot_count):
-                    fd = fdefs[idx] if idx < len(fdefs) else (fdefs[0] if fdefs else {})
+                    fd = fdefs[idx] if idx < len(fdefs) else {}
                     if ks in fd:
                         dv = fd[ks]
                         if use_kvar > 1:
@@ -446,8 +471,25 @@ def update_slicer_settings(
                             restored.extend(vals_i[:use_kvar])
                         else:
                             restored.append(first_scalar(dv))
-                    elif isinstance(existing, list) and idx < len(existing):
-                        restored.append(str(existing[idx]))
+                    else:
+                        preserve_diff_slots.add(1 + idx)
+                        if isinstance(existing, list):
+                            if use_kvar > 1:
+                                start = idx * use_kvar
+                                end = start + use_kvar
+                                if end <= len(existing):
+                                    restored.extend(str(x) for x in existing[start:end])
+                                elif start < len(existing):
+                                    tail = [str(x) for x in existing[start:]]
+                                    while len(tail) < use_kvar:
+                                        tail.append(tail[-1] if tail else "")
+                                    restored.extend(tail)
+                                elif existing:
+                                    restored.extend([str(existing[-1])] * use_kvar)
+                            elif idx < len(existing):
+                                restored.append(str(existing[idx]))
+                            elif existing:
+                                restored.append(str(existing[-1]))
                 if restored:
                     cfg[ks] = restored
             elif cat == "machine" and ks in mdefs:
@@ -463,18 +505,27 @@ def update_slicer_settings(
                         cfg[ks] = list(dv)
                 else:
                     cfg[ks] = dv
-            for ds in diff_sets:
-                ds.discard(ks)
+            for di, ds in enumerate(diff_sets):
+                if di not in preserve_diff_slots:
+                    ds.discard(ks)
         else:
-            # Preserve Bambu 2.9 list shape when updating list-typed process/filament/machine keys
+            # Preserve Bambu 2.9 list shape and variant-expanded array lengths when updating keys
             if not isinstance(v, list) and isinstance(existing, list) and existing:
                 written = [str(v)] * len(existing)
             elif not isinstance(v, list) and cat == "process" and isinstance(pdefs.get(ks), list) and pdefs[ks]:
                 written = [str(v)] * len(pdefs[ks])
             elif not isinstance(v, list) and cat == "filament" and any(isinstance(fd.get(ks), list) for fd in fdefs):
-                written = [str(v)] * max(1, n_fils)
+                written = [str(v)] * max(1, n_fils * k_var)
             elif isinstance(v, list) and cat == "process" and isinstance(existing, list) and len(v) == 1 and len(existing) > 1:
                 written = [str(v[0])] * len(existing)
+            elif isinstance(v, list) and isinstance(existing, list) and len(v) > 0 and len(existing) > len(v):
+                if (len(existing) % len(v)) == 0:
+                    stride = len(existing) // len(v)
+                    written = []
+                    for item in v:
+                        written.extend([str(item)] * stride)
+                else:
+                    written = [str(x) for x in v] + [str(x) for x in existing[len(v):]]
             else:
                 written = [str(x) for x in v] if isinstance(v, list) else v
             cfg[ks] = written
@@ -491,9 +542,9 @@ def update_slicer_settings(
                     slot_i = 1 + idx
                     if slot_i >= len(diff_sets):
                         break
-                    sv = filament_slot_value(written, idx, slot_count, k_var=k_var)
+                    ss = filament_slot_slice(written, idx, slot_count, k_var=k_var)
                     fd = fdefs[idx] if idx < len(fdefs) else {}
-                    if ks in fd and norm_setting_values_equal(sv, fd[ks]):
+                    if ks in fd and filament_slot_values_equal(ss, fd[ks]):
                         diff_sets[slot_i].discard(ks)
                     else:
                         diff_sets[slot_i].add(ks)

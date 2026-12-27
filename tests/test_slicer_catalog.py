@@ -479,6 +479,274 @@ class SlicerCatalogTest(unittest.TestCase):
         self.assertEqual(res["filInputs"], 4, "per_filament_array must render 4 inputs for 4 AMS filaments")
         self.assertEqual(res["shaped"], ["150", "150"])
 
+    def test_multivariant_retarget_gcode_exclusion_plate_bed_and_sparse_mapping(self):
+        from gui import slicer as gui_slicer
+        from workspace import assembly, server as ws_server
+
+        sys_dir = gui_slicer._bambu_system_profile_dir()
+        if not sys_dir:
+            self.skipTest("Bambu Studio system profiles not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "x1c_multivar.3mf")
+            _make_sample_3mf(src)
+            src_fchain = gui_slicer._load_bambu_preset_chain(sys_dir, "filament", "Bambu PLA Basic @BBL X1C")
+            tgt_fchain = gui_slicer._load_bambu_preset_chain(sys_dir, "filament", "Bambu PLA Basic @BBL H2D")
+            if not src_fchain or not tgt_fchain:
+                self.skipTest("Bambu PLA Basic presets for X1C/H2D not found")
+
+            # Use source preset's exact multi-variant filament_max_volumetric_speed (unmodified!)
+            src_mvs = src_fchain.get("filament_max_volumetric_speed")
+            mvs_list = list(src_mvs) if isinstance(src_mvs, list) else [str(src_mvs)]
+            k_var = max(2, len(mvs_list))
+            while len(mvs_list) < k_var:
+                mvs_list.append(mvs_list[-1])
+
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            # Project has Textured PEI Plate, but Plate 1 has a plate-scoped High Temp Plate override!
+            ms_xml = entries["Metadata/model_settings.config"].decode("utf-8").replace(
+                '<metadata key="plater_name" value="Main"/>',
+                '<metadata key="plater_name" value="Main"/><metadata key="curr_bed_type" value="High Temp Plate"/>',
+            )
+            entries["Metadata/model_settings.config"] = ms_xml.encode("utf-8")
+            cfg = json.loads(entries["Metadata/project_settings.config"].decode("utf-8"))
+            cfg.update({
+                "printer_model": "Bambu Lab X1 Carbon",
+                "printer_settings_id": "Bambu Lab X1 Carbon 0.4 nozzle",
+                "print_settings_id": "0.20mm Standard @BBL X1C",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "curr_bed_type": "Textured PEI Plate",
+                "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
+                "filament_colour": ["#FF0000"],
+                "filament_type": ["PLA"],
+                "filament_self_index": ["1"] * k_var,
+                "filament_extruder_variant": ["Direct Drive Standard"] * k_var,
+                "filament_max_volumetric_speed": mvs_list,
+                "machine_start_gcode": "; SOURCE X1C START GCODE DO NOT CARRY",
+                "machine_max_acceleration_x": ["20000", "20000"],
+                "retraction_length": ["1.3"],
+                "different_settings_to_system": [
+                    "",
+                    "",
+                    "machine_start_gcode;machine_max_acceleration_x;retraction_length",
+                ],
+            })
+            entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+            with zipfile.ZipFile(src, "w") as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            out_dir = os.path.join(td, "retarget_h2d")
+            os.makedirs(out_dir, exist_ok=True)
+            prep = gui_slicer.prepare_3mf_for_cli(
+                src, 1, out_dir,
+                expected_bed_type="High Temp Plate",
+                printer_model="H2D",
+            )
+            with zipfile.ZipFile(prep["input_path"], "r") as zr:
+                rcfg = json.loads(zr.read("Metadata/project_settings.config").decode("utf-8"))
+
+            # C1-7: plate-scoped curr_bed_type must win over project curr_bed_type in BOTH temp 3MF and process preset!
+            self.assertEqual(rcfg["curr_bed_type"], "High Temp Plate")
+            by_type = {}
+            for sp in (prep["load_settings"] or []):
+                with open(sp, "r", encoding="utf-8") as sf:
+                    sd = json.load(sf)
+                by_type[sd.get("type")] = sd
+            self.assertEqual(by_type["process"]["curr_bed_type"], "High Temp Plate")
+
+            # C1-3: machine_start_gcode & machine_max_acceleration_x must NOT carry across models; portable retraction_length MUST carry!
+            self.assertNotIn("SOURCE X1C START GCODE", str(by_type["machine"].get("machine_start_gcode") or ""))
+            self.assertNotIn("SOURCE X1C START GCODE", str(rcfg.get("machine_start_gcode") or ""))
+            self.assertEqual(by_type["machine"]["retraction_length"][0], "1.3")
+
+            # C1-2: unmodified multi-variant PLA Basic must NOT falsely override target H2D filament_max_volumetric_speed!
+            load_fils = prep["load_filaments"] or []
+            self.assertEqual(len(load_fils), 1)
+            with open(load_fils[0], "r", encoding="utf-8") as ff:
+                fd = json.load(ff)
+            self.assertEqual(
+                fd.get("filament_max_volumetric_speed"),
+                tgt_fchain.get("filament_max_volumetric_speed"),
+                "unmodified multi-variant source filament must preserve target printer's volumetric speed",
+            )
+
+            # C1-8: sparse model_idx=1 mapping must extract slot 1 overrides (not slot 0!)
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-sparse", "name": "P1S", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work_sp")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state_sp")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            try:
+                hub = ws_server.WorkspaceHub()
+                proj_cfg = {
+                    "filament_settings_id": ["Bambu PLA Basic @BBL X1C", "Bambu PLA Basic @BBL X1C"],
+                    "nozzle_temperature": ["215", "238"],
+                    "different_settings_to_system": ["", "nozzle_temperature", "nozzle_temperature", ""],
+                }
+                profs = hub._resolve_profile_paths_for_mapping(
+                    [{"model_idx": 1, "slot": "A2", "expected_material": "PLA", "requires_reslice": True}],
+                    "p1s-sparse",
+                    project_cfg=proj_cfg,
+                )
+                self.assertEqual(len(profs), 1)
+                with open(profs[0], "r", encoding="utf-8") as ff:
+                    fdoc = json.load(ff)
+                self.assertEqual(
+                    fdoc["nozzle_temperature"][0], "238",
+                    "sparse model_idx=1 mapping must use Filament 2's override (238), not Filament 1's (215)",
+                )
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_variant_aware_diff_and_unresolved_slot_reset_preservation(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "multivar_reset.3mf")
+            _make_sample_3mf(src)
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            cfg = json.loads(entries["Metadata/project_settings.config"].decode("utf-8"))
+            cfg.update({
+                "filament_settings_id": ["Bambu PLA Basic @BBL X1C", "My Custom Filament"],
+                "filament_colour": ["#FF0000", "#00FF00"],
+                "filament_type": ["PLA", "PETG"],
+                "filament_self_index": ["1", "1", "2", "2"],
+                "filament_max_volumetric_speed": ["21", "29", "14", "18"],
+                "nozzle_temperature": ["235", "235", "255", "265"],
+                "different_settings_to_system": ["", "nozzle_temperature", "nozzle_temperature", ""],
+            })
+            entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+            with zipfile.ZipFile(src, "w") as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            # Slot 0 has resolved multi-variant preset defaults; Slot 1 is unresolved custom preset ({})
+            fdefs = [
+                {"filament_max_volumetric_speed": ["21", "29"], "nozzle_temperature": ["220", "220"]},
+                {},
+            ]
+
+            # C1-2: Unmodified multi-variant filament_max_volumetric_speed ["21", "29"] must NOT be flagged modified!
+            st0 = sess.get_effective_slicer_state(filament_defaults=fdefs)
+            self.assertNotIn("filament_max_volumetric_speed", st0["project_modified"])
+            self.assertIn("nozzle_temperature", st0["project_modified"])
+
+            # C1-9: Resetting nozzle_temperature restores slot 0 to ["220", "220"] AND preserves slot 1's full
+            # variant slice ["255", "265"] AND keeps slot 1's diff marker in different_settings_to_system[2]!
+            sess.update_slicer_settings(
+                {"nozzle_temperature": None},
+                scope="project",
+                filament_defaults=fdefs,
+                defer_disk=False,
+            )
+            st1 = sess.get_effective_slicer_state(filament_defaults=fdefs)
+            self.assertEqual(st1["project"]["nozzle_temperature"], ["220", "220", "255", "265"])
+            diffs = st1["project"]["different_settings_to_system"]
+            self.assertEqual(diffs[1], "", "resolved slot 0 diff marker should clear after reset")
+            self.assertIn("nozzle_temperature", diffs[2], "unresolved slot 1 diff marker must be preserved")
+
+            # C1-1 backend defense: writing unexpanded 2-slot list against 4-element variant array expands, never truncates!
+            sess.update_slicer_settings(
+                {"nozzle_temperature": ["225", "250"]},
+                scope="project",
+                filament_defaults=fdefs,
+                defer_disk=False,
+            )
+            st2 = sess.get_effective_slicer_state(filament_defaults=fdefs)
+            self.assertEqual(st2["project"]["nozzle_temperature"], ["225", "225", "250", "250"])
+
+    def test_start_print_job_and_cross_file_move_retry_flush_on_concurrent_dirty(self):
+        from unittest import mock
+        from workspace import assembly, server as ws_server
+
+        with tempfile.TemporaryDirectory(prefix="bam_c1_11_") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-c11", "name": "P1S", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            try:
+                hub = ws_server.WorkspaceHub()
+                src_a = os.path.join(td, "a.3mf")
+                verts = [
+                    (110, 110, 0), (130, 110, 0), (130, 130, 0), (110, 130, 0),
+                    (110, 110, 10), (130, 110, 10), (130, 130, 10), (110, 130, 10),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "PartA", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                    src_a, title="A",
+                )
+                hub.open_file(src_a, world="print")
+                pl = hub.plates[0]
+                with hub.lock:
+                    sess, pl = hub._ensure_plate_session_locked(pl["id"])
+                # Dirty session via deferred XML edit
+                sess.set_bed_type("High Temp Plate", defer_disk=True)
+                self.assertTrue(sess.is_dirty())
+                flush_calls = []
+                orig_flush = sess.flush_to_disk
+
+                def _spy_flush(*args, **kwargs):
+                    flush_calls.append(True)
+                    return orig_flush(*args, **kwargs)
+
+                with mock.patch.object(sess, "flush_to_disk", side_effect=_spy_flush):
+                    with mock.patch.object(hub.orchestrator, "start_print", return_value={"ok": True}) as m_sp:
+                        res = hub.start_print_job({"plate_id": pl["id"], "printer_id": "p1s-c11", "dry_run": True})
+                        self.assertTrue(res["ok"])
+                        self.assertGreaterEqual(len(flush_calls), 1)
+                        self.assertFalse(sess.is_dirty())
+                        self.assertEqual(m_sp.call_args[0][0]["bed_type"], "High Temp Plate")
+
+                # Also test cross-file move_parts re-check catches session dirtied AFTER preflush (TOCTOU!)
+                src_b = os.path.join(td, "b.3mf")
+                assembly.write_assembly_3mf(
+                    [{"name": "PartB", "vertices": verts, "triangles": tris, "color_hex": "#FF8833"}],
+                    src_b, title="B",
+                )
+                hub.open_file(src_b, world="print", append_plate=True)
+                pl_a, pl_b = hub.plates[0], hub.plates[1]
+                part_id = (pl_a.get("_loaded_mesh") or hub.print_loaded_mesh)["parts"][0]["id"]
+                flush_calls.clear()
+
+                def _dirty_after_preflush(op_name, body_arg):
+                    sess.set_bed_type("Engineering Plate", defer_disk=True)
+
+                with mock.patch.object(hub, "_preflush_plate_edit_sessions", side_effect=_dirty_after_preflush):
+                    with mock.patch.object(sess, "flush_to_disk", side_effect=_spy_flush):
+                        hub.plate_edit("move_parts", {
+                            "plate_id": pl_a["id"],
+                            "target_plate_id": pl_b["id"],
+                            "part_ids": [part_id],
+                        })
+                self.assertGreaterEqual(
+                    len(flush_calls), 1,
+                    "cross-file move_parts must re-check dirty source session under lock and flush outside lock before import",
+                )
+                self.assertFalse(sess.is_dirty())
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

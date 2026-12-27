@@ -2205,21 +2205,8 @@ class WorkspaceHub:
         return [{"label": lbl, "path": os.path.abspath(p)} for lbl, p in cands if os.path.isdir(p)]
 
     def validate_host_path(self, path, purpose="read"):
-        """Validate a host filesystem path against the allow/deny policy + currently open project roots."""
-        extra_roots = []
-        with self.lock:
-            for cand in (
-                self.state.get("file"),
-                self.state.get("assembly_file"),
-                self.state.get("print_file"),
-            ):
-                if cand:
-                    extra_roots.append(os.path.dirname(os.path.abspath(str(cand))))
-            for pl in self.plates:
-                for pth in (pl.get("file"), self._plate_source_file_locked(pl)):
-                    if pth:
-                        extra_roots.append(os.path.dirname(os.path.abspath(str(pth))))
-        return validate_host_path(path, purpose=purpose, allowed_roots=extra_roots)
+        """Validate a host filesystem path against the strict allow/deny policy."""
+        return validate_host_path(path, purpose=purpose)
 
     def fs_list(self, raw_path=None):
         home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
@@ -4790,33 +4777,46 @@ class WorkspaceHub:
         self._schedule_save_session(immediate=True)
         return res
 
+    def _dirty_plate_edit_sessions_locked(self, op, body):
+        """Return any dirty sessions involved in cross-file plate edits (caller holds `self.lock`)."""
+        dirty_sessions = []
+        if op == "move_parts":
+            pl = self._active_plate_record_locked(body.get("plate_id"))
+            if pl:
+                s = self._session_for_file_locked(pl.get("file"))
+                if s is not None and s.is_dirty():
+                    dirty_sessions.append(s)
+            tgt_id = body.get("target_plate_id")
+            if tgt_id and tgt_id != "new":
+                tpl = next((x for x in self.plates if x["id"] == tgt_id), None)
+                if tpl:
+                    ts = self._session_for_file_locked(tpl.get("file"))
+                    if ts is not None and ts.is_dirty() and ts not in dirty_sessions:
+                        dirty_sessions.append(ts)
+        elif op == "merge":
+            for key in ("source_plate_id", "target_plate_id"):
+                xpl = next((x for x in self.plates if x["id"] == body.get(key)), None)
+                if xpl:
+                    s = self._session_for_file_locked(xpl.get("file"))
+                    if s is not None and s.is_dirty() and s not in dirty_sessions:
+                        dirty_sessions.append(s)
+        elif op == "consolidate":
+            pids = body.get("plate_ids")
+            pid_set = set(pids) if pids else None
+            for x in self.plates:
+                if pid_set is None or x["id"] in pid_set:
+                    s = self._session_for_file_locked(x.get("file"))
+                    if s is not None and s.is_dirty() and s not in dirty_sessions:
+                        dirty_sessions.append(s)
+        return dirty_sessions
+
     def _preflush_plate_edit_sessions(self, op, body):
         """Flush any dirty sessions involved in cross-file plate edits strictly OUTSIDE `self.lock`."""
         if op not in ("move_parts", "merge", "consolidate"):
             return
         for _ in range(3):
-            dirty_sessions = []
             with self.lock:
-                if op == "move_parts":
-                    pl = self._active_plate_record_locked(body.get("plate_id"))
-                    if pl:
-                        s = self._session_for_file_locked(pl.get("file"))
-                        if s is not None and s.is_dirty():
-                            dirty_sessions.append(s)
-                elif op == "merge":
-                    src_pl = next((x for x in self.plates if x["id"] == body.get("source_plate_id")), None)
-                    if src_pl:
-                        s = self._session_for_file_locked(src_pl.get("file"))
-                        if s is not None and s.is_dirty():
-                            dirty_sessions.append(s)
-                elif op == "consolidate":
-                    pids = body.get("plate_ids")
-                    pid_set = set(pids) if pids else None
-                    for x in self.plates:
-                        if pid_set is None or x["id"] in pid_set:
-                            s = self._session_for_file_locked(x.get("file"))
-                            if s is not None and s.is_dirty() and s not in dirty_sessions:
-                                dirty_sessions.append(s)
+                dirty_sessions = self._dirty_plate_edit_sessions_locked(op, body)
             if not dirty_sessions:
                 return
             for s in dirty_sessions:
@@ -4868,388 +4868,403 @@ class WorkspaceHub:
         post_flush_sess = None
         bump_geom_rev = False
         edited_pids = []
-        with self.lock:
-            import copy as _copy
-            pins_before_edit = _copy.deepcopy(self.state.get("pins") or [])
-            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            pn = int(body.get("plate_num") or pl["plate_num"])
-            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
-            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
-            old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
+        for _attempt in range(4):
+            retry_flush = []
+            post_flush_sess = None
+            bump_geom_rev = False
+            edited_pids = []
+            with self.lock:
+                if op in ("move_parts", "merge", "consolidate"):
+                    retry_flush = self._dirty_plate_edit_sessions_locked(op, body)
+                if not retry_flush:
+                    import copy as _copy
+                    pins_before_edit = _copy.deepcopy(self.state.get("pins") or [])
+                    sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+                    pn = int(body.get("plate_num") or pl["plate_num"])
+                    pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+                    bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+                    excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+                    old_plate_id_by_pnum = {x["plate_num"]: x["id"] for x in self.plates if x["file"] == sess.working_path}
 
-            preloaded_meshes = None
-            fast_xml_mesh = None
-            fast_xml_mode = False
-            fast_xml_all_plates = False
-            fast_xml_assembly_only = False
-            prev_mesh = pl.get("_loaded_mesh") or (
-                self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
-            )
-            if prev_mesh is not None:
-                self._ensure_mesh_poses(prev_mesh)
-
-            if op == "transform":
-                known_parts = self._known_parts_from_mesh(prev_mesh)
-                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
-                rev_before = sess.revision
-                res = sess.transform_parts(
-                    pn, body.get("transforms") or [], bed_mm=bed_mm,
-                    known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
-                )
-                if prev_snap is not None and sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
-                if fast_mesh is not None:
-                    fast_xml_mesh = fast_mesh
-                    fast_xml_mode = True
-                elif res.get("moved_objects"):
-                    post_flush_sess = sess
-                    bump_geom_rev = True
+                    preloaded_meshes = None
+                    fast_xml_mesh = None
                     fast_xml_mode = False
-                elif prev_mesh is not None:
-                    fast_xml_mesh = prev_mesh
-                    fast_xml_mode = True
-                pref_pn = pn
-            elif op == "duplicate":
-                res = sess.duplicate_parts(
-                    pn, body.get("part_ids") or [],
-                    count=int(body.get("count") or 2),
-                    auto_pack=bool(body.get("auto_pack", True)),
-                    dry_run=bool(body.get("dry_run", False)),
-                    spacing_mm=float(body.get("spacing_mm") or 4.0),
-                    add_brim=bool(body.get("add_brim", False)),
-                    auto_rotate=bool(body.get("auto_rotate", True)),
-                    split_by_material=bool(body.get("split_by_material", True)),
-                    split_by_color=bool(body.get("split_by_color", False)),
-                    bed_mm=bed_mm, exclude_mm=excl_mm,
-                )
-                if body.get("dry_run"):
-                    return res
-                pref_pn = pn
-            elif op == "move_parts":
-                tgt_id = body.get("target_plate_id")
-                cross_file_tpl = None
-                if tgt_id == "new":
-                    tgt_pn = "new"
-                elif body.get("target_plate_num") is not None:
-                    tgt_pn = int(body["target_plate_num"])
-                else:
-                    tpl = next((x for x in self.plates if x["id"] == tgt_id), None)
-                    if not tpl:
-                        raise ValueError("target plate not found: %r" % tgt_id)
-                    if tpl["file"] != pl["file"]:
-                        cross_file_tpl = tpl
-                    else:
-                        tgt_pn = tpl["plate_num"]
-                if cross_file_tpl is not None:
-                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(cross_file_tpl["id"])
-                    part_ids = body.get("part_ids") or []
-                    res = tgt_sess.import_from_3mf(
-                        sess.working_path, pn, tgt_pl["plate_num"],
-                        part_ids=part_ids, auto_pack=True,
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
+                    fast_xml_all_plates = False
+                    fast_xml_assembly_only = False
+                    prev_mesh = pl.get("_loaded_mesh") or (
+                        self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
                     )
-                    sess.delete_parts(pn, part_ids)
-                    self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
-                    self.cross_file_undo.append({
-                        "dst_wp": tgt_sess.working_path,
-                        "dst_rev": tgt_sess.revision,
-                        "src_sessions": [sess],
-                        "restored_plates": [],
-                    })
-                    sess = tgt_sess
-                    pref_pn = tgt_pl["plate_num"]
-                    res["moved"] = res.get("imported", len(part_ids))
-                    res["target_plate_num"] = tgt_pl["plate_num"]
-                else:
-                    res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn, bed_mm=bed_mm)
-                    pref_pn = res.get("target_plate_num") or pn
-            elif op == "visibility":
-                known_parts = self._known_parts_from_mesh(prev_mesh)
-                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
-                rev_before = sess.revision
-                res = sess.set_parts_visibility(
-                    pn, body.get("part_ids") or [], bool(body.get("hidden")),
-                    known_parts=known_parts, defer_disk=True,
-                )
-                if prev_snap is not None and sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                if prev_mesh is not None:
-                    fast_xml_mesh = self._apply_visibility_in_memory(prev_mesh, res.get("changed_oids") or body.get("part_ids"), bool(body.get("hidden")))
-                    fast_xml_mode = True
-                pref_pn = pn
-            elif op == "delete_parts":
-                res = sess.delete_parts(pn, body.get("part_ids") or [])
-                pref_pn = pn
-            elif op == "create_plate":
-                res = sess.create_plate(name=body.get("name"))
-                pref_pn = res["plate_num"]
-            elif op == "delete_plate":
-                res = sess.delete_plate(pn)
-                pref_pn = None
-            elif op == "merge":
-                src_pl = next((x for x in self.plates if x["id"] == body.get("source_plate_id")), None)
-                tgt_pl = next((x for x in self.plates if x["id"] == body.get("target_plate_id")), None)
-                if not src_pl or not tgt_pl:
-                    raise ValueError("source and target plates required")
-                if src_pl["file"] != tgt_pl["file"]:
-                    # Cross-.3mf drag consolidation: destination is the dropped-onto plate (tgt_pl)!
-                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
-                    src_sess, src_pl = self._ensure_plate_session_locked(src_pl["id"])
-                    src_file_plates = [x for x in self.plates if x["file"] == src_sess.working_path]
-                    res = tgt_sess.import_from_3mf(
-                        src_sess.working_path, src_pl["plate_num"], tgt_pl["plate_num"],
-                        auto_pack=True,
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
-                    )
-                    if len(src_file_plates) > 1:
-                        src_sess.delete_plate(src_pl["plate_num"])
-                        self._sync_plates_after_edit_locked(src_sess, preferred_plate_num=None)
-                        self.cross_file_undo.append({
-                            "dst_wp": tgt_sess.working_path,
-                            "dst_rev": tgt_sess.revision,
-                            "src_sessions": [src_sess],
-                            "restored_plates": [],
-                        })
-                    else:
-                        saved_rec = {k: v for k, v in src_pl.items() if not k.startswith("_")}
-                        self.plates = [x for x in self.plates if x["id"] != src_pl["id"]]
-                        self.cross_file_undo.append({
-                            "dst_wp": tgt_sess.working_path,
-                            "dst_rev": tgt_sess.revision,
-                            "src_sessions": [],
-                            "restored_plates": [saved_rec],
-                        })
-                    sess = tgt_sess
-                    pref_pn = tgt_pl["plate_num"]
-                else:
-                    tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
-                    res = tgt_sess.consolidate(
-                        plate_nums=[tgt_pl["plate_num"], src_pl["plate_num"]],
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
-                    )
-                    sess = tgt_sess
-                    pref_pn = tgt_pl["plate_num"]
-            elif op == "consolidate":
-                pids = body.get("plate_ids")
-                part_ids_filter = body.get("part_ids")
-                other_file_plates = [
-                    x for x in self.plates
-                    if x["file"] != sess.working_path and (not pids or x["id"] in set(pids))
-                ] if not part_ids_filter else []
-                total_before = len(self.plates) if not pids else len(pids)
-                if other_file_plates:
-                    # Cross-.3mf Consolidate: import selected other-file plates onto the anchored plate's working .3mf, then pack!
-                    same_file_pnums = [
-                        x["plate_num"] for x in self.plates
-                        if x["file"] == sess.working_path and x["id"] in set(pids)
-                    ] if pids else None
-                    if same_file_pnums is not None and pn not in same_file_pnums:
-                        same_file_pnums.append(pn)
-                    sess.push_file_undo("Consolidate across %d plates" % total_before)
-                    saved_others = []
-                    src_sessions_to_sync = []
-                    other_ids = {x["id"] for x in other_file_plates}
-                    for opl in other_file_plates:
-                        osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
-                        sess.import_from_3mf(
-                            osess.working_path, opl_ref["plate_num"], pn,
-                            auto_pack=False, push_undo=False,
+                    if prev_mesh is not None:
+                        self._ensure_mesh_poses(prev_mesh)
+
+                    if op == "transform":
+                        known_parts = self._known_parts_from_mesh(prev_mesh)
+                        prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                        rev_before = sess.revision
+                        res = sess.transform_parts(
+                            pn, body.get("transforms") or [], bed_mm=bed_mm,
+                            known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
+                        )
+                        if prev_snap is not None and sess.revision != rev_before:
+                            sess.attach_top_undo_meta(prev_snap)
+                        fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
+                        if fast_mesh is not None:
+                            fast_xml_mesh = fast_mesh
+                            fast_xml_mode = True
+                        elif res.get("moved_objects"):
+                            post_flush_sess = sess
+                            bump_geom_rev = True
+                            fast_xml_mode = False
+                        elif prev_mesh is not None:
+                            fast_xml_mesh = prev_mesh
+                            fast_xml_mode = True
+                        pref_pn = pn
+                    elif op == "duplicate":
+                        res = sess.duplicate_parts(
+                            pn, body.get("part_ids") or [],
+                            count=int(body.get("count") or 2),
+                            auto_pack=bool(body.get("auto_pack", True)),
+                            dry_run=bool(body.get("dry_run", False)),
+                            spacing_mm=float(body.get("spacing_mm") or 4.0),
+                            add_brim=bool(body.get("add_brim", False)),
+                            auto_rotate=bool(body.get("auto_rotate", True)),
+                            split_by_material=bool(body.get("split_by_material", True)),
+                            split_by_color=bool(body.get("split_by_color", False)),
                             bed_mm=bed_mm, exclude_mm=excl_mm,
                         )
-                        remaining_in_other = [
-                            x for x in self.plates
-                            if x["file"] == osess.working_path and x["id"] not in other_ids
-                        ]
-                        if remaining_in_other:
-                            osess.delete_plate(opl_ref["plate_num"])
-                            if osess not in src_sessions_to_sync:
-                                src_sessions_to_sync.append(osess)
+                        if body.get("dry_run"):
+                            return res
+                        pref_pn = pn
+                    elif op == "move_parts":
+                        tgt_id = body.get("target_plate_id")
+                        cross_file_tpl = None
+                        if tgt_id == "new":
+                            tgt_pn = "new"
+                        elif body.get("target_plate_num") is not None:
+                            tgt_pn = int(body["target_plate_num"])
                         else:
-                            saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
-                    self.plates = [x for x in self.plates if x["id"] not in other_ids]
-                    for osess in src_sessions_to_sync:
-                        self._sync_plates_after_edit_locked(osess, preferred_plate_num=None)
-                    res = sess.consolidate(
-                        plate_nums=same_file_pnums,
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
-                    )
-                    # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
-                    if len(sess.undo_stack) >= 2:
-                        sess.pop_undo_entry()
-                    self.cross_file_undo.append({
-                        "dst_wp": sess.working_path,
-                        "dst_rev": sess.revision,
-                        "src_sessions": src_sessions_to_sync,
-                        "restored_plates": saved_others,
-                    })
-                    res["plates_before"] = total_before
-                    pref_pn = (res.get("plate_nums") or [pn])[0]
-                else:
-                    pnums = [x["plate_num"] for x in self.plates if x["file"] == sess.working_path and x["id"] in set(pids)] if pids else None
-                    res = sess.consolidate(
-                        plate_nums=pnums,
-                        part_ids=part_ids_filter,
-                        spacing_mm=float(body.get("spacing_mm") or 4.0),
-                        add_brim=bool(body.get("add_brim", False)),
-                        auto_rotate=bool(body.get("auto_rotate", True)),
-                        split_by_material=bool(body.get("split_by_material", True)),
-                        split_by_color=bool(body.get("split_by_color", False)),
-                        bed_mm=bed_mm, exclude_mm=excl_mm,
-                    )
-                    pref_pn = (res.get("plate_nums") or [pn])[0]
-            elif op == "autofix":
-                known_parts = self._known_parts_from_mesh(prev_mesh)
-                pt_autofix = self._prime_tower_for_plate_locked(pl, prev_mesh, bed_mm=bed_mm)
-                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
-                rev_before = sess.revision
-                res = sess.autofix_plate(
-                    pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
-                    known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
-                    prime_tower=pt_autofix, repack=bool(body.get("repack", False)),
-                    max_z_mm=self._printer_max_z_mm(pr),
-                )
-                pl["_cli_violations"] = None
-                pl["_viol_cache"] = None
-                if prev_snap is not None and sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
-                if fast_mesh is not None:
-                    fast_xml_mesh = fast_mesh
-                    fast_xml_mode = True
-                elif res.get("moved_objects"):
-                    post_flush_sess = sess
-                    bump_geom_rev = True
-                    fast_xml_mode = False
-                elif prev_mesh is not None:
-                    fast_xml_mesh = prev_mesh
-                    fast_xml_mode = True
-                pref_pn = pn
-            elif op == "bed_type":
-                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
-                rev_before = sess.revision
-                res = sess.set_bed_type(body["bed_type"], defer_disk=True)
-                if prev_snap is not None and sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                if prev_mesh is not None:
-                    fast_xml_mesh = self._apply_bed_type_in_memory(prev_mesh, body["bed_type"])
-                    fast_xml_mode = True
-                    fast_xml_all_plates = True
-                for x in self.plates:
-                    if x.get("file") == sess.working_path:
-                        x["_bed_type"] = body["bed_type"]
-                pref_pn = pn
-            elif op == "prime_tower":
-                prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
-                rev_before = sess.revision
-                enabled = bool(body.get("enabled", True))
-                res = sess.set_prime_tower(enabled, defer_disk=True)
-                if prev_snap is not None and sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                if prev_mesh is not None:
-                    fast_xml_mesh = self._apply_prime_tower_in_memory(prev_mesh, enabled)
-                    fast_xml_mode = True
-                    fast_xml_all_plates = True
-                pref_pn = pn
-            elif op == "undo":
-                xf = None
-                if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
-                    xf = self.cross_file_undo.pop()
-                pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
-                top_meta = sess.undo_stack[-1].get("meta") if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
-                top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
-                cur_meta = (
-                    {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
-                    if top_asm_only
-                    else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
-                )
-                res = sess.undo(current_meta=cur_meta, defer_disk=True)
-                if not res.get("ok"):
-                    return res
-                restored_meta = res.pop("restored_meta", None)
-                if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
-                    self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
-                elif pin_snap is not None:
-                    self.state["pins"] = pin_snap
-                if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
-                    fast_xml_mode = True
-                    fast_xml_assembly_only = True
-                elif res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
-                    fast_xml_mesh = restored_meta["mesh"]
-                    fast_xml_mode = True
-                elif res.get("kind") == "xml" and not xf:
-                    # XML undo on a different plate or without cached meta: flush outside lock before full sync
-                    post_flush_sess = sess
-                if xf:
-                    for ss in xf.get("src_sessions") or []:
-                        ss.undo()
-                        self._sync_plates_after_edit_locked(ss, preferred_plate_num=None)
-                    for rrec in xf.get("restored_plates") or []:
-                        if not any(x["id"] == rrec["id"] for x in self.plates):
-                            restored = dict(rrec)
-                            restored.update({
-                                "_loaded_mesh": None,
-                                "_parsed_slice": None,
-                                "_lint_report": None,
-                                "_layer_cache": {},
-                                "_slice_3d_cache": None,
+                            tpl = next((x for x in self.plates if x["id"] == tgt_id), None)
+                            if not tpl:
+                                raise ValueError("target plate not found: %r" % tgt_id)
+                            if tpl["file"] != pl["file"]:
+                                cross_file_tpl = tpl
+                            else:
+                                tgt_pn = tpl["plate_num"]
+                        if cross_file_tpl is not None:
+                            tgt_sess, tgt_pl = self._ensure_plate_session_locked(cross_file_tpl["id"])
+                            part_ids = body.get("part_ids") or []
+                            res = tgt_sess.import_from_3mf(
+                                sess.working_path, pn, tgt_pl["plate_num"],
+                                part_ids=part_ids, auto_pack=True,
+                                spacing_mm=float(body.get("spacing_mm") or 4.0),
+                                add_brim=bool(body.get("add_brim", False)),
+                                auto_rotate=bool(body.get("auto_rotate", True)),
+                                split_by_material=bool(body.get("split_by_material", True)),
+                                split_by_color=bool(body.get("split_by_color", False)),
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            sess.delete_parts(pn, part_ids)
+                            self._sync_plates_after_edit_locked(sess, preferred_plate_num=None)
+                            self.cross_file_undo.append({
+                                "dst_wp": tgt_sess.working_path,
+                                "dst_rev": tgt_sess.revision,
+                                "src_sessions": [sess],
+                                "restored_plates": [],
                             })
-                            self.plates.append(restored)
-                pref_pn = pn
-            elif op == "redo":
-                top_meta = sess.redo_stack[-1].get("meta") if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
-                top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
-                cur_meta = (
-                    {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
-                    if top_asm_only
-                    else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
-                )
-                res = sess.redo(current_meta=cur_meta, defer_disk=True)
-                if not res.get("ok"):
-                    return res
-                restored_meta = res.pop("restored_meta", None)
-                if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
-                    self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
-                if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
-                    fast_xml_mode = True
-                    fast_xml_assembly_only = True
-                elif res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
-                    fast_xml_mesh = restored_meta["mesh"]
-                    fast_xml_mode = True
-                elif res.get("kind") == "xml":
-                    post_flush_sess = sess
-                pref_pn = pn
-            else:
-                raise ValueError("unknown plate op: %s" % op)
+                            sess = tgt_sess
+                            pref_pn = tgt_pl["plate_num"]
+                            res["moved"] = res.get("imported", len(part_ids))
+                            res["target_plate_num"] = tgt_pl["plate_num"]
+                        else:
+                            res = sess.move_parts_to_plate(pn, body.get("part_ids") or [], tgt_pn, bed_mm=bed_mm)
+                            pref_pn = res.get("target_plate_num") or pn
+                    elif op == "visibility":
+                        known_parts = self._known_parts_from_mesh(prev_mesh)
+                        prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                        rev_before = sess.revision
+                        res = sess.set_parts_visibility(
+                            pn, body.get("part_ids") or [], bool(body.get("hidden")),
+                            known_parts=known_parts, defer_disk=True,
+                        )
+                        if prev_snap is not None and sess.revision != rev_before:
+                            sess.attach_top_undo_meta(prev_snap)
+                        if prev_mesh is not None:
+                            fast_xml_mesh = self._apply_visibility_in_memory(prev_mesh, res.get("changed_oids") or body.get("part_ids"), bool(body.get("hidden")))
+                            fast_xml_mode = True
+                        pref_pn = pn
+                    elif op == "delete_parts":
+                        res = sess.delete_parts(pn, body.get("part_ids") or [])
+                        pref_pn = pn
+                    elif op == "create_plate":
+                        res = sess.create_plate(name=body.get("name"))
+                        pref_pn = res["plate_num"]
+                    elif op == "delete_plate":
+                        res = sess.delete_plate(pn)
+                        pref_pn = None
+                    elif op == "merge":
+                        src_pl = next((x for x in self.plates if x["id"] == body.get("source_plate_id")), None)
+                        tgt_pl = next((x for x in self.plates if x["id"] == body.get("target_plate_id")), None)
+                        if not src_pl or not tgt_pl:
+                            raise ValueError("source and target plates required")
+                        if src_pl["file"] != tgt_pl["file"]:
+                            # Cross-.3mf drag consolidation: destination is the dropped-onto plate (tgt_pl)!
+                            tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
+                            src_sess, src_pl = self._ensure_plate_session_locked(src_pl["id"])
+                            src_file_plates = [x for x in self.plates if x["file"] == src_sess.working_path]
+                            res = tgt_sess.import_from_3mf(
+                                src_sess.working_path, src_pl["plate_num"], tgt_pl["plate_num"],
+                                auto_pack=True,
+                                spacing_mm=float(body.get("spacing_mm") or 4.0),
+                                add_brim=bool(body.get("add_brim", False)),
+                                auto_rotate=bool(body.get("auto_rotate", True)),
+                                split_by_material=bool(body.get("split_by_material", True)),
+                                split_by_color=bool(body.get("split_by_color", False)),
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            if len(src_file_plates) > 1:
+                                src_sess.delete_plate(src_pl["plate_num"])
+                                self._sync_plates_after_edit_locked(src_sess, preferred_plate_num=None)
+                                self.cross_file_undo.append({
+                                    "dst_wp": tgt_sess.working_path,
+                                    "dst_rev": tgt_sess.revision,
+                                    "src_sessions": [src_sess],
+                                    "restored_plates": [],
+                                })
+                            else:
+                                saved_rec = {k: v for k, v in src_pl.items() if not k.startswith("_")}
+                                self.plates = [x for x in self.plates if x["id"] != src_pl["id"]]
+                                self.cross_file_undo.append({
+                                    "dst_wp": tgt_sess.working_path,
+                                    "dst_rev": tgt_sess.revision,
+                                    "src_sessions": [],
+                                    "restored_plates": [saved_rec],
+                                })
+                            sess = tgt_sess
+                            pref_pn = tgt_pl["plate_num"]
+                        else:
+                            tgt_sess, tgt_pl = self._ensure_plate_session_locked(tgt_pl["id"])
+                            res = tgt_sess.consolidate(
+                                plate_nums=[tgt_pl["plate_num"], src_pl["plate_num"]],
+                                spacing_mm=float(body.get("spacing_mm") or 4.0),
+                                add_brim=bool(body.get("add_brim", False)),
+                                auto_rotate=bool(body.get("auto_rotate", True)),
+                                split_by_material=bool(body.get("split_by_material", True)),
+                                split_by_color=bool(body.get("split_by_color", False)),
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            sess = tgt_sess
+                            pref_pn = tgt_pl["plate_num"]
+                    elif op == "consolidate":
+                        pids = body.get("plate_ids")
+                        part_ids_filter = body.get("part_ids")
+                        other_file_plates = [
+                            x for x in self.plates
+                            if x["file"] != sess.working_path and (not pids or x["id"] in set(pids))
+                        ] if not part_ids_filter else []
+                        total_before = len(self.plates) if not pids else len(pids)
+                        if other_file_plates:
+                            # Cross-.3mf Consolidate: import selected other-file plates onto the anchored plate's working .3mf, then pack!
+                            same_file_pnums = [
+                                x["plate_num"] for x in self.plates
+                                if x["file"] == sess.working_path and x["id"] in set(pids)
+                            ] if pids else None
+                            if same_file_pnums is not None and pn not in same_file_pnums:
+                                same_file_pnums.append(pn)
+                            sess.push_file_undo("Consolidate across %d plates" % total_before)
+                            saved_others = []
+                            src_sessions_to_sync = []
+                            other_ids = {x["id"] for x in other_file_plates}
+                            for opl in other_file_plates:
+                                osess, opl_ref = self._ensure_plate_session_locked(opl["id"])
+                                sess.import_from_3mf(
+                                    osess.working_path, opl_ref["plate_num"], pn,
+                                    auto_pack=False, push_undo=False,
+                                    bed_mm=bed_mm, exclude_mm=excl_mm,
+                                )
+                                remaining_in_other = [
+                                    x for x in self.plates
+                                    if x["file"] == osess.working_path and x["id"] not in other_ids
+                                ]
+                                if remaining_in_other:
+                                    osess.delete_plate(opl_ref["plate_num"])
+                                    if osess not in src_sessions_to_sync:
+                                        src_sessions_to_sync.append(osess)
+                                else:
+                                    saved_others.append({k: v for k, v in opl_ref.items() if not k.startswith("_")})
+                            self.plates = [x for x in self.plates if x["id"] not in other_ids]
+                            for osess in src_sessions_to_sync:
+                                self._sync_plates_after_edit_locked(osess, preferred_plate_num=None)
+                            res = sess.consolidate(
+                                plate_nums=same_file_pnums,
+                                spacing_mm=float(body.get("spacing_mm") or 4.0),
+                                add_brim=bool(body.get("add_brim", False)),
+                                auto_rotate=bool(body.get("auto_rotate", True)),
+                                split_by_material=bool(body.get("split_by_material", True)),
+                                split_by_color=bool(body.get("split_by_color", False)),
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            # Collapse intermediate snapshot so 1 Undo reverts the entire cross-file consolidation
+                            if len(sess.undo_stack) >= 2:
+                                sess.pop_undo_entry()
+                            self.cross_file_undo.append({
+                                "dst_wp": sess.working_path,
+                                "dst_rev": sess.revision,
+                                "src_sessions": src_sessions_to_sync,
+                                "restored_plates": saved_others,
+                            })
+                            res["plates_before"] = total_before
+                            pref_pn = (res.get("plate_nums") or [pn])[0]
+                        else:
+                            pnums = [x["plate_num"] for x in self.plates if x["file"] == sess.working_path and x["id"] in set(pids)] if pids else None
+                            res = sess.consolidate(
+                                plate_nums=pnums,
+                                part_ids=part_ids_filter,
+                                spacing_mm=float(body.get("spacing_mm") or 4.0),
+                                add_brim=bool(body.get("add_brim", False)),
+                                auto_rotate=bool(body.get("auto_rotate", True)),
+                                split_by_material=bool(body.get("split_by_material", True)),
+                                split_by_color=bool(body.get("split_by_color", False)),
+                                bed_mm=bed_mm, exclude_mm=excl_mm,
+                            )
+                            pref_pn = (res.get("plate_nums") or [pn])[0]
+                    elif op == "autofix":
+                        known_parts = self._known_parts_from_mesh(prev_mesh)
+                        pt_autofix = self._prime_tower_for_plate_locked(pl, prev_mesh, bed_mm=bed_mm)
+                        prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                        rev_before = sess.revision
+                        res = sess.autofix_plate(
+                            pn, issue_part_ids=body.get("part_ids"), bed_mm=bed_mm, exclude_mm=excl_mm,
+                            known_parts=known_parts, refresh_thumbs=(), defer_disk=True,
+                            prime_tower=pt_autofix, repack=bool(body.get("repack", False)),
+                            max_z_mm=self._printer_max_z_mm(pr),
+                        )
+                        pl["_cli_violations"] = None
+                        pl["_viol_cache"] = None
+                        if prev_snap is not None and sess.revision != rev_before:
+                            sess.attach_top_undo_meta(prev_snap)
+                        fast_mesh = self._transform_loaded_mesh_in_memory(prev_mesh, res.get("moved_objects"), bed_mm=bed_mm)
+                        if fast_mesh is not None:
+                            fast_xml_mesh = fast_mesh
+                            fast_xml_mode = True
+                        elif res.get("moved_objects"):
+                            post_flush_sess = sess
+                            bump_geom_rev = True
+                            fast_xml_mode = False
+                        elif prev_mesh is not None:
+                            fast_xml_mesh = prev_mesh
+                            fast_xml_mode = True
+                        pref_pn = pn
+                    elif op == "bed_type":
+                        prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                        rev_before = sess.revision
+                        res = sess.set_bed_type(body["bed_type"], defer_disk=True)
+                        if prev_snap is not None and sess.revision != rev_before:
+                            sess.attach_top_undo_meta(prev_snap)
+                        if prev_mesh is not None:
+                            fast_xml_mesh = self._apply_bed_type_in_memory(prev_mesh, body["bed_type"])
+                            fast_xml_mode = True
+                            fast_xml_all_plates = True
+                        for x in self.plates:
+                            if x.get("file") == sess.working_path:
+                                x["_bed_type"] = body["bed_type"]
+                        pref_pn = pn
+                    elif op == "prime_tower":
+                        prev_snap = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
+                        rev_before = sess.revision
+                        enabled = bool(body.get("enabled", True))
+                        res = sess.set_prime_tower(enabled, defer_disk=True)
+                        if prev_snap is not None and sess.revision != rev_before:
+                            sess.attach_top_undo_meta(prev_snap)
+                        if prev_mesh is not None:
+                            fast_xml_mesh = self._apply_prime_tower_in_memory(prev_mesh, enabled)
+                            fast_xml_mode = True
+                            fast_xml_all_plates = True
+                        pref_pn = pn
+                    elif op == "undo":
+                        xf = None
+                        if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
+                            xf = self.cross_file_undo.pop()
+                        pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
+                        top_meta = sess.undo_stack[-1].get("meta") if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
+                        top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                        cur_meta = (
+                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                            if top_asm_only
+                            else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                        )
+                        res = sess.undo(current_meta=cur_meta, defer_disk=True)
+                        if not res.get("ok"):
+                            return res
+                        restored_meta = res.pop("restored_meta", None)
+                        if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
+                            self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
+                        elif pin_snap is not None:
+                            self.state["pins"] = pin_snap
+                        if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
+                            fast_xml_mode = True
+                            fast_xml_assembly_only = True
+                        elif res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                            fast_xml_mesh = restored_meta["mesh"]
+                            fast_xml_mode = True
+                        elif res.get("kind") == "xml" and not xf:
+                            # XML undo on a different plate or without cached meta: flush outside lock before full sync
+                            post_flush_sess = sess
+                        if xf:
+                            for ss in xf.get("src_sessions") or []:
+                                ss.undo()
+                                self._sync_plates_after_edit_locked(ss, preferred_plate_num=None)
+                            for rrec in xf.get("restored_plates") or []:
+                                if not any(x["id"] == rrec["id"] for x in self.plates):
+                                    restored = dict(rrec)
+                                    restored.update({
+                                        "_loaded_mesh": None,
+                                        "_parsed_slice": None,
+                                        "_lint_report": None,
+                                        "_layer_cache": {},
+                                        "_slice_3d_cache": None,
+                                    })
+                                    self.plates.append(restored)
+                        pref_pn = pn
+                    elif op == "redo":
+                        top_meta = sess.redo_stack[-1].get("meta") if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
+                        top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                        cur_meta = (
+                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                            if top_asm_only
+                            else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                        )
+                        res = sess.redo(current_meta=cur_meta, defer_disk=True)
+                        if not res.get("ok"):
+                            return res
+                        restored_meta = res.pop("restored_meta", None)
+                        if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
+                            self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
+                        if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
+                            fast_xml_mode = True
+                            fast_xml_assembly_only = True
+                        elif res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
+                            fast_xml_mesh = restored_meta["mesh"]
+                            fast_xml_mode = True
+                        elif res.get("kind") == "xml":
+                            post_flush_sess = sess
+                        pref_pn = pn
+                    else:
+                        raise ValueError("unknown plate op: %s" % op)
 
-            if post_flush_sess is None:
-                edited_pids = self._finish_plate_edit_locked(
-                    op, sess, pl, res, pref_pn, preloaded_meshes,
-                    fast_xml_mode, fast_xml_mesh, fast_xml_all_plates,
-                    old_plate_id_by_pnum, pins_before_edit,
-                    fast_xml_assembly_only=fast_xml_assembly_only,
-                )
+                    if post_flush_sess is None:
+                        edited_pids = self._finish_plate_edit_locked(
+                            op, sess, pl, res, pref_pn, preloaded_meshes,
+                            fast_xml_mode, fast_xml_mesh, fast_xml_all_plates,
+                            old_plate_id_by_pnum, pins_before_edit,
+                            fast_xml_assembly_only=fast_xml_assembly_only,
+                        )
+            if retry_flush:
+                for s in retry_flush:
+                    s.flush_to_disk(wait=True)
+                continue
+            break
+        else:
+            raise RuntimeError("source plate session remained dirty during cross-file %s" % op)
 
         if post_flush_sess is not None:
             post_flush_sess.flush_to_disk(wait=True)
@@ -5334,7 +5349,7 @@ class WorkspaceHub:
         k_var = (len(fsi) // n_cfg_fils) if (n_cfg_fils > 0 and isinstance(fsi, list) and len(fsi) > n_cfg_fils and (len(fsi) % n_cfg_fils) == 0) else 1
 
         def _extract_slot_overrides(slot_idx):
-            if not cfg or (1 + slot_idx) >= len(diff_list):
+            if not cfg or slot_idx < 0 or (1 + slot_idx) >= len(diff_list):
                 return {}
             raw = diff_list[1 + slot_idx]
             if not isinstance(raw, str) or not raw.strip():
@@ -5389,12 +5404,19 @@ class WorkspaceHub:
                 if mat_cands:
                     prof = mat_cands[0]
             if prof:
-                slot_ov = _extract_slot_overrides(idx)
+                raw_midx = m.get("model_idx")
+                if raw_midx is not None:
+                    proj_idx = int(raw_midx)
+                elif m.get("filament_id") is not None:
+                    proj_idx = max(0, int(m.get("filament_id")) - 1)
+                else:
+                    proj_idx = idx
+                slot_ov = _extract_slot_overrides(proj_idx)
                 if slot_ov:
                     ov_sig = hashlib.sha256(json.dumps(slot_ov, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-                    out_fp = os.path.join(out_dir, "fil_%s_%d_%s.json" % (prof["id"][:32], idx, ov_sig))
+                    out_fp = os.path.join(out_dir, "fil_%s_%d_%s.json" % (prof["id"][:32], proj_idx, ov_sig))
                 else:
-                    out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], idx))
+                    out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], proj_idx))
                 filaments.write_resolved_filament_json(prof, out_fp, extra_overrides=slot_ov or None)
                 paths.append(out_fp)
             else:
@@ -6346,78 +6368,81 @@ class WorkspaceHub:
         return {"ok": True, "action": action, "result": res, "status": self.printer_mgr.get_status(pr, include_plug=True)}
 
     def start_print_job(self, body):
-        for _ in range(3):
+        req = None
+        pr = None
+        printer_id = None
+        for _ in range(5):
+            sess_to_flush = None
             with self.lock:
-                pl0 = self._active_plate_record_locked(body.get("plate_id"))
-                if not pl0:
+                pl = self._active_plate_record_locked(body.get("plate_id"))
+                if not pl:
                     raise ValueError("no active plate to print")
-                sess0 = self._session_for_file_locked(pl0["file"])
-                need_flush = bool(sess0 and sess0.is_dirty())
-            if not need_flush:
-                break
-            sess0.flush_to_disk(wait=True)
-        with self.lock:
-            pl = self._active_plate_record_locked(body.get("plate_id"))
-            if not pl:
-                raise ValueError("no active plate to print")
-            f = pl["file"]
-            pn = pl["plate_num"]
-            src_key = self.plate_source_map.get(f, f)
-            sess = self.plate_sessions.get(src_key)
-            skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
-            proj_cfg = None
-            if sess is not None:
-                try:
-                    _, _, _, _, proj_cfg = sess._read_xml_state()
-                except Exception:
+                f = pl["file"]
+                pn = pl["plate_num"]
+                sess = self._session_for_file_locked(f)
+                if sess is not None and sess.is_dirty():
+                    sess_to_flush = sess
+                else:
+                    skip_objs = sess.get_skip_object_ids(pn) if sess else []
+                    bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
                     proj_cfg = None
-            print_sig = self._slice_source_sig_locked(f)
-            mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
-            parts = (mesh or {}).get("parts") or []
-            printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
-            pr = self.printer_mgr.get(printer_id)
-            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-            excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
-            max_z_mm = self._printer_max_z_mm(pr)
-            pr_model = str((pr or {}).get("model") or "").strip().upper()
-            pt_print = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
-            viols = layout.detect_plate_violations(
-                parts,
-                bed_mm=bed_mm,
-                exclude_mm=excl_mm,
-                prime_tower=pt_print,
-                max_z_mm=max_z_mm,
-                printer_model=pr_model,
-            )
-            cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=printer_id)
-            known_blocking = list(viols)
-            if cached_sum:
-                known_blocking.extend(e for e in (cached_sum.get("blocking_errors") or ()) if e["id"] not in {v["id"] for v in viols})
+                    if sess is not None:
+                        try:
+                            _, _, _, _, proj_cfg = sess._read_xml_state()
+                        except Exception:
+                            proj_cfg = None
+                    print_sig = self._slice_source_sig_locked(f)
+                    mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
+                    parts = (mesh or {}).get("parts") or []
+                    printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+                    pr = self.printer_mgr.get(printer_id)
+                    bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
+                    excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+                    max_z_mm = self._printer_max_z_mm(pr)
+                    pr_model = str((pr or {}).get("model") or "").strip().upper()
+                    pt_print = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
+                    viols = layout.detect_plate_violations(
+                        parts,
+                        bed_mm=bed_mm,
+                        exclude_mm=excl_mm,
+                        prime_tower=pt_print,
+                        max_z_mm=max_z_mm,
+                        printer_model=pr_model,
+                    )
+                    cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=printer_id)
+                    known_blocking = list(viols)
+                    if cached_sum:
+                        known_blocking.extend(e for e in (cached_sum.get("blocking_errors") or ()) if e["id"] not in {v["id"] for v in viols})
 
-            mapping = body.get("mapping") or []
-            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
-            snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
-            req = {
-                "plate_id": pl["id"],
-                "plate_label": f"Plate {pn}",
-                "printer_id": printer_id,
-                "printer_model": str((pr or {}).get("model") or "").strip().upper(),
-                "bed_mm": list(bed_mm),
-                "exclude_mm": list(excl_mm),
-                "prime_tower": pt_print,
-                "plate_num": pn,
-                "print_sig": print_sig,
-                "bed_type": bed_type,
-                "source_3mf": snap_src,
-                "live_source_3mf": f,
-                "mapping": mapping,
-                "options": body.get("options") or {},
-                "skip_objects": skip_objs,
-                "resolved_filament_profiles": prof_paths,
-                "blocking_errors": known_blocking,
-                "dry_run": bool(body.get("dry_run", False)),
-            }
+                    mapping = body.get("mapping") or []
+                    prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
+                    snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
+                    req = {
+                        "plate_id": pl["id"],
+                        "plate_label": f"Plate {pn}",
+                        "printer_id": printer_id,
+                        "printer_model": str((pr or {}).get("model") or "").strip().upper(),
+                        "bed_mm": list(bed_mm),
+                        "exclude_mm": list(excl_mm),
+                        "prime_tower": pt_print,
+                        "plate_num": pn,
+                        "print_sig": print_sig,
+                        "bed_type": bed_type,
+                        "source_3mf": snap_src,
+                        "live_source_3mf": f,
+                        "mapping": mapping,
+                        "options": body.get("options") or {},
+                        "skip_objects": skip_objs,
+                        "resolved_filament_profiles": prof_paths,
+                        "blocking_errors": known_blocking,
+                        "dry_run": bool(body.get("dry_run", False)),
+                    }
+            if sess_to_flush is not None:
+                sess_to_flush.flush_to_disk(wait=True)
+                continue
+            break
+        if req is None:
+            raise RuntimeError("plate session remained dirty while preparing print job")
         opts = body.get("options") or {}
         if isinstance(opts.get("video"), dict):
             vm, _ = print_pipeline.compute_video_mode(

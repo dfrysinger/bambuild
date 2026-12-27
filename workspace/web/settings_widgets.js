@@ -122,12 +122,35 @@ export function preserveListShape(cur, scalarVal, field) {
   return s;
 }
 
+export function updateSlotArrayValue(cur, count, idx, v) {
+  const n = Math.max(1, Number(count) || 1);
+  const slot = Math.max(0, Number(idx) || 0);
+  const valStr = String(v ?? '');
+  if (Array.isArray(cur)) {
+    const next = cur.map(String);
+    if (next.length > n && next.length % n === 0) {
+      const stride = next.length / n;
+      for (let k = 0; k < stride; k += 1) {
+        next[slot * stride + k] = valStr;
+      }
+      return next;
+    }
+    while (next.length < n) next.push(next[0] ?? '0');
+    next[slot] = valStr;
+    return next;
+  }
+  const next = new Array(n).fill(normalizeScalar(cur));
+  next[slot] = valStr;
+  return next;
+}
+
 function renderPerFilamentArrayWidget(field, val, context) {
   const fils = Array.isArray(context?.filaments) && context.filaments.length
     ? context.filaments
     : [{ index: 0, slot_num: 1, color: '#888888', type: 'PLA', name: 'Filament 1' }];
   const arr = Array.isArray(val) ? val : [normalizeScalar(val)];
   const count = Math.max(1, fils.length);
+  const stride = (arr.length > count && arr.length % count === 0) ? (arr.length / count) : 1;
   const elemIsNum = field.elem_type === 'int' || field.elem_type === 'float';
   const step = field.step ?? (field.elem_type === 'int' ? 1 : 0.05);
   const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}</span>` : '';
@@ -136,7 +159,8 @@ function renderPerFilamentArrayWidget(field, val, context) {
   for (let i = 0; i < count; i += 1) {
     const f = fils[i] || { slot_num: i + 1, color: '#888888', type: 'PLA', name: `Slot ${i + 1}` };
     const col = safeCssColor(f.color, '#888888');
-    const v = arr[i] != null ? String(arr[i]) : (arr[0] != null ? String(arr[0]) : '');
+    const slotIdx = i * stride;
+    const v = arr[slotIdx] != null ? String(arr[slotIdx]) : (arr[0] != null ? String(arr[0]) : '');
     cells.push(
       `<label class="ss-ext-cell" title="${escHtml(f.name || f.type)}">`
       + `<span class="ss-ext-dot" style="background:${col}"></span>`
@@ -151,13 +175,15 @@ function renderPerFilamentArrayWidget(field, val, context) {
 function renderPerExtruderArrayWidget(field, val, context) {
   const count = Math.max(1, Number(context?.nozzleCount) || 1);
   const arr = Array.isArray(val) ? val : [normalizeScalar(val)];
+  const stride = (arr.length > count && arr.length % count === 0) ? (arr.length / count) : 1;
   const elemIsNum = field.elem_type === 'int' || field.elem_type === 'float';
   const step = field.step ?? (field.elem_type === 'int' ? 1 : 0.05);
   const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}</span>` : '';
 
   const cells = [];
   for (let i = 0; i < count; i += 1) {
-    const v = arr[i] != null ? String(arr[i]) : (arr[0] != null ? String(arr[0]) : '');
+    const slotIdx = i * stride;
+    const v = arr[slotIdx] != null ? String(arr[slotIdx]) : (arr[0] != null ? String(arr[0]) : '');
     const lbl = count > 1 ? `E${i + 1}` : 'Nozzle';
     cells.push(
       `<label class="ss-ext-cell" title="Extruder ${i + 1}">`
@@ -294,8 +320,6 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     } else if (el.classList.contains('ss-inp-arr')) {
       const count = Math.max(1, Number(el.dataset.count) || 1);
       const cur = getValue(key, el);
-      const next = Array.isArray(cur) ? cur.slice(0, count).map(String) : new Array(count).fill(normalizeScalar(cur));
-      while (next.length < count) next.push(next[0] ?? '0');
       const idx = Number(el.dataset.idx) || 0;
       let v = el.value.trim();
       if (field?.elem_type === 'int' || field?.elem_type === 'float') {
@@ -306,8 +330,7 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
           v = field.elem_type === 'int' ? String(Math.round(n)) : String(Number(n.toFixed(4)));
         }
       }
-      next[idx] = v;
-      onCommit(key, next, el);
+      onCommit(key, updateSlotArrayValue(cur, count, idx, v), el);
     } else if (el.classList.contains('ss-inp-mat')) {
       const total = Number(el.dataset.total) || 1;
       const cur = getValue(key, el);

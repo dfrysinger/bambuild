@@ -102,10 +102,26 @@ class SecurityAndSafetyTest(unittest.TestCase):
     # ---------- 1. Path Policy & Origin/CSRF ----------
 
     def test_path_policy_blocks_sensitive_paths_and_allows_temp_and_home_projects(self):
-        # fs_list blocks sensitive system & user dirs
-        for bad in ("/etc", "/etc/passwd", "~/.ssh", "~/.ssh/id_rsa", "~/.config/bambu-printer"):
+        # fs_list blocks sensitive system & user dirs (including mixed-case on macOS APFS)
+        for bad in (
+            "/etc", "/etc/passwd", "/ETC/passwd",
+            "~/.ssh", "~/.ssh/id_rsa", "~/.SSH/id_rsa",
+            "~/.AWS/credentials",
+            "~/.config/bambu-printer", "~/.config/BAMBU-PRINTER/cloud-status.json",
+        ):
             code, _ = self._req("GET", "/api/fs/list?path=" + urllib.parse.quote(bad, safe=""))
             self.assertEqual(code, 403, f"expected 403 for fs/list path={bad!r}, got {code}")
+
+        # HTTP project-open routes reject sensitive host paths with 403
+        for bad in ("/etc/passwd", "~/.ssh/id_rsa", "~/.SSH/id_rsa", "~/.config/BAMBU-PRINTER/cloud-status.json"):
+            code1, _ = self._req("POST", "/api/open", body={"file": bad})
+            self.assertEqual(code1, 403, f"expected 403 for /api/open file={bad!r}, got {code1}")
+            code2, _ = self._req("POST", "/api/projects/open", body={"path": bad})
+            self.assertEqual(code2, 403, f"expected 403 for /api/projects/open path={bad!r}, got {code2}")
+
+        # Opening a project does NOT auto-expand validate_host_path to arbitrary directories outside allowed roots
+        with self.assertRaises(http_routes.HostPathDeniedError):
+            self.hub.validate_host_path("/opt/unauthorized/project.3mf", purpose="read")
 
         # fs_list allows legitimate temp directory
         code, raw = self._req("GET", "/api/fs/list?path=" + urllib.parse.quote(self.td, safe=""))
@@ -154,21 +170,31 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(ok_pal))
 
     def test_origin_csrf_blocks_cross_origin_and_allows_loopback_or_cli(self):
-        # Cross-origin POST/PUT/DELETE rejected with 403
-        code, _ = self._req("POST", "/api/state", body={"mode": "print"}, headers={"Origin": "https://evil.example"})
-        self.assertEqual(code, 403)
-        code, _ = self._req("POST", "/api/state", body={"mode": "print"}, headers={"Origin": "null"})
-        self.assertEqual(code, 403)
+        # Cross-origin & cross-port POST/PUT/DELETE rejected with 403
+        for bad_hdrs in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": "http://localhost:3000"},
+            {"Origin": "http://127.0.0.1:9000"},
+            {"Origin": "http://myhost:9000", "Host": "myhost:8012"},
+            {"Origin": "http://myhost", "Host": "myhost:8012"},
+            {"Origin": "http://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
+        ):
+            code, _ = self._req("POST", "/api/state", body={"mode": "print"}, headers=bad_hdrs)
+            self.assertEqual(code, 403, f"expected 403 for headers={bad_hdrs!r}, got {code}")
         code, _ = self._req("DELETE", "/api/pins/P999", headers={"Origin": "https://evil.example"})
         self.assertEqual(code, 403)
         code, _ = self._req("PUT", "/api/state", body={}, headers={"Origin": "https://evil.example"})
         self.assertEqual(code, 403)
 
-        # Same-origin / loopback / no-Origin succeed
+        # Same-origin (host+port), same-port loopback alias, HTTPS proxy default-port, and CLI (no Origin) succeed
         for hdrs in (
             {},
             {"Origin": f"http://127.0.0.1:{self.port}"},
             {"Origin": f"http://localhost:{self.port}"},
+            {"Origin": "http://myhost:8012", "Host": "myhost:8012"},
+            {"Origin": "https://proxy.example.test", "Host": "proxy.example.test"},
+            {"Origin": "https://proxy.example.test", "X-Forwarded-Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
         ):
             code, raw = self._req("POST", "/api/state", body={"show_seams": True}, headers=hdrs)
             self.assertEqual(code, 200, f"expected 200 for headers={hdrs!r}, got {code}")
@@ -280,11 +306,13 @@ class SecurityAndSafetyTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected ValueError for object key {bad_key!r}"):
                 sess.update_slicer_settings({bad_key: "1"}, scope="object", object_id="1", defer_disk=False)
 
-        # Protected hardware/machine keys rejected
+        # Protected hardware/machine keys rejected (full shared PROTECTED_HARDWARE_KEYS SSOT)
         for bad_key in (
             "printer_model", "model_id", "bed_model", "printer_structure",
             "printable_area", "printable_height", "bed_exclude_area",
             "extruder_offset", "extruder_printable_area", "extruder_variant_list",
+            "ams_nozzle_idx", "default_filament_profile",
+            "bottom_texture_rect", "default_wipe_tower_pos", "best_object_pos",
         ):
             with self.assertRaises(ValueError, msg=f"expected ValueError for protected key {bad_key!r}"):
                 sess.update_slicer_settings({bad_key: "tampered"}, scope="project", defer_disk=False)

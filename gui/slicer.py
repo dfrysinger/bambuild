@@ -606,6 +606,42 @@ def _parse_diff_slot(diff_list, idx):
     return {tok.strip() for tok in raw.split(";") if tok.strip()}
 
 
+_PORTABLE_RETARGET_MACHINE_PREFIXES = (
+    "retraction_", "retract_", "deretraction_", "z_hop", "wipe",
+)
+
+
+def _is_portable_retarget_machine_key(mk):
+    """True only for portable user-tuned machine keys safe to carry across different printer models."""
+    if not isinstance(mk, str) or not mk:
+        return False
+    if mk in _PROTECTED_RETARGET_MACHINE_KEYS or _is_stale_runtime_machine_key(mk):
+        return False
+    low = mk.lower()
+    if low.endswith("_gcode") or "gcode" in low:
+        return False
+    if low.startswith(("machine_max_", "extruder_", "printer_", "printable_", "bed_")):
+        return False
+    return low.startswith(_PORTABLE_RETARGET_MACHINE_PREFIXES)
+
+
+def _filament_slot_values_equal(slot_slice, preset_val):
+    """Compare a filament slot's full variant slice against a preset default (variant-aware)."""
+    if isinstance(preset_val, list):
+        pv = [str(x) for x in preset_val]
+        if len(slot_slice) == len(pv):
+            return slot_slice == pv
+        if len(slot_slice) == 1:
+            return bool(pv) and slot_slice[0] == pv[0]
+        if len(pv) == 1:
+            return bool(slot_slice) and all(x == pv[0] for x in slot_slice)
+        if len(pv) >= len(slot_slice):
+            return slot_slice == pv[:len(slot_slice)]
+        return False
+    ps = "" if preset_val is None else str(preset_val)
+    return bool(slot_slice) and all(x == ps for x in slot_slice)
+
+
 def _norm_setting_values_equal(a, b):
     """Compare two slicer config values treating scalar vs uniform list (Bambu 2.9+) as equal."""
     if a == b:
@@ -813,7 +849,8 @@ def _retarget_multiplate_model_xml(model_bytes, ms_bytes, old_bed, new_bed):
 
 
 def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, bed_mm=None,
-                                  exclude_mm=None, prime_tower=None, load_settings=None):
+                                  exclude_mm=None, prime_tower=None, load_settings=None,
+                                  effective_bed_type=None):
     """Retarget a temp copy of a .3mf to the selected printer's bed/exclusion/machine profile.
 
     Crucial BambuStudio CLI behavior: passing `--load-settings <smaller machine>.json` against a
@@ -827,15 +864,32 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     if not is_3mf or (not printer_model and not bed_mm):
         return path, load_settings
 
+    plate_bed_xml = None
     try:
         with zipfile.ZipFile(path, "r") as z:
-            if "Metadata/project_settings.config" not in z.namelist():
+            znames = set(z.namelist())
+            if "Metadata/project_settings.config" not in znames:
                 return path, load_settings
             cfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+            if not effective_bed_type and "Metadata/model_settings.config" in znames:
+                try:
+                    ms_root = ET.fromstring(z.read("Metadata/model_settings.config"))
+                    for idx_p, pl_el in enumerate(ms_root.findall("plate"), 1):
+                        pid_m = next((m for m in pl_el.findall("metadata") if m.get("key") == "plater_id"), None)
+                        p_id = int(pid_m.get("value")) if (pid_m is not None and pid_m.get("value")) else idx_p
+                        if p_id == int(cli_plate or 1):
+                            bt_m = next((m for m in pl_el.findall("metadata") if m.get("key") == "curr_bed_type"), None)
+                            if bt_m is not None and (bt_m.get("value") or "").strip():
+                                plate_bed_xml = bt_m.get("value").strip()
+                            break
+                except (ET.ParseError, ValueError):
+                    pass
     except Exception:
         return path, load_settings
     if not isinstance(cfg, dict):
         return path, load_settings
+
+    eff_bed = (str(effective_bed_type).strip() if effective_bed_type else "") or plate_bed_xml or None
 
     target_model = normalize_printer_model(printer_model)
     embedded_model = normalize_printer_model(cfg.get("printer_model") or cfg.get("printer_settings_id"))
@@ -945,13 +999,14 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         if proc_name:
             new_cfg["print_settings_id"] = proc_name
 
-        # Preserve user-modified non-hardware machine overrides from different_settings_to_system[-1]
+        # Preserve ONLY portable user-tuned machine overrides from different_settings_to_system[-1]
+        # (never carry source printer *_gcode or kinematic/hardware limits across printer models!)
         diff_list = cfg.get("different_settings_to_system") if isinstance(cfg.get("different_settings_to_system"), list) else []
         orig_fils = cfg.get("filament_settings_id")
         n_orig_fils = len(orig_fils) if isinstance(orig_fils, list) else 0
         if len(diff_list) >= 2 + n_orig_fils:
             for mk in sorted(_parse_diff_slot(diff_list, -1)):
-                if mk in _PROTECTED_RETARGET_MACHINE_KEYS or _is_stale_runtime_machine_key(mk) or mk not in cfg:
+                if not _is_portable_retarget_machine_key(mk) or mk not in cfg:
                     continue
                 mv = _clamp_thermal_value(mk, cfg[mk], target_model)
                 if mk in mchain:
@@ -1062,6 +1117,9 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     if new_wy is not None:
         new_cfg["wipe_tower_y"] = new_wy
 
+    if eff_bed:
+        new_cfg["curr_bed_type"] = eff_bed
+
     retargeted_path = os.path.join(out_dir, "_cli_target_printer.3mf")
     cfg_bytes = json.dumps(new_cfg, indent=2).encode("utf-8")
     overrides = {"Metadata/project_settings.config": cfg_bytes}
@@ -1109,8 +1167,9 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
         if not has_process_setting and proc_name and proc_path and os.path.isfile(proc_path):
             flat_proc = os.path.join(out_dir, "_retarget_%s.json" % proc_name)
             proc_ov = dict(p_ov)
-            if new_cfg.get("curr_bed_type"):
-                proc_ov["curr_bed_type"] = new_cfg["curr_bed_type"]
+            final_bed = eff_bed or new_cfg.get("curr_bed_type")
+            if final_bed:
+                proc_ov["curr_bed_type"] = final_bed
             if new_cfg.get("enable_prime_tower") is not None:
                 proc_ov["enable_prime_tower"] = str(new_cfg["enable_prime_tower"])
             written_p = _write_flattened_bambu_preset(
@@ -1158,14 +1217,14 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
     fsi = cfg.get("filament_self_index")
     k_var = (len(fsi) // n_fils) if (n_fils > 0 and isinstance(fsi, list) and len(fsi) > n_fils and (len(fsi) % n_fils) == 0) else 1
 
-    def _slot_val(raw_v, slot_i):
+    def _slot_slice(raw_v, slot_i):
         if isinstance(raw_v, list):
             if k_var > 1 and len(raw_v) == n_fils * k_var:
-                return raw_v[slot_i * k_var]
+                return [str(x) for x in raw_v[slot_i * k_var : (slot_i + 1) * k_var]]
             if slot_i < len(raw_v):
-                return raw_v[slot_i]
-            return raw_v[0] if raw_v else ""
-        return raw_v
+                return [str(raw_v[slot_i])]
+            return [str(raw_v[0])] if raw_v else [""]
+        return ["" if raw_v is None else str(raw_v)]
 
     raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
     raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
@@ -1186,25 +1245,27 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
             for fk, src_v in src_fchain.items():
                 if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
                     continue
-                sv = _slot_val(cfg[fk], idx)
-                if not _norm_setting_values_equal(sv, src_v):
+                ss = _slot_slice(cfg[fk], idx)
+                if not _filament_slot_values_equal(ss, src_v):
                     slot_keys.add(fk)
         else:
             for fk in _FALLBACK_FILAMENT_USER_KEYS:
                 if fk in cfg and fk in tgt_fchain:
-                    sv = _slot_val(cfg[fk], idx)
-                    if not _norm_setting_values_equal(sv, tgt_fchain[fk]):
+                    ss = _slot_slice(cfg[fk], idx)
+                    if not _filament_slot_values_equal(ss, tgt_fchain[fk]):
                         slot_keys.add(fk)
 
         ov = {}
         for fk in sorted(slot_keys):
             if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
                 continue
-            sv = _clamp_thermal_value(fk, _slot_val(cfg[fk], idx), target_model)
+            ss = _slot_slice(cfg[fk], idx)
+            sv_raw = ss if len(ss) > 1 else (ss[0] if ss else "")
+            sv = _clamp_thermal_value(fk, sv_raw, target_model)
             if fk in tgt_fchain:
                 ov[fk] = _match_list_shape(sv, tgt_fchain[fk])
             else:
-                ov[fk] = [str(sv)] if isinstance(cfg[fk], list) else sv
+                ov[fk] = (list(sv) if isinstance(sv, list) else [str(sv)]) if isinstance(cfg[fk], list) else sv
         if idx < len(raw_cols) and raw_cols[idx]:
             ov["default_filament_colour"] = [raw_cols[idx]]
             ov["filament_colour"] = [raw_cols[idx]]
@@ -1414,6 +1475,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
     if expected_bed_type:
         _validate_bed_type_value(expected_bed_type, valid_bed_types, "expected_bed_type")
 
+    effective_bed = expected_bed_type
     is_3mf = str(path).lower().endswith(".3mf")
     if is_3mf:
         try:
@@ -1438,6 +1500,15 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
                                 break
                     except (ET.ParseError, ValueError):
                         pass
+                if plate_bed:
+                    _validate_bed_type_value(plate_bed, valid_bed_types, "curr_bed_type")
+                    if expected_bed_type and plate_bed != expected_bed_type:
+                        raise SlicerError(
+                            "embedded curr_bed_type %r does not match expected %r"
+                            % (plate_bed, expected_bed_type),
+                            exit_code=64,
+                        )
+                    effective_bed = plate_bed
                 if "Metadata/project_settings.config" in znames:
                     raw_cfg = zin.read("Metadata/project_settings.config").decode("utf-8", errors="replace")
                     cfg = json.loads(raw_cfg)
@@ -1452,6 +1523,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
                                     % (embedded_str, expected_bed_type),
                                     exit_code=64,
                                 )
+                            effective_bed = embedded_str
         except SlicerError:
             raise
         except (ValueError, zipfile.BadZipFile, OSError) as exc:
@@ -1463,7 +1535,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         work_dir,
         load_settings=load_settings,
         load_filaments=load_filaments,
-        default_bed_type=expected_bed_type,
+        default_bed_type=effective_bed,
         printer_model=printer_model,
     )
     pre_retarget_path = cli_input_path
@@ -1476,6 +1548,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         exclude_mm=exclude_mm,
         prime_tower=prime_tower,
         load_settings=eff_settings,
+        effective_bed_type=effective_bed,
     )
     if cli_input_path != pre_retarget_path and not eff_filaments:
         eff_filaments = _retarget_filaments_for_cli(
