@@ -2997,25 +2997,67 @@ class PlateWorkingSession:
                     pass
         return {"ok": True, "deleted": norm, "revision": rev}
 
-    def get_slicer_settings(self, query=None, keys=None, object_id=None):
-        """Read project-level `Metadata/project_settings.config` or per-object `model_settings.config` overrides."""
+    _STRUCTURAL_XML_META_KEYS = frozenset({
+        "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
+        "top_file", "pick_file", "pattern_bbox_file", "name", "extruder", "source_file",
+        "source_object_id", "source_volume_id", "source_offset_x", "source_offset_y", "source_offset_z",
+        "matrix", "mesh_stat", "bam_origin", "bam_parked", "bam_hidden",
+    })
+
+    def _find_scope_el(self, ms_root, scope, plate_num=1, object_id=None, part_id=None):
+        if ms_root is None:
+            raise ValueError("Metadata/model_settings.config missing")
+        if scope == "plate":
+            for i, pl in enumerate(ms_root.findall("plate"), 1):
+                if int(_get_meta(pl, "plater_id", i)) == int(plate_num):
+                    return pl
+            raise ValueError("plate %s not found in model_settings.config" % plate_num)
+        oid = str(object_id or "").strip()
+        if not oid:
+            raise ValueError("object_id is required for scope %r" % scope)
+        obj_el = next((o for o in ms_root.findall("object") if str(o.get("id") or "") == oid), None)
+        if obj_el is None:
+            raise ValueError("object %r not found in model_settings.config" % oid)
+        if scope == "object":
+            return obj_el
+        if scope == "part":
+            spid = str(part_id or "").strip()
+            if not spid:
+                raise ValueError("part_id is required for scope 'part'")
+            pt_el = next((pt for pt in obj_el.findall("part") if str(pt.get("id") or "") == spid), None)
+            if pt_el is None:
+                raise ValueError("part %r not found on object %r" % (spid, oid))
+            return pt_el
+        raise ValueError("unsupported settings scope: %r" % scope)
+
+    def _extract_xml_settings(self, el):
+        out = {}
+        if el is None:
+            return out
+        for m in el.findall("metadata"):
+            k = m.get("key")
+            if k and k not in self._STRUCTURAL_XML_META_KEYS:
+                out[k] = m.get("value")
+        return out
+
+    def get_slicer_settings(self, query=None, keys=None, object_id=None, scope=None, plate_num=1, part_id=None):
+        """Read slicer settings at project, plate, object, or part scope."""
         _, _, _, ms_root, cfg = self._read_xml_state()
         cfg = cfg if isinstance(cfg, dict) else {}
-        if object_id is not None and str(object_id).strip():
-            oid = str(object_id).strip()
-            obj_el = next((o for o in (ms_root.findall("object") if ms_root is not None else ()) if str(o.get("id") or "") == oid), None)
-            if obj_el is None:
-                raise ValueError("object %r not found in model_settings.config" % oid)
-            obj_meta = {}
-            for m in obj_el.findall("metadata"):
-                k = m.get("key")
-                if k:
-                    obj_meta[k] = m.get("value")
-            src = obj_meta
-            scope = "object"
-        else:
+        eff_scope = str(scope or "").strip().lower()
+        if not eff_scope:
+            if object_id is not None and str(object_id).strip():
+                eff_scope = "part" if (part_id is not None and str(part_id).strip()) else "object"
+            else:
+                eff_scope = "project"
+
+        if eff_scope in ("plate", "object", "part"):
+            el = self._find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)
+            src = self._extract_xml_settings(el)
+        elif eff_scope == "project":
             src = cfg
-            scope = "project"
+        else:
+            raise ValueError("unsupported settings scope: %r" % eff_scope)
 
         out = {}
         key_set = set(str(k) for k in keys) if keys else None
@@ -3028,44 +3070,168 @@ class PlateWorkingSession:
             out[k] = v
         return {
             "ok": True,
-            "scope": scope,
+            "scope": eff_scope,
+            "plate_num": int(plate_num) if eff_scope == "plate" else None,
             "object_id": str(object_id) if object_id is not None else None,
+            "part_id": str(part_id) if part_id is not None else None,
             "count": len(out),
             "total_keys": len(src),
             "settings": out,
         }
 
-    def update_slicer_settings(self, settings, object_id=None, defer_disk=True):
-        """Patch any Bambu Studio slicer settings in project_settings.config or per-object model_settings.config."""
+    def get_effective_slicer_state(self, plate_num=1, object_id=None, part_id=None, preset_defaults=None):
+        """Return full 4-tier cascade (Preset -> Project -> Plate -> Object -> Part), diffs, and child overrides."""
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg = dict(cfg) if isinstance(cfg, dict) else {}
+        pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
+
+        # Project-level modified keys (diff against preset_defaults union different_settings_to_system)
+        diff_list = cfg.get("different_settings_to_system")
+        diff_set = set()
+        if isinstance(diff_list, list):
+            for entry in diff_list:
+                if isinstance(entry, str):
+                    for tok in entry.split(";"):
+                        ts = tok.strip()
+                        if ts:
+                            diff_set.add(ts)
+        for k, dv in pdefs.items():
+            if k in cfg and str(cfg[k]) != str(dv):
+                diff_set.add(k)
+
+        plate_ov = {}
+        obj_ov = {}
+        part_ov = {}
+        child_overrides = {}  # key -> list of child override descriptors
+
+        if ms_root is not None:
+            for i, pl in enumerate(ms_root.findall("plate"), 1):
+                pnum = int(_get_meta(pl, "plater_id", i))
+                pm = self._extract_xml_settings(pl)
+                if pnum == int(plate_num):
+                    plate_ov = pm
+                pname = _get_meta(pl, "plater_name") or ("Plate %d" % pnum)
+                for k, v in pm.items():
+                    child_overrides.setdefault(k, []).append({
+                        "scope": "plate", "plate_num": pnum, "name": pname, "value": v,
+                    })
+
+            for obj_el in ms_root.findall("object"):
+                oid = str(obj_el.get("id") or "")
+                oname = _get_meta(obj_el, "name") or ("Object %s" % oid)
+                om = self._extract_xml_settings(obj_el)
+                if object_id is not None and str(object_id) == oid:
+                    obj_ov = om
+                for k, v in om.items():
+                    child_overrides.setdefault(k, []).append({
+                        "scope": "object", "object_id": oid, "name": oname, "value": v,
+                    })
+                for pt_el in obj_el.findall("part"):
+                    spid = str(pt_el.get("id") or "")
+                    ptname = _get_meta(pt_el, "name") or ("%s / Part %s" % (oname, spid))
+                    ptm = self._extract_xml_settings(pt_el)
+                    if object_id is not None and str(object_id) == oid and part_id is not None and str(part_id) == spid:
+                        part_ov = ptm
+                    for k, v in ptm.items():
+                        child_overrides.setdefault(k, []).append({
+                            "scope": "part", "object_id": oid, "part_id": spid, "name": ptname, "value": v,
+                        })
+
+        # Build filament slot descriptors for per-extruder & flush matrix editors
+        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+        ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
+        n_fil = max(len(fcols), len(ftypes), len(fids), 1)
+        filaments_info = []
+        for idx in range(n_fil):
+            filaments_info.append({
+                "index": idx,
+                "slot_num": idx + 1,
+                "color": (fcols[idx] if idx < len(fcols) else "#888888") or "#888888",
+                "type": (ftypes[idx] if idx < len(ftypes) else "PLA") or "PLA",
+                "name": (fids[idx] if idx < len(fids) else ("Filament %d" % (idx + 1))) or ("Filament %d" % (idx + 1)),
+            })
+
+        return {
+            "ok": True,
+            "preset_id": str(cfg.get("print_settings_id") or ""),
+            "printer_settings_id": str(cfg.get("printer_settings_id") or ""),
+            "preset_defaults": pdefs,
+            "project": cfg,
+            "project_modified": sorted(diff_set),
+            "plate_num": int(plate_num),
+            "plate": plate_ov,
+            "object_id": str(object_id) if object_id is not None else None,
+            "object": obj_ov,
+            "part_id": str(part_id) if part_id is not None else None,
+            "part": part_ov,
+            "child_overrides": child_overrides,
+            "filaments": filaments_info,
+        }
+
+    def update_slicer_settings(
+        self,
+        settings,
+        object_id=None,
+        scope=None,
+        plate_num=1,
+        part_id=None,
+        preset_defaults=None,
+        defer_disk=True,
+    ):
+        """Patch slicer settings at project, plate, object, or part scope with Undo/Redo & diff tracking."""
         if not isinstance(settings, dict) or not settings:
             raise ValueError("settings must be a non-empty JSON object")
         _, _, _, ms_root, cfg = self._read_xml_state()
         cfg = dict(cfg) if isinstance(cfg, dict) else {}
         plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)] if ms_root is not None else []
 
-        if object_id is not None and str(object_id).strip():
-            oid = str(object_id).strip()
-            obj_el = next((o for o in ms_root.findall("object") if str(o.get("id") or "") == oid), None)
-            if obj_el is None:
-                raise ValueError("object %r not found in model_settings.config" % oid)
+        eff_scope = str(scope or "").strip().lower()
+        if not eff_scope:
+            if object_id is not None and str(object_id).strip():
+                eff_scope = "part" if (part_id is not None and str(part_id).strip()) else "object"
+            else:
+                eff_scope = "project"
+
+        if eff_scope in ("plate", "object", "part"):
+            el = self._find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)
             updated_keys = []
             for k, v in settings.items():
                 ks = str(k).strip()
                 if not ks:
                     continue
                 if v is None:
-                    _del_meta(obj_el, ks)
+                    _del_meta(el, ks)
                 else:
-                    _set_meta(obj_el, ks, str(v))
+                    _set_meta(el, ks, str(v))
                 updated_keys.append(ks)
+            inv_plates = [int(plate_num)] if eff_scope == "plate" else (plate_nums or None)
             rev = self._commit_xml(
-                "Update object %s settings" % oid,
+                "Update %s settings (%d)" % (eff_scope, len(updated_keys)),
                 ms_root=ms_root,
-                invalidate_plates=plate_nums or None,
+                invalidate_plates=inv_plates,
                 defer_disk=defer_disk,
                 structural=False,
             )
-            return {"ok": True, "scope": "object", "object_id": oid, "updated_keys": updated_keys, "revision": rev}
+            return {
+                "ok": True,
+                "scope": eff_scope,
+                "plate_num": int(plate_num) if eff_scope == "plate" else None,
+                "object_id": str(object_id) if object_id is not None else None,
+                "part_id": str(part_id) if part_id is not None else None,
+                "updated_keys": updated_keys,
+                "revision": rev,
+            }
+
+        if eff_scope != "project":
+            raise ValueError("unsupported settings scope: %r" % eff_scope)
+
+        pdefs = preset_defaults if isinstance(preset_defaults, dict) else {}
+        diff_list = list(cfg.get("different_settings_to_system") or [])
+        if not diff_list:
+            diff_list = [""]
+        proc_diffs = [x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()]
+        proc_diff_set = set(proc_diffs)
 
         updated_keys = []
         for k, v in settings.items():
@@ -3073,10 +3239,22 @@ class PlateWorkingSession:
             if not ks:
                 continue
             if v is None:
-                cfg.pop(ks, None)
+                if ks in pdefs:
+                    cfg[ks] = pdefs[ks]
+                else:
+                    cfg.pop(ks, None)
+                proc_diff_set.discard(ks)
             else:
                 cfg[ks] = v
+                if ks in pdefs and str(v) == str(pdefs[ks]):
+                    proc_diff_set.discard(ks)
+                else:
+                    proc_diff_set.add(ks)
             updated_keys.append(ks)
+
+        diff_list[0] = ";".join(sorted(proc_diff_set))
+        cfg["different_settings_to_system"] = diff_list
+
         rev = self._commit_xml(
             "Update slicer settings (%d key%s)" % (len(updated_keys), "" if len(updated_keys) == 1 else "s"),
             cfg=cfg,
@@ -3085,3 +3263,46 @@ class PlateWorkingSession:
             structural=False,
         )
         return {"ok": True, "scope": "project", "updated_keys": updated_keys, "revision": rev}
+
+    def apply_process_preset(self, preset_name, resolved_defaults, keep_overrides=True, defer_disk=True):
+        """Switch the project's base process preset while optionally preserving modified keys."""
+        if not preset_name or not isinstance(resolved_defaults, dict) or not resolved_defaults:
+            raise ValueError("preset_name and non-empty resolved_defaults are required")
+        _, _, _, ms_root, cfg = self._read_xml_state()
+        cfg = dict(cfg) if isinstance(cfg, dict) else {}
+        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)] if ms_root is not None else []
+
+        diff_list = list(cfg.get("different_settings_to_system") or [""])
+        kept = set()
+        if keep_overrides and diff_list:
+            kept = {x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()}
+
+        applied_count = 0
+        for k, v in resolved_defaults.items():
+            if keep_overrides and k in kept:
+                continue
+            cfg[k] = v
+            applied_count += 1
+
+        cfg["print_settings_id"] = str(preset_name)
+        if not keep_overrides:
+            diff_list[0] = ""
+        else:
+            # Drop any kept key that now matches the new preset default
+            diff_list[0] = ";".join(sorted(k for k in kept if k not in resolved_defaults or str(cfg.get(k)) != str(resolved_defaults[k])))
+        cfg["different_settings_to_system"] = diff_list
+
+        rev = self._commit_xml(
+            "Switch preset to %s" % preset_name,
+            cfg=cfg,
+            invalidate_plates=plate_nums or None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {
+            "ok": True,
+            "preset_id": str(preset_name),
+            "applied_keys": applied_count,
+            "kept_overrides": sorted(kept) if keep_overrides else [],
+            "revision": rev,
+        }

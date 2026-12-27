@@ -9,6 +9,7 @@ import { createDashboardUI } from './dashboard_ui.js';
 import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
 import { createProjectDetailsModal } from './project_details.js';
+import { createSettingsUI } from './settings_ui.js';
 import { installTouchScrollGuard } from './ui_motion.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
@@ -43,6 +44,7 @@ const $ = (id) => document.getElementById(id);
 let state = null;
 const stateRevTracker = { bootId: null, rev: -1 };
 let lastActivePrinterId = null;
+let settingsUI = null;
 let sidebarPrintersOverview = [];
 let sliceMeta = null;
 let asmMeta = null;
@@ -2348,11 +2350,20 @@ function resetSlicerRailDisplay() {
 
 function syncRightPanelVisibility() {
   const inAsm = state?.world === 'assembly' && !!state?.has_assembly_world;
-  const inPrintModel = state?.world === 'print' && !!state?.has_print_world && state?.plate_view !== '3d_sliced';
-  const showRight = inAsm || inPrintModel;
+  const inPrint = state?.world === 'print' && !!state?.has_print_world;
+  const showRight = inAsm || inPrint;
   $('right-panel')?.classList.toggle('hidden', !showRight);
   $('btn-mob-right')?.classList.toggle('hidden', !showRight);
   if (!showRight && mobDrawer === 'right') setMobDrawer(null);
+}
+
+function setRightPanelTab(tab) {
+  const next = tab === 'settings' ? 'settings' : 'filaments';
+  $('rp-tab-filaments')?.classList.toggle('active', next === 'filaments');
+  $('rp-tab-settings')?.classList.toggle('active', next === 'settings');
+  $('rp-filaments-pane')?.classList.toggle('hidden', next !== 'filaments');
+  $('rp-settings-pane')?.classList.toggle('hidden', next !== 'settings');
+  settingsUI?.setVisible?.(next === 'settings');
 }
 
 function updatePlateViewControls() {
@@ -3414,6 +3425,12 @@ async function applyRemoteFocus(focus, st) {
       historyUI?.open?.();
     } else if (pnl === 'print_dialog') {
       printUI?.openPrintModal?.();
+    } else if (pnl === 'settings') {
+      setRightPanelTab('settings');
+      if (isMobileViewport()) setMobDrawer('right');
+    } else if (pnl === 'filaments') {
+      setRightPanelTab('filaments');
+      if (isMobileViewport()) setMobDrawer('right');
     }
   }
   if (focus.view_preset) {
@@ -3536,6 +3553,7 @@ async function applyRemoteState(st) {
     state = st;
     const printerChanged = onActivePrinterChanged(st);
     if (!printerChanged) renderSidebarPrinters();
+    settingsUI?.onWorkspaceStateChanged?.(printerChanged || prevPrinterId !== st.selected_printer_id);
     if (st.bed_mm || st.exclude_mm || st.plate_family) {
       printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
       if (printMeta) {
@@ -4322,6 +4340,7 @@ window.addEventListener('keydown', async (e) => {
     }
     const cmPop = $('color-menu-pop');
     if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
+    if (settingsUI?.isCodeModalOpen?.()) { settingsUI.closeCodeModal(); return; }
     if (projectDetailsUI?.isLightboxOpen?.()) { projectDetailsUI.closeLightbox(); return; }
     if (projectDetailsUI?.isOpen?.()) { projectDetailsUI.close(); return; }
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
@@ -4535,6 +4554,47 @@ setTimeout(syncViewportHeight, 520);
 
 const projectDetailsUI = createProjectDetailsModal({ $, toast });
 projectDetailsUI.bindEvents();
+$('rp-tab-filaments')?.addEventListener('click', () => setRightPanelTab('filaments'));
+$('rp-tab-settings')?.addEventListener('click', () => setRightPanelTab('settings'));
+
+settingsUI = createSettingsUI({
+  $,
+  getState: () => state,
+  getSelectedPartInfo: () => {
+    const view = state?.world === 'assembly' ? asmView : printView;
+    const meta = state?.world === 'assembly' ? asmMeta : printMeta;
+    const selId = [...(view?.selectedIds || [])][0];
+    if (!selId || !meta?.parts) return null;
+    const p = meta.parts.find((x) => x.id === selId);
+    if (!p) return null;
+    return { id: p.id, object_id: p.object_id, name: p.name || `Object ${p.object_id}` };
+  },
+  apiGet,
+  apiPost,
+  toast,
+  onStartSlice: async (plId) => {
+    if (!plId) return;
+    try {
+      await apiPost('/api/slice/run', { plate_id: plId, priority: true });
+      toast('Re-slicing plate…', 1500);
+    } catch (err) {
+      toast(`Slice failed: ${err.message}`, 2400);
+    }
+  },
+  onStateUpdated: (st) => {
+    if (st) applyRemoteState(st);
+  },
+  onFocusObject: (oid) => {
+    const view = state?.world === 'assembly' ? asmView : printView;
+    const meta = state?.world === 'assembly' ? asmMeta : printMeta;
+    const match = (meta?.parts || []).find((p) => String(p.object_id) === String(oid));
+    if (match && view) {
+      view.selectParts([match.id]);
+      view.frameSelection(true);
+    }
+  },
+});
+settingsUI.bindEvents();
 $('file-label')?.addEventListener('click', () => {
   if (state?.assembly_is_project || state?.active_plate_id) {
     projectDetailsUI.open(state?.assembly_project_id || null);
@@ -4572,6 +4632,7 @@ platesUI = createPlatesUI({
   onPrintSelectionChanged: () => {
     filamentStudio.renderColorGroups();
     filamentStudio.renderSelectedPartControls();
+    settingsUI?.onSelectionChanged?.();
   },
   isMultiSelectMode: () => multiSelectMode,
   onSetMultiSelectMode: (val) => setMultiSelectMode(val),

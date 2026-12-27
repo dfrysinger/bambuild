@@ -398,7 +398,7 @@ TOOLS = [
                 "camera_pos": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "camera_target": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                 "view_preset": {"type": "string", "enum": ["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom"], "description": "Snap user's 3D camera smoothly to a standard angle."},
-                "panel": {"type": "string", "enum": ["none", "project_details", "printer_dashboard", "history", "print_dialog"], "description": "Open or close a workspace UI panel/modal in the user's browser."},
+                "panel": {"type": "string", "enum": ["none", "project_details", "printer_dashboard", "history", "print_dialog", "settings", "filaments"], "description": "Open or close a workspace UI panel/modal in the user's browser."},
                 "printer_id": {"type": "string", "description": "Printer ID when panel='printer_dashboard'."},
                 "pin_id": {"type": "string", "description": "Focus and open a specific pin's comment popover (e.g. 'P1')."},
                 "hud": {"type": "boolean", "description": "Show (true) or hide (false) the canvas HUD overlay."},
@@ -527,9 +527,12 @@ TOOLS = [
                         "transform", "lay_flat", "duplicate", "move_parts", "visibility", "color", "delete_parts",
                         "bed_type", "prime_tower", "violations", "autofix", "undo", "redo", "flush",
                         "slice", "slice_cancel", "slice_prioritize", "layer_gcode",
-                        "settings_get", "settings_set",
+                        "settings_get", "settings_set", "settings_schema", "settings_state", "preset",
                     ],
                 },
+                "scope": {"type": "string", "enum": ["project", "plate", "object", "part"], "description": "Override scope (for settings_get/settings_set/settings_schema)."},
+                "preset_id": {"type": "string", "description": "Bambu Studio process preset ID from settings_schema (for preset)."},
+                "keep_overrides": {"type": "boolean", "default": True, "description": "Preserve modified project overrides when switching preset."},
                 "plate_id": {"type": "string", "description": "Plate ID (e.g. 'pl_1')."},
                 "plate_ids": {"type": "array", "items": {"type": "string"}, "description": "Plate IDs (for delete/consolidate)."},
                 "source_plate_id": {"type": "string", "description": "Source plate ID (for merge)."},
@@ -1597,22 +1600,55 @@ def build_argv(name, args):
             argv = ["workspace", "plate", "settings"]
             if args.get("plate_id"):
                 argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("scope"):
+                argv += ["--scope", str(args["scope"])]
             if args.get("query"):
                 argv += ["--query", str(args["query"])]
             if args.get("keys"):
                 argv += ["--keys", ",".join(_require_str_list(args, "keys"))]
             if args.get("object_id"):
                 argv += ["--object-id", str(args["object_id"])]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
             return argv, None
         if act == "settings_set":
             s_obj = args.get("settings")
             if not isinstance(s_obj, dict) or not s_obj:
                 raise ValueError("settings must be a non-empty object")
             argv = ["workspace", "plate", "settings-set", "--settings", json.dumps(s_obj)]
+            if args.get("scope"):
+                argv += ["--scope", str(args["scope"])]
             if args.get("plate_id"):
                 argv += ["--plate-id", str(args["plate_id"])]
             if args.get("object_id"):
                 argv += ["--object-id", str(args["object_id"])]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
+            return argv, None
+        if act == "settings_schema":
+            argv = ["workspace", "plate", "settings-schema"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("scope"):
+                argv += ["--scope", str(args["scope"])]
+            return argv, None
+        if act == "settings_state":
+            argv = ["workspace", "plate", "settings-state"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("object_id"):
+                argv += ["--object-id", str(args["object_id"])]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
+            return argv, None
+        if act == "preset":
+            argv = ["workspace", "plate", "preset", _require_str(args, "preset_id")]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("keep_overrides") is False:
+                argv.append("--discard-overrides")
             return argv, None
         if act == "lay_flat":
             argv = ["workspace", "plate", "lay-flat", "--part-id", _require_str(args, "part_id")]

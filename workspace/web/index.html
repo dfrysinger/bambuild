@@ -54,12 +54,14 @@
       </button>
     </div>
     <button id="btn-top-print" class="tb-print-btn hidden" title="Open Print & AMS Drawer"><span>Print</span></button>
-    <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filament Studio" aria-label="Filaments">
+    <button id="btn-mob-right" class="mob-only tb-icon-btn hidden" title="Filaments & Slicer Settings" aria-label="Inspector">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.26-1.26-.69-1.7a1.5 1.5 0 0 1 1.06-2.55H17a5 5 0 0 0 5-5c0-4.56-4.48-8.25-10-8.25z"/>
-        <circle cx="7.5" cy="11.5" r="1.1" fill="currentColor"/>
-        <circle cx="10.5" cy="7.5" r="1.1" fill="currentColor"/>
-        <circle cx="15.5" cy="8.5" r="1.1" fill="currentColor"/>
+        <line x1="4" y1="6" x2="20" y2="6"/>
+        <circle cx="9" cy="6" r="2" fill="currentColor"/>
+        <line x1="4" y1="12" x2="20" y2="12"/>
+        <circle cx="15" cy="12" r="2" fill="currentColor"/>
+        <line x1="4" y1="18" x2="20" y2="18"/>
+        <circle cx="11" cy="18" r="2" fill="currentColor"/>
       </svg>
     </button>
     <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
@@ -467,8 +469,13 @@
       </aside>
     </main>
 
-    <!-- Right panel: Unified Filament Studio & AMS Editor (Assembly & Print Model views) -->
+    <!-- Right panel: Unified Studio Inspector (Filaments & AMS + Schema-Driven Slicer Settings) -->
     <aside id="right-panel" class="hidden">
+      <div class="rp-mode-bar" role="tablist" aria-label="Inspector mode">
+        <button id="rp-tab-filaments" class="rp-mode-btn active" type="button" role="tab" data-rptab="filaments">Filaments</button>
+        <button id="rp-tab-settings" class="rp-mode-btn" type="button" role="tab" data-rptab="settings">Settings</button>
+      </div>
+      <div id="rp-filaments-pane" class="rp-pane">
       <div class="section">
         <div class="section-title">
           <span id="groups-title">Filaments</span>
@@ -530,6 +537,10 @@
           <button id="btn-export-json">Export palette.json</button>
           <button id="btn-export-3mf">Save Recolored .3mf</button>
         </div>
+      </div>
+      </div>
+      <div id="rp-settings-pane" class="rp-pane rp-settings-pane hidden">
+        <div id="settings-panel-host" class="ss-host"></div>
       </div>
     </aside>
   </div>
@@ -623,6 +634,26 @@
     </div>
   </div>
   <div id="project-lightbox" class="proj-lb hidden" role="dialog" aria-modal="true" aria-label="Photo Preview"></div>
+
+  <!-- Shared Modal G-code / Code Setting Editor (used by Slicer Settings code widgets) -->
+  <div id="slicer-code-modal" class="op-modal ss-code-modal hidden" role="dialog" aria-modal="true" aria-label="Edit G-code">
+    <div class="op-shell ss-code-shell">
+      <div class="op-head">
+        <div>
+          <strong id="slicer-code-title">Edit G-code</strong>
+          <div id="slicer-code-key" class="muted mono" style="font-size:11px"></div>
+        </div>
+        <button id="slicer-code-close" class="dup-ico-btn" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div class="ss-code-body">
+        <textarea id="slicer-code-text" class="ss-code-textarea mono" spellcheck="false"></textarea>
+      </div>
+      <div class="ss-code-foot">
+        <button id="slicer-code-cancel" type="button" class="mini">Cancel</button>
+        <button id="slicer-code-save" type="button" class="mini active-btn">Save</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Full-Screen Live Printing Dashboard (Camera + Interactive Live 3D Sliced/Model + Controls + Automation) -->
   <div id="printer-dashboard-scrim" class="pd-scrim hidden"></div>

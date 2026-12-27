@@ -375,17 +375,39 @@ def register_workspace_subcommands(wsub):
     p.add_argument("layer", type=int, help="1-based layer number")
     p.add_argument("--port", type=int)
 
-    p = plsub.add_parser("settings", help="read Bambu Studio slicer settings (project_settings.config or per-object overrides)")
+    p = plsub.add_parser("settings", help="read Bambu Studio slicer settings at project, plate, object, or part scope")
     p.add_argument("--plate-id")
+    p.add_argument("--scope", choices=["project", "plate", "object", "part"])
     p.add_argument("--query", help="substring filter on setting keys (e.g. 'support', 'infill', 'seam', 'temp')")
     p.add_argument("--keys", help="comma-separated exact setting keys")
     p.add_argument("--object-id", help="optional object ID to read per-object overrides")
+    p.add_argument("--part-id", help="optional sub-part ID (with --object-id)")
     p.add_argument("--port", type=int)
 
-    p = plsub.add_parser("settings-set", help="patch any Bambu Studio slicer setting(s) with Undo/Redo")
-    p.add_argument("--settings", required=True, help="JSON object (or path) of key->value pairs (null removes key)")
+    p = plsub.add_parser("settings-set", help="patch any Bambu Studio slicer setting(s) at project, plate, object, or part scope with Undo/Redo")
+    p.add_argument("--settings", required=True, help="JSON object (or path) of key->value pairs (null resets key to default)")
+    p.add_argument("--scope", choices=["project", "plate", "object", "part"])
     p.add_argument("--plate-id")
     p.add_argument("--object-id", help="optional object ID for per-object overrides")
+    p.add_argument("--part-id", help="optional sub-part ID (with --object-id)")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("settings-schema", help="read version- & printer-reconciled slicer schema, valid enums, bounds, and process presets")
+    p.add_argument("--plate-id")
+    p.add_argument("--printer-id")
+    p.add_argument("--scope", choices=["project", "plate", "object", "part"])
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("settings-state", help="read full 4-tier effective settings cascade (Preset -> Project -> Plate -> Object -> Part) and child overrides")
+    p.add_argument("--plate-id")
+    p.add_argument("--object-id")
+    p.add_argument("--part-id")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("preset", help="switch the active project's base Bambu Studio process preset with Undo/Redo")
+    p.add_argument("preset_id", help="process preset ID from `settings-schema` (e.g. '0.16mm Optimal @BBL X1C')")
+    p.add_argument("--plate-id")
+    p.add_argument("--discard-overrides", action="store_true", help="discard existing project diffs when switching preset")
     p.add_argument("--port", type=int)
 
     p = plsub.add_parser("lay-flat", help="lay a print-plate part flat onto the build plate using a chosen planar face")
@@ -932,13 +954,36 @@ def _handle_workspace_extended_impl(a):
         if pc == "layer-gcode":
             return _call_json("GET", "/api/slice/layer/%d/gcode" % int(a.layer), port=port)
         if pc == "settings":
-            q = _qs({"plate_id": a.plate_id, "query": a.query, "keys": a.keys, "object_id": a.object_id})
+            q = _qs({
+                "plate_id": a.plate_id, "scope": a.scope, "query": a.query,
+                "keys": a.keys, "object_id": a.object_id, "part_id": a.part_id,
+            })
             return _call_json("GET", "/api/plates/settings" + q, port=port)
         if pc == "settings-set":
             s_obj = _parse_json_arg(a.settings, "settings")
             if not isinstance(s_obj, dict) or not s_obj:
                 return {"ok": False, "error": "--settings must be a non-empty JSON object", "exit_code": 64}
-            return _call_json("POST", "/api/plates/settings", {"plate_id": a.plate_id, "object_id": a.object_id, "settings": s_obj}, port=port)
+            return _call_json(
+                "POST", "/api/plates/settings",
+                {
+                    "plate_id": a.plate_id, "scope": a.scope,
+                    "object_id": a.object_id, "part_id": a.part_id,
+                    "settings": s_obj,
+                },
+                port=port,
+            )
+        if pc == "settings-schema":
+            q = _qs({"plate_id": a.plate_id, "printer_id": a.printer_id, "scope": a.scope})
+            return _call_json("GET", "/api/slicer/schema" + q, port=port)
+        if pc == "settings-state":
+            q = _qs({"plate_id": a.plate_id, "object_id": a.object_id, "part_id": a.part_id})
+            return _call_json("GET", "/api/slicer/state" + q, port=port)
+        if pc == "preset":
+            return _call_json(
+                "POST", "/api/slicer/preset",
+                {"plate_id": a.plate_id, "preset_id": a.preset_id, "keep_overrides": not a.discard_overrides},
+                port=port,
+            )
         if pc == "lay-flat":
             body = {"op": "lay_flat", "part_id": a.part_id, "world": "print", "plate_id": a.plate_id}
             if a.face_idx is not None:

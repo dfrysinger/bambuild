@@ -168,6 +168,18 @@ def test_build_argv_and_validation():
     assert mcp.build_argv("workspace_plate", {"action": "settings_set", "settings": {"layer_height": "0.16"}}) == (
         ["workspace", "plate", "settings-set", "--settings", '{"layer_height": "0.16"}'], None
     )
+    assert mcp.build_argv("workspace_plate", {"action": "settings_set", "scope": "plate", "plate_id": "pl_1", "settings": {"print_sequence": "by object"}}) == (
+        ["workspace", "plate", "settings-set", "--settings", '{"print_sequence": "by object"}', "--scope", "plate", "--plate-id", "pl_1"], None
+    )
+    assert mcp.build_argv("workspace_plate", {"action": "settings_schema", "printer_id": "p1s", "scope": "object"}) == (
+        ["workspace", "plate", "settings-schema", "--printer-id", "p1s", "--scope", "object"], None
+    )
+    assert mcp.build_argv("workspace_plate", {"action": "settings_state", "plate_id": "pl_1", "object_id": "5"}) == (
+        ["workspace", "plate", "settings-state", "--plate-id", "pl_1", "--object-id", "5"], None
+    )
+    assert mcp.build_argv("workspace_plate", {"action": "preset", "preset_id": "0.16mm Optimal @BBL X1C", "keep_overrides": False}) == (
+        ["workspace", "plate", "preset", "0.16mm Optimal @BBL X1C", "--discard-overrides"], None
+    )
     assert mcp.build_argv("workspace_pins", {"action": "comment", "pin_id": "P1", "text": "Fixed!"}) == (
         ["workspace", "pins", "comment", "P1", "--text", "Fixed!"], None
     )

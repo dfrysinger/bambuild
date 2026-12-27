@@ -604,7 +604,7 @@ def main():
     w.add_argument("--camera-pos", help="3D camera pos x,y,z")
     w.add_argument("--camera-target", help="3D camera target x,y,z")
     w.add_argument("--view-preset", choices=["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom"], help="Snap 3D camera to a standard angle")
-    w.add_argument("--panel", choices=["none", "project_details", "printer_dashboard", "history", "print_dialog"], help="Open or close a UI panel/modal")
+    w.add_argument("--panel", choices=["none", "project_details", "printer_dashboard", "history", "print_dialog", "settings", "filaments"], help="Open or close a UI panel/modal")
     w.add_argument("--printer-id", help="Printer ID when opening printer_dashboard panel")
     w.add_argument("--pin-id", help="Focus and open a specific pin popover (e.g. P1)")
     w.add_argument("--hud", choices=["true", "false"], help="Show or hide canvas HUD")

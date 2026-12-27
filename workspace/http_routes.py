@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler
 
-from workspace import assembly, filaments, threemf
+from workspace import assembly, filaments, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 
@@ -630,10 +630,37 @@ class Handler(BaseHTTPRequestHandler):
             keys_raw = (qs.get("keys", [""])[0] or "").strip()
             keys_q = [x.strip() for x in keys_raw.split(",") if x.strip()] if keys_raw else None
             oid_q = (qs.get("object_id", [""])[0] or "").strip() or None
+            pid_q = (qs.get("part_id", [""])[0] or "").strip() or None
+            sc_q = (qs.get("scope", [""])[0] or "").strip() or None
             try:
-                self._send_json(200, hub.get_slicer_settings(plate_id=pl_id, query=q_s, keys=keys_q, object_id=oid_q))
+                self._send_json(200, hub.get_slicer_settings(
+                    plate_id=pl_id, query=q_s, keys=keys_q, object_id=oid_q, scope=sc_q, part_id=pid_q,
+                ))
             except (KeyError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        if p == "/api/slicer/schema":
+            pl_id = (qs.get("plate_id", [""])[0] or None)
+            pr_id = (qs.get("printer_id", [""])[0] or None)
+            sc_q = (qs.get("scope", [""])[0] or "").strip() or None
+            self._send_json(200, hub.get_slicer_schema(plate_id=pl_id, printer_id=pr_id, scope=sc_q))
+            return
+        if p == "/api/slicer/state":
+            pl_id = (qs.get("plate_id", [""])[0] or None)
+            oid_q = (qs.get("object_id", [""])[0] or "").strip() or None
+            pid_q = (qs.get("part_id", [""])[0] or "").strip() or None
+            try:
+                self._send_json(200, hub.get_slicer_state(plate_id=pl_id, object_id=oid_q, part_id=pid_q))
+            except (KeyError, ValueError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        if p.startswith("/api/slicer/icon/"):
+            iname = urllib.parse.unquote(p[len("/api/slicer/icon/"):])
+            svg = slicer_catalog.resolve_icon_svg(iname)
+            if svg is None:
+                self._send_json(404, {"ok": False, "error": "icon not found"})
+            else:
+                self._send_bytes(200, svg, "image/svg+xml", cache_control="public, max-age=86400")
             return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
@@ -946,6 +973,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/plates/settings":
                 self._send_json(200, hub.update_slicer_settings(self._read_json()))
+                return
+            if p == "/api/slicer/preset":
+                self._send_json(200, hub.apply_slicer_preset(self._read_json()))
                 return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))

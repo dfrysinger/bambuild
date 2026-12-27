@@ -48,6 +48,7 @@ from workspace import (
     print_pipeline,
     printers,
     project_meta,
+    slicer_catalog,
     slice_stream,
     slice_summary,
     threemf,
@@ -3442,26 +3443,112 @@ class WorkspaceHub:
         res["project_id"] = target_pid or ""
         return res
 
-    def get_slicer_settings(self, plate_id=None, query=None, keys=None, object_id=None):
-        """Read Bambu Studio project_settings.config or per-object model_settings.config settings."""
+    def get_slicer_schema(self, plate_id=None, printer_id=None, scope=None):
+        """Return version- & hardware-reconciled slicer schema + process presets for UI & MCP."""
+        with self.lock:
+            pr_id = printer_id or self.orchestrator.selected_printer_id
+            try:
+                pr = self.printer_mgr.get(pr_id)
+            except KeyError:
+                pr = {}
+            model = str((pr or {}).get("model") or self.state.get("printer_model") or "P1S")
+            nozzle = str(self.state.get("nozzle_mm") or "0.4")
+            extra_cfg = None
+            try:
+                sess, _ = self._ensure_plate_session_locked(plate_id)
+                _, _, _, _, cfg = sess._read_xml_state()
+                if isinstance(cfg, dict):
+                    extra_cfg = cfg
+                    noz_arr = cfg.get("nozzle_diameter")
+                    if isinstance(noz_arr, list) and noz_arr and noz_arr[0]:
+                        nozzle = str(noz_arr[0])
+            except Exception:
+                pass
+        return slicer_catalog.reconcile_schema(
+            printer_model=model,
+            nozzle_mm=nozzle,
+            scope=scope,
+            extra_project_cfg=extra_cfg,
+        )
+
+    def get_slicer_state(self, plate_id=None, object_id=None, part_id=None):
+        """Return effective 4-tier settings cascade (Preset -> Project -> Plate -> Object -> Part)."""
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(plate_id)
-            res = sess.get_slicer_settings(query=query, keys=keys, object_id=object_id)
+            pn = int(pl["plate_num"])
+            _, _, _, _, cfg = sess._read_xml_state()
+            preset_id = str((cfg or {}).get("print_settings_id") or "")
+        pdefs = slicer_catalog.resolve_process_preset(preset_id) if preset_id else {}
+        with self.lock:
+            res = sess.get_effective_slicer_state(
+                plate_num=pn, object_id=object_id, part_id=part_id, preset_defaults=pdefs,
+            )
             res["plate_id"] = pl["id"]
+            res["plate_name"] = pl.get("name") or ("Plate %d" % pn)
+            res["sliced"] = bool(pl.get("sliced"))
         return res
 
-    def update_slicer_settings(self, body):
-        """Patch any Bambu Studio slicer setting(s) in working.3mf with Undo/Redo & cache invalidation."""
+    def apply_slicer_preset(self, body):
+        """Switch the active project's process preset cleanly with Undo/Redo."""
         body = body if isinstance(body, dict) else {}
-        settings = body.get("settings")
-        object_id = body.get("object_id")
+        preset_id = str(body.get("preset_id") or "").strip()
+        if not preset_id:
+            raise ValueError("preset_id is required")
+        resolved = slicer_catalog.resolve_process_preset(preset_id)
+        if not resolved:
+            raise ValueError("process preset not found in installed Bambu Studio: %r" % preset_id)
+        keep = bool(body.get("keep_overrides", True))
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            res = sess.update_slicer_settings(settings, object_id=object_id, defer_disk=True)
+            res = sess.apply_process_preset(preset_id, resolved, keep_overrides=keep, defer_disk=True)
             for x in self.plates:
                 if x.get("file") == sess.working_path:
                     x["sliced"] = False
                     x["slice_summary"] = None
+            self._bump_state_rev_locked()
+            st = self.snapshot_state()
+        self.broadcast("state", st)
+        self._schedule_save_session()
+        res["plate_id"] = pl["id"]
+        res["state"] = st
+        return res
+
+    def get_slicer_settings(self, plate_id=None, query=None, keys=None, object_id=None, scope=None, part_id=None):
+        """Read slicer settings at project, plate, object, or part scope."""
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(plate_id)
+            res = sess.get_slicer_settings(
+                query=query, keys=keys, object_id=object_id, scope=scope,
+                plate_num=int(pl["plate_num"]), part_id=part_id,
+            )
+            res["plate_id"] = pl["id"]
+        return res
+
+    def update_slicer_settings(self, body):
+        """Patch any Bambu Studio slicer setting(s) at project, plate, object, or part scope with Undo/Redo."""
+        body = body if isinstance(body, dict) else {}
+        settings = body.get("settings")
+        object_id = body.get("object_id")
+        part_id = body.get("part_id")
+        scope = body.get("scope")
+        with self.lock:
+            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            pn = int(pl["plate_num"])
+            _, _, _, _, cfg = sess._read_xml_state()
+            preset_id = str((cfg or {}).get("print_settings_id") or "")
+        pdefs = slicer_catalog.resolve_process_preset(preset_id) if preset_id else {}
+        with self.lock:
+            res = sess.update_slicer_settings(
+                settings, object_id=object_id, scope=scope, plate_num=pn,
+                part_id=part_id, preset_defaults=pdefs, defer_disk=True,
+            )
+            for x in self.plates:
+                if x.get("file") == sess.working_path:
+                    if res.get("scope") != "plate" or int(x.get("plate_num") or 0) == pn:
+                        x["sliced"] = False
+                        x["slice_summary"] = None
+                    if res.get("scope") == "project" and isinstance(settings, dict) and settings.get("curr_bed_type"):
+                        x["_bed_type"] = settings["curr_bed_type"]
             self._bump_state_rev_locked()
             st = self.snapshot_state()
         self.broadcast("state", st)
