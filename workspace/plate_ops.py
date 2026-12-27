@@ -1292,10 +1292,17 @@ class PlateWorkingSession:
                 skip.append(oid)
         return skip
 
-    def get_bed_type(self):
+    def get_bed_type(self, plate_num=None):
         try:
-            _, _, _, _, cfg = self._read_xml_state()
-            return cfg.get("curr_bed_type") or "Textured PEI Plate"
+            _, _, _, ms_root, cfg = self._read_xml_state()
+            if plate_num is not None and ms_root is not None:
+                for i, pl in enumerate(ms_root.findall("plate"), 1):
+                    if int(_get_meta(pl, "plater_id", i)) == int(plate_num):
+                        pbt = (_get_meta(pl, "curr_bed_type") or "").strip()
+                        if pbt:
+                            return pbt
+                        break
+            return (cfg.get("curr_bed_type") or "").strip() or "Textured PEI Plate"
         except (OSError, zipfile.BadZipFile, ValueError, KeyError, ET.ParseError):
             pass
         return "Textured PEI Plate"
@@ -3118,13 +3125,88 @@ class PlateWorkingSession:
             "settings": out,
         }
 
-    def get_effective_slicer_state(self, plate_num=1, object_id=None, part_id=None, preset_defaults=None):
+    @staticmethod
+    def _norm_setting_values_equal(a, b):
+        """Compare two slicer setting values, treating scalar vs uniform list (Bambu 2.9+) as equal."""
+        if a == b:
+            return True
+        if isinstance(a, list) and isinstance(b, list):
+            return [str(x) for x in a] == [str(x) for x in b]
+        if isinstance(a, list) and not isinstance(b, list):
+            sa = [str(x) for x in a]
+            return bool(sa) and all(x == str(b) for x in sa)
+        if isinstance(b, list) and not isinstance(a, list):
+            sb = [str(x) for x in b]
+            return bool(sb) and all(x == str(a) for x in sb)
+        return str(a) == str(b)
+
+    @staticmethod
+    def _filament_slot_value(raw_val, slot_idx, n_fils, k_var=1):
+        if isinstance(raw_val, list):
+            if k_var > 1 and n_fils > 0 and len(raw_val) == n_fils * k_var:
+                return raw_val[slot_idx * k_var]
+            if slot_idx < len(raw_val):
+                return raw_val[slot_idx]
+            return raw_val[0] if raw_val else ""
+        return raw_val
+
+    @staticmethod
+    def _first_scalar(val):
+        if isinstance(val, list):
+            return str(val[0]) if val else ""
+        return "" if val is None else str(val)
+
+    @staticmethod
+    def _detect_filament_variant_factor(cfg, n_fils):
+        fsi = cfg.get("filament_self_index")
+        if n_fils > 0 and isinstance(fsi, list) and len(fsi) > n_fils and (len(fsi) % n_fils) == 0:
+            return len(fsi) // n_fils
+        return 1
+
+    def get_effective_slicer_state(
+        self,
+        plate_num=1,
+        object_id=None,
+        part_id=None,
+        preset_defaults=None,
+        filament_defaults=None,
+        machine_defaults=None,
+    ):
         """Return full 4-tier cascade (Preset -> Project -> Plate -> Object -> Part), diffs, and child overrides."""
         _, _, _, ms_root, cfg = self._read_xml_state()
         cfg = dict(cfg) if isinstance(cfg, dict) else {}
         pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
+        fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
+        mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
 
-        # Project-level modified keys (diff against preset_defaults union different_settings_to_system)
+        # Build filament slot descriptors for per-filament & flush matrix editors
+        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+        ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
+        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
+        n_fil = max(len(fcols), len(ftypes), len(fids), len(fdefs), 1)
+        k_var = self._detect_filament_variant_factor(cfg, len(fids) or len(fcols) or len(fdefs))
+
+        # Merge effective defaults for UI display (machine -> filament per-slot -> process)
+        combined_defaults = dict(mdefs)
+        fil_keys = set()
+        for fd in fdefs:
+            fil_keys.update(fd.keys())
+        for fk in fil_keys:
+            if fk in pdefs:
+                continue
+            slot_vals = []
+            for idx in range(len(fdefs)):
+                if fk in fdefs[idx]:
+                    slot_vals.append(self._first_scalar(fdefs[idx][fk]))
+                elif slot_vals:
+                    slot_vals.append(slot_vals[0])
+                else:
+                    slot_vals.append("")
+            if slot_vals:
+                combined_defaults[fk] = slot_vals
+        combined_defaults.update(pdefs)
+
+        # Project-level modified keys (diff against process/filament/machine defaults union different_settings_to_system)
         diff_list = cfg.get("different_settings_to_system")
         diff_set = set()
         if isinstance(diff_list, list):
@@ -3135,8 +3217,17 @@ class PlateWorkingSession:
                         if ts:
                             diff_set.add(ts)
         for k, dv in pdefs.items():
-            if k in cfg and str(cfg[k]) != str(dv):
+            if k in cfg and not self._norm_setting_values_equal(cfg[k], dv):
                 diff_set.add(k)
+        for k, dv in mdefs.items():
+            if k in cfg and k not in pdefs and not self._norm_setting_values_equal(cfg[k], dv):
+                diff_set.add(k)
+        for idx, fd in enumerate(fdefs):
+            for k, dv in fd.items():
+                if k in cfg and k not in pdefs and k not in mdefs:
+                    sv = self._filament_slot_value(cfg[k], idx, max(len(fdefs), len(fids), 1), k_var=k_var)
+                    if not self._norm_setting_values_equal(sv, dv):
+                        diff_set.add(k)
 
         plate_ov = {}
         obj_ov = {}
@@ -3176,11 +3267,6 @@ class PlateWorkingSession:
                             "scope": "part", "object_id": oid, "part_id": spid, "name": ptname, "value": v,
                         })
 
-        # Build filament slot descriptors for per-extruder & flush matrix editors
-        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
-        ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
-        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
-        n_fil = max(len(fcols), len(ftypes), len(fids), 1)
         filaments_info = []
         for idx in range(n_fil):
             filaments_info.append({
@@ -3195,7 +3281,7 @@ class PlateWorkingSession:
             "ok": True,
             "preset_id": str(cfg.get("print_settings_id") or ""),
             "printer_settings_id": str(cfg.get("printer_settings_id") or ""),
-            "preset_defaults": pdefs,
+            "preset_defaults": combined_defaults,
             "project": cfg,
             "project_modified": sorted(diff_set),
             "plate_num": int(plate_num),
@@ -3216,6 +3302,8 @@ class PlateWorkingSession:
         plate_num=1,
         part_id=None,
         preset_defaults=None,
+        filament_defaults=None,
+        machine_defaults=None,
         defer_disk=True,
     ):
         """Patch slicer settings at project, plate, object, or part scope with Undo/Redo & diff tracking."""
@@ -3272,37 +3360,134 @@ class PlateWorkingSession:
                 "revision": rev,
             }
 
-        if eff_scope != "project":
-            raise ValueError("unsupported settings scope: %r" % eff_scope)
+        pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
+        fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
+        mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
+        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
+        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
+        n_fils = max(len(fids), len(fcols), len(fdefs))
+        k_var = self._detect_filament_variant_factor(cfg, n_fils)
 
-        pdefs = preset_defaults if isinstance(preset_defaults, dict) else {}
-        diff_list = list(cfg.get("different_settings_to_system") or [])
-        if not diff_list:
-            diff_list = [""]
-        proc_diffs = [x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()]
-        proc_diff_set = set(proc_diffs)
+        fil_key_set = set()
+        for fd in fdefs:
+            fil_key_set.update(fd.keys())
+
+        def _classify_key(ks):
+            if ks in pdefs:
+                return "process"
+            if ks in fil_key_set:
+                return "filament"
+            if ks in mdefs:
+                return "machine"
+            if (ks.startswith("filament_") or ks.startswith("nozzle_temperature")
+                    or "_plate_temp" in ks or ks.startswith("bed_temperature")
+                    or ks.startswith("fan_") or ks.startswith("chamber_temperature")):
+                return "filament"
+            if ks.startswith(("machine_", "retract", "z_hop", "nozzle_", "deretract", "wipe")):
+                return "machine"
+            return "process"
+
+        # different_settings_to_system layout: [process_diffs, fil_0_diffs, ..., fil_N-1_diffs, machine_diffs]
+        raw_diffs = list(cfg.get("different_settings_to_system") or [])
+        need_len = max(len(raw_diffs), 2 + n_fils if (n_fils > 0 or mdefs) else 1)
+        while len(raw_diffs) < need_len:
+            raw_diffs.append("")
+        diff_sets = [
+            {x.strip() for x in str(entry or "").split(";") if x.strip()}
+            for entry in raw_diffs
+        ]
+        mach_slot = len(diff_sets) - 1
 
         updated_keys = []
         for k, v in settings.items():
             ks = str(k).strip()
             if not ks:
                 continue
+            cat = _classify_key(ks)
+            existing = cfg.get(ks)
             if v is None:
-                if ks in pdefs:
-                    cfg[ks] = pdefs[ks]
-                else:
-                    cfg.pop(ks, None)
-                proc_diff_set.discard(ks)
+                # Reset restores true preset default and NEVER deletes the key via cfg.pop(ks, None)
+                if cat == "process" and ks in pdefs:
+                    dv = pdefs[ks]
+                    if isinstance(existing, list) and existing and not isinstance(dv, list):
+                        cfg[ks] = [str(dv)] * len(existing)
+                    else:
+                        cfg[ks] = list(dv) if isinstance(dv, list) else dv
+                elif cat == "filament" and ks in fil_key_set:
+                    restored = []
+                    slot_count = max(n_fils, len(fdefs), 1)
+                    use_kvar = k_var if (isinstance(existing, list) and k_var > 1 and len(existing) == slot_count * k_var) else 1
+                    for idx in range(slot_count):
+                        fd = fdefs[idx] if idx < len(fdefs) else (fdefs[0] if fdefs else {})
+                        if ks in fd:
+                            dv = fd[ks]
+                            if use_kvar > 1:
+                                vals_i = [str(x) for x in dv] if isinstance(dv, list) else [str(dv)]
+                                while len(vals_i) < use_kvar:
+                                    vals_i.append(vals_i[-1] if vals_i else "")
+                                restored.extend(vals_i[:use_kvar])
+                            else:
+                                restored.append(self._first_scalar(dv))
+                        elif isinstance(existing, list) and idx < len(existing):
+                            restored.append(str(existing[idx]))
+                    if restored:
+                        cfg[ks] = restored
+                elif cat == "machine" and ks in mdefs:
+                    dv = mdefs[ks]
+                    if isinstance(dv, list):
+                        if isinstance(existing, list) and existing:
+                            n_ext = len(existing)
+                            vals_m = [str(x) for x in dv]
+                            while len(vals_m) < n_ext:
+                                vals_m.append(vals_m[-1] if vals_m else "")
+                            cfg[ks] = vals_m[:n_ext]
+                        else:
+                            cfg[ks] = list(dv)
+                    else:
+                        cfg[ks] = dv
+                for ds in diff_sets:
+                    ds.discard(ks)
             else:
-                cfg[ks] = v
-                if ks in pdefs and str(v) == str(pdefs[ks]):
-                    proc_diff_set.discard(ks)
+                # Preserve Bambu 2.9 list shape when updating list-typed process/filament/machine keys
+                if not isinstance(v, list) and isinstance(existing, list) and existing:
+                    written = [str(v)] * len(existing)
+                elif not isinstance(v, list) and cat == "process" and isinstance(pdefs.get(ks), list) and pdefs[ks]:
+                    written = [str(v)] * len(pdefs[ks])
+                elif not isinstance(v, list) and cat == "filament" and any(isinstance(fd.get(ks), list) for fd in fdefs):
+                    written = [str(v)] * max(1, n_fils)
+                elif isinstance(v, list) and cat == "process" and isinstance(existing, list) and len(v) == 1 and len(existing) > 1:
+                    written = [str(v[0])] * len(existing)
                 else:
-                    proc_diff_set.add(ks)
+                    written = [str(x) for x in v] if isinstance(v, list) else v
+                cfg[ks] = written
+
+                if cat == "process":
+                    if ks in pdefs and self._norm_setting_values_equal(written, pdefs[ks]):
+                        diff_sets[0].discard(ks)
+                    else:
+                        diff_sets[0].add(ks)
+                elif cat == "filament":
+                    diff_sets[0].discard(ks)
+                    slot_count = max(n_fils, 1)
+                    for idx in range(slot_count):
+                        slot_i = 1 + idx
+                        if slot_i >= len(diff_sets):
+                            break
+                        sv = self._filament_slot_value(written, idx, slot_count, k_var=k_var)
+                        fd = fdefs[idx] if idx < len(fdefs) else {}
+                        if ks in fd and self._norm_setting_values_equal(sv, fd[ks]):
+                            diff_sets[slot_i].discard(ks)
+                        else:
+                            diff_sets[slot_i].add(ks)
+                else:
+                    diff_sets[0].discard(ks)
+                    if ks in mdefs and self._norm_setting_values_equal(written, mdefs[ks]):
+                        diff_sets[mach_slot].discard(ks)
+                    else:
+                        diff_sets[mach_slot].add(ks)
             updated_keys.append(ks)
 
-        diff_list[0] = ";".join(sorted(proc_diff_set))
-        cfg["different_settings_to_system"] = diff_list
+        cfg["different_settings_to_system"] = [";".join(sorted(ds)) for ds in diff_sets]
 
         rev = self._commit_xml(
             "Update slicer settings (%d key%s)" % (len(updated_keys), "" if len(updated_keys) == 1 else "s"),

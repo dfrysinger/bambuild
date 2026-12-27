@@ -762,14 +762,6 @@ class Handler(BaseHTTPRequestHandler):
             except (KeyError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
-        if p.startswith("/api/slicer/icon/"):
-            iname = urllib.parse.unquote(p[len("/api/slicer/icon/"):])
-            svg = slicer_catalog.resolve_icon_svg(iname)
-            if svg is None:
-                self._send_json(404, {"ok": False, "error": "icon not found"})
-            else:
-                self._send_bytes(200, svg, "image/svg+xml", cache_control="public, max-age=86400")
-            return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
             return

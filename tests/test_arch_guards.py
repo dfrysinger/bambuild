@@ -743,6 +743,41 @@ class ArchGuardsTest(unittest.TestCase):
             f"flush_to_disk must NEVER be called while holding WorkspaceHub.lock: {violations}",
         )
 
+    # ==================== GUARD 11: SLICER SCHEMA & WRITE SAFETY ====================
+
+    def test_guard11_slicer_schema_and_write_safety(self):
+        from workspace import plate_ops, slicer_catalog
+
+        schema_path = os.path.join(REPO_ROOT, "workspace", "slicer_schema.json")
+        with open(schema_path, "r", encoding="utf-8") as fh:
+            raw_schema = json.load(fh)
+        schema_keys = {f.get("key") for f in (raw_schema.get("fields") or [])}
+
+        # 11a. Zero protected hardware-identity keys in workspace/slicer_schema.json
+        leaked = sorted(schema_keys & set(slicer_catalog.PROTECTED_HARDWARE_KEYS))
+        self.assertEqual(
+            leaked,
+            [],
+            f"workspace/slicer_schema.json must NOT expose protected hardware-identity keys: {leaked}",
+        )
+        self.assertNotIn("first_layer_print_sequence", raw_schema.get("plate_scoped_keys") or [])
+
+        # 11b. reconcile_schema('A1 mini') normalizes to A1_MINI with max_bed_temp_c == 80
+        a1m = slicer_catalog.reconcile_schema("A1 mini", app_path="/nonexistent/studio.app")
+        self.assertEqual(a1m["printer_model"], "A1_MINI")
+        self.assertEqual(a1m["capabilities"]["max_bed_temp_c"], 80)
+        a1m_by_k = {f["key"]: f for f in a1m["fields"]}
+        for bt_k in ("textured_plate_temp", "hot_plate_temp", "cool_plate_temp", "supertack_plate_temp"):
+            if bt_k in a1m_by_k:
+                self.assertEqual(a1m_by_k[bt_k].get("max"), 80, f"{bt_k} must clamp to A1_MINI 80C")
+
+        # 11c. plate_ops.update_slicer_settings rejects _STRUCTURAL_XML_META_KEYS on XML scopes
+        for scope_name in ("plate", "object", "part"):
+            for bad_k in ("plater_id", "extruder", "matrix", "bam_origin", "source_file"):
+                self.assertIn(bad_k, plate_ops.PlateWorkingSession._STRUCTURAL_XML_META_KEYS)
+                with self.assertRaises(ValueError, msg=f"{bad_k} must be rejected at {scope_name} scope"):
+                    plate_ops.PlateWorkingSession._validate_slicer_setting_write(bad_k, "1", scope_name)
+
 
 if __name__ == "__main__":
     unittest.main()

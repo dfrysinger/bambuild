@@ -177,6 +177,308 @@ class SlicerCatalogTest(unittest.TestCase):
             st5 = sess.get_effective_slicer_state(plate_num=1, preset_defaults=preset_defs)
             self.assertEqual(st5["preset_id"], "0.20mm Standard @BBL X1C")
 
+    def test_cross_printer_cli_retarget_preserves_user_edits_and_clamps_thermals(self):
+        from gui import slicer as gui_slicer
+
+        if not gui_slicer._bambu_system_profile_dir():
+            self.skipTest("Bambu Studio system profiles not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "p1s_custom.3mf")
+            _make_sample_3mf(src)
+            # Enrich sample 3MF with realistic P1S presets + user overrides across process, filament, machine
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            cfg = json.loads(entries["Metadata/project_settings.config"].decode("utf-8"))
+            cfg.update({
+                "printer_model": "Bambu Lab P1S",
+                "printer_settings_id": "Bambu Lab P1S 0.4 nozzle",
+                "print_settings_id": "0.20mm Standard @BBL X1C",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "curr_bed_type": "High Temp Plate",
+                "enable_prime_tower": "0",
+                "wall_loops": "5",
+                "sparse_infill_density": "40%",
+                "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
+                "filament_colour": ["#FF0000"],
+                "filament_type": ["PLA"],
+                "nozzle_temperature": ["235"],
+                "textured_plate_temp": ["95"],
+                "retraction_length": ["1.4"],
+                "different_settings_to_system": [
+                    "wall_loops;sparse_infill_density",
+                    "nozzle_temperature;textured_plate_temp",
+                    "retraction_length",
+                ],
+            })
+            entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+            with zipfile.ZipFile(src, "w") as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            for target_model, expected_bed_max in (("H2D", 95), ("A1 mini", 80)):
+                out_dir = os.path.join(td, "retarget_%s" % target_model.replace(" ", "_"))
+                os.makedirs(out_dir, exist_ok=True)
+                prep = gui_slicer.prepare_3mf_for_cli(
+                    src, 1, out_dir,
+                    expected_bed_type="High Temp Plate",
+                    printer_model=target_model,
+                )
+                ret_3mf = prep["input_path"]
+                self.assertNotEqual(ret_3mf, src)
+
+                # 1. Verify retargeted .3mf project_settings.config preserves user edits & clamps bed temp
+                with zipfile.ZipFile(ret_3mf, "r") as zr:
+                    rcfg = json.loads(zr.read("Metadata/project_settings.config").decode("utf-8"))
+                self.assertEqual(str(rcfg["wall_loops"]), "5")
+                self.assertEqual(str(rcfg["sparse_infill_density"]), "40%")
+                self.assertEqual(rcfg["curr_bed_type"], "High Temp Plate")
+                self.assertEqual(str(rcfg["enable_prime_tower"]), "0")
+                self.assertEqual(rcfg["nozzle_temperature"][0], "235")
+                self.assertEqual(int(rcfg["textured_plate_temp"][0]), expected_bed_max)
+
+                # 2. Verify generated --load-settings machine & process JSONs preserve user edits
+                load_settings = prep["load_settings"] or []
+                self.assertGreaterEqual(len(load_settings), 2)
+                by_type = {}
+                for sp in load_settings:
+                    with open(sp, "r", encoding="utf-8") as sf:
+                        sd = json.load(sf)
+                    by_type[sd.get("type")] = sd
+                self.assertIn("process", by_type)
+                self.assertIn("machine", by_type)
+                self.assertEqual(str(by_type["process"]["wall_loops"]), "5")
+                self.assertEqual(str(by_type["process"]["sparse_infill_density"]), "40%")
+                self.assertEqual(by_type["process"]["curr_bed_type"], "High Temp Plate")
+                self.assertEqual(str(by_type["process"]["enable_prime_tower"]), "0")
+                self.assertEqual(by_type["machine"]["retraction_length"][0], "1.4")
+
+                # 3. Verify generated --load-filaments JSON preserves user nozzle temp & clamps bed temp
+                load_fils = prep["load_filaments"] or []
+                self.assertEqual(len(load_fils), 1)
+                with open(load_fils[0], "r", encoding="utf-8") as ff:
+                    fd = json.load(ff)
+                self.assertEqual(fd["nozzle_temperature"][0], "235")
+                self.assertEqual(int(fd["textured_plate_temp"][0]), expected_bed_max)
+                self.assertEqual(fd["filament_colour"], ["#FF0000"])
+
+    def test_hub_slicer_state_sliced_flag_invalidation_and_cancel_slice(self):
+        from unittest import mock
+        from workspace import assembly, server as ws_server
+
+        with tempfile.TemporaryDirectory(prefix="bam_r1_hub_") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-r1", "name": "P1S", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            try:
+                hub = ws_server.WorkspaceHub()
+                src_3mf = os.path.join(td, "box.3mf")
+                verts = [
+                    (110, 110, 0), (140, 110, 0), (140, 140, 0), (110, 140, 0),
+                    (110, 110, 12), (140, 110, 12), (140, 140, 12), (110, 140, 12),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "Box", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                    src_3mf, title="R1HubTest",
+                )
+                hub.open_file(src_3mf, world="print")
+                pl = hub.plates[0]
+                pid = pl["id"]
+
+                # Mark plate as sliced using real has_gcode + slice_summaries (NOT phantom 'sliced' key)
+                pl["has_gcode"] = True
+                pl["_parsed_slice"] = {"layers": 10}
+                hub.parsed_slice = {"layers": 10}
+                hub.state["has_slice"] = True
+                hub.slice_summaries[(pl["file"], pl["plate_num"])] = {"time_s": 120}
+
+                st_before = hub.get_slicer_state(plate_id=pid)
+                self.assertTrue(st_before["sliced"], "get_slicer_state()['sliced'] must reflect pl['has_gcode']")
+
+                with mock.patch.object(hub.orchestrator, "cancel_slice", wraps=hub.orchestrator.cancel_slice) as m_cancel:
+                    hub.update_slicer_settings({
+                        "plate_id": pid,
+                        "scope": "project",
+                        "settings": {"wall_loops": "4", "curr_bed_type": "High Temp Plate", "enable_prime_tower": "0"},
+                    })
+                    m_cancel.assert_called_with(plate_id=pid)
+
+                self.assertFalse(pl["has_gcode"])
+                self.assertIsNone(pl["_parsed_slice"])
+                self.assertIsNone(hub.parsed_slice)
+                self.assertFalse(hub.state["has_slice"])
+                self.assertNotIn((pl["file"], pl["plate_num"]), hub.slice_summaries)
+                self.assertEqual(pl["_loaded_mesh"]["bed_type"], "High Temp Plate")
+                self.assertEqual(pl["_loaded_mesh"]["prime_tower_cfg"].get("enable_prime_tower"), "0")
+                st_after = hub.get_slicer_state(plate_id=pid)
+                self.assertFalse(st_after["sliced"])
+
+                # Same-printer custom filament mapping preserves in-3MF user filament edits
+                proj_cfg = {
+                    "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
+                    "nozzle_temperature": ["235"],
+                    "textured_plate_temp": ["62"],
+                    "different_settings_to_system": ["", "nozzle_temperature;textured_plate_temp", ""],
+                }
+                profs = hub._resolve_profile_paths_for_mapping(
+                    [{"slot": "A1", "expected_material": "PLA", "requires_reslice": True}],
+                    "p1s-r1",
+                    project_cfg=proj_cfg,
+                )
+                if profs:
+                    with open(profs[0], "r", encoding="utf-8") as ff:
+                        fdoc = json.load(ff)
+                    self.assertEqual(fdoc["nozzle_temperature"][0], "235")
+                    self.assertEqual(fdoc["textured_plate_temp"][0], "62")
+                for sess in hub.plate_sessions.values():
+                    sess.flush_to_disk(wait=True)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_plate_scoped_curr_bed_type_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "multiplate_bed.3mf")
+            _make_sample_3mf(src)
+            # Add a second plate to model_settings.config
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            ms = entries["Metadata/model_settings.config"].decode("utf-8").replace(
+                "</config>",
+                '<plate><metadata key="plater_id" value="2"/><metadata key="plater_name" value="Second"/></plate></config>',
+            )
+            entries["Metadata/model_settings.config"] = ms.encode("utf-8")
+            with zipfile.ZipFile(src, "w") as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            sess.set_bed_type("Textured PEI Plate", defer_disk=False)
+            sess.update_slicer_settings({"curr_bed_type": "High Temp Plate"}, scope="plate", plate_num=1, defer_disk=False)
+            self.assertEqual(sess.get_bed_type(plate_num=1), "High Temp Plate")
+            self.assertEqual(sess.get_bed_type(plate_num=2), "Textured PEI Plate")
+            self.assertEqual(sess.get_bed_type(), "Textured PEI Plate")
+
+    def test_filament_machine_reset_preserves_keys_slots_and_bambu29_list_shape(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "reset_slots.3mf")
+            _make_sample_3mf(src)
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            cfg = json.loads(entries["Metadata/project_settings.config"].decode("utf-8"))
+            cfg.update({
+                "nozzle_temperature": ["220", "240"],
+                "retraction_length": ["0.8"],
+                "outer_wall_speed": ["200", "200"],
+                "different_settings_to_system": ["", "", "", ""],
+            })
+            entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+            with zipfile.ZipFile(src, "w") as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            pdefs = {"wall_loops": "2", "outer_wall_speed": ["200", "200"]}
+            fdefs = [{"nozzle_temperature": ["220"]}, {"nozzle_temperature": ["240"]}]
+            mdefs = {"retraction_length": ["0.8"]}
+
+            # 1. Edit filament slot 0 nozzle_temperature & machine retraction_length
+            sess.update_slicer_settings(
+                {"nozzle_temperature": ["235", "240"], "retraction_length": ["1.3"]},
+                scope="project", preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
+                defer_disk=False,
+            )
+            st1 = sess.get_effective_slicer_state(preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs)
+            diffs1 = st1["project"]["different_settings_to_system"]
+            self.assertEqual(len(diffs1), 4)
+            self.assertEqual(diffs1[0], "")
+            self.assertIn("nozzle_temperature", diffs1[1])
+            self.assertEqual(diffs1[2], "")
+            self.assertIn("retraction_length", diffs1[3])
+
+            # 2. Reset both via None -> restores preset defaults (NEVER deletes keys!) & clears slots
+            sess.update_slicer_settings(
+                {"nozzle_temperature": None, "retraction_length": None},
+                scope="project", preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
+                defer_disk=False,
+            )
+            st2 = sess.get_effective_slicer_state(preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs)
+            self.assertEqual(st2["project"]["nozzle_temperature"], ["220", "240"])
+            self.assertEqual(st2["project"]["retraction_length"], ["0.8"])
+            self.assertEqual(st2["project"]["different_settings_to_system"], ["", "", "", ""])
+            self.assertNotIn("nozzle_temperature", st2["project_modified"])
+            self.assertNotIn("retraction_length", st2["project_modified"])
+
+            # 3. Bambu 2.9 list-typed speed key preserves 2-element list shape on scalar write
+            sess.update_slicer_settings(
+                {"outer_wall_speed": "150"},
+                scope="project", preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
+                defer_disk=False,
+            )
+            st3 = sess.get_effective_slicer_state(preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs)
+            self.assertEqual(st3["project"]["outer_wall_speed"], ["150", "150"])
+            self.assertIn("outer_wall_speed", st3["project_modified"])
+
+            # Writing matching scalar "200" clears diff (no false orange!) while keeping list shape
+            sess.update_slicer_settings(
+                {"outer_wall_speed": "200"},
+                scope="project", preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
+                defer_disk=False,
+            )
+            st4 = sess.get_effective_slicer_state(preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs)
+            self.assertEqual(st4["project"]["outer_wall_speed"], ["200", "200"])
+            self.assertNotIn("outer_wall_speed", st4["project_modified"])
+
+    def test_js_per_extruder_vs_per_filament_widget_sizing(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+
+        widgets_path = os.path.join(REPO_ROOT, "workspace", "web", "settings_widgets.js")
+        js_script = (
+            f"import {{ renderFieldControlHtml, preserveListShape }} from {json.dumps('file://' + widgets_path)};\n"
+            "const fourFils = [1, 2, 3, 4].map((n) => ({ index: n - 1, slot_num: n, color: '#ff0000', type: 'PLA', name: `F${n}` }));\n"
+            "const machHtml = renderFieldControlHtml(\n"
+            "  { key: 'retraction_length', type: 'per_extruder_array', elem_type: 'float', unit: 'mm' },\n"
+            "  ['0.8'],\n"
+            "  { filaments: fourFils, nozzleCount: 1 },\n"
+            ");\n"
+            "const filHtml = renderFieldControlHtml(\n"
+            "  { key: 'nozzle_temperature', type: 'per_filament_array', elem_type: 'int', unit: '°C' },\n"
+            "  ['220', '220', '220', '220'],\n"
+            "  { filaments: fourFils, nozzleCount: 1 },\n"
+            ");\n"
+            "const machInputs = (machHtml.match(/class=\"ss-inp-arr/g) || []).length;\n"
+            "const filInputs = (filHtml.match(/class=\"ss-inp-arr/g) || []).length;\n"
+            "const shaped = preserveListShape(['200', '200'], '150', { key: 'outer_wall_speed', is_list: true });\n"
+            "console.log(JSON.stringify({ machInputs, filInputs, shaped, hasCount1: machHtml.includes('data-count=\"1\"') }));\n"
+        )
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js_script],
+            capture_output=True, text=True, check=True,
+        )
+        res = json.loads(proc.stdout.strip())
+        self.assertEqual(res["machInputs"], 1, "per_extruder_array on 1-nozzle P1S must render 1 input even with 4 AMS filaments")
+        self.assertTrue(res["hasCount1"])
+        self.assertEqual(res["filInputs"], 4, "per_filament_array must render 4 inputs for 4 AMS filaments")
+        self.assertEqual(res["shaped"], ["150", "150"])
+
 
 if __name__ == "__main__":
     unittest.main()

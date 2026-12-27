@@ -8,6 +8,7 @@ import {
   bindFieldControlEvents,
   evalDependsOn,
   isFullWidthWidget,
+  preserveListShape,
   renderFieldControlHtml,
 } from './settings_widgets.js';
 
@@ -17,14 +18,18 @@ function cloneVal(v) {
 }
 
 function sameVal(a, b) {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    const aa = Array.isArray(a) ? a.map(String) : [String(a ?? '')];
-    const bb = Array.isArray(b) ? b.map(String) : [String(b ?? '')];
-    if (aa.length !== bb.length) return false;
-    for (let i = 0; i < aa.length; i += 1) {
-      if (aa[i] !== bb[i]) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (String(a[i]) !== String(b[i])) return false;
     }
     return true;
+  }
+  if (Array.isArray(a) && !Array.isArray(b)) {
+    return a.length > 0 && a.every((x) => String(x) === String(b ?? ''));
+  }
+  if (!Array.isArray(a) && Array.isArray(b)) {
+    return b.length > 0 && b.every((x) => String(x) === String(a ?? ''));
   }
   return String(a ?? '') === String(b ?? '');
 }
@@ -875,7 +880,10 @@ export function createSettingsUI({
   }
 
   function renderRowHtml(f, target, { showContextTag = false, contextTag = '', showChildBadges = true } = {}) {
-    const widgetCtx = { filaments: slicerState.filaments || [] };
+    const widgetCtx = {
+      filaments: slicerState.filaments || [],
+      nozzleCount: Number(schema?.capabilities?.nozzle_count) || 1,
+    };
     const val = getValueForTarget(f.key, target);
     const mod = isModifiedForTarget(f.key, target);
     const inh = inheritedSourceLabel(f.key, target);
@@ -1364,10 +1372,13 @@ export function createSettingsUI({
     $('slicer-code-cancel')?.addEventListener('click', closeCodeModal);
     $('slicer-code-save')?.addEventListener('click', async () => {
       if (!codeModalField) return;
-      const key = codeModalField.key;
+      const field = codeModalField;
+      const key = field.key;
       const target = codeModalTarget;
       const rowId = codeModalRowId;
-      const val = $('slicer-code-text')?.value ?? '';
+      const rawVal = $('slicer-code-text')?.value ?? '';
+      const curVal = getValueForTarget(key, target);
+      const val = preserveListShape(curVal, rawVal, field);
       closeCodeModal();
       await commitPatch({ [key]: val }, { target, anchorRowId: rowId, successToast: `Saved ${key}` });
     });

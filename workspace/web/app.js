@@ -3219,6 +3219,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     renderPlateList();
     updateUndoRedoBtns();
     renderSaveStatusBar();
+    settingsUI?.onWorkspaceStateChanged?.(printerChanged);
     if (inFlightPrintLoad?.promise) {
       try { await inFlightPrintLoad.promise; } catch (_) {}
     }
@@ -3274,6 +3275,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     closePinPopover({ skipRender: true });
     // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
     renderPlateList();
+    settingsUI?.onWorkspaceStateChanged?.(printerChanged);
     if (printerChanged && st.world === 'print') {
       if (st.plate_view === '3d_model' && printView.partMeshes.size > 0) {
         platesUI?.evaluateLiveViolations?.();

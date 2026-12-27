@@ -111,12 +111,23 @@ function renderFloatOrPercentWidget(field, val) {
   );
 }
 
-function renderPerExtruderArrayWidget(field, val, context) {
+export function preserveListShape(cur, scalarVal, field) {
+  const s = String(scalarVal ?? '');
+  if (Array.isArray(cur)) {
+    return cur.length ? cur.map(() => s) : [s];
+  }
+  if (field?.is_list) {
+    return [s];
+  }
+  return s;
+}
+
+function renderPerFilamentArrayWidget(field, val, context) {
   const fils = Array.isArray(context?.filaments) && context.filaments.length
     ? context.filaments
     : [{ index: 0, slot_num: 1, color: '#888888', type: 'PLA', name: 'Filament 1' }];
   const arr = Array.isArray(val) ? val : [normalizeScalar(val)];
-  const count = Math.max(fils.length, arr.length);
+  const count = Math.max(1, fils.length);
   const elemIsNum = field.elem_type === 'int' || field.elem_type === 'float';
   const step = field.step ?? (field.elem_type === 'int' ? 1 : 0.05);
   const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}</span>` : '';
@@ -130,6 +141,27 @@ function renderPerExtruderArrayWidget(field, val, context) {
       `<label class="ss-ext-cell" title="${escHtml(f.name || f.type)}">`
       + `<span class="ss-ext-dot" style="background:${col}"></span>`
       + `<span class="ss-ext-idx">${f.slot_num || (i + 1)}</span>`
+      + `<input type="${elemIsNum ? 'number' : 'text'}" class="ss-inp-arr mono" data-key="${escHtml(field.key)}" data-idx="${i}" data-count="${count}" data-int="${field.elem_type === 'int' ? '1' : '0'}" step="${escHtml(step)}" value="${escHtml(v)}" />`
+      + `</label>`
+    );
+  }
+  return `<div class="ss-ext-row">${cells.join('')}${unit}</div>`;
+}
+
+function renderPerExtruderArrayWidget(field, val, context) {
+  const count = Math.max(1, Number(context?.nozzleCount) || 1);
+  const arr = Array.isArray(val) ? val : [normalizeScalar(val)];
+  const elemIsNum = field.elem_type === 'int' || field.elem_type === 'float';
+  const step = field.step ?? (field.elem_type === 'int' ? 1 : 0.05);
+  const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}</span>` : '';
+
+  const cells = [];
+  for (let i = 0; i < count; i += 1) {
+    const v = arr[i] != null ? String(arr[i]) : (arr[0] != null ? String(arr[0]) : '');
+    const lbl = count > 1 ? `E${i + 1}` : 'Nozzle';
+    cells.push(
+      `<label class="ss-ext-cell" title="Extruder ${i + 1}">`
+      + `<span class="ss-ext-idx">${lbl}</span>`
       + `<input type="${elemIsNum ? 'number' : 'text'}" class="ss-inp-arr mono" data-key="${escHtml(field.key)}" data-idx="${i}" data-count="${count}" data-int="${field.elem_type === 'int' ? '1' : '0'}" step="${escHtml(step)}" value="${escHtml(v)}" />`
       + `</label>`
     );
@@ -202,6 +234,7 @@ export function renderFieldControlHtml(field, value, context = {}) {
     case 'float': return renderNumberWidget(field, value);
     case 'percent': return renderPercentWidget(field, value);
     case 'float_or_percent': return renderFloatOrPercentWidget(field, value);
+    case 'per_filament_array': return renderPerFilamentArrayWidget(field, value, context);
     case 'per_extruder_array': return renderPerExtruderArrayWidget(field, value, context);
     case 'matrix': return renderMatrixWidget(field, value, context);
     case 'code': return renderCodeWidget(field, value);
@@ -210,11 +243,19 @@ export function renderFieldControlHtml(field, value, context = {}) {
 }
 
 export function isFullWidthWidget(field) {
-  return field.type === 'per_extruder_array' || field.type === 'matrix' || field.type === 'percent';
+  return field.type === 'per_extruder_array'
+    || field.type === 'per_filament_array'
+    || field.type === 'matrix'
+    || field.type === 'percent';
 }
 
 export function bindFieldControlEvents(container, { getField, getValue, onCommit, onOpenCodeEditor }) {
   if (!container) return;
+
+  const commitScalar = (key, rawScalar, field, el) => {
+    const cur = getValue(key, el);
+    onCommit(key, preserveListShape(cur, rawScalar, field), el);
+  };
 
   const commitNum = (key, rawVal, isInt, field, el) => {
     let n = Number(rawVal);
@@ -222,7 +263,7 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     if (field?.min != null) n = Math.max(Number(field.min), n);
     if (field?.max != null) n = Math.min(Number(field.max), n);
     const out = isInt ? String(Math.round(n)) : String(Number(n.toFixed(4)));
-    onCommit(key, out, el);
+    commitScalar(key, out, field, el);
   };
 
   container.addEventListener('change', (e) => {
@@ -233,9 +274,9 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     const field = getField(key);
 
     if (el.classList.contains('ss-inp-bool')) {
-      onCommit(key, el.checked ? '1' : '0', el);
+      commitScalar(key, el.checked ? '1' : '0', field, el);
     } else if (el.classList.contains('ss-select')) {
-      onCommit(key, el.value, el);
+      commitScalar(key, el.value, field, el);
     } else if (el.classList.contains('ss-inp-num')) {
       commitNum(key, el.value, el.dataset.int === '1', field, el);
     } else if (el.classList.contains('ss-inp-pct') || el.classList.contains('ss-range')) {
@@ -247,13 +288,13 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
         if (rng && rng !== el) rng.value = String(n);
         if (num && num !== el) num.value = String(n);
       }
-      onCommit(key, `${Number(n.toFixed(2))}%`, el);
+      commitScalar(key, `${Number(n.toFixed(2))}%`, field, el);
     } else if (el.classList.contains('ss-inp-fop') || el.classList.contains('ss-inp-str')) {
-      onCommit(key, el.value.trim(), el);
+      commitScalar(key, el.value.trim(), field, el);
     } else if (el.classList.contains('ss-inp-arr')) {
-      const count = Number(el.dataset.count) || 1;
+      const count = Math.max(1, Number(el.dataset.count) || 1);
       const cur = getValue(key, el);
-      const next = Array.isArray(cur) ? cur.map(String) : new Array(count).fill(normalizeScalar(cur));
+      const next = Array.isArray(cur) ? cur.slice(0, count).map(String) : new Array(count).fill(normalizeScalar(cur));
       while (next.length < count) next.push(next[0] ?? '0');
       const idx = Number(el.dataset.idx) || 0;
       let v = el.value.trim();
@@ -295,7 +336,7 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     const field = getField(key);
 
     if (btn.classList.contains('ss-seg-btn')) {
-      onCommit(key, btn.dataset.val ?? '', btn);
+      commitScalar(key, btn.dataset.val ?? '', field, btn);
       return;
     }
     if (btn.classList.contains('ss-step-btn')) {

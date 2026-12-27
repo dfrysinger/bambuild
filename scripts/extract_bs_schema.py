@@ -10,7 +10,6 @@ Supports two complementary sources (can be combined):
 Zero external dependencies (Python 3 stdlib only).
 """
 import argparse
-import glob
 import json
 import os
 import plistlib
@@ -348,7 +347,7 @@ CURATED_FIELDS = [
          {"value": "Textured PEI Plate", "label": "Textured PEI Plate"},
          {"value": "High Temp Plate", "label": "Smooth PEI / High Temp"},
          {"value": "Cool Plate", "label": "Cool Plate"},
-         {"value": "Cool Plate SuperTack", "label": "SuperTack Plate"},
+         {"value": "Supertack Plate", "label": "SuperTack Plate"},
          {"value": "Engineering Plate", "label": "Engineering Plate"},
      ]},
     {"key": "brim_type", "label": "Brim type", "tab": "others", "group": "Bed adhesion", "tier": "essential",
@@ -434,39 +433,39 @@ CURATED_FIELDS = [
          {"value": "limited", "label": "Limited"},
      ]},
 
-    # ==================== FILAMENT (PER-EXTRUDER ARRAYS) ====================
+    # ==================== FILAMENT (PER-FILAMENT ARRAYS) ====================
     {"key": "nozzle_temperature", "label": "Nozzle temperature", "tab": "filament", "group": "Temperature", "tier": "essential",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 350, "step": 5, "scopes": ["project"],
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 350, "step": 5, "scopes": ["project"],
      "aliases": ["hotend temp", "print temp"]},
     {"key": "nozzle_temperature_initial_layer", "label": "First layer nozzle temp", "tab": "filament", "group": "Temperature", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 350, "step": 5, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 350, "step": 5, "scopes": ["project"]},
     {"key": "textured_plate_temp", "label": "Textured PEI bed temp", "tab": "filament", "group": "Temperature", "tier": "essential",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"],
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"],
      "aliases": ["bed temp"]},
     {"key": "textured_plate_temp_initial_layer", "label": "Textured PEI first layer", "tab": "filament", "group": "Temperature", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"]},
     {"key": "hot_plate_temp", "label": "Smooth PEI bed temp", "tab": "filament", "group": "Temperature", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 120, "step": 5, "scopes": ["project"]},
     {"key": "cool_plate_temp", "label": "Cool / SuperTack bed temp", "tab": "filament", "group": "Temperature", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 100, "step": 5, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 100, "step": 5, "scopes": ["project"]},
     {"key": "chamber_temperature", "label": "Chamber temperature", "tab": "filament", "group": "Temperature", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 65, "step": 5, "scopes": ["project"],
+     "type": "per_filament_array", "elem_type": "int", "unit": "°C", "min": 0, "max": 65, "step": 5, "scopes": ["project"],
      "printer_requires": {"chamber_heater": True}},
     {"key": "filament_flow_ratio", "label": "Flow ratio", "tab": "filament", "group": "Extrusion", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "float", "min": 0.5, "max": 1.5, "step": 0.01, "scopes": ["project"],
+     "type": "per_filament_array", "elem_type": "float", "min": 0.5, "max": 1.5, "step": 0.01, "scopes": ["project"],
      "aliases": ["extrusion multiplier", "flow"]},
     {"key": "filament_max_volumetric_speed", "label": "Max volumetric speed", "tab": "filament", "group": "Extrusion", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "float", "unit": "mm³/s", "min": 1, "max": 60, "step": 1, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "float", "unit": "mm³/s", "min": 1, "max": 60, "step": 1, "scopes": ["project"]},
     {"key": "fan_min_speed", "label": "Min fan speed", "tab": "filament", "group": "Cooling", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
     {"key": "fan_max_speed", "label": "Max fan speed", "tab": "filament", "group": "Cooling", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
     {"key": "additional_cooling_fan_speed", "label": "Aux part cooling fan", "tab": "filament", "group": "Cooling", "tier": "standard",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "%", "min": 0, "max": 100, "step": 10, "scopes": ["project"]},
     {"key": "close_fan_the_first_x_layers", "label": "No cooling for first layers", "tab": "filament", "group": "Cooling", "tier": "advanced",
-     "type": "per_extruder_array", "elem_type": "int", "min": 0, "max": 10, "step": 1, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "min": 0, "max": 10, "step": 1, "scopes": ["project"]},
     {"key": "slow_down_layer_time", "label": "Min layer time", "tab": "filament", "group": "Cooling", "tier": "advanced",
-     "type": "per_extruder_array", "elem_type": "int", "unit": "s", "min": 0, "max": 60, "step": 1, "scopes": ["project"]},
+     "type": "per_filament_array", "elem_type": "int", "unit": "s", "min": 0, "max": 60, "step": 1, "scopes": ["project"]},
 
     # ==================== PRINTER / MACHINE ====================
     {"key": "nozzle_diameter", "label": "Nozzle diameter", "tab": "printer", "group": "Extruder", "tier": "standard",
@@ -532,12 +531,20 @@ _GROUP_RULES = [
 ]
 
 _SKIP_META_KEYS = frozenset({
-    "type", "name", "from", "instantiation", "inherits", "setting_id",
-    "compatible_printers", "compatible_printers_condition", "compatible_prints",
-    "compatible_prints_condition", "description", "version", "renamed_from",
-    "different_settings_to_system", "print_settings_id", "printer_settings_id",
-    "filament_settings_id", "filament_ids", "filament_colour", "filament_type",
-    "filament_vendor", "filament_map", "filament_multi_colour", "is_custom_defined",
+    "type", "name", "from", "instantiation", "inherits", "include", "setting_id",
+    "filament_id", "compatible_printers", "compatible_printers_condition",
+    "compatible_prints", "compatible_prints_condition", "description", "version",
+    "renamed_from", "different_settings_to_system", "print_settings_id",
+    "printer_settings_id", "filament_settings_id", "filament_ids", "filament_colour",
+    "filament_type", "filament_vendor", "filament_map", "filament_multi_colour",
+    "is_custom_defined", "thumbnails", "extruder_colour",
+    "machine_load_filament_time", "machine_unload_filament_time",
+    # Protected hardware-identity keys (never user-editable in slicer schema)
+    "printer_model", "model_id", "bed_model", "printer_structure",
+    "printable_area", "printable_height", "bed_exclude_area",
+    "bottom_texture_rect", "default_wipe_tower_pos", "best_object_pos",
+    "ams_nozzle_idx", "extruder_offset", "extruder_printable_area",
+    "extruder_variant_list", "default_filament_profile",
 })
 
 _OBJECT_SCOPED_PREFIXES = (
@@ -583,32 +590,38 @@ def infer_field_from_samples(key, values, category_hint="process"):
     elem_type = None
     unit = ""
     enum_opts = None
+    mark_list = False
 
     if "gcode" in key:
         ftype = "code"
-    elif is_list:
-        ftype = "per_extruder_array"
+        if is_list:
+            mark_list = True
+    elif is_list and category_hint in ("filament", "machine"):
+        ftype = "per_filament_array" if category_hint == "filament" else "per_extruder_array"
         if uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
             elem_type = "int"
         elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?", u) for u in uniq):
             elem_type = "float"
         else:
             elem_type = "string"
-    elif uniq and set(uniq) <= {"0", "1"}:
-        ftype = "bool"
-    elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?%", u) for u in uniq):
-        ftype = "percent"
-        unit = "%"
-    elif uniq and any(u.endswith("%") for u in uniq) and all(re.fullmatch(r"-?\d+(?:\.\d+)?%?", u) for u in uniq):
-        ftype = "float_or_percent"
-        unit = "mm"
-    elif uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
-        ftype = "int"
-    elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?", u) for u in uniq):
-        ftype = "float"
-    elif 2 <= len(uniq) <= 18 and all(len(u) <= 40 and "\n" not in u and "{" not in u for u in uniq):
-        ftype = "enum"
-        enum_opts = [{"value": u, "label": humanize_key(u)} for u in uniq]
+    else:
+        if is_list:
+            mark_list = True
+        if uniq and set(uniq) <= {"0", "1"}:
+            ftype = "bool"
+        elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?%", u) for u in uniq):
+            ftype = "percent"
+            unit = "%"
+        elif uniq and any(u.endswith("%") for u in uniq) and all(re.fullmatch(r"-?\d+(?:\.\d+)?%?", u) for u in uniq):
+            ftype = "float_or_percent"
+            unit = "mm"
+        elif uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
+            ftype = "int"
+        elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?", u) for u in uniq):
+            ftype = "float"
+        elif 2 <= len(uniq) <= 18 and all(len(u) <= 40 and "\n" not in u and "{" not in u for u in uniq):
+            ftype = "enum"
+            enum_opts = [{"value": u, "label": humanize_key(u)} for u in uniq]
 
     if not unit:
         if "speed" in key:
@@ -649,6 +662,8 @@ def infer_field_from_samples(key, values, category_hint="process"):
         out["unit"] = unit
     if enum_opts:
         out["enum_options"] = enum_opts
+    if mark_list:
+        out["is_list"] = True
     return out
 
 
@@ -705,23 +720,28 @@ def scan_app_profiles(app_path):
         cdir = os.path.join(bbl_root, cat)
         if not os.path.isdir(cdir):
             continue
-        for fp in sorted(glob.glob(os.path.join(cdir, "*.json"))):
-            try:
-                with open(fp, "r", encoding="utf-8") as fh:
-                    data = json.load(fh)
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
-            for k, v in data.items():
-                if k in _SKIP_META_KEYS:
+        for root_dir, dirnames, files in os.walk(cdir):
+            dirnames.sort()
+            for fn in sorted(files):
+                if not fn.endswith(".json"):
                     continue
-                rec = observed.get(k)
-                if rec is None:
-                    rec = {"cat": cat, "values": []}
-                    observed[k] = rec
-                if len(rec["values"]) < 64:
-                    rec["values"].append(v)
+                fp = os.path.join(root_dir, fn)
+                try:
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                for k, v in data.items():
+                    if k in _SKIP_META_KEYS:
+                        continue
+                    rec = observed.get(k)
+                    if rec is None:
+                        rec = {"cat": cat, "values": []}
+                        observed[k] = rec
+                    if len(rec["values"]) < 64:
+                        rec["values"].append(v)
     return version, observed
 
 
@@ -749,6 +769,10 @@ def build_schema(app_path=None, source_dir=None):
                         if isinstance(v, str) and v and v not in have and len(v) <= 48:
                             have.add(v)
                             f["enum_options"].append({"value": v, "label": humanize_key(v)})
+                # Tag Bambu 2.9+ list-typed scalar/code keys so writers preserve list shape
+                if f.get("type") not in ("per_extruder_array", "per_filament_array", "matrix"):
+                    if any(isinstance(v, list) for v in info["values"]):
+                        f["is_list"] = True
                 continue
             inferred = infer_field_from_samples(k, info["values"], category_hint=info["cat"])
             if k in cpp_meta:
@@ -786,7 +810,6 @@ def build_schema(app_path=None, source_dir=None):
         "plate_scoped_keys": [
             "curr_bed_type",
             "print_sequence",
-            "first_layer_print_sequence",
             "spiral_mode",
             "timelapse_type",
         ],

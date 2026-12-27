@@ -239,73 +239,24 @@ def _remap_exported_plate_num(out_abs, src_pnum, dst_pnum):
             pass
 
 
-def _bambu_system_profile_dir():
-    """Return BambuStudio's bundled BBL system profile directory on this host, if present."""
-    cands = [
-        os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),
-        os.path.join(os.path.expanduser("~"), ".config", "BambuStudio", "system", "BBL"),
-        os.path.join(APP_PATH, "Contents", "Resources", "profiles", "BBL"),
-    ]
-    for c in cands:
-        if os.path.isdir(c):
-            return c
-    return None
+def _import_slicer_catalog():
+    """Import canonical workspace.slicer_catalog SSOT (with repo-relative fallback when run directly)."""
+    try:
+        from workspace import slicer_catalog as ws_sc
+        return ws_sc
+    except ImportError:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from workspace import slicer_catalog as ws_sc
+        return ws_sc
 
 
-_PRESET_INDEX_CACHE = {}
-
-
-def _index_bambu_presets(sys_dir, kind):
-    """Index all BambuStudio system JSON presets under `sys_dir/kind` (including nested subdirs) -> {name: (path, dict)}."""
-    if not sys_dir:
-        return {}
-    folder = os.path.join(sys_dir, kind)
-    if not os.path.isdir(folder):
-        return {}
-    key = (os.path.abspath(folder), kind)
-    cached = _PRESET_INDEX_CACHE.get(key)
-    if cached is not None:
-        return cached
-    by_name = {}
-    for root_dir, _, files in os.walk(folder):
-        for fn in sorted(files):
-            if not fn.endswith(".json"):
-                continue
-            fp = os.path.join(root_dir, fn)
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                if isinstance(d, dict) and d.get("name"):
-                    by_name[d["name"]] = (fp, d)
-            except Exception:
-                pass
-    _PRESET_INDEX_CACHE[key] = by_name
-    return by_name
-
-
-def _resolve_bambu_preset_raw(sys_dir, kind, preset_name):
-    """Resolve and merge a BambuStudio system JSON inheritance chain preserving metadata (`compatible_printers`, etc.)."""
-    by_name = _index_bambu_presets(sys_dir, kind)
-    if not by_name or preset_name not in by_name:
-        return {}
-    seen = set()
-
-    def _rec(name):
-        if not name or name in seen or name not in by_name:
-            return {}
-        seen.add(name)
-        _, doc = by_name[name]
-        merged = {}
-        for inc in doc.get("include") or ():
-            if isinstance(inc, str) and inc in by_name:
-                merged.update(_rec(inc))
-        parent = doc.get("inherits")
-        if isinstance(parent, str) and parent:
-            merged.update(_rec(parent))
-        merged.update(doc)
-        return merged
-
-    return _rec(preset_name)
+_ws_slicer_catalog = _import_slicer_catalog()
+_bambu_system_profile_dir = _ws_slicer_catalog.bambu_system_profile_dir
+_index_bambu_presets = _ws_slicer_catalog.index_bambu_presets
+_resolve_bambu_preset_raw = _ws_slicer_catalog.resolve_bambu_preset_raw
+_load_bambu_preset_chain = _ws_slicer_catalog.load_bambu_preset_chain
 
 
 def _write_flattened_bambu_preset(sys_dir, kind, preset_name, out_path, extra_overrides=None):
@@ -323,19 +274,6 @@ def _write_flattened_bambu_preset(sys_dir, kind, preset_name, out_path, extra_ov
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(merged, fh)
     return out_path
-
-
-def _load_bambu_preset_chain(sys_dir, kind, preset_name):
-    """Resolve and merge a BambuStudio system JSON inheritance chain (`machine`, `process`, or `filament`)."""
-    merged = _resolve_bambu_preset_raw(sys_dir, kind, preset_name)
-    for meta_k in (
-        "type", "name", "from", "instantiation", "inherits", "include",
-        "setting_id", "filament_id", "compatible_printers",
-        "compatible_prints", "compatible_prints_condition",
-        "compatible_printers_condition",
-    ):
-        merged.pop(meta_k, None)
-    return merged
 
 
 def _import_workspace_modules():
@@ -634,6 +572,128 @@ def _is_stale_runtime_machine_key(key):
     return key in ("print_compatible_printers", "nozzle_type", "ams_nozzle_idx")
 
 
+_PROTECTED_RETARGET_MACHINE_KEYS = (
+    _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    | _MACHINE_CHAIN_SKIP_KEYS
+    | frozenset({
+        "printer_extruder_id", "printer_extruder_variant",
+        "print_extruder_id", "print_extruder_variant",
+        "nozzle_diameter", "nozzle_volume_type", "default_nozzle_volume_type",
+        "physical_extruder_map", "extruder_type", "extruder_max_nozzle_count",
+        "extruder_printable_height",
+    })
+)
+
+_RETARGET_SKIP_PROCESS_KEYS = (
+    _MACHINE_CHAIN_SKIP_KEYS
+    | _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    | frozenset({
+        "different_settings_to_system", "print_extruder_id", "print_extruder_variant",
+        "filament_colour", "filament_type", "filament_vendor", "filament_ids",
+        "filament_id", "filament_map", "filament_multi_colour",
+        "filament_self_index", "filament_extruder_variant",
+        "description", "version", "renamed_from",
+    })
+)
+
+_RETARGET_SKIP_FILAMENT_KEYS = (
+    _MACHINE_CHAIN_SKIP_KEYS
+    | _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    | frozenset({
+        "different_settings_to_system", "filament_settings_id", "filament_id",
+        "filament_ids", "filament_colour", "default_filament_colour",
+        "filament_type", "filament_vendor", "filament_map", "filament_multi_colour",
+        "filament_self_index", "filament_extruder_variant",
+        "description", "version", "renamed_from",
+    })
+)
+
+_FALLBACK_FILAMENT_USER_KEYS = frozenset({
+    "nozzle_temperature", "nozzle_temperature_initial_layer",
+    "textured_plate_temp", "textured_plate_temp_initial_layer",
+    "hot_plate_temp", "hot_plate_temp_initial_layer",
+    "cool_plate_temp", "cool_plate_temp_initial_layer",
+    "eng_plate_temp", "eng_plate_temp_initial_layer",
+    "supertack_plate_temp", "supertack_plate_temp_initial_layer",
+    "effect_plate_temp", "effect_plate_temp_initial_layer",
+    "chamber_temperature", "filament_flow_ratio",
+    "filament_max_volumetric_speed", "fan_min_speed", "fan_max_speed",
+    "additional_cooling_fan_speed", "close_fan_the_first_x_layers",
+    "slow_down_layer_time", "filament_start_gcode", "filament_end_gcode",
+})
+
+
+def _parse_diff_slot(diff_list, idx):
+    """Parse a semicolon-delimited `different_settings_to_system` entry into a set of keys."""
+    if not isinstance(diff_list, list) or not diff_list:
+        return set()
+    try:
+        raw = diff_list[idx]
+    except IndexError:
+        return set()
+    if not isinstance(raw, str):
+        return set()
+    return {tok.strip() for tok in raw.split(";") if tok.strip()}
+
+
+def _norm_setting_values_equal(a, b):
+    """Compare two slicer config values treating scalar vs uniform list (Bambu 2.9+) as equal."""
+    if a == b:
+        return True
+    if isinstance(a, list) and isinstance(b, list):
+        return [str(x) for x in a] == [str(x) for x in b]
+    if isinstance(a, list) and not isinstance(b, list):
+        sa = [str(x) for x in a]
+        return bool(sa) and all(x == str(b) for x in sa)
+    if isinstance(b, list) and not isinstance(a, list):
+        sb = [str(x) for x in b]
+        return bool(sb) and all(x == str(a) for x in sb)
+    return str(a) == str(b)
+
+
+def _clamp_thermal_value(key, val, target_model):
+    """Clamp thermal setting values to target printer's PRINTER_MODEL_CAPABILITIES limits."""
+    caps = _ws_printers.PRINTER_MODEL_CAPABILITIES.get(target_model) or {}
+    if not caps or val is None:
+        return val
+    max_c = None
+    if key.startswith("nozzle_temperature"):
+        max_c = caps.get("max_nozzle_temp_c")
+    elif "_plate_temp" in key or key.startswith("bed_temperature"):
+        max_c = caps.get("max_bed_temp_c")
+    elif key.startswith("chamber_temperature"):
+        max_c = caps.get("chamber_temp_max_c") if caps.get("chamber_heater") else 0
+    if max_c is None:
+        return val
+
+    def _clamp_one(item):
+        try:
+            fv = float(str(item).strip())
+            if fv > float(max_c):
+                return str(int(max_c))
+        except (TypeError, ValueError):
+            pass
+        return item
+
+    if isinstance(val, list):
+        return [_clamp_one(x) for x in val]
+    return _clamp_one(val)
+
+
+def _match_list_shape(val, target_template):
+    """Align a user override's scalar/list shape to the target preset template's shape."""
+    if isinstance(target_template, list):
+        n = max(1, len(target_template))
+        if isinstance(val, list):
+            if not val:
+                return list(target_template)
+            return [str(val[i]) if i < len(val) else str(val[-1]) for i in range(n)]
+        return [str(val)] * n
+    if isinstance(val, list):
+        return str(val[0]) if val else ""
+    return str(val) if isinstance(val, (int, float)) else val
+
+
 def _parse_printable_area_size(area):
     """Parse BambuStudio printable_area ['0x0', '256x0', '256x256', '0x256'] into (w_mm, h_mm)."""
     if not isinstance(area, list) or len(area) < 3:
@@ -865,12 +925,15 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
 
     proc_name = None
     proc_path = None
+    m_ov = {}
+    p_ov = {}
     if model_differs and target_model:
         # Schema-driven machine swap:
         # 1. Remove ALL machine-owned keys from ANY Bambu machine preset (so source-only keys
         #    like bed_heat_soak_area / aux_fan_independent_control / unprintable_filament_types
         #    never leak into a target printer that omits them) + all runtime nozzle/map arrays.
-        for ak in _all_bambu_machine_keys(sys_dir):
+        all_mach_keys = _all_bambu_machine_keys(sys_dir)
+        for ak in all_mach_keys:
             new_cfg.pop(ak, None)
         for rk in [k for k in new_cfg.keys() if _is_stale_runtime_machine_key(k)]:
             new_cfg.pop(rk, None)
@@ -905,14 +968,45 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
             new_cfg["nozzle_volume_type"] = nvt
 
         # Retarget print_settings_id (process preset) to target-compatible preset
+        orig_proc_id = cfg.get("print_settings_id")
         proc_name, proc_path = resolve_process_preset_for_model(
-            target_model, orig_print_id=cfg.get("print_settings_id"), nozzle_mm=noz, sys_dir=sys_dir,
+            target_model, orig_print_id=orig_proc_id, nozzle_mm=noz, sys_dir=sys_dir,
         )
         if proc_name:
             new_cfg["print_settings_id"] = proc_name
 
-        # Retarget filament_settings_id entries to target-compatible filament presets
+        # Preserve user-modified non-hardware machine overrides from different_settings_to_system[-1]
+        diff_list = cfg.get("different_settings_to_system") if isinstance(cfg.get("different_settings_to_system"), list) else []
         orig_fils = cfg.get("filament_settings_id")
+        n_orig_fils = len(orig_fils) if isinstance(orig_fils, list) else 0
+        if len(diff_list) >= 2 + n_orig_fils:
+            for mk in sorted(_parse_diff_slot(diff_list, -1)):
+                if mk in _PROTECTED_RETARGET_MACHINE_KEYS or _is_stale_runtime_machine_key(mk) or mk not in cfg:
+                    continue
+                mv = _clamp_thermal_value(mk, cfg[mk], target_model)
+                if mk in mchain:
+                    mv = _match_list_shape(mv, mchain[mk])
+                m_ov[mk] = list(mv) if isinstance(mv, list) else mv
+                new_cfg[mk] = list(mv) if isinstance(mv, list) else mv
+
+        # Carry over ALL user-modified process overrides (different_settings_to_system[0] + source preset diffs)
+        src_pchain = _load_bambu_preset_chain(sys_dir, "process", orig_proc_id) if (sys_dir and orig_proc_id) else {}
+        tgt_pchain = _load_bambu_preset_chain(sys_dir, "process", proc_name) if (sys_dir and proc_name) else {}
+        proc_override_keys = set(_parse_diff_slot(diff_list, 0))
+        for pk, src_v in src_pchain.items():
+            if pk in cfg and not _norm_setting_values_equal(cfg[pk], src_v):
+                proc_override_keys.add(pk)
+        for pk in sorted(proc_override_keys):
+            if (pk in _RETARGET_SKIP_PROCESS_KEYS or pk in all_mach_keys
+                    or _is_stale_runtime_machine_key(pk) or pk.startswith("filament_") or pk not in cfg):
+                continue
+            pv = _clamp_thermal_value(pk, cfg[pk], target_model)
+            if pk in tgt_pchain:
+                pv = _match_list_shape(pv, tgt_pchain[pk])
+            p_ov[pk] = list(pv) if isinstance(pv, list) else pv
+            new_cfg[pk] = list(pv) if isinstance(pv, list) else pv
+
+        # Retarget filament_settings_id entries to target-compatible filament presets
         if isinstance(orig_fils, list) and orig_fils:
             orig_ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
             new_fil_ids = []
@@ -941,6 +1035,12 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
             else:
                 new_cfg["filament_extruder_variant"] = [def_variant] * n_fils
                 new_cfg["filament_self_index"] = [str(i) for i in range(1, n_fils + 1)]
+
+        # Clamp all thermal values in new_cfg against target printer capabilities
+        for tk, tv in list(new_cfg.items()):
+            if (tk.startswith("nozzle_temperature") or "_plate_temp" in tk
+                    or tk.startswith("bed_temperature") or tk.startswith("chamber_temperature")):
+                new_cfg[tk] = _clamp_thermal_value(tk, tv, target_model)
 
     if mchain.get("printable_area"):
         new_cfg["printable_area"] = list(mchain["printable_area"])
@@ -1043,23 +1143,27 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                 pass
         if not has_machine_setting:
             flat_mach = os.path.join(out_dir, "_retarget_%s.json" % mach_name)
-            written_m = _write_flattened_bambu_preset(sys_dir, "machine", mach_name, flat_mach)
+            written_m = _write_flattened_bambu_preset(
+                sys_dir, "machine", mach_name, flat_mach, extra_overrides=(m_ov or None),
+            )
             settings_out.insert(0, written_m or mach_path)
         if not has_process_setting and proc_name and proc_path and os.path.isfile(proc_path):
             flat_proc = os.path.join(out_dir, "_retarget_%s.json" % proc_name)
-            p_ov = {}
+            proc_ov = dict(p_ov)
             if new_cfg.get("curr_bed_type"):
-                p_ov["curr_bed_type"] = new_cfg["curr_bed_type"]
+                proc_ov["curr_bed_type"] = new_cfg["curr_bed_type"]
             if new_cfg.get("enable_prime_tower") is not None:
-                p_ov["enable_prime_tower"] = str(new_cfg["enable_prime_tower"])
-            written_p = _write_flattened_bambu_preset(sys_dir, "process", proc_name, flat_proc, extra_overrides=p_ov)
+                proc_ov["enable_prime_tower"] = str(new_cfg["enable_prime_tower"])
+            written_p = _write_flattened_bambu_preset(
+                sys_dir, "process", proc_name, flat_proc, extra_overrides=proc_ov,
+            )
             settings_out.append(written_p or proc_path)
 
     return retargeted_path, (settings_out or None)
 
 
-def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filaments=None):
-    """Supply flattened target-compatible filament JSON(s) when a .3mf was retargeted to a new printer model."""
+def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filaments=None, source_path=None):
+    """Supply flattened target-compatible filament JSON(s) preserving per-slot user overrides."""
     if load_filaments or not printer_model or not str(path).lower().endswith(".3mf") or not os.path.isfile(path):
         return load_filaments
     sys_dir = _bambu_system_profile_dir()
@@ -1077,6 +1181,33 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
     fil_ids = cfg.get("filament_settings_id")
     if not isinstance(fil_ids, list) or not fil_ids:
         return load_filaments
+
+    orig_fil_ids = None
+    if source_path and source_path != path and os.path.isfile(source_path):
+        try:
+            with zipfile.ZipFile(source_path, "r") as zs:
+                if "Metadata/project_settings.config" in zs.namelist():
+                    scfg = json.loads(zs.read("Metadata/project_settings.config").decode("utf-8", errors="replace"))
+                    if isinstance(scfg, dict) and isinstance(scfg.get("filament_settings_id"), list):
+                        orig_fil_ids = scfg["filament_settings_id"]
+        except Exception:
+            pass
+
+    target_model = normalize_printer_model(printer_model)
+    diff_list = cfg.get("different_settings_to_system") if isinstance(cfg.get("different_settings_to_system"), list) else []
+    n_fils = len(fil_ids)
+    fsi = cfg.get("filament_self_index")
+    k_var = (len(fsi) // n_fils) if (n_fils > 0 and isinstance(fsi, list) and len(fsi) > n_fils and (len(fsi) % n_fils) == 0) else 1
+
+    def _slot_val(raw_v, slot_i):
+        if isinstance(raw_v, list):
+            if k_var > 1 and len(raw_v) == n_fils * k_var:
+                return raw_v[slot_i * k_var]
+            if slot_i < len(raw_v):
+                return raw_v[slot_i]
+            return raw_v[0] if raw_v else ""
+        return raw_v
+
     raw_cols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
     raw_types = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
     out_paths = []
@@ -1085,7 +1216,36 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
         fnm, _ = resolve_filament_preset_for_model(printer_model, orig_fil_id=fid, material=mat_i, sys_dir=sys_dir)
         if not fnm:
             return load_filaments
+        tgt_fchain = _load_bambu_preset_chain(sys_dir, "filament", fnm)
+        orig_fid = orig_fil_ids[idx] if (orig_fil_ids and idx < len(orig_fil_ids)) else None
+        src_fchain = _load_bambu_preset_chain(sys_dir, "filament", orig_fid) if orig_fid else {}
+        if not src_fchain and orig_fid:
+            src_fchain = _ws_slicer_catalog.resolve_filament_preset(orig_fid)
+
+        slot_keys = set(_parse_diff_slot(diff_list, 1 + idx))
+        if src_fchain:
+            for fk, src_v in src_fchain.items():
+                if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
+                    continue
+                sv = _slot_val(cfg[fk], idx)
+                if not _norm_setting_values_equal(sv, src_v):
+                    slot_keys.add(fk)
+        else:
+            for fk in _FALLBACK_FILAMENT_USER_KEYS:
+                if fk in cfg and fk in tgt_fchain:
+                    sv = _slot_val(cfg[fk], idx)
+                    if not _norm_setting_values_equal(sv, tgt_fchain[fk]):
+                        slot_keys.add(fk)
+
         ov = {}
+        for fk in sorted(slot_keys):
+            if fk in _RETARGET_SKIP_FILAMENT_KEYS or fk not in cfg:
+                continue
+            sv = _clamp_thermal_value(fk, _slot_val(cfg[fk], idx), target_model)
+            if fk in tgt_fchain:
+                ov[fk] = _match_list_shape(sv, tgt_fchain[fk])
+            else:
+                ov[fk] = [str(sv)] if isinstance(cfg[fk], list) else sv
         if idx < len(raw_cols) and raw_cols[idx]:
             ov["default_filament_colour"] = [raw_cols[idx]]
             ov["filament_colour"] = [raw_cols[idx]]
@@ -1308,11 +1468,26 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
 
         try:
             with zipfile.ZipFile(path, "r") as zin:
-                if "Metadata/project_settings.config" in zin.namelist():
+                znames = set(zin.namelist())
+                plate_bed = None
+                if "Metadata/model_settings.config" in znames:
+                    try:
+                        ms_root = ET.fromstring(zin.read("Metadata/model_settings.config"))
+                        for idx_p, pl_el in enumerate(ms_root.findall("plate"), 1):
+                            pid_m = next((m for m in pl_el.findall("metadata") if m.get("key") == "plater_id"), None)
+                            p_id = int(pid_m.get("value")) if (pid_m is not None and pid_m.get("value")) else idx_p
+                            if p_id == int(plate or 1):
+                                bt_m = next((m for m in pl_el.findall("metadata") if m.get("key") == "curr_bed_type"), None)
+                                if bt_m is not None and (bt_m.get("value") or "").strip():
+                                    plate_bed = bt_m.get("value").strip()
+                                break
+                    except (ET.ParseError, ValueError):
+                        pass
+                if "Metadata/project_settings.config" in znames:
                     raw_cfg = zin.read("Metadata/project_settings.config").decode("utf-8", errors="replace")
                     cfg = json.loads(raw_cfg)
                     if isinstance(cfg, dict):
-                        embedded_bed = cfg.get("curr_bed_type")
+                        embedded_bed = plate_bed or cfg.get("curr_bed_type")
                         if embedded_bed is not None and str(embedded_bed).strip() != "":
                             embedded_str = str(embedded_bed).strip()
                             _validate_bed_type_value(embedded_str, valid_bed_types, "curr_bed_type")
@@ -1353,6 +1528,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
             work_dir,
             printer_model=printer_model,
             load_filaments=eff_filaments,
+            source_path=pre_retarget_path,
         )
     return {
         "input_path": cli_input_path,

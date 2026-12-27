@@ -566,7 +566,7 @@ def resolve_tray_info_profile(tray_info_idx, data_dirs=None):
     return _PROFILE_CACHE["by_filament_id"].get(fid)
 
 
-def write_resolved_filament_json(profile, out_path):
+def write_resolved_filament_json(profile, out_path, extra_overrides=None):
     """Write a flattened BambuStudio filament JSON suitable for CLI `--load-filaments`."""
     resolved = dict(profile.get("resolved") or {})
     resolved["type"] = "filament"
@@ -575,6 +575,15 @@ def write_resolved_filament_json(profile, out_path):
     resolved["instantiation"] = "true"
     resolved.pop("inherits", None)
     resolved.pop("include", None)
+    if isinstance(extra_overrides, dict):
+        for k, v in extra_overrides.items():
+            cur = resolved.get(k)
+            if isinstance(cur, list) and not isinstance(v, list):
+                resolved[k] = [str(v)] * max(1, len(cur))
+            elif isinstance(cur, list) and isinstance(v, list) and len(v) == 1 and len(cur) > 1:
+                resolved[k] = [str(v[0])] * len(cur)
+            else:
+                resolved[k] = list(v) if isinstance(v, list) else v
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     tmp = "%s.tmp.%d.%d" % (out_path, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:

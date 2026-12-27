@@ -882,7 +882,7 @@ class WorkspaceHub:
         f = pl.get("file")
         sess = self._session_for_file_locked(f) if f else None
         if sess is not None:
-            bt = sess.get_bed_type()
+            bt = sess.get_bed_type(plate_num=pl.get("plate_num"))
             if bt:
                 pl["_bed_type"] = bt
                 return bt
@@ -1472,15 +1472,21 @@ class WorkspaceHub:
         src_key = self.plate_source_map.get(f, f)
         sess = self.plate_sessions.get(src_key)
         skip_objs = sess.get_skip_object_ids(pn) if sess else []
-        bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+        bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
         print_sig = self._slice_source_sig_locked(f)
         printer_id = self.orchestrator.selected_printer_id
         pr = self.printer_mgr.get(printer_id)
         printer_model = str((pr or {}).get("model") or "").strip().upper()
         parts = ((pl.get("_loaded_mesh") or {}).get("parts")) or []
+        proj_cfg = None
+        if sess is not None:
+            try:
+                _, _, _, _, proj_cfg = sess._read_xml_state()
+            except Exception:
+                proj_cfg = None
         try:
             mapping = self._derive_canonical_mapping(pl, parts, printer_id)
-            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
         except Exception:
             prof_paths = []
         return print_pipeline.build_slice_key(
@@ -3370,7 +3376,7 @@ class WorkspaceHub:
             fil_map = {}
             for pl in matching:
                 sm = pl.get("slice_summary") or pl.get("summary") or {}
-                if pl.get("sliced") or sm.get("time_s"):
+                if pl.get("has_gcode") or sm.get("time_s"):
                     sliced_count += 1
                     total_sec += float(sm.get("time_s") or 0)
                     total_grams += float(sm.get("weight_g") or 0)
@@ -3494,21 +3500,69 @@ class WorkspaceHub:
             extra_project_cfg=extra_cfg,
         )
 
+    @staticmethod
+    def _resolve_project_preset_defaults(cfg, printer_model=None):
+        """Resolve (process_defaults, filament_defaults_list, machine_defaults) for project_settings.config."""
+        cfg = cfg if isinstance(cfg, dict) else {}
+        proc_id = str(cfg.get("print_settings_id") or "").strip()
+        mach_id = str(cfg.get("printer_settings_id") or "").strip()
+        fil_ids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
+        pdefs = slicer_catalog.resolve_process_preset(proc_id) if proc_id else {}
+        fdefs = [
+            slicer_catalog.resolve_filament_preset(str(fid or ""), printer_model=printer_model) if fid else {}
+            for fid in fil_ids
+        ]
+        mdefs = slicer_catalog.resolve_machine_preset(mach_id) if mach_id else {}
+        return pdefs, fdefs, mdefs
+
+    def _invalidate_slicer_settings_plates_locked(self, sess, pl, plate_only_num=None):
+        """Invalidate slice state and sync in-memory bed_type / prime_tower_cfg after slicer setting edits."""
+        wp = sess.working_path
+        invalidate_all = plate_only_num is None
+        targets = (
+            [x for x in self.plates if x.get("file") == wp]
+            if invalidate_all
+            else [x for x in self.plates if x.get("file") == wp and int(x.get("plate_num") or 0) == int(plate_only_num)]
+        )
+        if not targets and pl is not None:
+            targets = [pl]
+        pt_cfg = sess.get_prime_tower_cfg()
+        for x in targets:
+            bt_x = sess.get_bed_type(plate_num=x.get("plate_num"))
+            if bt_x:
+                x["_bed_type"] = bt_x
+            m = x.get("_loaded_mesh")
+            if isinstance(m, dict):
+                nm = self._clone_mesh_meta_snapshot(m)
+                if bt_x:
+                    nm["bed_type"] = bt_x
+                nm["prime_tower_cfg"] = dict(pt_cfg)
+                x["_loaded_mesh"] = nm
+                if self.state.get("active_plate_id") == x["id"]:
+                    self.print_loaded_mesh = nm
+        target_pl = next((x for x in targets if x["id"] == self.state.get("active_plate_id")), targets[0] if targets else pl)
+        st = self._apply_fast_xml_plate_state_locked(target_pl, None, sess, invalidate_all_plates=invalidate_all)
+        invalidated_pids = [x["id"] for x in targets if x.get("id")]
+        if pl and pl.get("id") and pl["id"] not in invalidated_pids and invalidate_all:
+            invalidated_pids.append(pl["id"])
+        return st, invalidated_pids
+
     def get_slicer_state(self, plate_id=None, object_id=None, part_id=None):
         """Return effective 4-tier settings cascade (Preset -> Project -> Plate -> Object -> Part)."""
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(plate_id)
             pn = int(pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
-            preset_id = str((cfg or {}).get("print_settings_id") or "")
-        pdefs = slicer_catalog.resolve_process_preset(preset_id) if preset_id else {}
+            printer_model = self.state.get("printer_model") or ""
+        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
         with self.lock:
             res = sess.get_effective_slicer_state(
-                plate_num=pn, object_id=object_id, part_id=part_id, preset_defaults=pdefs,
+                plate_num=pn, object_id=object_id, part_id=part_id,
+                preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
             )
             res["plate_id"] = pl["id"]
             res["plate_name"] = pl.get("name") or ("Plate %d" % pn)
-            res["sliced"] = bool(pl.get("sliced"))
+            res["sliced"] = bool(pl.get("has_gcode"))
         return res
 
     def apply_slicer_preset(self, body):
@@ -3524,12 +3578,9 @@ class WorkspaceHub:
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             res = sess.apply_process_preset(preset_id, resolved, keep_overrides=keep, defer_disk=True)
-            for x in self.plates:
-                if x.get("file") == sess.working_path:
-                    x["sliced"] = False
-                    x["slice_summary"] = None
-            self._bump_state_rev_locked()
-            st = self.snapshot_state()
+            st, invalidated_pids = self._invalidate_slicer_settings_plates_locked(sess, pl, plate_only_num=None)
+        for pid in invalidated_pids:
+            self.orchestrator.cancel_slice(plate_id=pid)
         self.broadcast("state", st)
         self._schedule_save_session()
         res["plate_id"] = pl["id"]
@@ -3558,22 +3609,18 @@ class WorkspaceHub:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
-            preset_id = str((cfg or {}).get("print_settings_id") or "")
-        pdefs = slicer_catalog.resolve_process_preset(preset_id) if preset_id else {}
+            printer_model = self.state.get("printer_model") or ""
+        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
         with self.lock:
             res = sess.update_slicer_settings(
                 settings, object_id=object_id, scope=scope, plate_num=pn,
-                part_id=part_id, preset_defaults=pdefs, defer_disk=True,
+                part_id=part_id, preset_defaults=pdefs, filament_defaults=fdefs,
+                machine_defaults=mdefs, defer_disk=True,
             )
-            for x in self.plates:
-                if x.get("file") == sess.working_path:
-                    if res.get("scope") != "plate" or int(x.get("plate_num") or 0) == pn:
-                        x["sliced"] = False
-                        x["slice_summary"] = None
-                    if res.get("scope") == "project" and isinstance(settings, dict) and settings.get("curr_bed_type"):
-                        x["_bed_type"] = settings["curr_bed_type"]
-            self._bump_state_rev_locked()
-            st = self.snapshot_state()
+            plate_only = pn if res.get("scope") == "plate" else None
+            st, invalidated_pids = self._invalidate_slicer_settings_plates_locked(sess, pl, plate_only_num=plate_only)
+        for pid in invalidated_pids:
+            self.orchestrator.cancel_slice(plate_id=pid)
         self.broadcast("state", st)
         self._schedule_save_session()
         res["plate_id"] = pl["id"]
@@ -3866,7 +3913,7 @@ class WorkspaceHub:
                 extra["prime_tower"] = pt_info
             f_pl = (pl or {}).get("file") or (a or {}).get("file")
             sess_pl = self._session_for_file_locked(f_pl) if f_pl else None
-            bed_t = sess_pl.get_bed_type() if sess_pl else ((a or {}).get("bed_type") or "Textured PEI Plate")
+            bed_t = sess_pl.get_bed_type(plate_num=pl.get("plate_num") if pl else None) if sess_pl else ((a or {}).get("bed_type") or "Textured PEI Plate")
             extra["bed_type"] = bed_t
             return self._format_mesh_meta(a, extra=extra or None)
 
@@ -4420,15 +4467,16 @@ class WorkspaceHub:
                         new_mesh["buffers"] = prev_bufs
                         new_mesh["_buffers_stale"] = False
             pl["_loaded_mesh"] = new_mesh
-        if self.state.get("active_plate_id") == pl["id"]:
-            if new_mesh is not None:
+        active_target = next((x for x in targets if x["id"] == self.state.get("active_plate_id")), None)
+        if active_target is not None:
+            if new_mesh is not None and active_target["id"] == pl["id"]:
                 self.print_loaded_mesh = new_mesh
             self.parsed_slice = None
             self.lint_report = None
-            self.layer_cache = pl["_layer_cache"]
+            self.layer_cache = active_target["_layer_cache"]
             self._slice_3d_cache = None
-            self.state["print_file"] = pl["file"]
-            self.state["plate"] = pl["plate_num"]
+            self.state["print_file"] = active_target["file"]
+            self.state["plate"] = active_target["plate_num"]
             self.state["has_slice"] = False
             self.state["layer"] = None
             self.state["seg_in_layer"] = None
@@ -5152,8 +5200,8 @@ class WorkspaceHub:
                     seen_ids.add(ev.get("id"))
             return viols
 
-    def _resolve_profile_paths_for_mapping(self, mapping, printer_id):
-        """Resolve ordered filament JSON paths for CLI --load-filaments from active mapping + overrides."""
+    def _resolve_profile_paths_for_mapping(self, mapping, printer_id, project_cfg=None):
+        """Resolve ordered filament JSON paths for CLI --load-filaments preserving in-3MF filament overrides."""
         if not mapping:
             return []
         printer_model = None
@@ -5162,6 +5210,8 @@ class WorkspaceHub:
             printer_model = pr.get("model")
         except (KeyError, AttributeError):
             pass
+        norm_model = printers.normalize_printer_model(printer_model)
+        caps = printers.PRINTER_MODEL_CAPABILITIES.get(norm_model) or {}
         all_profiles = filaments.load_bambu_profiles()
         compat_profiles = (
             filaments.load_bambu_profiles(printer_model=printer_model)
@@ -5172,6 +5222,51 @@ class WorkspaceHub:
         overrides = filaments.load_ams_overrides().get(str(printer_id)) or {}
         out_dir = os.path.join(tempfile.gettempdir(), "bam-agent-resolved-filaments")
         os.makedirs(out_dir, exist_ok=True)
+
+        cfg = project_cfg if isinstance(project_cfg, dict) else {}
+        diff_list = cfg.get("different_settings_to_system") if isinstance(cfg.get("different_settings_to_system"), list) else []
+        fil_ids_cfg = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
+        n_cfg_fils = max(len(fil_ids_cfg), len(mapping))
+        fsi = cfg.get("filament_self_index")
+        k_var = (len(fsi) // n_cfg_fils) if (n_cfg_fils > 0 and isinstance(fsi, list) and len(fsi) > n_cfg_fils and (len(fsi) % n_cfg_fils) == 0) else 1
+
+        def _extract_slot_overrides(slot_idx):
+            if not cfg or (1 + slot_idx) >= len(diff_list):
+                return {}
+            raw = diff_list[1 + slot_idx]
+            if not isinstance(raw, str) or not raw.strip():
+                return {}
+            slot_ov = {}
+            for fk in sorted({t.strip() for t in raw.split(";") if t.strip()}):
+                if fk not in cfg or fk in slicer_catalog._SKIP_EXTRA_KEYS:
+                    continue
+                rv = cfg[fk]
+                if isinstance(rv, list):
+                    if k_var > 1 and len(rv) == n_cfg_fils * k_var:
+                        sv = rv[slot_idx * k_var]
+                    elif slot_idx < len(rv):
+                        sv = rv[slot_idx]
+                    else:
+                        sv = rv[0] if rv else ""
+                else:
+                    sv = rv
+                # Clamp thermal values to target printer capabilities
+                max_c = None
+                if fk.startswith("nozzle_temperature"):
+                    max_c = caps.get("max_nozzle_temp_c")
+                elif "_plate_temp" in fk or fk.startswith("bed_temperature"):
+                    max_c = caps.get("max_bed_temp_c")
+                elif fk.startswith("chamber_temperature"):
+                    max_c = caps.get("chamber_temp_max_c") if caps.get("chamber_heater") else 0
+                if max_c is not None:
+                    try:
+                        if float(str(sv).strip()) > float(max_c):
+                            sv = str(int(max_c))
+                    except (TypeError, ValueError):
+                        pass
+                slot_ov[fk] = [str(sv)] if isinstance(rv, list) else sv
+            return slot_ov
+
         paths = []
         any_custom = False
         unresolved = []
@@ -5191,8 +5286,13 @@ class WorkspaceHub:
                 if mat_cands:
                     prof = mat_cands[0]
             if prof:
-                out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], idx))
-                filaments.write_resolved_filament_json(prof, out_fp)
+                slot_ov = _extract_slot_overrides(idx)
+                if slot_ov:
+                    ov_sig = hashlib.sha256(json.dumps(slot_ov, sort_keys=True).encode("utf-8")).hexdigest()[:10]
+                    out_fp = os.path.join(out_dir, "fil_%s_%d_%s.json" % (prof["id"][:32], idx, ov_sig))
+                else:
+                    out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], idx))
+                filaments.write_resolved_filament_json(prof, out_fp, extra_overrides=slot_ov or None)
                 paths.append(out_fp)
             else:
                 unresolved.append(slot or ("slot_%d" % (idx + 1)))
@@ -5626,7 +5726,13 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            proj_cfg = None
+            if sess is not None:
+                try:
+                    _, _, _, _, proj_cfg = sess._read_xml_state()
+                except Exception:
+                    proj_cfg = None
             print_sig = self._slice_source_sig_locked(f)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
@@ -5640,7 +5746,7 @@ class WorkspaceHub:
             pt_slice = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=tuple(bed_mm))
             client_mapping = body.get("mapping") or []
         mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id, mesh=mesh)
-        prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+        prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
         skey = print_pipeline.build_slice_key(
             print_sig, pn, bed_type, timelapse, skip_objs, prof_paths, printer_model=printer_model,
         )
@@ -5688,7 +5794,7 @@ class WorkspaceHub:
             sess = self.plate_sessions.get(src_key) if src_key else None
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
-            bed_type = sess.get_bed_type() if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = sess.get_bed_type(plate_num=pn) if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
             cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=pr.get("id")) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
@@ -6156,7 +6262,13 @@ class WorkspaceHub:
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []
-            bed_type = sess.get_bed_type() if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
+            proj_cfg = None
+            if sess is not None:
+                try:
+                    _, _, _, _, proj_cfg = sess._read_xml_state()
+                except Exception:
+                    proj_cfg = None
             print_sig = self._slice_source_sig_locked(f)
             mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
@@ -6181,7 +6293,7 @@ class WorkspaceHub:
                 known_blocking.extend(e for e in (cached_sum.get("blocking_errors") or ()) if e["id"] not in {v["id"] for v in viols})
 
             mapping = body.get("mapping") or []
-            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id)
+            prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
             snap_src = self._snapshot_source_for_slice_locked(f, print_sig)
             req = {
                 "plate_id": pl["id"],
