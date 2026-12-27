@@ -8,10 +8,20 @@ import { createPrintUI } from './print_ui.js';
 import { createDashboardUI } from './dashboard_ui.js';
 import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
+import { createProjectDetailsModal } from './project_details.js';
 import { installTouchScrollGuard } from './ui_motion.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
-import { acceptRevision, escHtml, safeCssColor, safeClassToken, showToast as toast } from './shared/utils.js';
+import {
+  acceptRevision,
+  assemblyObjKey,
+  describeAssemblySelection,
+  escHtml,
+  expandAssemblySelectionIds,
+  safeCssColor,
+  safeClassToken,
+  showToast as toast,
+} from './shared/utils.js';
 import { apiGet } from './shared/api.js';
 import {
   CACHE_SCHEMA_VER,
@@ -456,6 +466,7 @@ function doRedo() {
 const HIDDEN_SUBREGIONS_KEY = 'bam_hidden_subregions_v1';
 let subPartSel = null; // { partId, partName, kind, label, tris, canHide, seedTri } | null
 let subPartDrillActive = false;
+let asmGroupDrillKey = null; // "oid:iid" when double-tapped into a single member of a Rigid Group
 let subPartUndoStack = []; // [{ partId, seedTri, tris, label }]
 
 function subRegionStorageKey() {
@@ -564,6 +575,25 @@ function enterSubPartAt(cx, cy, world = null) {
   const reg = view.pickSubRegionAtClient?.(cx, cy);
   if (!reg) return false;
   filamentStudio.closePopover();
+  // Stage 1 double-tap drill-in: if a Rigid Group is currently selected in Assembly View,
+  // double-tapping a member first drills into that individual member part (double-tap again for faces)!
+  if (w === 'assembly' && state?.assembly_is_project && asmMeta?.parts) {
+    const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
+    const selDesc = describeAssemblySelection([...asmView.selectedIds], asmMeta.parts, groups);
+    const hitPart = asmMeta.parts.find((p) => p.id === reg.partId);
+    const hitKey = assemblyObjKey(hitPart);
+    if (selDesc.activeGroup && hitKey && asmGroupDrillKey !== hitKey) {
+      asmGroupDrillKey = hitKey;
+      const memberIds = expandAssemblySelectionIds([reg.partId], asmMeta.parts, groups, { drilledObjKey: hitKey });
+      asmView.selectParts(memberIds);
+      if (navigator.vibrate) navigator.vibrate(10);
+      filamentStudio.renderAll();
+      renderPlateList();
+      renderContextChip();
+      toast(`Drilled into ${reg.partName} · double-tap again for faces`, 1600);
+      return true;
+    }
+  }
   subPartDrillActive = true;
   subPartSel = { ...reg, world: w };
   view.selectParts([reg.partId]);
@@ -691,23 +721,20 @@ const asmView = new AssemblyView($('assembly-host'), {
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
     if (!pid) {
+      asmGroupDrillKey = null;
       asmView.selectParts([]);
     } else {
-      // On 3D canvas taps in a .3mf project, expand selection across sibling sub-parts of the same
-      // rigid (object_id, instance_id) so multi-color objects select & drag as one solid piece!
-      let pickIds = [pid];
-      if (state?.assembly_is_project && asmMeta?.parts) {
-        const hitP = asmMeta.parts.find((p) => p.id === pid);
-        if (hitP?.object_id != null) {
-          const oid = String(hitP.object_id);
-          const iid = hitP.instance_id ?? 0;
-          const sibs = asmMeta.parts
-            .filter((p) => p.object_id != null && String(p.object_id) === oid && (p.instance_id ?? 0) === iid)
-            .map((p) => p.id);
-          if (sibs.length) pickIds = sibs;
-        }
-      }
+      // SSOT expansion: expands across sibling sub-parts of (object_id, instance_id) AND Rigid Groups
+      // unless currently drilled into that individual member part!
+      const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
+      const hitPart = (asmMeta?.parts || []).find((p) => p.id === pid);
+      const hitKey = assemblyObjKey(hitPart);
+      if (asmGroupDrillKey && hitKey !== asmGroupDrillKey) asmGroupDrillKey = null;
+      const pickIds = (state?.assembly_is_project && asmMeta?.parts)
+        ? expandAssemblySelectionIds([pid], asmMeta.parts, groups, { drilledObjKey: asmGroupDrillKey })
+        : [pid];
       if (additive) {
+        asmGroupDrillKey = null;
         const next = new Set(asmView.selectedIds);
         const allIn = pickIds.every((id) => next.has(id));
         for (const id of pickIds) { if (allIn) next.delete(id); else next.add(id); }
@@ -723,18 +750,11 @@ const asmView = new AssemblyView($('assembly-host'), {
   onHoldTapMultiSelect: (pid) => {
     if (!pid) return;
     filamentStudio.closePopover();
-    let pickIds = [pid];
-    if (state?.assembly_is_project && asmMeta?.parts) {
-      const hitP = asmMeta.parts.find((p) => p.id === pid);
-      if (hitP?.object_id != null) {
-        const oid = String(hitP.object_id);
-        const iid = hitP.instance_id ?? 0;
-        const sibs = asmMeta.parts
-          .filter((p) => p.object_id != null && String(p.object_id) === oid && (p.instance_id ?? 0) === iid)
-          .map((p) => p.id);
-        if (sibs.length) pickIds = sibs;
-      }
-    }
+    asmGroupDrillKey = null;
+    const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
+    const pickIds = (state?.assembly_is_project && asmMeta?.parts)
+      ? expandAssemblySelectionIds([pid], asmMeta.parts, groups)
+      : [pid];
     const next = new Set(asmView.selectedIds);
     const anyIn = pickIds.some((id) => next.has(id));
     for (const id of pickIds) { if (anyIn) next.delete(id); else next.add(id); }
@@ -1675,25 +1695,19 @@ function renderContextChip() {
       const part0 = (asmMeta?.parts || []).find((p) => p.id === ids[0]);
       const hiddenSet = new Set(state.hidden_parts || []);
       const allHidden = ids.every((id) => hiddenSet.has(id));
-      const baseTitle = ids.length === 1 ? (part0?.name || ids[0]) : `${ids.length} parts`;
+      const asmGroups = Array.isArray(state.assembly_groups) ? state.assembly_groups : [];
+      const selDesc = describeAssemblySelection(ids, asmMeta?.parts || [], asmGroups);
+      const activeGroup = selDesc.activeGroup;
+      const baseTitle = activeGroup
+        ? `${activeGroup.name} (${activeGroup.members.length})`
+        : (selDesc.objKeys.length > 1 ? `${selDesc.objKeys.length} parts` : (part0?.name || ids[0]));
       const titleText = multiSelectMode
-        ? `${ids.length === 1 ? baseTitle : `${ids.length} selected`} · Tap parts`
+        ? `${selDesc.objKeys.length === 1 ? baseTitle : `${selDesc.objKeys.length} selected`} · Tap parts`
         : (allHidden ? `${baseTitle} (hidden)` : baseTitle);
       const swatchBg = allSame ? first.hex : 'linear-gradient(135deg,#888,#3da5ff)';
-      showChip({
-        swatchBtnBg: multiSelectMode ? null : swatchBg,
-        onSwatch: multiSelectMode ? null : () => filamentStudio.openPopover(swBtn, {
-          anchorKey: 'selection',
-          targetIds: ids,
-          title: ids.length > 1 ? `Filament for ${ids.length} selected parts` : `Filament for ${part0?.name || ids[0]}`,
-          excludeKey: allSame ? first.key : null,
-        }),
-        label: titleText,
-        onFocus: (allHidden || multiSelectMode) ? null : () => asmView.frameSelection(true),
-        focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
-        multi: { active: multiSelectMode, onClick: () => setMultiSelectMode(!multiSelectMode) },
-        onMore: multiSelectMode ? null : () => asmTools?.openContextMenu?.(ids[0]),
-        act: (!multiSelectMode && allHidden) ? {
+      let primaryAct = null;
+      if (!multiSelectMode && allHidden) {
+        primaryAct = {
           label: 'Show',
           title: 'Show hidden part (H)',
           onClick: () => {
@@ -1707,13 +1721,40 @@ function renderContextChip() {
             renderPlateList();
             pushState({ hidden_parts: state.hidden_parts });
           },
-        } : ((!multiSelectMode && ids.length === 1 && (asmView.getPartHiddenTriCount?.(ids[0]) || 0) > 0) ? {
+        };
+      } else if (state?.assembly_is_project && selDesc.canGroup) {
+        primaryAct = {
+          label: 'Group',
+          title: `Group ${selDesc.objKeys.length} selected parts so they move & hinge together`,
+          onClick: () => {
+            setMultiSelectMode(false);
+            asmTools?.groupSelectedParts?.(ids);
+          },
+        };
+      } else if (!multiSelectMode && ids.length === 1 && (asmView.getPartHiddenTriCount?.(ids[0]) || 0) > 0) {
+        primaryAct = {
           label: 'Restore',
           title: 'Restore hidden shells/tabs on this part',
           onClick: () => restorePartSubRegions(ids[0]),
-        } : null),
+        };
+      }
+      showChip({
+        swatchBtnBg: multiSelectMode ? null : swatchBg,
+        onSwatch: multiSelectMode ? null : () => filamentStudio.openPopover(swBtn, {
+          anchorKey: 'selection',
+          targetIds: ids,
+          title: ids.length > 1 ? `Filament for ${baseTitle}` : `Filament for ${part0?.name || ids[0]}`,
+          excludeKey: allSame ? first.key : null,
+        }),
+        label: titleText,
+        onFocus: (allHidden || multiSelectMode) ? null : () => asmView.frameSelection(true),
+        focusTitle: allHidden ? `${baseTitle} is hidden` : `Tap to frame ${baseTitle} (F)`,
+        multi: { active: multiSelectMode, onClick: () => setMultiSelectMode(!multiSelectMode) },
+        onMore: multiSelectMode ? null : () => asmTools?.openContextMenu?.(ids[0]),
+        act: primaryAct,
         onClear: () => {
           setMultiSelectMode(false);
+          asmGroupDrillKey = null;
           filamentStudio.closePopover();
           asmView.selectParts([]);
           filamentStudio.renderColorGroups();
@@ -2553,13 +2594,15 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
     state.mode = 'assembly';
     const asmLabel = state.assembly_project_name || (state.assembly_file ? state.assembly_file.split('/').pop() : 'No assembly loaded');
     $('file-label').textContent = state.assembly_is_project ? `${asmLabel} · Assembly` : asmLabel;
-    $('file-label').title = state.assembly_file || '';
+    $('file-label').title = state.assembly_is_project ? 'Tap to view Project Details' : (state.assembly_file || '');
+    $('file-label').classList.toggle('clickable', Boolean(state.assembly_is_project));
     asmView.resize();
   } else {
     const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
     const fname = state.print_file ? state.print_file.split('/').pop() : '';
     $('file-label').textContent = activePl ? `P${activePl.plate_num}: ${activePl.name} · ${fname}` : (fname || 'No print plates loaded');
-    $('file-label').title = state.print_file || '';
+    $('file-label').title = activePl ? 'Tap to view Project Details' : (state.print_file || '');
+    $('file-label').classList.toggle('clickable', Boolean(activePl));
     if (!(pendingPlateEditPromise && state.plate_view === '3d_sliced')) {
       await setPlateView(state.plate_view || (printView.slice3d ? '3d_sliced' : '3d_model'), false);
     }
@@ -4175,6 +4218,8 @@ window.addEventListener('keydown', async (e) => {
     }
     const cmPop = $('color-menu-pop');
     if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
+    if (projectDetailsUI?.isLightboxOpen?.()) { projectDetailsUI.closeLightbox(); return; }
+    if (projectDetailsUI?.isOpen?.()) { projectDetailsUI.close(); return; }
     if (openProjectUI?.isOpen()) { openProjectUI.close(); return; }
     if (printUI?.isDrawerOpen()) { printUI.closeDrawer(); return; }
     if (platesUI?.isDupDockOpen()) { platesUI.closeDupDock(true); return; }
@@ -4384,6 +4429,14 @@ syncViewportHeight();
 setTimeout(syncViewportHeight, 160);
 setTimeout(syncViewportHeight, 520);
 
+const projectDetailsUI = createProjectDetailsModal({ $, toast });
+projectDetailsUI.bindEvents();
+$('file-label')?.addEventListener('click', () => {
+  if (state?.assembly_is_project || state?.active_plate_id) {
+    projectDetailsUI.open(state?.assembly_project_id || null);
+  }
+});
+
 // Open Project Modal (Recent, Host Computer Browser + Favorites, This Device Upload)
 openProjectUI = createOpenProjectUI({
   $,
@@ -4407,6 +4460,10 @@ platesUI = createPlatesUI({
   asmView,
   toast,
   openFilePicker: () => openProjectUI ? openProjectUI.open() : $('file-picker-input')?.click(),
+  onOpenProjectDetails: (pid) => {
+    if (isMobileViewport()) setMobDrawer(null);
+    projectDetailsUI.open(pid);
+  },
   renderContextChip,
   onPrintSelectionChanged: () => {
     filamentStudio.renderColorGroups();

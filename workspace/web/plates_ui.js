@@ -15,7 +15,7 @@ export function createPlatesUI(ctx) {
     onSwitchToAssembly, onSwitchToPrint, onAssemblyExplodeChange, onAssemblyToggleVisibility,
     onAssemblySelectParts, describePartFilament, onPrintSelectionChanged,
     isMultiSelectMode, onSetMultiSelectMode,
-    onOpenRotateGizmo, isRotateGizmoOpen, isSubPartMode,
+    onOpenRotateGizmo, isRotateGizmoOpen, isSubPartMode, onOpenProjectDetails,
   } = ctx;
 
   const packOpts = {
@@ -1916,6 +1916,7 @@ export function createPlatesUI(ctx) {
         g.menuEl.classList.toggle('hidden', !menuOpen);
         if (menuOpen) {
           g.menuEl.innerHTML = `
+            <button class="proj-menu-item" data-pact="details" type="button">Project Details…</button>
             <button class="proj-menu-item" data-pact="newplate" type="button">+ New Plate</button>
             <button class="proj-menu-item" data-pact="rename" type="button">Rename Project…</button>
             ${proj.can_revert ? '<button class="proj-menu-item" data-pact="revert" type="button">Revert to Original</button>' : ''}
@@ -1925,7 +1926,8 @@ export function createPlatesUI(ctx) {
             btn.onclick = (e) => {
               e.stopPropagation();
               const act = btn.dataset.pact;
-              if (act === 'newplate') { openProjectMenuId = null; createEmptyPlate(projPlateIds[0] || null); }
+              if (act === 'details') { openProjectMenuId = null; renderPlatesDrawer(); onOpenProjectDetails?.(proj.id); }
+              else if (act === 'newplate') { openProjectMenuId = null; createEmptyPlate(projPlateIds[0] || null); }
               else if (act === 'rename') renameProject(proj.id, proj.name);
               else if (act === 'revert') revertProject(proj.id, proj.name);
               else if (act === 'close') closeProject(proj.id, proj.name);

@@ -151,6 +151,100 @@ export function expandRigidObjectIds(ids, partsMeta) {
   return out;
 }
 
+/**
+ * SSOT Assembly Rigid-Group helpers shared across selection, drag, rotate, and context menus.
+ */
+export function assemblyObjKey(part) {
+  if (!part || part.object_id == null || String(part.object_id) === '') return null;
+  return `${part.object_id}:${part.instance_id ?? 0}`;
+}
+
+export function findAssemblyGroupForObject(oid, iid, assemblyGroups) {
+  if (oid == null || !Array.isArray(assemblyGroups) || !assemblyGroups.length) return null;
+  const sOid = String(oid);
+  const nIid = Number(iid ?? 0);
+  for (const g of assemblyGroups) {
+    if (!g || !Array.isArray(g.members)) continue;
+    for (const m of g.members) {
+      if (String(m?.oid ?? m?.object_id ?? '') === sOid && Number(m?.iid ?? m?.instance_id ?? 0) === nIid) {
+        return g;
+      }
+    }
+  }
+  return null;
+}
+
+export function expandAssemblySelectionIds(partIds, metaParts, assemblyGroups = [], { drilledObjKey = null } = {}) {
+  const parts = Array.isArray(metaParts) ? metaParts : [];
+  const byId = new Map();
+  const byObjKey = new Map();
+  for (const p of parts) {
+    if (!p?.id) continue;
+    byId.set(p.id, p);
+    const k = assemblyObjKey(p);
+    if (k) {
+      let arr = byObjKey.get(k);
+      if (!arr) { arr = []; byObjKey.set(k, arr); }
+      arr.push(p.id);
+    }
+  }
+  const wantObjKeys = new Set();
+  const out = new Set();
+  for (const sid of (partIds || [])) {
+    if (!sid) continue;
+    out.add(sid);
+    const p = byId.get(sid);
+    const k = assemblyObjKey(p);
+    if (!k) continue;
+    wantObjKeys.add(k);
+    if (drilledObjKey !== k) {
+      const grp = findAssemblyGroupForObject(p.object_id, p.instance_id ?? 0, assemblyGroups);
+      if (grp) {
+        for (const m of grp.members) {
+          wantObjKeys.add(`${m.oid}:${Number(m.iid ?? 0)}`);
+        }
+      }
+    }
+  }
+  for (const k of wantObjKeys) {
+    for (const pid of (byObjKey.get(k) || [])) out.add(pid);
+  }
+  return [...out];
+}
+
+export function describeAssemblySelection(selectedIds, metaParts, assemblyGroups = []) {
+  const parts = Array.isArray(metaParts) ? metaParts : [];
+  const byId = new Map(parts.map((p) => [p.id, p]));
+  const objKeys = [];
+  const seenKeys = new Set();
+  const members = [];
+  for (const sid of (selectedIds || [])) {
+    const p = byId.get(sid);
+    const k = assemblyObjKey(p);
+    if (!k || seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    objKeys.push(k);
+    members.push({ oid: String(p.object_id), iid: Number(p.instance_id ?? 0), name: p.name || sid });
+  }
+  let activeGroup = null;
+  if (objKeys.length >= 2 && Array.isArray(assemblyGroups)) {
+    for (const g of assemblyGroups) {
+      if (!Array.isArray(g?.members) || g.members.length !== objKeys.length) continue;
+      if (g.members.every((m) => seenKeys.has(`${m.oid}:${Number(m.iid ?? 0)}`))) {
+        activeGroup = g;
+        break;
+      }
+    }
+  }
+  return {
+    objKeys,
+    members,
+    activeGroup,
+    canGroup: objKeys.length >= 2 && !activeGroup,
+    canUngroup: Boolean(activeGroup),
+  };
+}
+
 export function translateCameraTargetRigid(camPos, target, nextTarget) {
   const nx = Number(nextTarget.x);
   const ny = Number(nextTarget.y);

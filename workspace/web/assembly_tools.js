@@ -3,7 +3,7 @@
 //   Tier 2: Face-to-Face & Point-to-Point Snap + Universal 3D Measure Tool (Assembly & Model)
 //   Tier 3: BambuStudio `Metadata/assembly_step.json` Build Guide Step Player
 import * as THREE from 'three';
-import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
+import { escHtml as escapeHtml, safeCssColor, describeAssemblySelection } from './shared/utils.js';
 import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
@@ -182,25 +182,37 @@ export function createAssemblyTools(opts) {
     if (!ids.length) return;
     const meta = getAsmMeta();
     const p0 = (meta?.parts || []).find((p) => p.id === ids[0]);
-    const title = ids.length > 1 ? `${ids.length} parts` : (p0?.name || 'Part');
     const isProj = Boolean(st?.assembly_is_project);
+    const groups = Array.isArray(st?.assembly_groups) ? st.assembly_groups : [];
+    const selDesc = describeAssemblySelection(ids, meta?.parts || [], groups);
+    const activeGroup = selDesc.activeGroup;
+    const title = activeGroup
+      ? activeGroup.name
+      : (selDesc.objKeys.length > 1 ? `${selDesc.objKeys.length} parts` : (p0?.name || 'Part'));
     const hiddenSet = new Set(st?.hidden_parts || []);
     const allHidden = ids.every((id) => hiddenSet.has(id));
     const swHex = p0?.color_hex || '#8e9089';
-    const plateBadge = p0?.plate_num != null ? `Plate ${p0.plate_num}` : 'Assembly';
+    const plateBadge = activeGroup
+      ? `Group · ${activeGroup.members.length} parts`
+      : (p0?.plate_num != null ? `Plate ${p0.plate_num}` : 'Assembly');
 
     menu.innerHTML = `
       <div class="pcm-head"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(plateBadge)}</span></div>
       <button class="pcm-item" data-act="color"><span>Color / Filament…</span><span class="pcm-swatch-dot" style="background:${safeCssColor(swHex)}"></span></button>
       ${isProj ? `
         <button class="pcm-item" data-act="pose"><span>Rotate / Lay Flat…</span><span class="pcm-hint">↻</span></button>
-        <button class="pcm-item" data-act="snap-face"><span>Snap Face-to-Face…</span><span class="pcm-hint">◫</span></button>
-        <button class="pcm-item" data-act="snap-point"><span>Snap Point-to-Point…</span><span class="pcm-hint">◎</span></button>
+        <button class="pcm-item" data-act="snap-face"><span>Align Face-to-Face…</span><span class="pcm-hint">◫</span></button>
+        <button class="pcm-item" data-act="snap-point"><span>Align Point-to-Point…</span><span class="pcm-hint">◎</span></button>
+      ` : ''}
+      ${isProj && selDesc.canGroup ? `<button class="pcm-item sep" data-act="group-create"><span>Group ${selDesc.objKeys.length} Parts</span><span class="pcm-hint">⊞</span></button>` : ''}
+      ${isProj && activeGroup ? `
+        <button class="pcm-item sep" data-act="group-rename"><span>Rename Group…</span><span class="pcm-hint">✎</span></button>
+        <button class="pcm-item" data-act="group-ungroup"><span>Ungroup</span><span class="pcm-hint">⊟</span></button>
       ` : ''}
       ${p0?.plate_num != null ? `<button class="pcm-item sep" data-act="jump-plate"><span>Open on Plate ${p0.plate_num}</span><span class="pcm-hint">›</span></button>` : ''}
-      <button class="pcm-item ${p0?.plate_num == null ? 'sep' : ''}" data-act="isolate"><span>Isolate Part</span><span class="pcm-hint">◉</span></button>
-      <button class="pcm-item" data-act="hide"><span>${allHidden ? 'Show Part' : 'Hide Part'}</span><span class="pcm-hint">👁</span></button>
-      ${isProj ? `<button class="pcm-item sep" data-act="reset-pose"><span>Reset Part Pose</span><span class="pcm-hint">↺</span></button>` : ''}
+      <button class="pcm-item ${p0?.plate_num == null ? 'sep' : ''}" data-act="isolate"><span>Isolate</span><span class="pcm-hint">◉</span></button>
+      <button class="pcm-item" data-act="hide"><span>${allHidden ? 'Show' : 'Hide'}</span><span class="pcm-hint">👁</span></button>
+      ${isProj ? `<button class="pcm-item sep" data-act="reset-pose"><span>Reset Pose</span><span class="pcm-hint">↺</span></button>` : ''}
     `;
     menu.classList.remove('hidden');
     ctxMenuOpen = true;
@@ -218,6 +230,12 @@ export function createAssemblyTools(opts) {
           openSnapMode('face', ids);
         } else if (act === 'snap-point') {
           openSnapMode('point', ids);
+        } else if (act === 'group-create') {
+          await groupSelectedParts(ids);
+        } else if (act === 'group-rename' && activeGroup) {
+          await renameAssemblyGroup(activeGroup.id);
+        } else if (act === 'group-ungroup' && activeGroup) {
+          await ungroupAssemblyGroup(activeGroup.id);
         } else if (act === 'jump-plate' && p0?.plate_num != null) {
           onJumpToPlate?.(p0.plate_num, p0.object_id);
         } else if (act === 'isolate') {
@@ -340,6 +358,76 @@ export function createAssemblyTools(opts) {
     } else {
       await commitAssembleTransforms(payload, 'Laid face flat');
     }
+  }
+
+  async function persistAssemblyGroups(nextGroups, successMsg = null) {
+    const st = getState();
+    if (!st?.assembly_is_project) return null;
+    const run = async () => {
+      try {
+        const res = await apiPost('/api/assembly/groups', {
+          plate_id: st.active_plate_id || null,
+          groups: nextGroups,
+        });
+        if (res.state) {
+          onStateUpdated?.(res.state);
+        }
+        renderContextChip?.();
+        if (successMsg) toast(successMsg, 1600);
+        return res;
+      } catch (err) {
+        toast(`Group update failed: ${err.message}`, 2600);
+        return null;
+      }
+    };
+    return typeof enqueueAsmEdit === 'function' ? enqueueAsmEdit(run) : run();
+  }
+
+  async function groupSelectedParts(partIds = null) {
+    const st = getState();
+    const meta = getAsmMeta();
+    const ids = partIds?.length ? partIds : [...asmView.selectedIds];
+    const curGroups = Array.isArray(st?.assembly_groups) ? st.assembly_groups : [];
+    const desc = describeAssemblySelection(ids, meta?.parts || [], curGroups);
+    if (desc.members.length < 2) {
+      toast('Select 2 or more parts to group', 1800);
+      return;
+    }
+    const newMemberKeys = new Set(desc.objKeys);
+    // Remove these members from any prior group (disbanding groups that drop below 2 members)
+    const kept = [];
+    for (const g of curGroups) {
+      const rem = (g.members || []).filter((m) => !newMemberKeys.has(`${m.oid}:${Number(m.iid ?? 0)}`));
+      if (rem.length >= 2) kept.push({ ...g, members: rem });
+    }
+    const gid = `grp_${Date.now().toString(36)}`;
+    const gName = `Group ${kept.length + 1}`;
+    kept.push({
+      id: gid,
+      name: gName,
+      members: desc.members.map((m) => ({ oid: m.oid, iid: m.iid })),
+    });
+    await persistAssemblyGroups(kept, `Grouped ${desc.members.length} parts as "${gName}"`);
+  }
+
+  async function ungroupAssemblyGroup(groupId) {
+    const st = getState();
+    const curGroups = Array.isArray(st?.assembly_groups) ? st.assembly_groups : [];
+    const target = curGroups.find((g) => g.id === groupId);
+    if (!target) return;
+    const next = curGroups.filter((g) => g.id !== groupId);
+    await persistAssemblyGroups(next, `Ungrouped "${target.name}"`);
+  }
+
+  async function renameAssemblyGroup(groupId) {
+    const st = getState();
+    const curGroups = Array.isArray(st?.assembly_groups) ? st.assembly_groups : [];
+    const target = curGroups.find((g) => g.id === groupId);
+    if (!target) return;
+    const nextName = window.prompt('Rename assembly group:', target.name || 'Group');
+    if (!nextName || !nextName.trim() || nextName.trim() === target.name) return;
+    const next = curGroups.map((g) => (g.id === groupId ? { ...g, name: nextName.trim().slice(0, 64) } : g));
+    await persistAssemblyGroups(next, `Renamed group to "${nextName.trim()}"`);
   }
 
   document.addEventListener('pointerdown', (e) => {
@@ -676,16 +764,34 @@ export function createAssemblyTools(opts) {
       e.stopPropagation();
       const ids = expandAsmObjectIds([...asmView.selectedIds]);
       const anchor = asmView.getPartsScreenAnchor?.(ids);
-      const cx = anchor?.center.x || (window.innerWidth * 0.5);
-      const cy = anchor?.center.y || (window.innerHeight * 0.5);
+      // Priority 1: Automatic 1-DOF Hinge Pivot around a shared concentric hole/pin with a touching neighbor!
+      // Priority 2: In-plane spin on a sloped contacting face.
+      // Priority 3: Standard CAD Z spin around the selection center.
+      const hinge = asmView.findHingePivot?.(ids) || null;
+      const contact = !hinge ? (asmView.findContactPlaneContext?.(ids) || null) : null;
+      const isHinge = Boolean(hinge);
+      const cx = (isHinge && hinge.screen?.visible ? hinge.screen.x : null) || anchor?.center.x || (window.innerWidth * 0.5);
+      const cy = (isHinge && hinge.screen?.visible ? hinge.screen.y : null) || anchor?.center.y || (window.innerHeight * 0.5);
       const a0 = Math.atan2(e.clientY - cy, e.clientX - cx);
-      const pivotCad = computeGroupCenterCadForWorld(ids, 'assembly');
-      // If part is resting on a sloped contacting face, spin cleanly in that face's plane!
-      const contact = asmView.findContactPlaneContext?.(ids) || null;
-      const axisCad = contact ? contact.ctx.nBCad.clone().normalize() : new THREE.Vector3(0, 0, 1);
-      const isFlatZ = Math.abs(axisCad.z) > 0.999;
+      const pivotCad = isHinge ? hinge.pivotCad : computeGroupCenterCadForWorld(ids, 'assembly');
+      const axisCad = isHinge
+        ? hinge.axisCad.clone().normalize()
+        : (contact ? contact.ctx.nBCad.clone().normalize() : new THREE.Vector3(0, 0, 1));
+      const isFlatZ = !isHinge && Math.abs(axisCad.z) > 0.999;
       let camSign = 1;
-      if (contact && asmView.camera) {
+      if (isHinge && asmView.camera) {
+        const camDir = asmView.camera.position.clone().sub(hinge.pivotWorld);
+        if (camDir.dot(hinge.axisWorld) < 0) camSign = -1;
+        // Show glowing emerald hinge ring + axis pin right on the shared bolt hole!
+        const pW = hinge.pivotWorld;
+        const axW = hinge.axisWorld;
+        const pinA = pW.clone().addScaledVector(axW, -6);
+        const pinB = pW.clone().addScaledVector(axW, 6);
+        asmView.setDragSnapGuides?.([
+          { ring: { center: [pW.x, pW.y, pW.z], normal: [axW.x, axW.y, axW.z], radius: Math.max(1.6, hinge.radius || 2.2), color: 0x34d399 } },
+          { a: [pinA.x, pinA.y, pinA.z], b: [pinB.x, pinB.y, pinB.z], color: 0x34d399 },
+        ]);
+      } else if (contact && asmView.camera) {
         const camDir = asmView.camera.position.clone().sub(contact.ctx.planePointWorld);
         if (camDir.dot(contact.ctx.planeNormalWorld) < 0) camSign = -1;
       }
@@ -694,6 +800,7 @@ export function createAssemblyTools(opts) {
         pivotCad,
         axisCad,
         isFlatZ,
+        isHinge,
         camSign,
         pointerId: e.pointerId,
         cx,
@@ -712,7 +819,7 @@ export function createAssemblyTools(opts) {
         rings.classList.remove('hidden');
       }
       if (hud) {
-        hud.textContent = isFlatZ ? 'Z: 0° · 45° snap' : '↻ 0° · 45° snap';
+        hud.textContent = isHinge ? 'Hinge: 0° · 45° snap' : (isFlatZ ? 'Z: 0° · 45° snap' : '↻ 0° · 45° snap');
         hud.classList.remove('hidden');
       }
     });
@@ -730,9 +837,11 @@ export function createAssemblyTools(opts) {
       snapRotState.deg = norm;
       snapRotState.snap = snap;
       if (hud) {
-        hud.textContent = snapRotState.isFlatZ
-          ? `Z: ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`
-          : `↻ ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`;
+        hud.textContent = snapRotState.isHinge
+          ? `Hinge: ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`
+          : (snapRotState.isFlatZ
+            ? `Z: ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`
+            : `↻ ${norm > 0 ? '+' : ''}${Math.round(norm)}° · ${snap}° snap`);
       }
       if (snapRotState.isFlatZ) {
         asmView.previewAssembleTransform(snapRotState.ids, {
@@ -755,6 +864,7 @@ export function createAssemblyTools(opts) {
       snapRotState = null;
       rings?.classList.add('hidden');
       hud?.classList.add('hidden');
+      asmView.clearDragSnapGuides?.();
       if (Math.abs(stRot.deg) > 0.1) {
         const tgts = buildObjectTargets(stRot.ids);
         let payload;
@@ -780,9 +890,11 @@ export function createAssemblyTools(opts) {
         asmView.commitAssemblePreview();
         await commitAssembleTransforms(
           payload,
-          stRot.isFlatZ
-            ? `Rotated Z ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}°`
-            : `Rotated ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}° in plane`,
+          stRot.isHinge
+            ? `Hinged ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}°`
+            : (stRot.isFlatZ
+              ? `Rotated Z ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}°`
+              : `Rotated ${stRot.deg > 0 ? '+' : ''}${Math.round(stRot.deg)}° in plane`),
         );
       } else {
         asmView.revertAssemblePreview();
@@ -1256,6 +1368,9 @@ export function createAssemblyTools(opts) {
     openContextMenu,
     openSubPartContextMenu,
     layFaceFlatOneShot,
+    groupSelectedParts,
+    ungroupAssemblyGroup,
+    renameAssemblyGroup,
     closeContextMenu,
     openPoseDock,
     closePoseDock,

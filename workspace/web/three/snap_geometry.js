@@ -1112,6 +1112,74 @@ export function computeSlotCenterGap(meshesA, pointWorldA, normalWorldA, meshesB
 }
 
 /**
+ * Automatic 1-DOF Revolute Hinge detector:
+ * Inspects contacting faces between a grabbed part/group (`dragMeshes`) and touching non-selected
+ * neighbors (`neighborGroups`). If they share EXACTLY ONE locked concentric circular hole/pin
+ * (within 0.85 mm center error and 0.45 mm radius tolerance), returns that exact hinge axis &
+ * pivot so the floating `↻` handle swings cleanly around the bolt hole instead of the part center!
+ */
+export function findSharedHingePivot(dragMeshes, neighborGroups, originOffset = { cx: 0, cy: 0, cz: 0 }) {
+  const contact = findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm: 1.5, minOppDot: -0.985 });
+  if (!contact) return null;
+  const { cx = 0, cy = 0, cz = 0 } = originOffset || {};
+  const profA = analyzeMeshSnapFace(dragMeshes, contact.faceA.pointWorld, contact.faceA.normalWorld, originOffset);
+  const profB = analyzeMeshSnapFace(contact.neighborMeshes, contact.faceB.pointWorld, contact.faceB.normalWorld, originOffset);
+  if (!profA?.circlesCad?.length || !profB?.circlesCad?.length) return null;
+
+  const nBCad = new THREE.Vector3(
+    contact.faceB.normalWorld.x,
+    -contact.faceB.normalWorld.z,
+    contact.faceB.normalWorld.y,
+  ).normalize();
+  const pBCad = new THREE.Vector3(
+    contact.faceB.pointWorld.x + cx,
+    -contact.faceB.pointWorld.z + cy,
+    contact.faceB.pointWorld.y + cz,
+  );
+  const { uAxis, vAxis } = buildBasisFromDominantDirCad(nBCad, profB.dominantDirCad);
+  const cA = projectCirclesCad(profA.circlesCad, pBCad, uAxis, vAxis);
+  const cB = projectCirclesCad(profB.circlesCad, pBCad, uAxis, vAxis);
+
+  const matches = [];
+  for (let i = 0; i < cA.length; i++) {
+    let bestJ = -1;
+    let bestDist = 0.85;
+    for (let j = 0; j < cB.length; j++) {
+      if (Math.abs(cA[i].r - cB[j].r) > 0.45) continue;
+      const d = Math.hypot(cA[i].u - cB[j].u, cA[i].v - cB[j].v);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestJ = j;
+      }
+    }
+    if (bestJ >= 0) {
+      matches.push({ a: cA[i], b: cB[bestJ], dist: bestDist });
+    }
+  }
+  // Only treat as a 1-DOF hinge when there is exactly ONE shared concentric hole/pin
+  // (2+ matched pins is a rigid multi-pin lock, not a single-axis hinge!)
+  if (matches.length !== 1) return null;
+  const m = matches[0];
+  const midU = (m.a.u + m.b.u) * 0.5;
+  const midV = (m.a.v + m.b.v) * 0.5;
+  const pivCadV = pBCad.clone().addScaledVector(uAxis, midU).addScaledVector(vAxis, midV);
+  const pivotCad = [
+    Number(pivCadV.x.toFixed(4)),
+    Number(pivCadV.y.toFixed(4)),
+    Number(pivCadV.z.toFixed(4)),
+  ];
+  const pivotWorld = new THREE.Vector3(pivCadV.x - cx, pivCadV.z - cz, -(pivCadV.y - cy));
+  const axisWorld = new THREE.Vector3(nBCad.x, nBCad.z, -nBCad.y).normalize();
+  return {
+    pivotCad,
+    pivotWorld,
+    axisCad: nBCad,
+    axisWorld,
+    radius: (m.a.r + m.b.r) * 0.5,
+  };
+}
+
+/**
  * Build a complete unified mated-plane drag & snap context from a pair of contacting/mated faces.
  * Shared identically by normal Assembly drag (when touching a neighbor face) and Face-to-Face Snap!
  */

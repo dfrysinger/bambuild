@@ -11,7 +11,7 @@ import { pinLayerMethods } from './three/pin_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
-import { analyzeMeshSnapFace, findContactingFacePair, buildPlaneSnapContext } from './three/snap_geometry.js';
+import { analyzeMeshSnapFace, findContactingFacePair, buildPlaneSnapContext, findSharedHingePivot } from './three/snap_geometry.js';
 import { pickSubRegionAtTri } from './three/mesh_subparts.js';
 import { TransformGizmo } from './three/transform_gizmo.js';
 
@@ -3722,13 +3722,7 @@ export class AssemblyView {
     return analyzeMeshSnapFace(meshes, pointWorld, normalWorld, this.originOffset);
   }
 
-  /**
-   * Universal contact-plane detection for Assembly View: if the dragged/rotated rigid part group
-   * is currently touching/resting on a neighbor part's flat face (horizontal OR sloped), build a
-   * shared plane snap context for sliding/rotating strictly on that face with pin & seam snapping.
-   */
-  findContactPlaneContext(partIds) {
-    if (this.buildPlateMode) return null;
+  _collectDragAndNeighborMeshes(partIds, expandMm = 2.0) {
     const idSet = new Set(partIds || []);
     if (!idSet.size) return null;
     const dragMeshes = [];
@@ -3742,7 +3736,7 @@ export class AssemblyView {
       }
     }
     if (!dragMeshes.length || dragBox.isEmpty()) return null;
-    const searchBox = dragBox.clone().expandByScalar(2.0);
+    const searchBox = dragBox.clone().expandByScalar(expandMm);
     const nbMap = new Map();
     for (const [pid, rec] of this.partMeshes) {
       if (idSet.has(pid) || !rec?.mesh || !rec.mesh.visible) continue;
@@ -3760,10 +3754,22 @@ export class AssemblyView {
     }
     const neighborGroups = [...nbMap.values()];
     if (!neighborGroups.length) return null;
-    const contact = findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm: 1.2, minOppDot: -0.985 });
+    return { dragMeshes, neighborGroups };
+  }
+
+  /**
+   * Universal contact-plane detection for Assembly View: if the dragged/rotated rigid part group
+   * is currently touching/resting on a neighbor part's flat face (horizontal OR sloped), build a
+   * shared plane snap context for sliding/rotating strictly on that face with pin & seam snapping.
+   */
+  findContactPlaneContext(partIds) {
+    if (this.buildPlateMode) return null;
+    const grp = this._collectDragAndNeighborMeshes(partIds, 2.0);
+    if (!grp) return null;
+    const contact = findContactingFacePair(grp.dragMeshes, grp.neighborGroups, { maxGapMm: 1.2, minOppDot: -0.985 });
     if (!contact) return null;
     const ctx = buildPlaneSnapContext(
-      dragMeshes,
+      grp.dragMeshes,
       contact.neighborMeshes,
       contact.faceA.pointWorld,
       contact.faceA.normalWorld,
@@ -3773,6 +3779,26 @@ export class AssemblyView {
     );
     const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(ctx.planeNormalWorld, ctx.planePointWorld);
     return { ctx, plane, gapMm: contact.gapMm };
+  }
+
+  /**
+   * Automatic 1-DOF Revolute Hinge detection: if the selected part or rigid group shares a single
+   * concentric hole/pin with a touching neighbor, return `{ pivotCad, pivotWorld, axisCad, axisWorld, radius, screen }`.
+   */
+  findHingePivot(partIds) {
+    if (this.buildPlateMode) return null;
+    const grp = this._collectDragAndNeighborMeshes(partIds, 2.0);
+    if (!grp) return null;
+    const hinge = findSharedHingePivot(grp.dragMeshes, grp.neighborGroups, this.originOffset);
+    if (!hinge) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = hinge.pivotWorld.clone().project(this.camera);
+    const screen = {
+      x: rect.left + (ndc.x * 0.5 + 0.5) * rect.width,
+      y: rect.top + (-ndc.y * 0.5 + 0.5) * rect.height,
+      visible: ndc.z >= -1 && ndc.z <= 1,
+    };
+    return { ...hinge, screen };
   }
 
   pickSubRegionAtClient(clientX, clientY) {

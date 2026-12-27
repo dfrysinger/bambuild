@@ -445,6 +445,30 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/fs/favorites":
             self._send_json(200, hub.fs_list_favorites())
             return
+        if p == "/api/project/details":
+            proj_q = qs.get("project_id", [None])[0]
+            res = hub.project_details(project_id=proj_q)
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
+        if p == "/api/project/aux":
+            proj_q = qs.get("project_id", [None])[0]
+            rel_q = qs.get("path", [None])[0]
+            hit = hub.project_aux(rel_q, project_id=proj_q)
+            if hit is None:
+                self._send_json(404, {"ok": False, "error": "attachment not found"})
+                return
+            raw, ctype, fname, inline_safe = hit
+            safe_fn = fname.replace('"', "").replace("\r", "").replace("\n", "")
+            disp = f'inline; filename="{safe_fn}"' if inline_safe else f'attachment; filename="{safe_fn}"'
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Content-Disposition", disp)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=3600" if qs.get("v") else "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if p == "/api/assembly/thumb":
             proj_q = qs.get("project_id", [None])[0]
             png = hub.assembly_thumb(project_id=proj_q)
@@ -803,6 +827,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/assembly/hidden-subregions":
                 self._send_json(200, hub.assembly_edit("hidden_subregions", self._read_json()))
+                return
+            if p == "/api/assembly/groups":
+                self._send_json(200, hub.assembly_edit("groups", self._read_json()))
                 return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))

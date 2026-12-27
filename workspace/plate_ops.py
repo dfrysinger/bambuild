@@ -2617,6 +2617,92 @@ class PlateWorkingSession:
         )
         return {"ok": True, "items": clean, "revision": rev}
 
+    def get_assembly_groups(self):
+        """Read Assembly-only rigid sub-assembly groups stored in `Metadata/model_settings.config`.
+
+        Non-destructive metadata ignored by Bambu Studio slicing; travels with the .3mf file.
+        """
+        try:
+            _, _, _, ms_root, _ = self._read_xml_state()
+        except Exception:
+            return []
+        if ms_root is None:
+            return []
+        raw = _get_meta(ms_root, "bam_assembly_groups")
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        out = []
+        seen_members = set()
+        for idx, g in enumerate(data):
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or f"grp_{idx + 1}").strip()
+            name = str(g.get("name") or f"Group {idx + 1}").strip()[:64] or f"Group {idx + 1}"
+            members = []
+            for m in (g.get("members") or ()):
+                if not isinstance(m, dict):
+                    continue
+                oid = str(m.get("oid") or m.get("object_id") or "").strip()
+                if not oid:
+                    continue
+                iid = int(m.get("iid") if m.get("iid") is not None else (m.get("instance_id") or 0))
+                mk = (oid, iid)
+                if mk in seen_members:
+                    continue
+                seen_members.add(mk)
+                members.append({"oid": oid, "iid": iid})
+            if len(members) >= 2:
+                out.append({"id": gid, "name": name, "members": members})
+        return out
+
+    def set_assembly_groups(self, groups, defer_disk=True):
+        """Persist Assembly-only rigid sub-assembly groups to `Metadata/model_settings.config`."""
+        _, _, _, ms_root, _ = self._read_xml_state()
+        clean = []
+        seen_ids = set()
+        seen_members = set()
+        for idx, g in enumerate(groups or ()):
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or f"grp_{idx + 1}").strip() or f"grp_{idx + 1}"
+            while gid in seen_ids:
+                gid = f"{gid}_{len(seen_ids) + 1}"
+            name = str(g.get("name") or f"Group {len(clean) + 1}").strip()[:64] or f"Group {len(clean) + 1}"
+            members = []
+            for m in (g.get("members") or ()):
+                if not isinstance(m, dict):
+                    continue
+                oid = str(m.get("oid") or m.get("object_id") or "").strip()
+                if not oid:
+                    continue
+                iid = int(m.get("iid") if m.get("iid") is not None else (m.get("instance_id") or 0))
+                mk = (oid, iid)
+                if mk in seen_members:
+                    continue
+                seen_members.add(mk)
+                members.append({"oid": oid, "iid": iid})
+            if len(members) >= 2:
+                seen_ids.add(gid)
+                clean.append({"id": gid, "name": name, "members": members})
+        if clean:
+            _set_meta(ms_root, "bam_assembly_groups", json.dumps(clean, separators=(",", ":")))
+        else:
+            _del_meta(ms_root, "bam_assembly_groups")
+        rev = self._commit_xml(
+            "Update assembly groups",
+            ms_root=ms_root,
+            invalidate_plates=None,
+            defer_disk=defer_disk,
+            structural=False,
+        )
+        return {"ok": True, "groups": clean, "revision": rev}
+
     def set_parts_filament(self, targets, hex_color, material=None, filament_name=None,
                            finish=None, known_parts=None, defer_disk=True):
         """Assign a filament color/material to one or more objects/parts in working .3mf XML.

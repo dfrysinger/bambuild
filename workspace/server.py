@@ -46,6 +46,7 @@ from workspace import (
     plate_thumbs,
     print_pipeline,
     printers,
+    project_meta,
     slice_stream,
     slice_summary,
     threemf,
@@ -579,6 +580,7 @@ class WorkspaceHub:
                 st["assembly_geo_sig"] = fsig
                 st["assembly_sig"] = fsig
             st["hidden_subregions"] = sess.get_hidden_subregions() if sess else []
+            st["assembly_groups"] = sess.get_assembly_groups() if sess else []
             if base_sig:
                 geo_suffix = f":g{geo_rev}" if geo_rev > 1 else ""
                 geo_sig = f"{act_pid}:p{pn}:{base_sig}{geo_suffix}"
@@ -3104,9 +3106,96 @@ class WorkspaceHub:
         self._project_assembly_cache = (new_ck, cached_asm)
         return True
 
+    def _resolve_project_source_locked(self, project_id=None):
+        """Return `(path, xml_overrides, matching_plates, project_name, target_pid)` for a project_id (or active project)."""
+        active_pid = self.state.get("assembly_project_id")
+        target_pid = project_id or active_pid
+        matching = []
+        if target_pid:
+            matching = [x for x in self.plates if self._plate_project_id_locked(x) == target_pid]
+        if not matching and not project_id:
+            act_pl = self._active_plate_locked()
+            if act_pl:
+                tp = self._plate_project_id_locked(act_pl)
+                matching = [x for x in self.plates if self._plate_project_id_locked(x) == tp]
+                target_pid = tp
+        path = None
+        proj_name = ""
+        if matching:
+            path = matching[0].get("file") or matching[0].get("source_file")
+            proj_name = matching[0].get("project_name") or os.path.splitext(os.path.basename(path or ""))[0]
+        elif not project_id:
+            asm_f, _, _, _ = self._active_assembly_source_locked()
+            path = asm_f
+            proj_name = self.state.get("assembly_project_name") or os.path.splitext(os.path.basename(path or ""))[0]
+        if not path:
+            return (None, None, [], proj_name, target_pid)
+        sess = self._session_for_file_locked(path)
+        xml_ov = sess.get_xml_overrides() if sess is not None else None
+        real_path = sess.working_path if (sess is not None and os.path.isfile(sess.working_path)) else path
+        return (real_path, xml_ov, matching, proj_name, target_pid)
+
+    def project_details(self, project_id=None):
+        """Return MakerWorld/Bambu Studio project metadata, Auxiliaries lists, and build summary."""
+        with self.lock:
+            path, xml_ov, matching, proj_name, target_pid = self._resolve_project_source_locked(project_id)
+            if not path or not os.path.isfile(path):
+                return {"ok": False, "error": "project file not found"}
+            plate_count = len(matching)
+            total_sec = 0.0
+            total_grams = 0.0
+            sliced_count = 0
+            fil_map = {}
+            for pl in matching:
+                sm = pl.get("slice_summary") or pl.get("summary") or {}
+                if pl.get("sliced") or sm.get("time_s"):
+                    sliced_count += 1
+                    total_sec += float(sm.get("time_s") or 0)
+                    total_grams += float(sm.get("weight_g") or 0)
+                for f in (pl.get("filaments") or ()):
+                    if isinstance(f, dict):
+                        hx = str(f.get("color") or f.get("hex") or "").upper()
+                        tp = str(f.get("type") or f.get("material") or "PLA")
+                        k = f"{tp}:{hx}"
+                        if k not in fil_map:
+                            fil_map[k] = {"hex": hx or "#888888", "material": tp, "name": str(f.get("name") or f.get("filament") or tp)}
+            printer_model = self.state.get("printer_model") or ""
+            nozzle_mm = self.state.get("nozzle_mm") or ""
+            asm_parts_count = 0
+            if self._project_assembly_cache is not None and self._project_assembly_cache[0][0] == path:
+                asm_parts_count = len((self._project_assembly_cache[1] or {}).get("parts") or ())
+            mtime = int(os.path.getmtime(path))
+        details = project_meta.extract_project_details(path, xml_overrides=xml_ov)
+        return {
+            "ok": True,
+            "project_id": target_pid or "",
+            "project_name": proj_name or os.path.splitext(os.path.basename(path))[0],
+            "file_name": os.path.basename(path),
+            "mtime": mtime,
+            "summary": {
+                "plate_count": plate_count,
+                "sliced_plate_count": sliced_count,
+                "part_count": asm_parts_count,
+                "total_time_s": round(total_sec, 1),
+                "total_weight_g": round(total_grams, 1),
+                "filaments": list(fil_map.values()),
+                "printer_model": printer_model,
+                "nozzle_mm": nozzle_mm,
+            },
+            **details,
+        }
+
+    def project_aux(self, rel_path, project_id=None):
+        """Return `(bytes, mime_type, filename, inline_safe)` for an Auxiliaries/ or Metadata/ entry."""
+        with self.lock:
+            path, _, _, _, _ = self._resolve_project_source_locked(project_id)
+        if not path:
+            return None
+        return project_meta.read_project_aux(path, rel_path)
+
     def assembly_edit(self, op, body):
-        """Mutate Bambu Studio `<assemble>` poses or hidden sub-regions in the active project's working .3mf."""
-        if op not in ("transform", "hidden_subregions"):
+        """Mutate Bambu Studio `<assemble>` poses, groups, or hidden sub-regions in the active project's working .3mf."""
+        if op not in ("transform", "hidden_subregions", "groups"):
             raise ValueError("unknown assembly op: %s" % op)
         body = body if isinstance(body, dict) else {}
         if op == "hidden_subregions":
@@ -3114,6 +3203,19 @@ class WorkspaceHub:
             with self.lock:
                 sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
                 res = sess.set_hidden_subregions(items, defer_disk=True)
+                self._sync_project_assembly_from_xml_locked(sess)
+                self._sync_active_world_fields()
+                self._bump_state_rev_locked()
+                st = self.snapshot_state()
+            res["state"] = st
+            self.broadcast("state", st)
+            self._schedule_save_session()
+            return res
+        if op == "groups":
+            groups = body.get("groups") or []
+            with self.lock:
+                sess, _ = self._ensure_plate_session_locked(body.get("plate_id"))
+                res = sess.set_assembly_groups(groups, defer_disk=True)
                 self._sync_project_assembly_from_xml_locked(sess)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
