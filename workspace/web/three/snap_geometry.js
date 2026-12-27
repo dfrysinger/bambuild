@@ -216,7 +216,8 @@ export function analyzeMeshSnapFace(meshes, pointWorld, normalWorld, originOffse
 
   const COPLANAR_TOL = 0.35;
   const NORMAL_DOT_MIN = 0.96;
-  const qKey = (u, v) => `${Math.round(u * 20)},${Math.round(v * 20)}`;
+  // 0.02 mm grid (matching mesh_subparts.js) avoids collapsing adjacent vertices on high-res bolt holes
+  const qKey = (u, v) => `${Math.round(u * 50)},${Math.round(v * 50)}`;
 
   const coplanarTris = [];
   const edgeToTris = new Map();

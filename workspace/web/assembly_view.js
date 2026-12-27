@@ -1070,7 +1070,7 @@ export class AssemblyView {
       this.slice3d.sliceCutUniforms.uProjScaleY.value = (hPx * 0.5) / tanHalf;
     }
     this._syncViewCube();
-    if (this.transformGizmo?.visible) this.transformGizmo.update(this.camera);
+    if (this.transformGizmo?.visible) this.transformGizmo.update(this.camera, this.renderer.domElement);
     const rafNow = (typeof rafTs === 'number' && rafTs > 0) ? rafTs : performance.now();
     const frameDtMs = this._lastRenderTs > 0 ? Math.max(0, rafNow - this._lastRenderTs) : 0;
     this._lastRenderTs = rafNow;
@@ -4170,7 +4170,7 @@ export class AssemblyView {
     const sp = this._computePartsWorldSphere(partIds);
     if (!sp || !this.transformGizmo) return false;
     this.transformGizmo.show({ centerWorld: sp.center, partRadius: sp.radius, showZLift });
-    this.transformGizmo.update(this.camera);
+    this.transformGizmo.update(this.camera, this.renderer.domElement);
     this.markDirty(2);
     return true;
   }
@@ -4180,7 +4180,7 @@ export class AssemblyView {
     const sp = this._computePartsWorldSphere(partIds);
     if (sp) {
       this.transformGizmo.setCenter(sp.center, sp.radius);
-      this.transformGizmo.update(this.camera);
+      this.transformGizmo.update(this.camera, this.renderer.domElement);
       this.markDirty(2);
     }
   }

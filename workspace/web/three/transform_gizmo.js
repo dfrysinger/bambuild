@@ -168,9 +168,10 @@ export class TransformGizmo {
       depthTest: false,
       depthWrite: false,
     });
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.34, 10), liftMat);
-    shaft.position.set(0, 1.17, 0);
-    shaft.renderOrder = 336;
+    this._zLiftShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 1.0, 10), liftMat);
+    this._zLiftShaft.position.set(0, 1.17, 0);
+    this._zLiftShaft.scale.set(1, 0.34, 1);
+    this._zLiftShaft.renderOrder = 336;
     this._zLiftTex = makeHandleTexture('↕', '#fbbf24');
     this._zLiftSpriteMat = new THREE.SpriteMaterial({
       map: this._zLiftTex,
@@ -180,11 +181,13 @@ export class TransformGizmo {
       depthWrite: false,
     });
     this._zLiftSprite = new THREE.Sprite(this._zLiftSpriteMat);
-    this._zLiftSprite.position.set(0, 1.40, 0);
+    this._zLiftSprite.position.set(0, 1.34, 0);
     this._zLiftSprite.renderOrder = 340;
-    this._zLiftGroup.add(shaft, this._zLiftSprite);
+    this._zLiftGroup.add(this._zLiftShaft, this._zLiftSprite);
     this._zLiftMat = liftMat;
     this._zLiftGroup.visible = false;
+    this._zLiftBasePosW = new THREE.Vector3();
+    this._zLiftTipPosW = new THREE.Vector3();
     this.group.add(this._zLiftGroup);
 
     this._raycaster = new THREE.Raycaster();
@@ -252,40 +255,162 @@ export class TransformGizmo {
     }
   }
 
-  update(camera) {
+  update(camera, dom = null) {
     if (!this.group.visible || !camera) return;
     const camDist = Math.max(1, camera.position.distanceTo(this.centerWorld));
     const vSpan = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * camDist;
-    // Tighter, sleeker ring radius that frames the part without overwhelming mobile screens
-    const rMin = vSpan * 0.105;
-    const rMax = vSpan * 0.195;
-    this.radius = THREE.MathUtils.clamp(Math.max(this.partRadius * 1.06, rMin), rMin, rMax);
+    const aspect = Number(camera.aspect) || 1;
+    const hSpan = vSpan * aspect;
+
+    // Safe viewport metrics (clears top HUD pill/status bar & bottom Rotate dock, works on portrait mobile!)
+    const rect = dom ? dom.getBoundingClientRect() : null;
+    const vw = rect?.width || 800;
+    const vh = rect?.height || (800 / Math.max(0.25, aspect));
+    const safeL = 28;
+    const safeR = Math.max(safeL + 60, vw - 28);
+    const safeT = 76;
+    const safeB = Math.max(safeT + 80, vh - 144);
+    const safeW = safeR - safeL;
+    const safeH = safeB - safeT;
+    const worldPerPx = vSpan / Math.max(1, vh);
+
+    const projLocal = (ptW) => {
+      const p = ptW.clone().project(camera);
+      return {
+        x: (p.x * 0.5 + 0.5) * vw,
+        y: (-p.y * 0.5 + 0.5) * vh,
+        inFront: p.z >= -1 && p.z <= 1,
+      };
+    };
+    const distOutsideSafe = (pt) => {
+      if (!pt.inFront) return 1e6;
+      const dx = pt.x < safeL ? (safeL - pt.x) : (pt.x > safeR ? (pt.x - safeR) : 0);
+      const dy = pt.y < safeT ? (safeT - pt.y) : (pt.y > safeB ? (pt.y - safeB) : 0);
+      return Math.hypot(dx, dy);
+    };
+
+    // Fit rings + optional Z-lift stem cleanly inside the safe viewport on both portrait & landscape!
+    const cScr = projLocal(this.centerWorld);
+    const zFactor = this.showZLift ? 1.36 : 1.08;
+    const maxPxByDim = Math.min(safeW * 0.38, (safeH * 0.44) / zFactor);
+    let maxPxByPos = maxPxByDim;
+    if (cScr.inFront) {
+      const availY = Math.max(cScr.y - safeT, safeB - cScr.y);
+      const availX = Math.max(cScr.x - safeL, safeR - cScr.x);
+      if (availY > 40) maxPxByPos = Math.min(maxPxByPos, Math.max(58, availY / zFactor));
+      if (availX > 40) maxPxByPos = Math.min(maxPxByPos, Math.max(58, availX * 0.92));
+    }
+    const rMin = Math.min(vSpan, hSpan) * 0.11;
+    const rMax = Math.max(rMin, Math.min(maxPxByDim, maxPxByPos) * worldPerPx);
+    this.radius = THREE.MathUtils.clamp(Math.max(this.partRadius * 1.02, rMin), rMin, rMax);
 
     this.group.position.copy(this.centerWorld);
     this.group.scale.setScalar(this.radius);
 
     // Constant screen-space handle knob size (~30px visual diameter regardless of zoom!)
-    const handleScaleLocal = Math.max(0.18, Math.min(0.42, (vSpan * 0.044) / Math.max(1e-4, this.radius)));
+    const handleScaleLocal = Math.max(0.18, Math.min(0.46, (worldPerPx * 30) / Math.max(1e-4, this.radius)));
     const camDir = camera.position.clone().sub(this.centerWorld).normalize();
+    const placedHandlePts = [];
 
+    // 1. Smart on-screen placement for Z-lift ↕ handle (shortens or flips below ring if top is clipped!)
+    this._zLiftGroup.visible = this.showZLift;
+    if (this.showZLift) {
+      const candsT = [1.34, 1.18, 1.05, -1.34, -1.18, -1.05, 0.78, -0.78, 0.35, -0.35, 0.0];
+      let bestT = 1.34;
+      let bestOut = Infinity;
+      let bestPt = null;
+      const tmpW = new THREE.Vector3();
+      for (let i = 0; i < candsT.length; i++) {
+        const t = candsT[i];
+        tmpW.copy(this.centerWorld).add(new THREE.Vector3(0, this.radius * t, 0));
+        const sp = projLocal(tmpW);
+        const out = distOutsideSafe(sp);
+        if (out === 0) {
+          bestT = t;
+          bestOut = 0;
+          bestPt = sp;
+          break;
+        }
+        if (out < bestOut) {
+          bestOut = out;
+          bestT = t;
+          bestPt = sp;
+        }
+      }
+      const signT = bestT >= 0 ? 1 : -1;
+      const absT = Math.abs(bestT);
+      const baseT = absT >= 1.02 ? signT * 1.0 : 0.0;
+      const stemLen = Math.max(0.05, Math.abs(bestT - baseT));
+      this._zLiftSprite.position.set(0, bestT, 0);
+      this._zLiftSprite.scale.setScalar(handleScaleLocal);
+      this._zLiftShaft.visible = stemLen >= 0.08;
+      this._zLiftShaft.position.set(0, (bestT + baseT) * 0.5, 0);
+      this._zLiftShaft.scale.set(1, stemLen, 1);
+      this._zLiftBasePosW.copy(this.centerWorld).add(new THREE.Vector3(0, this.radius * baseT, 0));
+      this._zLiftTipPosW.copy(this.centerWorld).add(new THREE.Vector3(0, this.radius * bestT, 0));
+      if (bestPt && bestOut < 40) placedHandlePts.push(bestPt);
+
+      this._zLiftMat.opacity = this.activeAxis
+        ? (this.activeAxis === 'z_lift' ? 1.0 : 0.12)
+        : 0.85;
+      this._zLiftSprite.visible = !this.activeAxis || this.activeAxis === 'z_lift';
+    }
+
+    // 2. Smart on-screen placement for each ring handle (X, Y, Z): slides along its own ring to stay on screen!
+    const tmpDir = new THREE.Vector3();
+    const tmpW = new THREE.Vector3();
+    const uBasis = new THREE.Vector3();
+    const vBasis = new THREE.Vector3();
     for (const r of this._rings) {
       const facing = Math.abs(camDir.dot(r.normalW));
       r.facing = facing;
       r.hittable = facing >= 0.18;
 
-      // Place each handle on the camera-facing side of its ring along its separated quadrant direction
-      const dir = r.handleDirA.clone();
-      if (dir.dot(camDir) < 0) dir.negate();
-      // Keep strictly on the unit ring perpendicular to normalW
-      dir.addScaledVector(r.normalW, -dir.dot(r.normalW)).normalize();
-      r.handleSprite.position.copy(dir);
+      // Preferred camera-facing quadrant direction on this ring
+      const prefDir = r.handleDirA.clone();
+      if (prefDir.dot(camDir) < 0) prefDir.negate();
+      prefDir.addScaledVector(r.normalW, -prefDir.dot(r.normalW));
+      if (prefDir.lengthSq() < 1e-6) {
+        const ref = Math.abs(r.normalW.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+        prefDir.crossVectors(r.normalW, ref);
+      }
+      prefDir.normalize();
+      uBasis.copy(prefDir);
+      vBasis.crossVectors(r.normalW, uBasis).normalize();
+
+      let bestDir = prefDir;
+      let bestScore = Infinity;
+      let bestScr = null;
+      const SAMPLES = 24;
+      for (let i = 0; i < SAMPLES; i++) {
+        const ang = (i * Math.PI * 2) / SAMPLES;
+        tmpDir.copy(uBasis).multiplyScalar(Math.cos(ang)).addScaledVector(vBasis, Math.sin(ang));
+        tmpW.copy(this.centerWorld).addScaledVector(tmpDir, this.radius);
+        const sp = projLocal(tmpW);
+        const out = distOutsideSafe(sp);
+        let overlapPen = 0;
+        for (let k = 0; k < placedHandlePts.length; k++) {
+          const d = Math.hypot(sp.x - placedHandlePts[k].x, sp.y - placedHandlePts[k].y);
+          if (d < 42) overlapPen += (42 - d) * 3.5;
+        }
+        // Small preference for staying near prefDir & camera-facing side when multiple spots are on-screen
+        const prefPen = (1 - tmpDir.dot(prefDir)) * 8.0 + (tmpDir.dot(camDir) < 0 ? 6.0 : 0);
+        const score = out * 20.0 + overlapPen + prefPen;
+        if (score < bestScore) {
+          bestScore = score;
+          bestDir = tmpDir.clone();
+          bestScr = sp;
+        }
+      }
+
+      r.handleSprite.position.copy(bestDir);
       r.handleSprite.scale.setScalar(handleScaleLocal);
-      r.handlePosW.copy(this.centerWorld).addScaledVector(dir, this.radius);
+      r.handlePosW.copy(this.centerWorld).addScaledVector(bestDir, this.radius);
+      if (bestScr && r.hittable) placedHandlePts.push(bestScr);
 
       if (this.activeAxis) {
         const isMe = this.activeAxis === r.key;
         r.mat.opacity = isMe ? 0.96 : 0.10;
-        // Hide handle badges while actively dragging so the concentric snap rings stay crisp
         r.handleSprite.visible = false;
       } else if (facing < 0.18) {
         r.mat.opacity = 0.12;
@@ -296,15 +421,6 @@ export class TransformGizmo {
         r.handleMat.opacity = 0.45 + t * 0.52;
         r.handleSprite.visible = true;
       }
-    }
-
-    this._zLiftGroup.visible = this.showZLift;
-    if (this.showZLift) {
-      this._zLiftSprite.scale.setScalar(handleScaleLocal);
-      this._zLiftMat.opacity = this.activeAxis
-        ? (this.activeAxis === 'z_lift' ? 1.0 : 0.12)
-        : 0.85;
-      this._zLiftSprite.visible = !this.activeAxis || this.activeAxis === 'z_lift';
     }
   }
 
@@ -317,7 +433,7 @@ export class TransformGizmo {
    */
   hitTest(clientX, clientY, camera, dom, isTouch = false) {
     if (!this.group.visible || !camera || !dom) return null;
-    this.update(camera);
+    this.update(camera, dom);
     const rect = dom.getBoundingClientRect();
     const ndc = new THREE.Vector2(
       ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
@@ -340,14 +456,13 @@ export class TransformGizmo {
     const worldPerPx = vSpan / Math.max(1, rect.height);
     const ringRpx = this.radius / Math.max(1e-5, worldPerPx);
 
-    // 1. Check Z-lift ↕ handle badge & stem (Assembly View)
+    // 1. Check Z-lift ↕ handle badge & dynamic stem (Assembly View)
     if (this.showZLift) {
-      const tipW = this.centerWorld.clone().add(new THREE.Vector3(0, this.radius * 1.40, 0));
-      const pTip = proj(tipW);
+      const pTip = proj(this._zLiftTipPosW);
       if (Math.hypot(clientX - pTip.x, clientY - pTip.y) <= (isTouch ? 30 : 20)) {
         return { axis: 'z_lift', centerScreen, ringRpx };
       }
-      const p0 = proj(this.centerWorld.clone().add(new THREE.Vector3(0, this.radius * 1.02, 0)));
+      const p0 = proj(this._zLiftBasePosW);
       const vx = pTip.x - p0.x, vy = pTip.y - p0.y;
       const len2 = vx * vx + vy * vy;
       const t = len2 > 1e-4 ? THREE.MathUtils.clamp(((clientX - p0.x) * vx + (clientY - p0.y) * vy) / len2, 0, 1) : 0;
