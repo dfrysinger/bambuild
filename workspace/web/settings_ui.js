@@ -182,6 +182,7 @@ export function createSettingsUI({
   let pendingExternalRefresh = false;
   let searchTimer = null;
   const batchPreModInfo = new Map(); // rowId -> { target, key, info }
+  const pendingCancelOrigins = new Map(); // rowId -> pre-Cancel baseline while Cancel is queued/in-flight
 
   const fieldByKey = new Map();
   const tabLabelById = new Map();
@@ -657,8 +658,9 @@ export function createSettingsUI({
     for (const [key, nextVal] of Object.entries(patchObj)) {
       const rId = makeRowId(target, key);
       if (!sessionEdits.has(rId)) {
-        const wasModified = isModifiedForTarget(key, target);
-        const origValue = cloneVal(getValueForTarget(key, target));
+        const cancelBase = pendingCancelOrigins.get(rId);
+        const wasModified = cancelBase ? cancelBase.wasModified : isModifiedForTarget(key, target);
+        const origValue = cancelBase ? cloneVal(cancelBase.origValue) : cloneVal(getValueForTarget(key, target));
         sessionEdits.set(rId, {
           target: { ...target },
           key,
@@ -986,6 +988,9 @@ export function createSettingsUI({
     const cancelSig = sessionProjectSig;
     const editsToRevert = new Map(sessionEdits);
     const presetBackupToRevert = sessionPresetBackup;
+    for (const [rId, rec] of editsToRevert.entries()) {
+      pendingCancelOrigins.set(rId, rec);
+    }
     sessionEdits.clear();
     sessionPresetBackup = null;
     await writeQueue.runExclusive(async () => {
@@ -1067,6 +1072,11 @@ export function createSettingsUI({
         toast(`Cancel failed: ${err.message}`, 2400);
         await refresh({ scrollSnap });
       } finally {
+        for (const [rId, rec] of editsToRevert.entries()) {
+          if (pendingCancelOrigins.get(rId) === rec) {
+            pendingCancelOrigins.delete(rId);
+          }
+        }
         inFlightCommits = Math.max(0, inFlightCommits - 1);
         flushPendingExternalRefresh();
       }

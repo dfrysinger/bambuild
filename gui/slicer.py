@@ -1283,7 +1283,7 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
 
         ov = {}
         for fk in sorted(slot_keys):
-            if fk in _RETARGET_SKIP_FILAMENT_KEYS:
+            if fk in _RETARGET_SKIP_FILAMENT_KEYS or _is_source_machine_gcode_key(fk):
                 continue
             if fk in src_cfg:
                 raw_val = src_cfg[fk]
