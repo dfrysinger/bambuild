@@ -709,12 +709,22 @@ export function createAssemblyTools(opts) {
     onSnapChanged?.();
   }
 
+  function hideHingeHandles() {
+    const box = $('asm-hinge-handles');
+    if (box) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+    }
+  }
+
   function updateSnapRotHandle() {
     const handle = $('asm-snap-rot-handle');
+    const hingeBox = $('asm-hinge-handles');
     if (!handle) return;
     const st = getState();
     if (snapRotState || st?.world !== 'assembly') {
       handle.classList.add('hidden');
+      hideHingeHandles();
       return;
     }
     const pinPopOpen = !$('pin-popover')?.classList.contains('hidden');
@@ -731,17 +741,136 @@ export function createAssemblyTools(opts) {
     );
     if (!showQuickRot) {
       handle.classList.add('hidden');
+      hideHingeHandles();
       return;
     }
     const targetIds = [...asmView.selectedIds];
     const anchor = asmView.getPartsScreenAnchor?.(targetIds);
+    let mainX = -9999;
+    let mainY = -9999;
     if (!anchor || !anchor.top.visible) {
       handle.classList.add('hidden');
-      return;
+    } else {
+      mainX = Math.round(anchor.top.x);
+      mainY = Math.max(66, Math.round(anchor.top.y - 26));
+      handle.style.left = `${mainX}px`;
+      handle.style.top = `${mainY}px`;
+      handle.classList.remove('hidden');
     }
-    handle.style.left = `${Math.round(anchor.top.x)}px`;
-    handle.style.top = `${Math.max(66, Math.round(anchor.top.y - 26))}px`;
-    handle.classList.remove('hidden');
+
+    // Dedicated emerald hinge handles positioned directly ON each aligned 1-DOF shared bolt hole/pin!
+    if (hingeBox) {
+      const hinges = asmView.getHingePivots?.(targetIds) || [];
+      const visHinges = hinges.filter((h) => h.screen?.visible);
+      if (!visHinges.length) {
+        hideHingeHandles();
+      } else {
+        hingeBox.classList.remove('hidden');
+        while (hingeBox.children.length > visHinges.length) {
+          hingeBox.lastElementChild.remove();
+        }
+        while (hingeBox.children.length < visHinges.length) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'z-rot-handle hinge-rot-handle';
+          btn.textContent = '↻';
+          btn.title = 'Drag to hinge around aligned hole (drag outward: 45° → 15° → 1°)';
+          btn.setAttribute('aria-label', 'Hinge around aligned hole');
+          btn.addEventListener('pointerdown', (e) => {
+            const idx = Number(btn.dataset.hingeIdx);
+            const curIds = expandAsmObjectIds([...asmView.selectedIds]);
+            const curHinges = (asmView.getHingePivots?.(curIds) || []).filter((h) => h.screen?.visible);
+            const picked = curHinges[idx];
+            if (picked) beginRotHandleDrag(e, btn, curIds, picked);
+          });
+          hingeBox.appendChild(btn);
+        }
+        visHinges.forEach((h, i) => {
+          const btn = hingeBox.children[i];
+          btn.dataset.hingeIdx = String(i);
+          let hx = Math.round(h.screen.x);
+          let hy = Math.round(h.screen.y);
+          // Avoid overlapping the main blue ↻ handle if camera aligns them on screen
+          if (Math.hypot(hx - mainX, hy - mainY) < 34) hy += 36;
+          btn.style.left = `${hx}px`;
+          btn.style.top = `${Math.max(66, hy)}px`;
+        });
+      }
+    }
+  }
+
+  function beginRotHandleDrag(e, handleEl, ids, hinge = null) {
+    const rings = $('z-rot-rings');
+    const hud = $('z-rot-hud');
+    const canQuickRot = Boolean(
+      getState()?.world === 'assembly'
+      && getState()?.assembly_is_project
+      && ids.length > 0
+      && !snapMode
+      && !poseDockOpen
+    );
+    if (!canQuickRot) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const anchor = asmView.getPartsScreenAnchor?.(ids);
+    const isHinge = Boolean(hinge);
+    const contact = !isHinge ? (asmView.findContactPlaneContext?.(ids) || null) : null;
+    const cx = (isHinge && hinge.screen?.visible ? hinge.screen.x : null) || anchor?.center.x || (window.innerWidth * 0.5);
+    const cy = (isHinge && hinge.screen?.visible ? hinge.screen.y : null) || anchor?.center.y || (window.innerHeight * 0.5);
+    const a0 = Math.atan2(e.clientY - cy, e.clientX - cx);
+    const pivotCad = isHinge ? hinge.pivotCad : computeGroupCenterCadForWorld(ids, 'assembly');
+    const axisCad = isHinge
+      ? hinge.axisCad.clone().normalize()
+      : (contact ? contact.ctx.nBCad.clone().normalize() : new THREE.Vector3(0, 0, 1));
+    const isFlatZ = !isHinge && Math.abs(axisCad.z) > 0.999;
+    let camSign = 1;
+    if (isHinge && asmView.camera) {
+      const camDir = asmView.camera.position.clone().sub(hinge.pivotWorld);
+      if (camDir.dot(hinge.axisWorld) < 0) camSign = -1;
+      const pW = hinge.pivotWorld;
+      const axW = hinge.axisWorld;
+      const pinA = pW.clone().addScaledVector(axW, -6);
+      const pinB = pW.clone().addScaledVector(axW, 6);
+      asmView.setDragSnapGuides?.([
+        { ring: { center: [pW.x, pW.y, pW.z], normal: [axW.x, axW.y, axW.z], radius: Math.max(1.6, hinge.radius || 2.2), color: 0x34d399 } },
+        { a: [pinA.x, pinA.y, pinA.z], b: [pinB.x, pinB.y, pinB.z], color: 0x34d399 },
+      ]);
+    } else if (contact && asmView.camera) {
+      const camDir = asmView.camera.position.clone().sub(contact.ctx.planePointWorld);
+      if (camDir.dot(contact.ctx.planeNormalWorld) < 0) camSign = -1;
+    }
+
+    snapRotState = {
+      ids,
+      handleEl,
+      pivotCad,
+      axisCad,
+      isFlatZ,
+      isHinge,
+      camSign,
+      pointerId: e.pointerId,
+      cx,
+      cy,
+      a0,
+      deg: 0,
+      snap: 45,
+    };
+    try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
+    $('asm-snap-rot-handle')?.classList.add('hidden');
+    hideHingeHandles();
+    if (rings) {
+      rings.style.left = `${Math.round(cx)}px`;
+      rings.style.top = `${Math.round(cy)}px`;
+      if (isHinge) rings.dataset.axis = 'y';
+      else delete rings.dataset.axis;
+      rings.dataset.snap = '45';
+      rings.classList.remove('hidden');
+    }
+    if (hud) {
+      hud.textContent = isHinge ? 'Hinge: 0° · 45° snap' : (isFlatZ ? 'Z: 0° · 45° snap' : '↻ 0° · 45° snap');
+      hud.classList.remove('hidden');
+    }
   }
 
   function initSnapRotHandle() {
@@ -752,79 +881,12 @@ export function createAssemblyTools(opts) {
     handle.dataset.boundSnapRot = '1';
 
     handle.addEventListener('pointerdown', (e) => {
-      const canQuickRot = Boolean(
-        getState()?.world === 'assembly'
-        && getState()?.assembly_is_project
-        && asmView.selectedIds.size > 0
-        && !snapMode
-        && !poseDockOpen
-      );
-      if (!canQuickRot) return;
-      e.preventDefault();
-      e.stopPropagation();
       const ids = expandAsmObjectIds([...asmView.selectedIds]);
-      const anchor = asmView.getPartsScreenAnchor?.(ids);
-      // Priority 1: Automatic 1-DOF Hinge Pivot around a shared concentric hole/pin with a touching neighbor!
-      // Priority 2: In-plane spin on a sloped contacting face.
-      // Priority 3: Standard CAD Z spin around the selection center.
-      const hinge = asmView.findHingePivot?.(ids) || null;
-      const contact = !hinge ? (asmView.findContactPlaneContext?.(ids) || null) : null;
-      const isHinge = Boolean(hinge);
-      const cx = (isHinge && hinge.screen?.visible ? hinge.screen.x : null) || anchor?.center.x || (window.innerWidth * 0.5);
-      const cy = (isHinge && hinge.screen?.visible ? hinge.screen.y : null) || anchor?.center.y || (window.innerHeight * 0.5);
-      const a0 = Math.atan2(e.clientY - cy, e.clientX - cx);
-      const pivotCad = isHinge ? hinge.pivotCad : computeGroupCenterCadForWorld(ids, 'assembly');
-      const axisCad = isHinge
-        ? hinge.axisCad.clone().normalize()
-        : (contact ? contact.ctx.nBCad.clone().normalize() : new THREE.Vector3(0, 0, 1));
-      const isFlatZ = !isHinge && Math.abs(axisCad.z) > 0.999;
-      let camSign = 1;
-      if (isHinge && asmView.camera) {
-        const camDir = asmView.camera.position.clone().sub(hinge.pivotWorld);
-        if (camDir.dot(hinge.axisWorld) < 0) camSign = -1;
-        // Show glowing emerald hinge ring + axis pin right on the shared bolt hole!
-        const pW = hinge.pivotWorld;
-        const axW = hinge.axisWorld;
-        const pinA = pW.clone().addScaledVector(axW, -6);
-        const pinB = pW.clone().addScaledVector(axW, 6);
-        asmView.setDragSnapGuides?.([
-          { ring: { center: [pW.x, pW.y, pW.z], normal: [axW.x, axW.y, axW.z], radius: Math.max(1.6, hinge.radius || 2.2), color: 0x34d399 } },
-          { a: [pinA.x, pinA.y, pinA.z], b: [pinB.x, pinB.y, pinB.z], color: 0x34d399 },
-        ]);
-      } else if (contact && asmView.camera) {
-        const camDir = asmView.camera.position.clone().sub(contact.ctx.planePointWorld);
-        if (camDir.dot(contact.ctx.planeNormalWorld) < 0) camSign = -1;
-      }
-      snapRotState = {
-        ids,
-        pivotCad,
-        axisCad,
-        isFlatZ,
-        isHinge,
-        camSign,
-        pointerId: e.pointerId,
-        cx,
-        cy,
-        a0,
-        deg: 0,
-        snap: 45,
-      };
-      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
-      handle.classList.add('hidden');
-      if (rings) {
-        rings.style.left = `${Math.round(cx)}px`;
-        rings.style.top = `${Math.round(cy)}px`;
-        delete rings.dataset.axis;
-        rings.dataset.snap = '45';
-        rings.classList.remove('hidden');
-      }
-      if (hud) {
-        hud.textContent = isHinge ? 'Hinge: 0° · 45° snap' : (isFlatZ ? 'Z: 0° · 45° snap' : '↻ 0° · 45° snap');
-        hud.classList.remove('hidden');
-      }
+      // Main blue ↻ handle ALWAYS does regular rotation around selection center (never hijacked by hinge!)
+      beginRotHandleDrag(e, handle, ids, null);
     });
 
-    handle.addEventListener('pointermove', (e) => {
+    const onMove = (e) => {
       if (!snapRotState || snapRotState.pointerId !== e.pointerId) return;
       const dx = e.clientX - snapRotState.cx;
       const dy = e.clientY - snapRotState.cy;
@@ -855,14 +917,15 @@ export function createAssemblyTools(opts) {
           pivotCad: snapRotState.pivotCad,
         });
       }
-    });
+    };
 
     const endRot = async (e) => {
       if (!snapRotState || snapRotState.pointerId !== e.pointerId) return;
-      try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+      try { snapRotState.handleEl?.releasePointerCapture?.(e.pointerId); } catch (_) {}
       const stRot = snapRotState;
       snapRotState = null;
       rings?.classList.add('hidden');
+      if (rings) delete rings.dataset.axis;
       hud?.classList.add('hidden');
       asmView.clearDragSnapGuides?.();
       if (Math.abs(stRot.deg) > 0.1) {
@@ -888,6 +951,7 @@ export function createAssemblyTools(opts) {
           }));
         }
         asmView.commitAssemblePreview();
+        asmView.invalidateHingeCache?.();
         await commitAssembleTransforms(
           payload,
           stRot.isHinge
@@ -901,8 +965,9 @@ export function createAssemblyTools(opts) {
       }
       updateSnapRotHandle();
     };
-    handle.addEventListener('pointerup', endRot);
-    handle.addEventListener('pointercancel', endRot);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', endRot);
+    window.addEventListener('pointercancel', endRot);
   }
   initSnapRotHandle();
 

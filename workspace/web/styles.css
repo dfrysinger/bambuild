@@ -2244,6 +2244,13 @@ html.pwa-standalone body {
   display: grid; place-items: center; touch-action: none; cursor: grab;
 }
 .z-rot-handle:active { cursor: grabbing; background: var(--accent); color: #09131f; }
+.z-rot-handle.hinge-rot-handle {
+  width: 28px; height: 28px; font-size: 14px;
+  border-color: #34d399; color: #6ee7b7;
+  background: rgba(14, 32, 26, 0.92);
+  box-shadow: 0 4px 16px rgba(52, 211, 153, 0.36);
+}
+.z-rot-handle.hinge-rot-handle:active { background: #34d399; color: #052016; }
 .z-rot-rings {
   position: absolute; z-index: var(--z-gizmo-ring); pointer-events: none; transform: translate(-50%, -50%);
 }
