@@ -1,4 +1,4 @@
-// BamStudio — Direct Canvas Part Manipulation Tools
+// BamBuild — Direct Canvas Part Manipulation Tools
 // Owns Z-rotate floating handle, part context menu, Duplicate ×N dock, Scale dock,
 // multi-part bulk chip actions, and bed violation bar + 3D violation highlights.
 import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';

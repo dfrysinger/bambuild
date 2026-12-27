@@ -749,7 +749,7 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
   assert.equal(alns1[0].y, 5);
 
   // Helper: build a CAD-space (Z-up) plate with 16-segment circular through-holes, converted to Three.js Y-up Mesh
-  // Note: bam-studio convention: Three.js (x, y, z) = CAD (x, z, -y)
+  // Note: BamBuild convention: Three.js (x, y, z) = CAD (x, z, -y)
   const buildPlateMeshThree = (z0, z1, holes, cellSize = 20, segs = 16) => {
     const halfS = cellSize * 0.5;
     const pos = [];

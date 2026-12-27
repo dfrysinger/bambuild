@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Virtual Bambu Lab LAN printer simulator (SSDP + Bind 3000/3002 + TLS MQTT 8883 + FTPS + HTTP control API).
 
-Lets stock Bambu Studio (with our test CA trusted in printer.cer) AND bam-agent's workspace/CLI
+Lets stock Bambu Studio (with our test CA trusted in printer.cer) AND BamBuild's workspace/CLI
 connect to any simulated Bambu Lab printer model, AMS configuration, filament color set, or fault
 state without physical hardware.
 
@@ -185,7 +185,7 @@ def ensure_sim_certs(cert_dir, serial, san_ips=("127.0.0.1",)):
         ca_ext = cert_dir / "sim_ca.ext"
         ca_ext.write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
-            "[dn]\nCN=BamAgent Virtual Printer CA\n"
+            "[dn]\nCN=BamBuild Virtual Printer CA\n"
             "[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
             "keyUsage=critical,keyCertSign,cRLSign\n"
             "subjectKeyIdentifier=hash\n"
@@ -646,7 +646,7 @@ class VirtualPrinterState:
             return {"print": pblock}
 
     def build_cloud_status(self):
-        """Return a bam-agent cloud-status.json / printer-gateway compatible status dict."""
+        """Return a BamBuild cloud-status.json / printer-gateway compatible status dict."""
         with self._lock:
             ams_list = []
             for u in self.ams_units:
@@ -1398,7 +1398,7 @@ def main():
     ap.add_argument("--ctl-port", type=int, default=8899, help="HTTP control & fault-injection port")
     ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
     ap.add_argument("--no-ssdp", action="store_true", help="Disable SSDP announcements")
-    ap.add_argument("--cloud-status-out", default=None, help="Optional path to mirror bam-agent cloud-status.json")
+    ap.add_argument("--cloud-status-out", default=None, help="Optional path to mirror BamBuild cloud-status.json")
     a = ap.parse_args()
 
     state = VirtualPrinterState(model=a.model, ams_preset=a.ams, serial=a.serial, name=a.name,

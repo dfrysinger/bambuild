@@ -1,4 +1,4 @@
-// Shared UI utilities for bam-studio web modules (zero-build ES module).
+// Shared UI utilities for BamBuild web modules (zero-build ES module).
 
 export function escHtml(s) {
   return String(s ?? '')

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-build & CI public-repository hygiene guard (CHK-01 / I6).
 
-Scans bambu_core/, workspace/, gui/, docs/, and tests/ in bam-agent for accidental personal
+Scans bambu_core/, workspace/, gui/, docs/, and tests/ in BamBuild for accidental personal
 paths, Tailscale hostnames, personal smart-plug entity IDs, host hardware model
 names, or raw secrets/tokens. Exits 0 when clean, 1 on any violation.
 Run with `--self-test` to prove a synthetic violation fails closed.
@@ -78,7 +78,7 @@ def run_self_test():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="BamStudio public-repo hygiene guard (CHK-01)")
+    ap = argparse.ArgumentParser(description="BamBuild public-repo hygiene guard (CHK-01)")
     ap.add_argument("--root", default=REPO_ROOT)
     ap.add_argument("--self-test", action="store_true", help="verify guard catches synthetic leaks")
     args = ap.parse_args(argv)

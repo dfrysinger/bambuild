@@ -1,4 +1,4 @@
-// Shared UI motion, accordion, sheet, chevron, and shimmer helpers across BamStudio drawers
+// Shared UI motion, accordion, sheet, chevron, and shimmer helpers across BamBuild drawers
 
 export const CHEVRON_SVG = `<svg class="ui-chev-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
 

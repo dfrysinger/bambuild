@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- bam-agent Shared Workspace (3D Assembly Color Studio + Slicer Inspector + Mobile PWA) on 127.0.0.1:8012.
+<!-- BamBuild Shared Workspace (3D Assembly Color Studio + Slicer Inspector + Mobile PWA) on 127.0.0.1:8012.
      For remote phone access over Tailscale HTTPS:
        tailscale serve --bg --https=8012 http://127.0.0.1:8012
      Install: render @@...@@ placeholders to ~/Library/LaunchAgents/ && launchctl bootstrap gui/$UID <path> -->

@@ -1,4 +1,4 @@
-// BamStudio Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
+// BamBuild Phase 1 — Direct-Action Left Plates Drawer & Direct Canvas Part Controls
 import { openAccordion, closeAccordion, cancelPendingClose } from './ui_motion.js';
 import { escHtml as escapeHtml, expandRigidObjectIds, safeCssColor, showToast } from './shared/utils.js';
 import { apiPost } from './shared/api.js';

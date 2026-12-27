@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Launch a multi-printer simulated Bambu farm with full fake Gateway + bsgui + multi-camera feeds for BamBuilder.
+"""Launch a multi-printer simulated Bambu farm with full fake Gateway + bsgui + multi-camera feeds for BamBuild.
 
 Spins up 5 virtual printers (H3C 9-slot, P3C 7-slot, H2D dual-nozzle + AMS-HT, X1C 4x AMS, A1 mini)
 on sequential loopback ports with full end-to-end Print / Pause / Resume / Stop / Light / Temp / Speed /
 Edit AMS / Multi-Camera / Smart-Plug emulation.
 
 Usage:
-  bin/sim-farm                         # run the 5 simulated printers on ports 8910..8914
-  bin/sim-farm --enable-in-bambuilder  # add the 5 [Sim] printers to ~/.bam-agent/printers.json (keeps real printers)
-  bin/sim-farm --disable-in-bambuilder # remove [Sim] printers from ~/.bam-agent/printers.json
+  bin/sim-farm                       # run the 5 simulated printers on ports 8910..8914
+  bin/sim-farm --enable-in-bambuild  # add the 5 [Sim] printers to ~/.bam-agent/printers.json (keeps real printers)
+  bin/sim-farm --disable-in-bambuild # remove [Sim] printers from ~/.bam-agent/printers.json
 """
 import argparse
 import asyncio
@@ -61,7 +61,7 @@ def build_farm_entries(base_port=8910):
 
 
 def build_farm_config(entries):
-    """Build a BamBuilder printers.json payload for a list of running farm entries."""
+    """Build a BamBuild printers.json payload for a list of running farm entries."""
     out = []
     for e in entries:
         out.append({
@@ -79,7 +79,7 @@ def build_farm_config(entries):
     return {"printers": out}
 
 
-def enable_in_bambuilder(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
+def enable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
     """Idempotently append the simulated farm printers after any real printers in printers.json."""
     config_path = Path(config_path)
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,7 +102,7 @@ def enable_in_bambuilder(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
             "printers": [p["id"] for p in merged["printers"]]}
 
 
-def disable_in_bambuilder(config_path=DEFAULT_LIVE_CONFIG):
+def disable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG):
     """Remove simulated printers from printers.json, preserving all real printers."""
     config_path = Path(config_path)
     if not config_path.is_file():
@@ -125,17 +125,17 @@ def main():
     ap.add_argument("--live-config", default=str(DEFAULT_LIVE_CONFIG))
     ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
     ap.add_argument("--auto-print", action="store_true", help="Start an accelerated simulated print on H3C and H2D")
-    ap.add_argument("--enable-in-bambuilder", action="store_true",
+    ap.add_argument("--enable-in-bambuild", action="store_true",
                     help="Add simulated printers to live ~/.bam-agent/printers.json and exit")
-    ap.add_argument("--disable-in-bambuilder", action="store_true",
+    ap.add_argument("--disable-in-bambuild", action="store_true",
                     help="Remove simulated printers from live ~/.bam-agent/printers.json and exit")
     a = ap.parse_args()
 
-    if a.enable_in_bambuilder:
-        print(json.dumps(enable_in_bambuilder(a.live_config, base_port=a.base_port), indent=2))
+    if a.enable_in_bambuild:
+        print(json.dumps(enable_in_bambuild(a.live_config, base_port=a.base_port), indent=2))
         return
-    if a.disable_in_bambuilder:
-        print(json.dumps(disable_in_bambuilder(a.live_config), indent=2))
+    if a.disable_in_bambuild:
+        print(json.dumps(disable_in_bambuild(a.live_config), indent=2))
         return
 
     async def _run():

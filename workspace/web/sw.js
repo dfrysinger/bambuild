@@ -1,7 +1,7 @@
 // Minimal PWA service worker — cache-first for immutable vendor libs (Three.js)
 // and explicit app shell icons/manifest, network-first for app shell so live SSE,
 // 3D APIs, and UI updates stay always fresh.
-const CACHE_NAME = 'bam-workspace-v3';
+const CACHE_NAME = 'bambuild-v4';
 const SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/apple-touch-icon.png',

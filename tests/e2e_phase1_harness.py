@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated E2E test server harness for BamStudio Phase 1 (CHK-07).
+"""Isolated E2E test server harness for BamBuild Phase 1 (CHK-07).
 
 Launches workspace/server.py on an ephemeral loopback port backed by an
 in-process stub printer_gateway + bsgui (ZERO real hardware touched) and a

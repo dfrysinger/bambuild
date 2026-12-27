@@ -4,7 +4,7 @@ Catalog discovery order (compatible with Open Filament Database / bambu-rfid JSO
   1. $FILAMENT_CATALOG_DIR (if set)
   2. ~/.local/share/filament-catalog
   3. ~/code/bambu-rfid/tools/catalogs (if present)
-  4. Built-in Bambu Lab starter palette (always merged as fallback so bam-agent works standalone)
+  4. Built-in Bambu Lab starter palette (always merged as fallback so BamBuild works standalone)
 
 Personal owned spools live in ~/.config/bam-agent/my-spools.json (override with BAM_AGENT_SPOOLS).
 Live AMS slots A1..A4 are read from cloud-status.json without touching Bambu Studio.

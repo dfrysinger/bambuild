@@ -304,7 +304,7 @@ def _fallback_validate_3mf_zip(path):
             raise SlicerError("invalid .3mf archive: missing 3D/3dmodel.model", exit_code=64)
 
 
-# Additional canonical BambuStudio CLI bed-type enum strings outside BamStudio's 4-entry UI Bed Picker
+# Additional canonical BambuStudio CLI bed-type enum strings outside BamBuild's 4-entry UI Bed Picker
 # (so genuine MakerWorld / BambuStudio Cool Plate .3mf files still slice while non-canonical UI labels fail closed).
 CLI_EXTRA_BED_TYPES = frozenset({"Cool Plate", "Textured Cool Plate", "Smooth Cool Plate"})
 

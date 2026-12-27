@@ -1,4 +1,4 @@
-# BamStudio Phase 1 — Unattended Implementation Charter & Baton
+# BamBuild Phase 1 — Unattended Implementation Charter & Baton
 
 - **Work Order:** `docs/design/phase1-plate-layout-and-print.md` (`p1-c4`, `APPROVED_FOR_IMPLEMENTATION`)
 - **Lane:** `Critical`

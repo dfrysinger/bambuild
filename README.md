@@ -1,4 +1,6 @@
-# bam-agent — an agent-friendly CLI for Bambu Lab printers, through the official app
+# BamBuild — 3D workspace & agent-friendly CLI for Bambu Lab printers, through the official app
+
+**BamBuild** (repository & CLI package `bam-agent`) provides a shared 3D Assembly Color Studio, multi-plate layout & slicer inspector web workspace, and `agentctl` / `bam-agent-mcp` automation for Bambu Lab printers.
 
 `agentctl` controls a Bambu Lab printer (built and tested on a **P1S with AMS**) by scripting the **official,
 signed Bambu Studio** on macOS. It works with the printer in normal cloud mode and **Developer Mode off**, and it
@@ -154,7 +156,7 @@ agentctl makerworld download https://makerworld.com/models/3709942
 agentctl makerworld parts ~/.bam-agent/downloads/mw_3709942_*.3mf
 
 # 3. Cherry-pick objects across plates (ID[:EXTRUDER[@ROT_DEG]]; repeat an ID to clone),
-#    auto-pack onto Plate 1, preserve MMU paint faces, slice with meshes, and open in bam-studio
+#    auto-pack onto Plate 1, preserve MMU paint faces, slice with meshes, and open in BamBuild
 agentctl makerworld remix ~/.bam-agent/downloads/mw_3709942_*.3mf \
   --out ./custom_plate.3mf \
   --pick 8:1 --pick 20:1 --pick 34:1@90 --pick 57:7 \
@@ -205,7 +207,9 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `cloud/makerworld.py` — MakerWorld design lookup, authenticated Bambu Cloud `.3mf` download, part inspector, and collision-free plate remixer.
 - `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
 - `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
-- `workspace/` — localhost HTTP+SSE shared workspace bridge (`server.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
+- `workspace/` — localhost HTTP+SSE BamBuild shared workspace bridge (`server.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
+
+> **Runtime compatibility note:** Executable names (`agentctl`, `bam-agent-mcp`), LaunchAgent labels (`com.bam-agent.*` / `com.bambu-printer.*`), and local state directories (`~/.bam-agent/`, `~/.config/bam-agent/`, `~/.config/bambu-printer/`) intentionally retain their original paths so existing services, macOS permissions, and MCP registrations continue working seamlessly.
 
 ## License
 

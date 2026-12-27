@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified offline test runner for bam-agent.
+"""Unified offline test runner for BamBuild.
 
 Runs every offline Python test suite in tests/ (unittest, standalone scripts, and
 pytest-style test functions via a zero-dependency stdlib shim supporting tmp_path

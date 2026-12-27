@@ -1,4 +1,4 @@
-// BamStudio Open Project Modal — Recent, Host Computer (with up to 10 Favorite Folders), & This Device
+// BamBuild Open Project Modal — Recent, Host Computer (with up to 10 Favorite Folders), & This Device
 import { escHtml as escapeHtml, fmtBytes, fmtRelTime } from './shared/utils.js';
 import { apiJson } from './shared/api.js';
 

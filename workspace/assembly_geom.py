@@ -1,6 +1,6 @@
 """Pure-Python 3D geometric feature extraction, mating, Lay Flat, and 1-DOF hinge solver.
 
-Zero external dependencies (stdlib only). Operates directly on bam-studio binary mesh
+Zero external dependencies (stdlib only). Operates directly on BamBuild binary mesh
 buffers (`<II` header + Float32 vertices + optional Uint32 indices) with live `asm_mat`
 deltas so LLMs and CLI scripts can inspect planar faces/holes, lay parts flat, mate faces
 flush with concentric hole alignment, and swing 1-DOF hinges without a browser tab.

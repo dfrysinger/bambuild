@@ -1,4 +1,4 @@
-// BamStudio Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
+// BamBuild Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from './progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
 import { acceptRevision, escHtml as esc, fmtDuration, safeCssColor } from './shared/utils.js';

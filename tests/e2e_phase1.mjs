@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// BamStudio Phase 1 — Live Playwright E2E + visual-proof suite (CHK-07)
+// BamBuild Phase 1 — Live Playwright E2E + visual-proof suite (CHK-07)
 // Exercises AC-1..AC-10 at mobile (390x844) and desktop (1280x900) viewports
 // against the isolated stub-hardware harness with zero console/page errors.
 
@@ -91,13 +91,13 @@ try {
   // 1. Open Direct-Action Left Plates Drawer -> verify Plate 1 / Plate 2, expand parts, Select All, gear popover
   await page.click('#btn-mob-left');
   await page.waitForSelector('#left-panel.mob-open', { timeout: 5000 });
-  await page.waitForSelector('.pl-card', { timeout: 5000 });
-  const plateTitles = await page.locator('.pl-title').allTextContents();
+  await page.waitForSelector('.pl-card:not(.pl-asm-card)', { timeout: 5000 });
+  const plateTitles = await page.locator('.pl-card:not(.pl-asm-card) .pl-title').allTextContents();
   assert(plateTitles.some((t) => t.includes('Plate 1')), `Expected Plate 1 in ${JSON.stringify(plateTitles)}`);
   assert(plateTitles.some((t) => t.includes('Plate 2')), `Expected Plate 2 in ${JSON.stringify(plateTitles)}`);
 
   // Expand Plate 1 parts list -> verify full unclipped card & part rows, SVG icons, no per-row delete, and Eye keeps drawer open!
-  await page.locator('.pl-card').first().locator('.pl-exp-btn').click();
+  await page.locator('.pl-card:not(.pl-asm-card)').first().locator('.pl-exp-btn').click();
   await page.waitForSelector('.pl-part-row', { timeout: 4000 });
   const partCountBefore = await page.locator('.pl-part-row').count();
   assert(partCountBefore === 3, `Expected 3 parts on Plate 1, got ${partCountBefore}`);
@@ -162,22 +162,22 @@ try {
   await page.screenshot({ path: path.join(SHOT_DIR, '02b_mobile_plates_select_mode.png') });
 
   // Create a new empty plate, then test Plate Select mode mutual exclusivity & multi-plate Delete!
-  const plateCountBeforeNew = await page.locator('.pl-card').count();
+  const plateCountBeforeNew = await page.locator('.pl-card:not(.pl-asm-card)').count();
   await page.locator('.pl-new-card').first().click();
   await page.waitForTimeout(450);
-  const plateCountAfterNew = await page.locator('.pl-card').count();
+  const plateCountAfterNew = await page.locator('.pl-card:not(.pl-asm-card)').count();
   assert(plateCountAfterNew === plateCountBeforeNew + 1, `Expected ${plateCountBeforeNew + 1} plates after + Plate, got ${plateCountAfterNew}`);
   // Re-expand Plate 1 and enter Part Select mode, then tap Plates "Select" -> must collapse parts & switch cleanly to Plate Select!
-  await page.locator('.pl-card .pl-exp-btn').first().click();
+  await page.locator('.pl-card:not(.pl-asm-card) .pl-exp-btn').first().click();
   await page.waitForSelector('#btn-pl-select-mode', { timeout: 3000 });
   await page.click('#btn-pl-select-mode');
   await page.waitForSelector('.pl-part-row .pl-chk', { timeout: 3000 });
   await page.click('#btn-plates-select-mode');
-  await page.waitForSelector('.pl-card .pl-chk', { timeout: 3000 });
+  await page.waitForSelector('.pl-card:not(.pl-asm-card) .pl-chk', { timeout: 3000 });
   assert((await page.locator('.pl-parts-list').count()) === 0, 'Entering Plate Select mode must collapse expanded parts');
-  assert((await page.locator('.pl-card .pl-chk').count()) === plateCountAfterNew, `Expected ${plateCountAfterNew} plate checkboxes in Plate Select mode`);
+  assert((await page.locator('.pl-card:not(.pl-asm-card) .pl-chk').count()) === plateCountAfterNew, `Expected ${plateCountAfterNew} plate checkboxes in Plate Select mode`);
   // Select the newly created empty plate and verify floating plate toolbar + Delete!
-  await page.locator('.pl-card .pl-card-main').nth(plateCountAfterNew - 1).click();
+  await page.locator('.pl-card:not(.pl-asm-card) .pl-card-main').nth(plateCountAfterNew - 1).click();
   const plBulkTxt = await page.locator('#plates-bulk-count').textContent();
   assert(plBulkTxt.includes('1 plate selected'), `Expected 1 plate selected in bulk bar, got: ${plBulkTxt}`);
   const plBarVis = await page.evaluate(() => {
@@ -217,10 +217,10 @@ try {
     };
   });
   assert(busyCheck.seen && busyCheck.centered && busyCheck.hiddenAfter, `Centered blocking busy overlay check failed: ${JSON.stringify(busyCheck)}`);
-  assert((await page.locator('.pl-card').count()) === plateCountBeforeNew, `Expected ${plateCountBeforeNew} plates remaining after deleting new plate`);
-  assert((await page.locator('.pl-card .pl-chk').count()) === 0, 'Deleting selected plates should exit Plate Select mode');
+  assert((await page.locator('.pl-card:not(.pl-asm-card)').count()) === plateCountBeforeNew, `Expected ${plateCountBeforeNew} plates remaining after deleting new plate`);
+  assert((await page.locator('.pl-card:not(.pl-asm-card) .pl-chk').count()) === 0, 'Deleting selected plates should exit Plate Select mode');
   // Re-expand Plate 1 for subsequent drawer checks
-  await page.locator('.pl-card .pl-exp-btn').first().click();
+  await page.locator('.pl-card:not(.pl-asm-card) .pl-exp-btn').first().click();
   await page.waitForSelector('.pl-part-row', { timeout: 3000 });
 
   // Capture clean expanded Plates Drawer screenshot before gear popover
@@ -398,13 +398,13 @@ try {
   await page.waitForSelector('#toast .toast-undo-btn', { timeout: 10000 });
   const toastTxt = await page.locator('#toast').textContent();
   assert(toastTxt.includes('2 → 1') && toastTxt.includes('Undo'), `Expected Consolidated 2 → 1 + Undo toast, got: ${toastTxt}`);
-  const cardsAfterCons = await page.locator('.pl-card').count();
+  const cardsAfterCons = await page.locator('.pl-card:not(.pl-asm-card)').count();
   assert(cardsAfterCons === 1, `Expected 1 plate after consolidating 2->1, got ${cardsAfterCons}`);
 
   // Tap Undo -> restores 2 plates!
   await page.click('.toast-undo-btn');
-  await page.waitForFunction(() => document.querySelectorAll('.pl-card').length === 2, { timeout: 6000 });
-  const cardsAfterUndo = await page.locator('.pl-card').count();
+  await page.waitForFunction(() => document.querySelectorAll('.pl-card:not(.pl-asm-card)').length === 2, { timeout: 6000 });
+  const cardsAfterUndo = await page.locator('.pl-card:not(.pl-asm-card)').count();
   assert(cardsAfterUndo === 2, `Expected 2 plates after Undo, got ${cardsAfterUndo}`);
 
   // Close drawer and verify tapping Sliced tab on an unsliced/edited plate auto-slices AND switches into 3d_sliced!

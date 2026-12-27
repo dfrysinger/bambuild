@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>BamStudio — Complete Phase 1 Master Prototype (All Settled Screens)</title>
+<title>BamBuild — Complete Phase 1 Master Prototype (All Settled Screens)</title>
 <!--
 decisions:
   status: APPROVED (User approved complete 5-tab UX wireframe baseline on 2026-12-20; zero rejected chrome)
@@ -14,7 +14,7 @@ decisions:
     placeholders to be replaced with generated artwork and cohesive icons, and plan a dedicated visual/UI polish pass
     after Phase 1 is working end-to-end.
   decision_sentence: >
-    Complete end-to-end mobile UX for BamStudio Phase 1: plate layout (direct XY
+    Complete end-to-end mobile UX for BamBuild Phase 1: plate layout (direct XY
     drag, outward-precision Z-rotate, long-press context menu, hold+tap
     multi-select, collision-free duplicate/clone), direct-action Left Plates
     Drawer (drag plate-to-plate consolidate, drag parts, per-plate Select All,
@@ -45,7 +45,7 @@ decisions:
         - Auto-slice when switching top pill to Sliced on unsliced/edited plate.
         - Opening Print starts parallel speculative background slice + HA smart-plug auto-wake if printer OFF.
         - Morphing Summary Card: MakerWorld/3MF pre-slice stats + Slicing… progress bar (no divider/spinner/plate-name) morphing cleanly into exact stats + 3-color Model/Flush/Tower bar; tap to expand Slice Breakdown inline (single-column aligned breakdown, deterministic 1-tap Split by Color tip, color-safe solid/striped By-Filament bars, clickable Time|Weight By-Feature bars).
-        - 2-up visual Hardware cards (always visible): Printer Card (mini P1S illustration, boot bar inside, live status/errors; dropdown only if >1 printer — switching wakes new printer and shuts off previous ONLY if BamStudio woke it) + Build Plate Card (Textured PEI visual, no "Build Plate" label).
+        - 2-up visual Hardware cards (always visible): Printer Card (mini P1S illustration, boot bar inside, live status/errors; dropdown only if >1 printer — switching wakes new printer and shuts off previous ONLY if BamBuild woke it) + Build Plate Card (Textured PEI visual, no "Build Plate" label).
         - AMS Filaments: subtle loading spinner beside header while booting/syncing; single-line Gestalt rows [Slot] [24px rounded-sq] [Name] [Mat] [aligned ~g]; aligned model row below with ↳, compact 13px ! cleanly between ↳ and uncovered 16px swatch ONLY for unconfirmed auto-pick color diffs, right-aligned needed g; red ⚠ on low AMS weight; blank remaining for non-RFID; compatible-first dropdown (matching bright, incompatible dimmed 44%, left ✓ never hides grams).
         - RFID & Non-RFID AMS Profile Editor: BOTH RFID trays (profile override for cloned RFIDs/custom profiles) and non-RFID trays editable; quick Material filter chips narrow Profile picker & list below to that material, plus rounded-square color swatches on top.
         - 3-up option dropdowns in order: [Video] (High-FPS, Keep Only on Failure, Bambu Timelapse -> closed summaries: Off / Hi-FPS / Hi-FPS · Fail / Timelapse / Hi-FPS + TL / Fail + TL) | [Calib] (Auto Bed Leveling, Flow Calibration -> Off / Bed Level / Flow / Bed + Flow) | [Preheat] (Bed Preheat Soak temp + time -> Off / 100° · 30m, auto-on for ASA/ABS/PA/PC).
@@ -512,7 +512,7 @@ decisions:
 <body>
 <div class="board">
   <div class="board-head">
-    <h1>BamStudio Phase 1 — UX Wireframes (Master Baseline)</h1>
+    <h1>BamBuild Phase 1 — UX Wireframes (Master Baseline)</h1>
     <span class="round-pill">UX Wireframes · 5 Sections</span>
     <p class="board-sub">
       All settled Phase 1 flows consolidated with <strong>zero rejected chrome</strong>. Reviewer notes live strictly outside the phone frames; everything inside each frame is product UI.
@@ -1304,7 +1304,7 @@ decisions:
           </div>
           <div class="safe-home"></div>
         </div>
-        <div class="notes"><strong>Behavior note:</strong> Material chips filter profiles immediately; RFID trays allow profile override while preserving RFID color/grams. Switching to another printer wakes it and turns the previous one back OFF only if BamStudio woke it.</div>
+        <div class="notes"><strong>Behavior note:</strong> Material chips filter profiles immediately; RFID trays allow profile override while preserving RFID color/grams. Switching to another printer wakes it and turns the previous one back OFF only if BamBuild woke it.</div>
       </div>
     </div>
   </div>

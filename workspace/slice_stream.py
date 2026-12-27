@@ -1,4 +1,4 @@
-"""Stateless 2D/3D slice packing and frustum region streaming for bam-studio.
+"""Stateless 2D/3D slice packing and frustum region streaming for BamBuild.
 
 Produces:
 - 2D layer JSON payloads (`build_slice_meta`, `build_slice_layer_payload`)

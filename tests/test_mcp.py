@@ -1,4 +1,4 @@
-"""Unit and real end-to-end contract tests for bam-agent-mcp (MCP stdio server)."""
+"""Unit and real end-to-end contract tests for bam-agent-mcp (BamBuild MCP stdio server)."""
 import base64
 import http.server
 import importlib.machinery
@@ -54,7 +54,8 @@ class McpServerTest(unittest.TestCase):
             "params": {"protocolVersion": "2025-03-26"},
         })
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(r["result"]["serverInfo"]["name"], "bam-agent")
+        self.assertEqual(r["result"]["serverInfo"]["name"], "BamBuild")
+        self.assertEqual(r["result"]["serverInfo"]["title"], "BamBuild")
 
         # Notification produces no response
         self.assertIsNone(mcp.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))

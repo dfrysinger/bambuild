@@ -1787,7 +1787,7 @@ html.pwa-standalone body {
   }
 }
 
-/* ==================== BamStudio Phase 1 — Plate Layout & Unified Print UI ==================== */
+/* ==================== BamBuild Phase 1 — Plate Layout & Unified Print UI ==================== */
 
 .tb-print-btn {
   display: inline-flex; align-items: center; gap: 6px;

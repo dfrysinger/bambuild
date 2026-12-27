@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agentctl: control a Bambu P1S through the OFFICIAL Bambu Studio app (works with Developer Mode off).
+"""agentctl: BamBuild CLI — control Bambu Lab printers through the OFFICIAL Bambu Studio app (works with Developer Mode off).
 
 Every action drives the app's own window (Device tab, dialogs) and is verified against both the app's screen
 and Bambu's cloud report (cloud/bambu_cloud.py). Reads (status, print-job, hms, dry-status, ams-get, camera)
@@ -339,7 +339,7 @@ def doctor():
             deps[mod] = True
         except Exception:       # noqa: BLE001
             deps[mod] = False
-            issues.append("missing Python dependency %s (use the bam-agent venv)" % mod)
+            issues.append("missing Python dependency %s (use the BamBuild venv)" % mod)
 
     studio = _studio_info()
     if not studio["installed"]:
@@ -589,7 +589,7 @@ def build_parser():
     m.add_argument("--instance", help="profile instance ID (defaults to best P1/X1/A1 profile)")
     m.add_argument("--out", help="destination .3mf file path")
     m.add_argument("--dir", help="destination directory (default ~/.bam-agent/downloads)")
-    m.add_argument("--open", action="store_true", help="open downloaded .3mf in bam-studio")
+    m.add_argument("--open", action="store_true", help="open downloaded .3mf in BamBuild")
     m.add_argument("--port", type=int)
     m.add_argument("--no-browser", action="store_true")
     m = mwsub.add_parser("parts", help="list plates, object IDs, names, extruders, paint colors, and filaments")
@@ -604,7 +604,7 @@ def build_parser():
     m.add_argument("--gap", type=float, default=6.0, help="minimum part spacing in mm (default 6)")
     m.add_argument("--slice", action="store_true",
                    help="slice Plate 1 via Bambu Studio CLI (keeping meshes) -> <stem>.gcode.3mf")
-    m.add_argument("--open", action="store_true", help="open result in bam-studio (appends a new plate)")
+    m.add_argument("--open", action="store_true", help="open result in BamBuild (appends a new plate)")
     m.add_argument("--port", type=int)
     m.add_argument("--no-browser", action="store_true")
     s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
@@ -694,7 +694,7 @@ def main():
         try:
             from gcode_inspect import diff as gc_diff, lint as gc_lint, parser as gc_parser, view as gc_view
         except ImportError as e:
-            out({"ok": False, "error": "gcode_inspect requires Pillow (%s); run with the bam-agent venv python" % e,
+            out({"ok": False, "error": "gcode_inspect requires Pillow (%s); run with the BamBuild venv python" % e,
                  "exit_code": 6})
     if a.cmd == "lint":
         keepouts = []

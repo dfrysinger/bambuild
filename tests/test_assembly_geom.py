@@ -16,7 +16,7 @@ from workspace import assembly, assembly_geom, threemf  # noqa: E402
 
 
 def _pack_mesh_buffer(verts, tris):
-    """Pack `(verts, tris)` into bam-studio binary mesh format (`<II` + Float32 + Uint32)."""
+    """Pack `(verts, tris)` into BamBuild binary mesh format (`<II` + Float32 + Uint32)."""
     v_arr = array.array("f")
     for x, y, z in verts:
         v_arr.extend((float(x), float(y), float(z)))

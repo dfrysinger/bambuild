@@ -235,7 +235,7 @@ def recover_pending_journal(working_path):
     """Replay any uncommitted write-ahead XML journal into `working.3mf` after a crash or forced kill.
 
     Returns True if a pending journal was replayed into `working_path`, False if none existed.
-    Only operates on BamStudio working copies (`working.3mf`) so source .3mf files are never touched (I1).
+    Only operates on BamBuild working copies (`working.3mf`) so source .3mf files are never touched (I1).
     """
     if not working_path:
         return False

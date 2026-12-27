@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Simulated 5-printer Bambu farm (H3C, P3C, H2D, X1C 4xAMS, A1 mini) on loopback 8910..8914.
-     Enable in BamBuilder: bin/sim-farm --enable-in-bambuilder
-     Disable in BamBuilder: bin/sim-farm --disable-in-bambuilder -->
+     Enable in BamBuild: bin/sim-farm --enable-in-bambuild
+     Disable in BamBuild: bin/sim-farm --disable-in-bambuild -->
 <plist version="1.0">
 <dict>
   <key>Label</key>

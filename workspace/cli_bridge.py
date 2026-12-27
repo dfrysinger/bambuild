@@ -1,4 +1,4 @@
-"""Modular CLI-to-HTTP bridge for bam-studio workspace and multi-printer fleet commands.
+"""Modular CLI-to-HTTP bridge for BamBuild workspace and multi-printer fleet commands.
 
 Keeps `agentctl` thin and provides a single source of truth for CLI argument parsing
 and HTTP dispatch against `workspace/server.py` (`127.0.0.1:8012`).

@@ -1,4 +1,4 @@
-"""HTTP request handler and route dispatch for bam-studio workspace server.
+"""HTTP request handler and route dispatch for BamBuild workspace server.
 
 Decoupled from `workspace.server` via explicit hub injection (`make_handler(hub)`
 or `Handler` subclass binding `hub` / `_hub_getter`).

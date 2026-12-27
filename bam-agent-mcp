@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bam-agent-mcp: Model Context Protocol (MCP) stdio server for bam-agent.
+"""bam-agent-mcp: Model Context Protocol (MCP) stdio server for BamBuild.
 
 Zero external dependencies (Python 3 standard library only). Speaks JSON-RPC 2.0
 over newline-delimited stdio (MCP 2024-11-05 / 2025-03-26 / 2025-06-18).
@@ -1769,7 +1769,7 @@ def handle_message(msg):
             "result": {
                 "protocolVersion": ver,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "bam-agent", "version": "1.0.0"},
+                "serverInfo": {"name": "BamBuild", "title": "BamBuild", "version": "1.0.0"},
             },
         }
     if method == "ping":

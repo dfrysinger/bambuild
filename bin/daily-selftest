@@ -124,7 +124,7 @@ def run_cmd(argv, timeout=180):
 def build_repair_prompt(report):
     """Generate a concise, self-contained repair prompt for an agent when daily validation fails."""
     lines = [
-        "# bam-agent / agentctl repair brief",
+        "# BamBuild / agentctl repair brief",
         "",
         "Daily validation failed on **%s**." % report["timestamp"],
         "",

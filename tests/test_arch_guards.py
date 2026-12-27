@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated architecture fitness guards for bam-agent (Slice H6).
+"""Automated architecture fitness guards for BamBuild (Slice H6).
 
 Enforces global structural invariants cheaply and deterministically using stdlib
 only (plus node and optional deno when installed):

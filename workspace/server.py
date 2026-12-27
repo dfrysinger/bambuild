@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Localhost HTTP + SSE shared workspace bridge for bam-agent.
+"""Localhost HTTP + SSE shared workspace bridge for BamBuild.
 
 Connects a browser UI (Slice Explorer + Assembly Color Studio) with CLI/MCP agents via one
 canonical JSON state and on-demand canvas snapshot capture:
@@ -1809,7 +1809,7 @@ class WorkspaceHub:
             tfile = pl.get("thumb_file")
             cached = pl.get("_generated_thumb")
             pl_sess = self._session_for_file_locked(fpath)
-            # For working copies edited by BamStudio (not unsliced raw Bambu Studio .gcode.3mf),
+            # For working copies edited by BamBuild (not unsliced raw Bambu Studio .gcode.3mf),
             # regenerate if we haven't rendered an isometric 3D thumb yet!
             is_working = os.path.basename(fpath) == "working.3mf"
             if tfile and not (pl_sess and pl_sess.is_dirty()):
@@ -6031,8 +6031,8 @@ class WorkspaceHub:
 
         Order:
         1. Best-scoring workspace plate matching subtask_name / job detail (preferring plates with cached gcode)
-        2. Active print_pipeline job's sliced_file (exact file sent from BamStudio)
-        3. Gateway archive source download (for prints started outside BamStudio)
+        2. Active print_pipeline job's sliced_file (exact file sent from BamBuild)
+        3. Gateway archive source download (for prints started outside BamBuild)
         4. Fallback to active workspace plate when idle
         """
         def _norm(s):
@@ -6084,7 +6084,7 @@ class WorkspaceHub:
                 "plate_id": best_pl.get("id"),
             }
 
-        # 2. Gateway archive source (prints started outside BamStudio)
+        # 2. Gateway archive source (prints started outside BamBuild)
         aid = (status or {}).get("current_archive_id")
         if aid is not None:
             cache_dir = os.path.expanduser("~/.bam-agent/active_print_cache")
