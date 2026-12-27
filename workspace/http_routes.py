@@ -495,6 +495,11 @@ class Handler(BaseHTTPRequestHandler):
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
             self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"}, cache_control=cc)
             return
+        if p == "/api/assembly/subparts":
+            pid_q = (qs.get("part_id", [""])[0] or "").strip() or None
+            res = hub.assembly_subparts(part_id=pid_q)
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
         if p.startswith("/api/assembly/mesh/"):
             pid = urllib.parse.unquote(p[len("/api/assembly/mesh/"):])
             buf = hub.assembly_buffer(pid)

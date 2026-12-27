@@ -1387,3 +1387,139 @@ def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
         z.writestr("Metadata/project_settings.config", json.dumps(cfg, indent=2))
     return {"ok": True, "out_3mf": out_3mf, "parts": len(obj_xmls), "colors": len(unique_fils)}
 
+
+def analyze_mesh_subparts(buf, part_meta=None):
+    """Decompose a binary assembly mesh buffer into connected triangle shells.
+
+    Returns shell metadata including `seed_tri`, `n_tris`, `bbox`, `size_mm`,
+    `is_main_shell`, `likely_support`, and a ready-to-persist `hide_item` dict
+    compatible with `/api/assembly/hidden-subregions`.
+    """
+    if not buf or len(buf) < 8:
+        return {"ok": False, "error": "empty mesh buffer", "shells": []}
+    n_verts, n_idxs = struct.unpack_from("<II", buf, 0)
+    if n_verts <= 0:
+        return {"ok": True, "n_tris": 0, "shell_count": 0, "shells": []}
+    v_bytes = n_verts * 12
+    verts = array.array("f")
+    verts.frombytes(buf[8:8 + v_bytes])
+    if n_idxs > 0:
+        idxs = array.array("I")
+        idxs.frombytes(buf[8 + v_bytes:8 + v_bytes + n_idxs * 4])
+        n_tris = n_idxs // 3
+    else:
+        idxs = None
+        n_tris = n_verts // 3
+    if n_tris <= 0:
+        return {"ok": True, "n_tris": 0, "shell_count": 0, "shells": []}
+
+    # Weld coincident vertices at 0.02 mm so split-normal meshes connect cleanly
+    weld_map = {}
+    v_weld = [0] * n_verts
+    next_w = 0
+    for vi in range(n_verts):
+        o = vi * 3
+        k = (round(verts[o] * 50.0), round(verts[o + 1] * 50.0), round(verts[o + 2] * 50.0))
+        wid = weld_map.get(k)
+        if wid is None:
+            wid = next_w
+            weld_map[k] = wid
+            next_w += 1
+        v_weld[vi] = wid
+
+    parent = list(range(next_w))
+
+    def _find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for ti in range(n_tris):
+        if idxs is not None:
+            i0, i1, i2 = idxs[ti * 3], idxs[ti * 3 + 1], idxs[ti * 3 + 2]
+        else:
+            i0, i1, i2 = ti * 3, ti * 3 + 1, ti * 3 + 2
+        w0, w1, w2 = v_weld[i0], v_weld[i1], v_weld[i2]
+        _union(w0, w1)
+        _union(w1, w2)
+
+    comp = {}
+    for ti in range(n_tris):
+        if idxs is not None:
+            i0, i1, i2 = idxs[ti * 3], idxs[ti * 3 + 1], idxs[ti * 3 + 2]
+        else:
+            i0, i1, i2 = ti * 3, ti * 3 + 1, ti * 3 + 2
+        r = _find(v_weld[i0])
+        c = comp.get(r)
+        if c is None:
+            x0, y0, z0 = verts[i0 * 3], verts[i0 * 3 + 1], verts[i0 * 3 + 2]
+            c = [ti, 0, x0, y0, z0, x0, y0, z0]
+            comp[r] = c
+        c[1] += 1
+        for vi in (i0, i1, i2):
+            vx, vy, vz = verts[vi * 3], verts[vi * 3 + 1], verts[vi * 3 + 2]
+            if vx < c[2]:
+                c[2] = vx
+            if vy < c[3]:
+                c[3] = vy
+            if vz < c[4]:
+                c[4] = vz
+            if vx > c[5]:
+                c[5] = vx
+            if vy > c[6]:
+                c[6] = vy
+            if vz > c[7]:
+                c[7] = vz
+
+    meta = part_meta if isinstance(part_meta, dict) else {}
+    oid = str(meta.get("object_id") or "")
+    iid = int(meta.get("instance_id") or 0)
+    pid = str(meta.get("id") or "")
+
+    ranked = sorted(comp.values(), key=lambda x: (-x[1], x[0]))
+    main_tris = ranked[0][1] if ranked else 0
+    shells = []
+    for idx_s, c in enumerate(ranked):
+        seed_tri, tri_cnt, x0, y0, z0, x1, y1, z1 = c
+        sx, sy, sz = round(x1 - x0, 3), round(y1 - y0, 3), round(z1 - z0, 3)
+        is_main = (idx_s == 0)
+        likely_support = (not is_main) and (
+            min(sx, sy, sz) <= 1.5 or tri_cnt <= max(120, int(main_tris * 0.15))
+        )
+        shells.append({
+            "index": idx_s,
+            "seed_tri": seed_tri,
+            "n_tris": tri_cnt,
+            "bbox": [round(x0, 3), round(y0, 3), round(z0, 3), round(x1, 3), round(y1, 3), round(z1, 3)],
+            "size_mm": [sx, sy, sz],
+            "is_main_shell": is_main,
+            "likely_support": likely_support,
+            "hide_item": {
+                "oid": oid,
+                "iid": iid,
+                "seed_tri": seed_tri,
+                "n_tris": tri_cnt,
+                "part_id": pid,
+            },
+        })
+    return {
+        "ok": True,
+        "part_id": pid,
+        "name": str(meta.get("name") or ""),
+        "object_id": oid,
+        "instance_id": iid,
+        "n_tris": n_tris,
+        "shell_count": len(shells),
+        "shells": shells,
+    }
+
+

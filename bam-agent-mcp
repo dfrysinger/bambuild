@@ -24,6 +24,13 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 AGENTCTL = os.environ.get("BAM_AGENT_CTL") or os.path.join(HERE, "agentctl")
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SLOTS = ("A1", "A2", "A3", "A4")
+ALL_AMS_SLOTS = (
+    "A1", "A2", "A3", "A4",
+    "B1", "B2", "B3", "B4",
+    "C1", "C2", "C3", "C4",
+    "D1", "D2", "D3", "D4",
+    "HT1", "HT2", "HT3", "HT4", "HT5", "HT6", "HT7", "HT8",
+)
 SPEEDS = ("silent", "standard", "sport", "ludicrous")
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
@@ -59,10 +66,10 @@ TOOLS = [
     },
     {
         "name": "printer_ams_get",
-        "description": "Read one AMS filament slot (A1..A4): exists, type, colour hex, remaining %, brand, filament ID.",
+        "description": "Read one AMS filament slot (A1..D4, HT1..HT8): exists, type, colour hex, remaining %, brand, filament ID.",
         "inputSchema": {
             "type": "object",
-            "properties": {"slot": {"type": "string", "enum": list(SLOTS), "description": "AMS slot (A1..A4)."}},
+            "properties": {"slot": {"type": "string", "enum": list(ALL_AMS_SLOTS), "description": "AMS slot (A1..D4 or HT1..HT8)."}},
             "required": ["slot"],
             "additionalProperties": False,
         },
@@ -303,12 +310,14 @@ TOOLS = [
     },
     {
         "name": "workspace_open",
-        "description": "Open a .gcode.3mf, multi-object .3mf, .stl (file or directory), .obj, or .glb/.gltf in the shared interactive browser workspace (Slice Explorer + 3D Assembly Color Studio). Starts the local workspace server on demand.",
+        "description": "Open a .gcode.3mf, multi-object .3mf, .stl (file or directory), .obj, or .glb/.gltf in the shared interactive browser workspace (Print Plates + 3D Assembly View). Starts the local workspace server on demand.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file": {"type": "string", "description": "Path to .gcode.3mf, .3mf, .stl, STL directory, .obj, or .glb/.gltf."},
                 "mode": {"type": "string", "enum": ["slice", "assembly"], "description": "Optional initial view mode."},
+                "world": {"type": "string", "enum": ["assembly", "print"], "description": "Optional target world ('assembly' or 'print')."},
+                "append_plate": {"type": "boolean", "default": False, "description": "Append as new plate(s) instead of replacing open plates."},
                 "plate": {"type": "integer", "minimum": 1},
                 "open_browser": {"type": "boolean", "default": True, "description": "Open the browser automatically if no tab is connected."},
             },
@@ -338,6 +347,7 @@ TOOLS = [
             "properties": {
                 "world": {"type": "string", "enum": ["assembly", "print"]},
                 "plate_id": {"type": "string", "description": "Print Plate ID (e.g. 'pl_1') to activate."},
+                "plate_view": {"type": "string", "enum": ["3d_model", "3d_sliced"], "description": "Print plate 3D view ('3d_model' or '3d_sliced')."},
                 "mode": {"type": "string", "enum": ["slice", "assembly"]},
                 "layer": {"type": "integer", "minimum": 1},
                 "move": {"type": "integer", "minimum": 1, "description": "Extrusion move index within layer to scrub & auto-zoom to."},
@@ -376,6 +386,237 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_project",
+        "description": "Inspect and manage bam-studio projects: read MakerWorld/3MF project details (description, BOM, images, summary), fetch embedded Auxiliaries/Metadata attachments (images returned inline), list/open/close/rename/revert projects, and browse local project folders/favorites.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["details", "aux", "recent", "open", "close", "rename", "revert", "fs_list", "fs_favorites"],
+                    "description": "Project operation to perform.",
+                },
+                "project_id": {"type": "string", "description": "Optional project ID (defaults to active project)."},
+                "path": {"type": "string", "description": "File path (for open/fs_list), relative 3MF path (for aux), or folder path (for fs_favorites add/remove)."},
+                "name": {"type": "string", "description": "New project display name (for rename)."},
+                "world": {"type": "string", "enum": ["print", "assembly"], "default": "print", "description": "Initial world (for open)."},
+                "append": {"type": "boolean", "default": True, "description": "Append plates instead of replacing (for open)."},
+                "fresh": {"type": "boolean", "default": False, "description": "Ignore existing working copy (for open)."},
+                "open_browser": {"type": "boolean", "default": True, "description": "Open browser tab if none connected (for open)."},
+                "out_path": {"type": "string", "description": "Optional output file path (for aux). Image attachments are also returned inline."},
+                "fav_op": {"type": "string", "enum": ["list", "add", "remove"], "default": "list", "description": "Favorites operation (for fs_favorites)."},
+                "label": {"type": "string", "description": "Optional bookmark label (for fs_favorites add)."},
+                "auto_start": {"type": "boolean", "default": False, "description": "Auto-start workspace server if stopped (for recent)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_assembly",
+        "description": "Inspect and edit 3D Assembly View (.3mf non-destructive): read assembly part graph/poses (`meta`), decompose parts into connected shells to discover built-in supports (`subparts`), move/rotate/reset `<assemble>` poses (`transform`/`reset`), read or set rigid assembly groups (`groups`), read or set hidden sub-regions (`hidden_subregions`), and persist part filament colors (`color`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["meta", "subparts", "transform", "reset", "groups", "hidden_subregions", "color"],
+                    "description": "Assembly operation to perform.",
+                },
+                "part_id": {"type": "string", "description": "Specific assembly part ID or name (for subparts)."},
+                "plate_id": {"type": "string", "description": "Optional plate ID."},
+                "transforms": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Array of transform objects [{object_id, instance_id?, dx_mm?, dy_mm?, dz_mm?, quat?, pivot?, reset?}] (for transform).",
+                },
+                "groups": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Array of rigid group objects [{id?, name, members:[{oid, iid?}]}] to persist (for groups; omit to read current groups, pass [] to clear).",
+                },
+                "items": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Array of hidden subregion items [{oid, iid, seed_tri, n_tris, part_id}] (from subparts `hide_item`; omit to read current, pass [] to show all).",
+                },
+                "part_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Target part IDs (for color).",
+                },
+                "hex": {"type": "string", "description": "Hex color e.g. '#E03C31' (for color)."},
+                "material": {"type": "string", "description": "Material e.g. 'PLA', 'PETG', 'TPU' (for color)."},
+                "filament": {"type": "string", "description": "Filament preset/name (for color)."},
+                "finish": {"type": "string", "description": "Surface finish e.g. 'matte', 'gloss', 'silk' (for color)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_plate",
+        "description": "Manage and edit Print Plates in the live workspace: list/select/create/delete/merge/consolidate plates, transform/duplicate/move/hide/recolor/delete parts, set bed type or prime tower, inspect violations, run Auto-Fix, undo/redo/flush edits, queue/cancel/prioritize background slices, and read raw layer G-code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list", "meta", "select", "create", "delete", "merge", "consolidate",
+                        "transform", "duplicate", "move_parts", "visibility", "color", "delete_parts",
+                        "bed_type", "prime_tower", "violations", "autofix", "undo", "redo", "flush",
+                        "slice", "slice_cancel", "slice_prioritize", "layer_gcode",
+                    ],
+                },
+                "plate_id": {"type": "string", "description": "Plate ID (e.g. 'pl_1')."},
+                "plate_ids": {"type": "array", "items": {"type": "string"}, "description": "Plate IDs (for delete/consolidate)."},
+                "source_plate_id": {"type": "string", "description": "Source plate ID (for merge)."},
+                "target_plate_id": {"type": "string", "description": "Target plate ID or 'new' (for merge/move_parts)."},
+                "part_ids": {"type": "array", "items": {"type": "string"}, "description": "Part IDs (for duplicate/move_parts/visibility/color/delete_parts/consolidate)."},
+                "transforms": {"type": "array", "items": {"type": "object"}, "description": "Part transform objects (for transform)."},
+                "name": {"type": "string", "description": "New plate name (for create)."},
+                "count": {"type": "integer", "minimum": 1, "default": 2, "description": "Total desired copies (for duplicate)."},
+                "hidden": {"type": "boolean", "description": "Hide (true) or show (false) parts (for visibility)."},
+                "hex": {"type": "string", "description": "Hex color (for color)."},
+                "material": {"type": "string"},
+                "filament": {"type": "string"},
+                "finish": {"type": "string"},
+                "bed_type": {"type": "string", "description": "Canonical bed type e.g. 'Textured PEI Plate', 'Smooth PEI Plate' (for bed_type)."},
+                "enabled": {"type": "boolean", "description": "Enable/disable prime tower (for prime_tower)."},
+                "repack": {"type": "boolean", "default": False, "description": "Full repack of all parts (for autofix)."},
+                "spacing_mm": {"type": "number", "minimum": 0, "default": 4.0},
+                "add_brim": {"type": "boolean", "default": False},
+                "auto_rotate": {"type": "boolean", "default": True},
+                "auto_pack": {"type": "boolean", "default": True},
+                "split_by_material": {"type": "boolean", "default": True},
+                "split_by_color": {"type": "boolean", "default": False},
+                "engine": {"type": "string", "enum": ["outline_2d", "bambu_cli"], "default": "outline_2d"},
+                "dry_run": {"type": "boolean", "default": False},
+                "printer_id": {"type": "string", "description": "Target printer ID (for slice)."},
+                "timelapse": {"type": "boolean", "default": False},
+                "priority": {"type": "boolean", "default": False},
+                "preempt": {"type": "boolean", "default": False},
+                "cancel_all": {"type": "boolean", "default": False},
+                "layer": {"type": "integer", "minimum": 1, "description": "1-based layer number (for layer_gcode)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "workspace_pins",
+        "description": "List, add, update, or delete shared 3D/slice annotation pins in the workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "update", "delete"]},
+                "pin_id": {"type": "string", "description": "Pin ID (for update/delete)."},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number"},
+                "note": {"type": "string"},
+                "author": {"type": "string", "default": "agent"},
+                "mode": {"type": "string", "enum": ["assembly", "print", "slice"]},
+                "plate_id": {"type": "string"},
+                "plate_view": {"type": "string", "enum": ["3d_model", "3d_sliced"]},
+                "layer": {"type": "integer", "minimum": 1},
+                "part_id": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "fleet_printer",
+        "description": "Multi-printer fleet discovery, selection, dashboards, smart plugs, auto-power, per-printer controls (pause/resume/stop/light/speed/temp/plug), camera snapshots (inline JPEG), and recorded videos.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "overview", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "control", "videos"],
+                },
+                "printer_id": {"type": "string", "description": "Printer ID (required for all actions except list/overview)."},
+                "wake": {"type": "boolean", "default": True, "description": "Wake printer smart plug when selecting (for select)."},
+                "cam": {"type": "string", "description": "Optional camera selector (for camera)."},
+                "out_path": {"type": "string", "description": "Optional JPEG output path (for camera)."},
+                "config": {"type": "object", "description": "Auto-power config object to save (for auto_power; omit to read)."},
+                "control_action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "stop", "light", "speed", "temp_bed", "temp_nozzle", "temp_nozzle_right", "temp_chamber", "set_temp", "plug"],
+                    "description": "Control command (required when action is 'control').",
+                },
+                "on": {"type": "boolean", "description": "State for light or plug control."},
+                "level": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Speed level 1..4 for speed control."},
+                "target": {"type": "number", "description": "Target temperature in C for temp control."},
+                "which": {"type": "string", "description": "Heater selector for set_temp (bed, nozzle, nozzle_left, nozzle_right, chamber)."},
+                "nozzle": {"type": "string", "description": "Optional nozzle selector (left/right) for temp_nozzle."},
+                "video_mode": {"type": "string", "description": "Set video recording mode (for videos; omit to list clips)."},
+                "auto_start": {"type": "boolean", "default": False, "description": "Auto-start workspace server if stopped (for list/overview)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "fleet_filaments",
+        "description": "Manage filaments across printers: list printer AMS spools + My Spools + catalog (`list`), list installed Bambu Studio filament profiles (`profiles`), add/remove/toggle My Spools (`spool`), and set per-printer AMS slot overrides with optional sync (`ams_override`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "profiles", "spool", "ams_override"]},
+                "printer_id": {"type": "string"},
+                "printer_model": {"type": "string"},
+                "material": {"type": "string", "default": "ALL"},
+                "refresh": {"type": "boolean", "default": False},
+                "spool_op": {"type": "string", "enum": ["add", "remove", "toggle"], "default": "toggle"},
+                "spool": {"type": "object", "description": "Spool object (for spool)."},
+                "slot": {"type": "string", "description": "AMS slot e.g. A1..D4, HT1..HT8, Ext (for ams_override)."},
+                "profile_id": {"type": "string"},
+                "profile_name": {"type": "string"},
+                "color_hex": {"type": "string"},
+                "name": {"type": "string"},
+                "sync_printer": {"type": "boolean", "default": False},
+                "is_rfid": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_SAFE,
+    },
+    {
+        "name": "fleet_print",
+        "description": "Workspace multi-printer print pipeline: inspect print context & AMS auto-matching (`context`), override a filament's AMS slot (`pick_ams`), start/cancel/dismiss/inspect orchestrator jobs (`start`/`cancel`/`dismiss`/`job`), and browse print/video history (`history`/`history_detail`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["context", "pick_ams", "start", "cancel", "dismiss", "job", "history", "history_detail"]},
+                "plate_id": {"type": "string"},
+                "printer_id": {"type": "string"},
+                "fresh": {"type": "boolean", "default": False},
+                "slot": {"type": "string", "description": "Target AMS slot e.g. A1, B2, HT1, Ext (for pick_ams)."},
+                "model_idx": {"type": "integer", "minimum": 0},
+                "slot_key": {"type": "string"},
+                "filament_id": {"type": "integer"},
+                "mapping": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit AMS slot mapping list (for start)."},
+                "bed_leveling": {"type": "boolean", "default": True},
+                "timelapse": {"type": "boolean", "default": False},
+                "kind": {"type": "string", "description": "Optional history kind filter."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "clip_id": {"type": "string", "description": "History/clip ID (for history_detail)."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        "annotations": ACTION_DESTRUCTIVE,
     },
     {
         "name": "makerworld_info",
@@ -510,11 +751,39 @@ def run_agentctl(argv, timeout=900):
     return p.returncode, data
 
 
-def _require_slot(args):
+def _require_slot(args, allowed=SLOTS):
     s = str(args.get("slot") or "").upper()
-    if s not in SLOTS:
-        raise ValueError("slot must be one of %s" % ", ".join(SLOTS))
+    if s not in allowed:
+        raise ValueError("slot must be one of %s" % ", ".join(allowed))
     return s
+
+
+def _require_str(args, key):
+    v = args.get(key)
+    if not v or not isinstance(v, str) or not v.strip():
+        raise ValueError("%s is required" % key)
+    return v.strip()
+
+
+def _require_str_list(args, key):
+    v = args.get(key)
+    if not isinstance(v, list) or not v or not all(isinstance(x, str) and x.strip() for x in v):
+        raise ValueError("%s must be a non-empty list of strings" % key)
+    return [x.strip() for x in v]
+
+
+def _require_pos_int(args, key):
+    v = args.get(key)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise ValueError("%s must be a positive integer" % key)
+    return v
+
+
+def _require_num(args, key):
+    v = args.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("%s must be a number" % key)
+    return v
 
 
 def build_argv(name, args):
@@ -532,7 +801,7 @@ def build_argv(name, args):
     if name == "printer_dry_status":
         return ["dry-status"], None
     if name == "printer_ams_get":
-        return ["ams-get", _require_slot(args)], None
+        return ["ams-get", _require_slot(args, ALL_AMS_SLOTS)], None
     if name == "printer_camera":
         out_path = args.get("out_path")
         if out_path:
@@ -705,6 +974,12 @@ def build_argv(name, args):
             if args["mode"] not in ("slice", "assembly"):
                 raise ValueError("mode must be 'slice' or 'assembly'")
             argv += ["--mode", args["mode"]]
+        if args.get("world"):
+            if args["world"] not in ("assembly", "print"):
+                raise ValueError("world must be 'assembly' or 'print'")
+            argv += ["--world", args["world"]]
+        if args.get("append_plate") is True:
+            argv.append("--append")
         if args.get("plate") is not None:
             pl = args["plate"]
             if isinstance(pl, bool) or not isinstance(pl, int) or pl < 1:
@@ -732,6 +1007,10 @@ def build_argv(name, args):
             argv += ["--world", str(args["world"])]
         if args.get("plate_id"):
             argv += ["--plate-id", str(args["plate_id"])]
+        if args.get("plate_view"):
+            if args["plate_view"] not in ("3d_model", "3d_sliced"):
+                raise ValueError("plate_view must be '3d_model' or '3d_sliced'")
+            argv += ["--plate-view", str(args["plate_view"])]
         if args.get("mode"):
             argv += ["--mode", str(args["mode"])]
         if args.get("layer") is not None:
@@ -796,6 +1075,502 @@ def build_argv(name, args):
         if args.get("export_3mf"):
             argv += ["--export-3mf", os.path.abspath(os.path.expanduser(str(args["export_3mf"])))]
         return argv, None
+    if name == "workspace_project":
+        act = _require_str(args, "action")
+        if act == "details":
+            argv = ["workspace", "project", "details"]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "aux":
+            rel_p = _require_str(args, "path")
+            argv = ["workspace", "project", "aux", rel_p]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            out_path = args.get("out_path")
+            if out_path:
+                dest = os.path.abspath(os.path.expanduser(str(out_path)))
+                argv += ["--out", dest]
+                return argv, {"path": dest, "temp": False, "key": "path", "only_if_image": True}
+            ext = os.path.splitext(rel_p)[1] or ".bin"
+            fd, dest = tempfile.mkstemp(prefix="bam-agent-aux-", suffix=ext)
+            os.close(fd)
+            argv += ["--out", dest]
+            return argv, {"path": dest, "temp": True, "key": "path", "only_if_image": True}
+        if act == "recent":
+            argv = ["workspace", "project", "recent"]
+            if args.get("auto_start") is True:
+                argv.append("--start")
+            return argv, None
+        if act == "open":
+            fp = os.path.abspath(os.path.expanduser(_require_str(args, "path")))
+            argv = ["workspace", "project", "open", fp]
+            if args.get("world"):
+                if args["world"] not in ("print", "assembly"):
+                    raise ValueError("world must be 'print' or 'assembly'")
+                argv += ["--world", args["world"]]
+            if args.get("append") is False:
+                argv.append("--no-append")
+            if args.get("fresh") is True:
+                argv.append("--fresh")
+            if args.get("open_browser") is False:
+                argv.append("--no-browser")
+            return argv, None
+        if act == "close":
+            argv = ["workspace", "project", "close"]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "rename":
+            argv = ["workspace", "project", "rename", _require_str(args, "name")]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "revert":
+            argv = ["workspace", "project", "revert"]
+            if args.get("project_id"):
+                argv += ["--project-id", str(args["project_id"])]
+            return argv, None
+        if act == "fs_list":
+            argv = ["workspace", "project", "fs-list"]
+            if args.get("path"):
+                argv += ["--path", os.path.abspath(os.path.expanduser(str(args["path"])))]
+            return argv, None
+        if act == "fs_favorites":
+            argv = ["workspace", "project", "fs-favorites"]
+            op = str(args.get("fav_op") or "list")
+            if op == "add":
+                argv += ["--add", os.path.abspath(os.path.expanduser(_require_str(args, "path")))]
+                if args.get("label"):
+                    argv += ["--label", str(args["label"])]
+            elif op == "remove":
+                argv += ["--remove", os.path.abspath(os.path.expanduser(_require_str(args, "path")))]
+            elif op != "list":
+                raise ValueError("fav_op must be list, add, or remove")
+            return argv, None
+        raise ValueError("invalid workspace_project action: %r" % act)
+    if name == "workspace_assembly":
+        act = _require_str(args, "action")
+        if act == "meta":
+            return ["workspace", "assembly", "meta"], None
+        if act == "subparts":
+            argv = ["workspace", "assembly", "subparts"]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
+            return argv, None
+        if act == "transform":
+            tfs = args.get("transforms")
+            if not isinstance(tfs, list) or not tfs:
+                raise ValueError("transforms must be a non-empty list of objects")
+            argv = ["workspace", "assembly", "transform", "--transforms", json.dumps(tfs)]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "reset":
+            argv = ["workspace", "assembly", "transform", "--reset-all"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "groups":
+            argv = ["workspace", "assembly", "groups"]
+            if args.get("groups") is not None:
+                if not isinstance(args["groups"], list):
+                    raise ValueError("groups must be a list")
+                argv += ["--set", json.dumps(args["groups"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "hidden_subregions":
+            argv = ["workspace", "assembly", "hidden-subregions"]
+            if args.get("items") is not None:
+                if not isinstance(args["items"], list):
+                    raise ValueError("items must be a list")
+                argv += ["--set", json.dumps(args["items"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "color":
+            pids = _require_str_list(args, "part_ids")
+            hx = _require_str(args, "hex")
+            argv = ["workspace", "assembly", "color", "--part-ids", ",".join(pids), "--hex", hx]
+            if args.get("material"):
+                argv += ["--material", str(args["material"])]
+            if args.get("filament"):
+                argv += ["--filament", str(args["filament"])]
+            if args.get("finish"):
+                argv += ["--finish", str(args["finish"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        raise ValueError("invalid workspace_assembly action: %r" % act)
+    if name == "workspace_plate":
+        act = _require_str(args, "action")
+        if act == "list":
+            return ["workspace", "plate", "list"], None
+        if act in ("meta", "violations", "undo", "redo", "flush"):
+            argv = ["workspace", "plate", act]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "select":
+            return ["workspace", "plate", "select", _require_str(args, "plate_id")], None
+        if act == "create":
+            argv = ["workspace", "plate", "create"]
+            if args.get("name"):
+                argv += ["--name", str(args["name"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "delete":
+            pids = args.get("plate_ids")
+            if isinstance(pids, list) and pids:
+                pid_str = ",".join(_require_str_list(args, "plate_ids"))
+            else:
+                pid_str = _require_str(args, "plate_id")
+            return ["workspace", "plate", "delete", pid_str], None
+        if act == "merge":
+            argv = ["workspace", "plate", "merge", _require_str(args, "source_plate_id"), _require_str(args, "target_plate_id")]
+            if args.get("spacing_mm") is not None:
+                argv += ["--spacing", str(float(_require_num(args, "spacing_mm")))]
+            if args.get("add_brim") is True:
+                argv.append("--brim")
+            if args.get("auto_rotate") is False:
+                argv.append("--no-rotate")
+            if args.get("split_by_color") is True:
+                argv.append("--split-color")
+            if args.get("split_by_material") is False:
+                argv.append("--no-split-material")
+            return argv, None
+        if act == "consolidate":
+            argv = ["workspace", "plate", "consolidate"]
+            if args.get("plate_ids"):
+                argv += ["--plate-ids", ",".join(_require_str_list(args, "plate_ids"))]
+            if args.get("part_ids"):
+                argv += ["--part-ids", ",".join(_require_str_list(args, "part_ids"))]
+            if args.get("engine"):
+                if args["engine"] not in ("outline_2d", "bambu_cli"):
+                    raise ValueError("engine must be 'outline_2d' or 'bambu_cli'")
+                argv += ["--engine", args["engine"]]
+            if args.get("spacing_mm") is not None:
+                argv += ["--spacing", str(float(_require_num(args, "spacing_mm")))]
+            if args.get("add_brim") is True:
+                argv.append("--brim")
+            if args.get("auto_rotate") is False:
+                argv.append("--no-rotate")
+            if args.get("split_by_color") is True:
+                argv.append("--split-color")
+            if args.get("split_by_material") is False:
+                argv.append("--no-split-material")
+            return argv, None
+        if act == "transform":
+            tfs = args.get("transforms")
+            if not isinstance(tfs, list) or not tfs:
+                raise ValueError("transforms must be a non-empty list of objects")
+            argv = ["workspace", "plate", "transform", "--transforms", json.dumps(tfs)]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "duplicate":
+            argv = ["workspace", "plate", "duplicate", "--part-ids", ",".join(_require_str_list(args, "part_ids"))]
+            if args.get("count") is not None:
+                argv += ["--count", str(_require_pos_int(args, "count"))]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("auto_pack") is False:
+                argv.append("--no-pack")
+            if args.get("spacing_mm") is not None:
+                argv += ["--spacing", str(float(_require_num(args, "spacing_mm")))]
+            if args.get("add_brim") is True:
+                argv.append("--brim")
+            if args.get("dry_run") is True:
+                argv.append("--dry-run")
+            return argv, None
+        if act == "move_parts":
+            argv = [
+                "workspace", "plate", "move-parts",
+                "--part-ids", ",".join(_require_str_list(args, "part_ids")),
+                "--target-plate-id", _require_str(args, "target_plate_id"),
+            ]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "visibility":
+            if not isinstance(args.get("hidden"), bool):
+                raise ValueError("hidden must be a boolean")
+            argv = [
+                "workspace", "plate", "visibility",
+                "--part-ids", ",".join(_require_str_list(args, "part_ids")),
+                "--hidden", "true" if args["hidden"] else "false",
+            ]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "color":
+            argv = [
+                "workspace", "plate", "color",
+                "--part-ids", ",".join(_require_str_list(args, "part_ids")),
+                "--hex", _require_str(args, "hex"),
+            ]
+            if args.get("material"):
+                argv += ["--material", str(args["material"])]
+            if args.get("filament"):
+                argv += ["--filament", str(args["filament"])]
+            if args.get("finish"):
+                argv += ["--finish", str(args["finish"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "delete_parts":
+            argv = ["workspace", "plate", "delete-parts", "--part-ids", ",".join(_require_str_list(args, "part_ids"))]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "bed_type":
+            argv = ["workspace", "plate", "bed-type", _require_str(args, "bed_type")]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "prime_tower":
+            if not isinstance(args.get("enabled"), bool):
+                raise ValueError("enabled must be a boolean")
+            argv = ["workspace", "plate", "prime-tower", "true" if args["enabled"] else "false"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            return argv, None
+        if act == "autofix":
+            argv = ["workspace", "plate", "autofix"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("repack") is True:
+                argv.append("--repack")
+            return argv, None
+        if act == "slice":
+            argv = ["workspace", "plate", "slice"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("timelapse") is True:
+                argv.append("--timelapse")
+            if args.get("priority") is True:
+                argv.append("--priority")
+            if args.get("preempt") is True:
+                argv.append("--preempt")
+            return argv, None
+        if act == "slice_cancel":
+            argv = ["workspace", "plate", "slice-cancel"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("cancel_all") is True:
+                argv.append("--all")
+            return argv, None
+        if act == "slice_prioritize":
+            return ["workspace", "plate", "slice-prioritize", "--plate-id", _require_str(args, "plate_id")], None
+        if act == "layer_gcode":
+            return ["workspace", "plate", "layer-gcode", str(_require_pos_int(args, "layer"))], None
+        raise ValueError("invalid workspace_plate action: %r" % act)
+    if name == "workspace_pins":
+        act = _require_str(args, "action")
+        if act == "list":
+            return ["workspace", "pins", "list"], None
+        if act == "add":
+            argv = ["workspace", "pins", "add", "--x", str(_require_num(args, "x")), "--y", str(_require_num(args, "y"))]
+            if args.get("z") is not None:
+                argv += ["--z", str(_require_num(args, "z"))]
+            if args.get("note") is not None:
+                argv += ["--note", str(args["note"])]
+            if args.get("author"):
+                argv += ["--author", str(args["author"])]
+            if args.get("mode"):
+                argv += ["--mode", str(args["mode"])]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("plate_view"):
+                argv += ["--plate-view", str(args["plate_view"])]
+            if args.get("layer") is not None:
+                argv += ["--layer", str(_require_pos_int(args, "layer"))]
+            if args.get("part_id"):
+                argv += ["--part-id", str(args["part_id"])]
+            return argv, None
+        if act == "update":
+            argv = ["workspace", "pins", "update", _require_str(args, "pin_id")]
+            if args.get("note") is not None:
+                argv += ["--note", str(args["note"])]
+            if args.get("x") is not None:
+                argv += ["--x", str(_require_num(args, "x"))]
+            if args.get("y") is not None:
+                argv += ["--y", str(_require_num(args, "y"))]
+            if args.get("z") is not None:
+                argv += ["--z", str(_require_num(args, "z"))]
+            return argv, None
+        if act == "delete":
+            return ["workspace", "pins", "delete", _require_str(args, "pin_id")], None
+        raise ValueError("invalid workspace_pins action: %r" % act)
+    if name == "fleet_printer":
+        act = _require_str(args, "action")
+        if act in ("list", "overview"):
+            argv = ["fleet", "printer", act]
+            if args.get("auto_start") is True:
+                argv.append("--start")
+            return argv, None
+        pid = _require_str(args, "printer_id")
+        if act == "select":
+            argv = ["fleet", "printer", "select", pid]
+            if args.get("wake") is False:
+                argv.append("--no-wake")
+            return argv, None
+        if act in ("status", "dashboard", "wake"):
+            return ["fleet", "printer", act, pid], None
+        if act == "cycle_plug":
+            return ["fleet", "printer", "cycle-plug", pid], None
+        if act == "camera":
+            argv = ["fleet", "printer", "camera", pid]
+            if args.get("cam"):
+                argv += ["--cam", str(args["cam"])]
+            out_path = args.get("out_path")
+            if out_path:
+                dest = os.path.abspath(os.path.expanduser(str(out_path)))
+                argv += ["--out", dest]
+                return argv, {"path": dest, "temp": False, "mime": "image/jpeg", "key": "frame"}
+            fd, dest = tempfile.mkstemp(prefix="bam-agent-fcam-", suffix=".jpg")
+            os.close(fd)
+            argv += ["--out", dest]
+            return argv, {"path": dest, "temp": True, "mime": "image/jpeg", "key": "frame"}
+        if act == "auto_power":
+            argv = ["fleet", "printer", "auto-power", pid]
+            if args.get("config") is not None:
+                if not isinstance(args["config"], dict):
+                    raise ValueError("config must be a JSON object")
+                argv += ["--config", json.dumps(args["config"])]
+            return argv, None
+        if act == "control":
+            cact = _require_str(args, "control_action")
+            argv = ["fleet", "printer", "control", pid, cact]
+            if args.get("on") is not None:
+                if not isinstance(args["on"], bool):
+                    raise ValueError("on must be a boolean")
+                argv += ["--on", "true" if args["on"] else "false"]
+            if args.get("level") is not None:
+                argv += ["--level", str(_require_pos_int(args, "level"))]
+            if args.get("target") is not None:
+                argv += ["--target", str(_require_num(args, "target"))]
+            if args.get("which"):
+                argv += ["--which", str(args["which"])]
+            if args.get("nozzle"):
+                argv += ["--nozzle", str(args["nozzle"])]
+            return argv, None
+        if act == "videos":
+            argv = ["fleet", "printer", "videos", pid]
+            if args.get("video_mode"):
+                argv += ["--mode", str(args["video_mode"])]
+            return argv, None
+        raise ValueError("invalid fleet_printer action: %r" % act)
+    if name == "fleet_filaments":
+        act = _require_str(args, "action")
+        if act == "list":
+            argv = ["fleet", "filaments", "list"]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("refresh") is True:
+                argv.append("--refresh")
+            return argv, None
+        if act == "profiles":
+            argv = ["fleet", "filaments", "profiles"]
+            if args.get("material"):
+                argv += ["--material", str(args["material"])]
+            if args.get("printer_model"):
+                argv += ["--printer-model", str(args["printer_model"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            return argv, None
+        if act == "spool":
+            sp = args.get("spool")
+            if not isinstance(sp, dict):
+                raise ValueError("spool must be an object")
+            op = str(args.get("spool_op") or "toggle")
+            if op not in ("add", "remove", "toggle"):
+                raise ValueError("spool_op must be add, remove, or toggle")
+            return ["fleet", "filaments", "spool", "--action", op, "--spool", json.dumps(sp)], None
+        if act == "ams_override":
+            pid = _require_str(args, "printer_id")
+            sl = _require_str(args, "slot")
+            argv = ["fleet", "filaments", "ams-override", pid, sl]
+            if args.get("profile_id"):
+                argv += ["--profile-id", str(args["profile_id"])]
+            if args.get("profile_name"):
+                argv += ["--profile-name", str(args["profile_name"])]
+            if args.get("material"):
+                argv += ["--material", str(args["material"])]
+            if args.get("color_hex"):
+                argv += ["--color-hex", str(args["color_hex"])]
+            if args.get("name"):
+                argv += ["--name", str(args["name"])]
+            if args.get("sync_printer") is True:
+                argv.append("--sync-printer")
+            if args.get("is_rfid") is True:
+                argv.append("--is-rfid")
+            return argv, None
+        raise ValueError("invalid fleet_filaments action: %r" % act)
+    if name == "fleet_print":
+        act = _require_str(args, "action")
+        if act == "context":
+            argv = ["fleet", "print", "context"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("fresh") is True:
+                argv.append("--fresh")
+            return argv, None
+        if act == "pick_ams":
+            argv = ["fleet", "print", "pick-ams", "--slot", _require_str(args, "slot")]
+            if args.get("model_idx") is not None:
+                mi = args["model_idx"]
+                if isinstance(mi, bool) or not isinstance(mi, int) or mi < 0:
+                    raise ValueError("model_idx must be a non-negative integer")
+                argv += ["--model-idx", str(mi)]
+            if args.get("slot_key"):
+                argv += ["--slot-key", str(args["slot_key"])]
+            if args.get("filament_id") is not None:
+                fi = args["filament_id"]
+                if isinstance(fi, bool) or not isinstance(fi, int):
+                    raise ValueError("filament_id must be an integer")
+                argv += ["--filament-id", str(fi)]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            return argv, None
+        if act == "start":
+            argv = ["fleet", "print", "start"]
+            if args.get("plate_id"):
+                argv += ["--plate-id", str(args["plate_id"])]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("mapping") is not None:
+                argv += ["--mapping", json.dumps(_require_str_list(args, "mapping"))]
+            if args.get("bed_leveling") is False:
+                argv.append("--no-level")
+            if args.get("timelapse") is True:
+                argv.append("--timelapse")
+            return argv, None
+        if act in ("cancel", "dismiss", "job"):
+            argv = ["fleet", "print", act]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            return argv, None
+        if act == "history":
+            argv = ["fleet", "print", "history"]
+            if args.get("printer_id"):
+                argv += ["--printer-id", str(args["printer_id"])]
+            if args.get("kind"):
+                argv += ["--kind", str(args["kind"])]
+            if args.get("limit") is not None:
+                argv += ["--limit", str(_require_pos_int(args, "limit"))]
+            return argv, None
+        if act == "history_detail":
+            return ["fleet", "print", "history-detail", _require_str(args, "printer_id"), _require_str(args, "clip_id")], None
+        raise ValueError("invalid fleet_print action: %r" % act)
     if name == "makerworld_info":
         model = args.get("model")
         if not model or not isinstance(model, str):
@@ -897,9 +1672,12 @@ def call_tool(name, args):
         code, data = run_agentctl(argv)
         content = []
         if cam and code == 0 and os.path.isfile(cam["path"]):
-            with open(cam["path"], "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("ascii")
-            content.append({"type": "image", "data": b64, "mimeType": cam.get("mime", "image/jpeg")})
+            mime = str((data.get("content_type") if isinstance(data, dict) else None) or cam.get("mime") or "image/jpeg").split(";", 1)[0].strip().lower()
+            attach_img = (not cam.get("only_if_image")) or mime.startswith("image/")
+            if attach_img:
+                with open(cam["path"], "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                content.append({"type": "image", "data": b64, "mimeType": mime})
             if cam["temp"]:
                 data = dict(data)
                 data.pop(cam.get("key", "frame"), None)

@@ -22,6 +22,13 @@ happened.
   agentctl slice-diff OLD NEW [--plate N] [--no-lint]
   agentctl view FILE [--layer N | --finding F001] [--mode feature|speed|flow|filament|support|seam] [--out F.png]
   agentctl workspace open FILE | see | point ... | palette ...
+  agentctl workspace project details|aux|recent|open|close|rename|revert|fs-list|fs-favorites
+  agentctl workspace assembly meta|subparts|transform|groups|hidden-subregions|color
+  agentctl workspace plate list|meta|select|create|delete|merge|consolidate|transform|duplicate|move-parts|visibility|color|delete-parts|bed-type|prime-tower|violations|autofix|undo|redo|flush|slice|slice-cancel|slice-prioritize|layer-gcode
+  agentctl workspace pins list|add|update|delete
+  agentctl fleet printer list|overview|select|status|dashboard|camera|wake|cycle-plug|auto-power|control|videos
+  agentctl fleet filaments list|profiles|spool|ams-override
+  agentctl fleet print context|pick-ams|start|cancel|dismiss|job|history|history-detail
   agentctl makerworld info URL_OR_ID               MakerWorld metadata, print profiles, and plates
   agentctl makerworld download URL_OR_ID [--instance ID] [--out F | --dir D] [--open]
   agentctl makerworld parts FILE.3mf               list plates, object IDs, names, extruders, paint, filaments
@@ -565,6 +572,8 @@ def main():
     wsub = ws.add_subparsers(dest="ws_cmd", required=True)
     w = wsub.add_parser("open"); w.add_argument("file")
     w.add_argument("--mode", choices=["slice", "assembly"])
+    w.add_argument("--world", choices=["assembly", "print"])
+    w.add_argument("--append", action="store_true", help="append plate(s) instead of replacing")
     w.add_argument("--plate", type=int)
     w.add_argument("--port", type=int)
     w.add_argument("--no-browser", action="store_true")
@@ -575,6 +584,7 @@ def main():
     w = wsub.add_parser("point")
     w.add_argument("--world", choices=["assembly", "print"])
     w.add_argument("--plate-id", help="Print Plate ID (e.g. pl_1) to activate")
+    w.add_argument("--plate-view", choices=["3d_model", "3d_sliced"], help="Print plate 3D view mode")
     w.add_argument("--mode", choices=["slice", "assembly"])
     w.add_argument("--layer", type=int)
     w.add_argument("--move", type=int, help="Extrusion move index within layer to scrub & zoom to")
@@ -601,6 +611,9 @@ def main():
     w.add_argument("--export-json", help="write current palette to JSON path")
     w.add_argument("--export-3mf", help="write recolored .3mf copy to path")
     w.add_argument("--port", type=int)
+    from workspace import cli_bridge as _cli_bridge
+    _cli_bridge.register_workspace_subcommands(wsub)
+    _cli_bridge.register_fleet_command(sub)
     mw = sub.add_parser("makerworld", help="MakerWorld lookup, Bambu Cloud .3mf download, inspection, and remixing")
     mwsub = mw.add_subparsers(dest="mw_cmd", required=True)
     m = mwsub.add_parser("info", help="show MakerWorld model metadata, print profiles, and plate breakdown")
@@ -790,6 +803,9 @@ def main():
         except (OSError, ValueError) as e:
             out({"ok": False, "error": str(e), "exit_code": 4})
     if a.cmd == "workspace":
+        if a.ws_cmd in ("project", "assembly", "plate", "pins"):
+            from workspace import cli_bridge
+            out(cli_bridge.handle_workspace_extended(a))
         from workspace import client as ws_client
         port = getattr(a, "port", None)
         if a.ws_cmd == "open":
@@ -797,9 +813,16 @@ def main():
                 url = ws_client.ensure_running(port=port)
             except RuntimeError as e:
                 out({"ok": False, "error": str(e), "exit_code": 6})
-            code, res = ws_client.req_json("POST", "/api/open",
-                                           {"file": os.path.abspath(os.path.expanduser(a.file)),
-                                            "mode": a.mode, "plate": a.plate}, port=port, timeout=60)
+            open_body = {
+                "file": os.path.abspath(os.path.expanduser(a.file)),
+                "mode": a.mode,
+                "plate": a.plate,
+            }
+            if a.world:
+                open_body["world"] = a.world
+            if a.append:
+                open_body["append_plate"] = True
+            code, res = ws_client.req_json("POST", "/api/open", open_body, port=port, timeout=60)
             if code != 200 or not res or not res.get("ok"):
                 out({"ok": False, "error": (res or {}).get("error") or ("HTTP %s" % code), "exit_code": 4})
             if not a.no_browser and (res.get("state") or {}).get("clients", 0) == 0:
@@ -821,6 +844,8 @@ def main():
                 body["world"] = a.world
             if a.plate_id:
                 body["plate_id"] = a.plate_id
+            if a.plate_view:
+                body["plate_view"] = a.plate_view
             if a.mode:
                 body["mode"] = a.mode
             if a.layer is not None:
@@ -958,6 +983,9 @@ def main():
             code, st = ws_client.req_json("GET", "/api/state", port=port)
             out({"ok": code == 200, "file": (st or {}).get("file"), "palette": (st or {}).get("palette", {}),
                  "selection": (st or {}).get("selection")}, 0 if code == 200 else 4)
+    if a.cmd == "fleet":
+        from workspace import cli_bridge
+        out(cli_bridge.handle_fleet(a))
     if a.cmd == "makerworld":
         from cloud import makerworld as mw_mod
         def _open_in_studio(target_file, port=None, no_browser=False, color_mode=None):

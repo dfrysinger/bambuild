@@ -33,6 +33,21 @@ def req_json(method, path, body=None, port=None, timeout=15):
         return None, None
 
 
+def req_bytes(method, path, port=None, timeout=20):
+    """Issue an HTTP request and return (status_code, body_bytes, headers_dict)."""
+    url = base_url(port) + path
+    r = urllib.request.Request(url, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp.read(), hdrs
+    except urllib.error.HTTPError as e:
+        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else ())}
+        return e.code, e.read(), hdrs
+    except (urllib.error.URLError, ConnectionError, OSError):
+        return None, b"", {}
+
+
 def is_running(port=None):
     code, data = req_json("GET", "/health", port=port, timeout=2)
     return code == 200 and isinstance(data, dict) and data.get("ok") is True

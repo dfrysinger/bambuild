@@ -3015,6 +3015,29 @@ class WorkspaceHub:
             return None
         return a["buffers"].get(part_id)
 
+    def assembly_subparts(self, part_id=None):
+        """Return connected triangle shells for one or all assembly parts (for semantic hide/inspection)."""
+        a = self._ensure_project_assembly()
+        if not a:
+            return {"ok": False, "error": "no assembly loaded"}
+        parts = list(a.get("parts") or ())
+        buffers = a.get("buffers") or {}
+        if part_id:
+            target = next(
+                (p for p in parts if p.get("id") == part_id or p.get("name") == part_id),
+                None,
+            )
+            if not target:
+                return {"ok": False, "error": "assembly part not found: %s" % part_id}
+            buf = buffers.get(target["id"])
+            return assembly.analyze_mesh_subparts(buf, part_meta=target)
+        out_parts = []
+        for p in parts:
+            buf = buffers.get(p.get("id"))
+            info = assembly.analyze_mesh_subparts(buf, part_meta=p)
+            out_parts.append(info)
+        return {"ok": True, "part_count": len(out_parts), "parts": out_parts}
+
     def _sync_project_assembly_from_xml_locked(self, sess):
         """Sync cached project assembly poses & colors directly from in-memory session XML in <1ms.
 
