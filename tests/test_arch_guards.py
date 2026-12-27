@@ -698,6 +698,51 @@ class ArchGuardsTest(unittest.TestCase):
             f"Frontend JS exclude_mm empty-array fallback bug found in: {js_excl_bugs}",
         )
 
+    # ==================== GUARD 9: NO FLUSH_TO_DISK INSIDE HUB LOCK ====================
+
+    def test_guard9_no_flush_to_disk_inside_hub_lock(self):
+        server_path = os.path.join(REPO_ROOT, "workspace", "server.py")
+        with open(server_path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src, filename="workspace/server.py")
+
+        def _is_self_lock(expr):
+            return (
+                isinstance(expr, ast.Attribute)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id == "self"
+                and expr.attr == "lock"
+            )
+
+        violations = []
+
+        def _visit(node, func_name="<module>", lock_lines=()):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                func_name = node.name
+                lock_lines = ()
+            if isinstance(node, ast.With):
+                if any(_is_self_lock(item.context_expr) for item in node.items):
+                    lock_lines = lock_lines + (node.lineno,)
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "flush_to_disk":
+                    if lock_lines:
+                        violations.append(
+                            f"workspace/server.py:{node.lineno} in {func_name} (inside with self.lock at line {lock_lines[-1]})"
+                        )
+                    elif func_name.endswith("_locked"):
+                        violations.append(
+                            f"workspace/server.py:{node.lineno} in {func_name} (inside *_locked helper)"
+                        )
+            for child in ast.iter_child_nodes(node):
+                _visit(child, func_name, lock_lines)
+
+        _visit(tree)
+        self.assertEqual(
+            violations,
+            [],
+            f"flush_to_disk must NEVER be called while holding WorkspaceHub.lock: {violations}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

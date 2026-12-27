@@ -9,8 +9,10 @@ import json
 import mimetypes
 import os
 import queue
+import tempfile
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler
 
 from workspace import assembly, filaments, slicer_catalog, threemf
@@ -22,15 +24,119 @@ class _PayloadTooLargeError(Exception):
     """Raised when an HTTP request body exceeds the configured size limit."""
 
 
+class HostPathDeniedError(ValueError):
+    """Raised when an HTTP or hub path violates the host filesystem allow/deny policy."""
+
+
+def _is_within_root(path_str, root_str):
+    if not root_str:
+        return False
+    try:
+        return os.path.commonpath([root_str, path_str]) == root_str
+    except ValueError:
+        return False
+
+
+def validate_host_path(path, *, purpose="read", allowed_roots=None):
+    """Canonicalize and enforce fail-closed host path policy for HTTP filesystem routes."""
+    if path is None or not str(path).strip():
+        raise ValueError("path is required")
+    canon = os.path.realpath(os.path.abspath(os.path.expanduser(str(path).strip())))
+    home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
+
+    temp_roots = []
+    for cand in (tempfile.gettempdir(), "/tmp", "/private/tmp"):
+        if cand:
+            rc = os.path.realpath(os.path.abspath(cand))
+            if rc not in temp_roots:
+                temp_roots.append(rc)
+
+    denied_dirs = (
+        os.path.realpath(os.path.join(home, ".ssh")),
+        os.path.realpath(os.path.join(home, ".aws")),
+        os.path.realpath(os.path.join(home, ".gnupg")),
+        os.path.realpath(os.path.join(home, ".config", "bambu-printer")),
+        os.path.realpath(os.path.join(home, "Library", "Keychains")),
+        "/etc",
+        os.path.realpath("/etc"),
+        "/private/etc",
+        "/System",
+        os.path.realpath("/System"),
+        "/var/db",
+        os.path.realpath("/var/db"),
+        "/private/var/db",
+        "/Library/Keychains",
+        os.path.realpath("/Library/Keychains"),
+    )
+    for denied in denied_dirs:
+        if _is_within_root(canon, denied):
+            raise HostPathDeniedError("access denied for sensitive path")
+
+    in_temp = any(_is_within_root(canon, r) for r in temp_roots)
+    if not in_temp:
+        base_l = os.path.basename(canon).lower()
+        if base_l == ".env" or base_l.startswith(".env."):
+            raise HostPathDeniedError("access denied for sensitive file")
+        cfg_root = os.path.realpath(os.path.join(home, ".config"))
+        if _is_within_root(canon, cfg_root):
+            if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
+                raise HostPathDeniedError("access denied for sensitive credential file")
+
+    roots = [home] + list(temp_roots)
+    env_roots = os.environ.get("BAM_ALLOWED_ROOTS") or ""
+    for raw_r in env_roots.split(os.pathsep):
+        raw_r = raw_r.strip()
+        if raw_r:
+            roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(raw_r))))
+    for extra in (allowed_roots or ()):
+        if extra:
+            roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(str(extra)))))
+
+    if not any(_is_within_root(canon, r) for r in roots):
+        raise HostPathDeniedError("path outside allowed roots")
+    return canon
+
+
+def _validate_hub_path(hub, path, purpose="read"):
+    fn = getattr(hub, "validate_host_path", None)
+    if callable(fn):
+        return fn(path, purpose=purpose)
+    return validate_host_path(path, purpose=purpose)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
     MAX_UPLOAD_BODY_BYTES = 256 * 1024 * 1024
+    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
     hub = None
     web_dir = None
     _hub_getter = None
     _web_dir_getter = None
+
+    def _check_origin(self):
+        """Reject cross-origin mutating requests while keeping same-origin, loopback, and non-browser CLI calls working."""
+        origin = self.headers.get("Origin")
+        if origin is None or not str(origin).strip():
+            return True
+        raw_origin = str(origin).strip()
+        if raw_origin.lower() == "null":
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return False
+        parsed = urllib.parse.urlsplit(raw_origin)
+        origin_host = (parsed.hostname or "").strip().lower()
+        if not origin_host:
+            self._send_json(403, {"ok": False, "error": "forbidden origin"})
+            return False
+        if origin_host in self._LOOPBACK_HOSTS:
+            return True
+        raw_host = (self.headers.get("Host") or "").strip()
+        req_host = (urllib.parse.urlsplit("//" + raw_host).hostname or "").strip().lower() if raw_host else ""
+        if req_host and origin_host == req_host:
+            return True
+        self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
+        return False
 
     def _hub(self):
         if self.hub is not None:
@@ -439,6 +545,8 @@ class Handler(BaseHTTPRequestHandler):
             raw_path = qs.get("path", [None])[0]
             try:
                 self._send_json(200, hub.fs_list(raw_path))
+            except HostPathDeniedError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
             except (FileNotFoundError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -487,8 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 el_q = float(qs["elev"][0]) if "elev" in qs and qs["elev"][0] != "" else None
                 cam_p = [float(x) for x in qs["cam_pos"][0].split(",")] if qs.get("cam_pos", [""])[0] else None
                 cam_t = [float(x) for x in qs["cam_target"][0].split(",")] if qs.get("cam_target", [""])[0] else None
-                w_q = int(qs.get("width", ["960"])[0] or 960)
-                h_q = int(qs.get("height", ["720"])[0] or 720)
+                w_q = max(64, min(2048, int(qs.get("width", ["960"])[0] or 960)))
+                h_q = max(64, min(2048, int(qs.get("height", ["720"])[0] or 720)))
                 pids_raw = (qs.get("part_ids", [""])[0] or "").strip()
                 pids_q = [x.strip() for x in pids_raw.split(",") if x.strip()] if pids_raw else None
                 exp_q = float(qs.get("explode", ["0"])[0] or 0.0)
@@ -871,6 +979,8 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         qs = urllib.parse.parse_qs(u.query)
         try:
+            if not self._check_origin():
+                return
             if p == "/api/telemetry":
                 self._send_json(200, hub.record_telemetry(self._read_json()))
                 return
@@ -926,8 +1036,8 @@ class Handler(BaseHTTPRequestHandler):
                         elev_deg=rv.get("elev_deg"),
                         camera_pos=rv.get("camera_pos"),
                         camera_target=rv.get("camera_target"),
-                        width=int(rv.get("width") or 960),
-                        height=int(rv.get("height") or 720),
+                        width=max(64, min(2048, int(rv.get("width") or 960))),
+                        height=max(64, min(2048, int(rv.get("height") or 720))),
                         part_ids=rv.get("part_ids"),
                         explode=float(rv.get("explode") or 0.0),
                         show_pins=bool(rv.get("show_pins", False)),
@@ -938,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif body.get("content_b64") is not None:
                     data_bytes = base64.b64decode(str(body["content_b64"]))
                 elif body.get("source_path"):
-                    sp = os.path.abspath(os.path.expanduser(str(body["source_path"])))
+                    sp = _validate_hub_path(hub, body["source_path"], purpose="read")
                     with open(sp, "rb") as fh:
                         data_bytes = fh.read()
                 elif body.get("text") is not None:
@@ -1132,20 +1242,27 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(400, {"ok": False, "error": "empty upload"})
                     return
                 up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bam-agent")
-                up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads")
+                up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads", uuid.uuid4().hex[:12])
                 os.makedirs(up_dir, exist_ok=True)
                 dest = os.path.join(up_dir, safe_name)
-                with open(dest, "wb") as f:
-                    f.write(data)
-                if ext == ".3mf":
+                tmp_dest = "%s.tmp.%s" % (dest, uuid.uuid4().hex[:8])
+                try:
+                    with open(tmp_dest, "wb") as f:
+                        f.write(data)
+                    if ext == ".3mf":
+                        threemf.validate_3mf_zip(tmp_dest)
+                    os.replace(tmp_dest, dest)
+                except Exception:
                     try:
-                        threemf.validate_3mf_zip(dest)
-                    except threemf.Unsafe3MFError:
-                        try:
-                            os.remove(dest)
-                        except OSError:
-                            pass
-                        raise
+                        if os.path.exists(tmp_dest):
+                            os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                    try:
+                        os.rmdir(up_dir)
+                    except OSError:
+                        pass
+                    raise
                 req_world = (self.headers.get("X-World") or "").strip().lower() or None
                 append_pl = (self.headers.get("X-Append-Plate") or "").strip().lower() in ("1", "true", "yes")
                 st = hub.open_file(dest, world=req_world, append_plate=append_pl)
@@ -1193,15 +1310,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/see":
                 body = self._read_json()
+                out_path = body.get("out_path")
+                ap = _validate_hub_path(hub, out_path, purpose="write") if out_path else None
                 timeout_s = float(body.get("timeout_s") or 4.0)
                 png, st, src = hub.request_live_capture(timeout_s=timeout_s)
                 if png is None:
                     self._send_json(409, {"ok": False, "error": "no browser tab connected and no slice loaded for fallback",
                                           "source": src, "state": st})
                     return
-                out_path = body.get("out_path")
-                if out_path:
-                    ap = os.path.abspath(os.path.expanduser(out_path))
+                if ap:
                     os.makedirs(os.path.dirname(ap) or ".", exist_ok=True)
                     with open(ap, "wb") as f:
                         f.write(png)
@@ -1235,26 +1352,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/export/palette":
                 body = self._read_json()
+                raw_out_json = body.get("out_json") or body.get("out_path")
+                jp = _validate_hub_path(hub, raw_out_json, purpose="write") if raw_out_json else None
+                m3p = _validate_hub_path(hub, body["out_3mf"], purpose="write") if body.get("out_3mf") else None
                 st = hub.snapshot_state()
                 pal = st["palette"]
                 res = {"ok": True, "palette": pal}
-                if body.get("out_json"):
-                    jp = os.path.abspath(os.path.expanduser(body["out_json"]))
+                if jp:
                     os.makedirs(os.path.dirname(jp) or ".", exist_ok=True)
                     with open(jp, "w", encoding="utf-8") as f:
                         json.dump({"file": st["file"], "palette": pal}, f, indent=2)
                         f.write("\n")
                     res["out_json"] = jp
-                if body.get("out_3mf"):
+                if m3p:
                     if not st["file"] or not st["file"].lower().endswith(".3mf"):
                         self._send_json(400, {"ok": False, "error": "active file is not a .3mf"})
                         return
-                    res["export_3mf"] = assembly.export_recolored_3mf(st["file"], pal, body["out_3mf"])
+                    res["export_3mf"] = assembly.export_recolored_3mf(st["file"], pal, m3p)
                 self._send_json(200, res)
                 return
             self._send_json(404, {"ok": False, "error": "unknown endpoint"})
         except _PayloadTooLargeError as e:
             self._send_json(413, {"ok": False, "error": str(e)})
+        except HostPathDeniedError as e:
+            self._send_json(403, {"ok": False, "error": str(e)})
         except (FileNotFoundError, ValueError, KeyError) as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         except Exception as e:  # noqa: BLE001
@@ -1262,10 +1383,21 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self._drain_unread_body()
 
+    def do_PUT(self):
+        self._body_read = False
+        try:
+            if not self._check_origin():
+                return
+            self._send_json(405, {"ok": False, "error": "method not allowed"})
+        finally:
+            self._drain_unread_body()
+
     def do_DELETE(self):
         hub = self._hub()
         self._body_read = False
         try:
+            if not self._check_origin():
+                return
             u = urllib.parse.urlsplit(self.path)
             if u.path == "/api/fs/favorites":
                 body = self._read_json()
@@ -1292,6 +1424,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"ok": False, "error": "unknown endpoint"})
         except _PayloadTooLargeError as e:
             self._send_json(413, {"ok": False, "error": str(e)})
+        except HostPathDeniedError as e:
+            self._send_json(403, {"ok": False, "error": str(e)})
         except (FileNotFoundError, ValueError, KeyError) as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         finally:

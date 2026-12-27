@@ -5,6 +5,7 @@ external video-mode file paths come from BAM_PRINTERS_CONFIG (or localhost
 defaults). Never hardcodes personal hostnames, entity IDs, paths, or secrets.
 """
 import json
+import math
 import os
 import re
 import threading
@@ -1352,6 +1353,18 @@ class PrinterManager:
             raise AdapterError("set_light failed (%s): %s" % (code, data))
         return {"ok": True, "on": bool(on), "response": data}
 
+    @staticmethod
+    def _validate_target_temp(target_c, min_on, max_c):
+        val = float(target_c)
+        if not math.isfinite(val):
+            raise ValueError("temperature target must be finite")
+        if val < 0:
+            raise ValueError("temperature target must be >= 0")
+        t = int(round(val))
+        if t != 0:
+            t = max(min_on, min(max_c, t))
+        return t
+
     def set_nozzle_temp(self, printer, target_c, nozzle=None):
         model_caps = printer_capabilities_for_model((printer or {}).get("model"))
         caps = {**model_caps, **((printer or {}).get("capabilities") or {})}
@@ -1367,9 +1380,7 @@ class PrinterManager:
                 noz_key = "left"
             else:
                 raise ValueError("invalid nozzle selector: %r" % (nozzle,))
-        t = int(round(float(target_c)))
-        if t != 0:
-            t = max(40, min(max_c, t))
+        t = self._validate_target_temp(target_c, 40, max_c)
         pnum = int(printer.get("printer_num") or 1)
         body = {"target": t}
         if noz_key is not None:
@@ -1393,9 +1404,7 @@ class PrinterManager:
         max_c = int(caps.get("chamber_temp_max_c") or 0)
         if not caps.get("chamber_heater") or max_c <= 0:
             raise ValueError("printer does not have an active chamber heater")
-        t = int(round(float(target_c)))
-        if t != 0:
-            t = max(30, min(max_c, t))
+        t = self._validate_target_temp(target_c, 30, max_c)
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",
@@ -1507,9 +1516,7 @@ class PrinterManager:
             or printer_capabilities_for_model((printer or {}).get("model")).get("max_bed_temp_c")
             or 100
         )
-        t = int(round(float(target_c)))
-        if t != 0:
-            t = max(40, min(max_c, t))
+        t = self._validate_target_temp(target_c, 40, max_c)
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",

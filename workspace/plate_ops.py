@@ -3004,6 +3004,45 @@ class PlateWorkingSession:
         "matrix", "mesh_stat", "bam_origin", "bam_parked", "bam_hidden",
     })
 
+    _PROTECTED_MACHINE_KEYS = frozenset({
+        "printer_model", "model_id", "bed_model", "printer_structure",
+        "printable_area", "printable_height", "bed_exclude_area",
+        "extruder_offset", "extruder_printable_area", "extruder_variant_list",
+    })
+
+    @classmethod
+    def _validate_slicer_setting_write(cls, key, value, scope):
+        if scope in ("plate", "object", "part") and key in cls._STRUCTURAL_XML_META_KEYS:
+            raise ValueError("cannot modify structural metadata key %r at %s scope" % (key, scope))
+        if key in cls._PROTECTED_MACHINE_KEYS:
+            raise ValueError("cannot modify protected machine key %r" % (key,))
+        if value is None:
+            return
+        if key == "curr_bed_type":
+            if value not in BED_TYPES:
+                raise ValueError("unsupported bed_type: %r" % (value,))
+            return
+        max_temp = None
+        if key.startswith("nozzle_temperature"):
+            max_temp = 380.0
+        elif "_plate_temp" in key or key.startswith("bed_temperature"):
+            max_temp = 150.0
+        elif key.startswith("chamber_temperature"):
+            max_temp = 100.0
+        if max_temp is not None:
+            items = value if isinstance(value, (list, tuple)) else [value]
+            if not items:
+                raise ValueError("%s cannot be empty" % key)
+            for item in items:
+                if isinstance(item, bool):
+                    raise ValueError("%s temperature value must be numeric: %r" % (key, item))
+                try:
+                    num = float(str(item).strip())
+                except (TypeError, ValueError):
+                    raise ValueError("%s temperature value must be numeric: %r" % (key, item))
+                if not math.isfinite(num) or num < 0 or num > max_temp:
+                    raise ValueError("%s temperature %r out of safe range [0, %d]C" % (key, item, int(max_temp)))
+
     def _find_scope_el(self, ms_root, scope, plate_num=1, object_id=None, part_id=None):
         if ms_root is None:
             raise ValueError("Metadata/model_settings.config missing")
@@ -3192,6 +3231,16 @@ class PlateWorkingSession:
                 eff_scope = "part" if (part_id is not None and str(part_id).strip()) else "object"
             else:
                 eff_scope = "project"
+
+        if eff_scope not in ("project", "plate", "object", "part"):
+            raise ValueError("unsupported settings scope: %r" % eff_scope)
+
+        # Fail-closed validation across ALL keys before mutating XML or project config
+        for k, v in settings.items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            self._validate_slicer_setting_write(ks, v, eff_scope)
 
         if eff_scope in ("plate", "object", "part"):
             el = self._find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)

@@ -1012,7 +1012,7 @@ class PlateTransformAndPinTests(unittest.TestCase):
 
                 # Host FS browser + up to 10 favorite folders cap
                 listing = hub.fs_list(td)
-                self.assertEqual(listing["path"], os.path.abspath(td))
+                self.assertEqual(listing["path"], os.path.realpath(os.path.abspath(td)))
                 self.assertEqual(len(listing["files"]), 2)
                 for i in range(10):
                     sub = os.path.join(td, f"fav_{i}")
