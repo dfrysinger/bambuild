@@ -46,7 +46,7 @@ def read(now=None):
     trays = {}
     units = ams.get("ams") or []
     try:
-        from workspace import printers as _printers
+        from bambu_core import printer_specs as _printers
     except ImportError:
         _printers = None
     has_regular_unit0 = _printers._ams_topology(units)[0] if _printers else False

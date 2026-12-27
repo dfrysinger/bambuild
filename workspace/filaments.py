@@ -291,10 +291,10 @@ def load_ams_spools(status_path=None):
     pr = c.get("print") if isinstance(c, dict) else None
     if not isinstance(pr, dict):
         return []
-    from workspace import printers as _printers
+    from bambu_core import printer_specs as _printer_specs
     ams = pr.get("ams") or {}
     units = ams.get("ams") or []
-    has_regular_unit0, _, _, _ = _printers._ams_topology(units)
+    has_regular_unit0, _, _, _ = _printer_specs._ams_topology(units)
     out = []
     for unit in units:
         if not isinstance(unit, dict):
@@ -303,7 +303,7 @@ def load_ams_spools(status_path=None):
             unit_id = int(unit.get("id") or 0)
         except (TypeError, ValueError):
             continue
-        ams_type = _printers.parse_ams_type(unit)
+        ams_type = _printer_specs.parse_ams_type(unit)
         for tr in unit.get("tray") or []:
             if not isinstance(tr, dict):
                 continue
@@ -316,7 +316,7 @@ def load_ams_spools(status_path=None):
             tcol = tr.get("tray_color") or ""
             if not ttype and not tcol:
                 continue
-            slot_label = _printers.format_ams_slot(
+            slot_label = _printer_specs.format_ams_slot(
                 unit_id, slot_i, ams_type=ams_type, has_regular_unit0=has_regular_unit0,
             )
             sub = tr.get("tray_sub_brands") or ttype
@@ -529,12 +529,12 @@ def load_bambu_profiles(material=None, data_dirs=None, force_refresh=False, prin
         out = [p for p in out if p["material"].upper().startswith(want)]
 
     if printer_model or machine_name:
-        from workspace import printers as _printers
-        m_prefix = _printers.slicer_machine_name_for_model(printer_model) if printer_model else None
+        from bambu_core import printer_specs as _printer_specs
+        m_prefix = _printer_specs.slicer_machine_name_for_model(printer_model) if printer_model else None
         m_name = str(machine_name).strip() if machine_name else (("%s 0.4 nozzle" % m_prefix) if m_prefix else None)
         if not m_prefix and m_name:
-            m_prefix = _printers.slicer_machine_name_for_model(m_name)
-        f_tag = _printers.filament_preset_tag_for_model(printer_model or m_name)
+            m_prefix = _printer_specs.slicer_machine_name_for_model(m_name)
+        f_tag = _printer_specs.filament_preset_tag_for_model(printer_model or m_name)
         ranked = []
         for p in out:
             rk = _profile_matches_printer(p, machine_prefix=m_prefix, machine_name=m_name, preset_tag=f_tag)

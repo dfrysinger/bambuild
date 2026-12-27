@@ -8,50 +8,18 @@ resolution, avoiding the printer's filament-cutter exclusion zone (default P1S
 import math
 from PIL import Image, ImageDraw, ImageFilter
 
+from bambu_core import printer_specs
+from bambu_core.printer_specs import (  # noqa: F401
+    DEFAULT_BED_MM,
+    DEFAULT_EXCLUDE_MM,
+    bed_center_xy,
+    plate_stride_x,
+    plate_stride_xy,
+    resolve_exclude_mm,
+)
 from gcode_inspect.parser import SEG_FEAT, SEG_X0, SEG_X1, SEG_Y0, SEG_Y1
 
-DEFAULT_BED_MM = (256.0, 256.0)
-DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
 DEFAULT_PRIME_TOWER_XY = (15.0, 220.0)       # BambuStudio CLI default P1S/X1C wipe_tower_x/y when unset
-
-
-def resolve_exclude_mm(val, default=DEFAULT_EXCLUDE_MM):
-    """Normalize a printer's `exclude_mm` rect without falling into Python's `[]` truthiness trap.
-
-    - `val is None` -> return `tuple(default)` (4 floats).
-    - empty sequence (`[]` / `()`) -> explicit NO exclusion zone `(0.0, 0.0, 0.0, 0.0)`.
-    - sequence with >= 4 numbers -> `(float(v0), float(v1), float(v2), float(v3))`.
-    """
-    if val is None:
-        if default is None:
-            return (0.0, 0.0, 0.0, 0.0)
-        return tuple(float(v) for v in default[:4])
-    if isinstance(val, (list, tuple)):
-        if len(val) == 0:
-            return (0.0, 0.0, 0.0, 0.0)
-        if len(val) >= 4:
-            return (float(val[0]), float(val[1]), float(val[2]), float(val[3]))
-    return (0.0, 0.0, 0.0, 0.0)
-
-
-def plate_stride_x(bed_mm=DEFAULT_BED_MM):
-    """Bambu Studio multi-plate horizontal stride (`bed_w * 1.2`; 307.2 mm on 256 mm beds)."""
-    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
-    return round(bw * 1.2, 6)
-
-
-def plate_stride_xy(bed_mm=DEFAULT_BED_MM):
-    """Bambu Studio multi-plate `(stride_x, stride_y)` (`bed_w * 1.2, bed_h * 1.2`)."""
-    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
-    bh = float(bed_mm[1]) if bed_mm and len(bed_mm) >= 2 else bw
-    return (round(bw * 1.2, 6), round(bh * 1.2, 6))
-
-
-def bed_center_xy(bed_mm=DEFAULT_BED_MM):
-    """Build-plate center `(bed_w / 2.0, bed_h / 2.0)` (`(128.0, 128.0)` on 256×256 beds)."""
-    bw = float(bed_mm[0]) if bed_mm and len(bed_mm) >= 1 else float(DEFAULT_BED_MM[0])
-    bh = float(bed_mm[1]) if bed_mm and len(bed_mm) >= 2 else bw
-    return (bw / 2.0, bh / 2.0)
 DEFAULT_PRIME_TOWER_WIDTH_MM = 35.0
 DEFAULT_PRIME_TOWER_DEPTH_MM = 26.0
 DEFAULT_PRIME_TOWER_EXPLICIT_DEPTH_MM = 20.0
@@ -488,8 +456,7 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     target_multi_nozzle = False
     if target_printer_model:
         try:
-            from workspace import printers as _printers_pt
-            t_caps = _printers_pt.printer_capabilities_for_model(target_printer_model)
+            t_caps = printer_specs.printer_capabilities_for_model(target_printer_model)
             target_multi_nozzle = int(t_caps.get("nozzle_count") or 1) >= 2
         except Exception:
             target_multi_nozzle = False
@@ -576,11 +543,10 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
     corner_retargeted = False
     if target_printer_model and target_default_pos is not None and cfg.get("printer_model"):
         try:
-            from workspace import printers as _printers
-            emb_norm = _printers.normalize_printer_model(cfg.get("printer_model"))
-            tgt_norm = _printers.normalize_printer_model(target_printer_model)
+            emb_norm = printer_specs.normalize_printer_model(cfg.get("printer_model"))
+            tgt_norm = printer_specs.normalize_printer_model(target_printer_model)
             if emb_norm and tgt_norm and emb_norm != tgt_norm:
-                emb_def = _printers.printer_capabilities_for_model(emb_norm).get("default_wipe_tower_pos")
+                emb_def = printer_specs.printer_capabilities_for_model(emb_norm).get("default_wipe_tower_pos")
                 if str(emb_def or "").strip().lower() != str(target_default_pos or "").strip().lower():
                     corner_retargeted = True
         except Exception:

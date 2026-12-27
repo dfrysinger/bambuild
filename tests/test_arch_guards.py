@@ -232,8 +232,11 @@ def _box_mesh(x0, y0, z0, x1, y1, z1):
 class ArchGuardsTest(unittest.TestCase):
     # ==================== GUARD 1: SSOT CONSTANTS ====================
 
-    def test_guard1_bed_types_defined_only_in_plate_ops(self):
-        scan_roots = ("workspace", "gui", "cloud", "gcode_inspect")
+    def test_guard1_bed_types_defined_only_in_bambu_core(self):
+        from bambu_core import bambu_profiles
+        from workspace import plate_ops, slicer_catalog
+
+        scan_roots = ("bambu_core", "workspace", "gui", "cloud", "gcode_inspect")
         matches = []
         for root_name in scan_roots:
             root_dir = os.path.join(REPO_ROOT, root_name)
@@ -260,9 +263,11 @@ class ArchGuardsTest(unittest.TestCase):
                         matches.append(rel)
         self.assertEqual(
             matches,
-            ["workspace/plate_ops.py"],
-            f"BED_TYPES dict must be defined ONLY in workspace/plate_ops.py, found: {matches}",
+            ["bambu_core/bambu_profiles.py"],
+            f"BED_TYPES dict must be defined ONLY in bambu_core/bambu_profiles.py, found: {matches}",
         )
+        self.assertIs(plate_ops.BED_TYPES, bambu_profiles.BED_TYPES)
+        self.assertIs(slicer_catalog.BED_TYPES, bambu_profiles.BED_TYPES)
 
     def test_guard1_view_skip_features_identity(self):
         from gcode_inspect import lint as gc_lint, parser as gc_parser
@@ -589,17 +594,28 @@ class ArchGuardsTest(unittest.TestCase):
     # ==================== GUARD 6: SINGLE PRINTER SPEC & NO EXCLUDE_MM TRUTHINESS TRAP ====================
 
     def test_guard6_single_printer_spec_and_no_exclude_mm_truthiness_trap(self):
+        from bambu_core import printer_specs
         from gui import slicer as gui_slicer
         from workspace import printers as ws_printers
 
-        # 6a. Single canonical model normalizer (no duplicate alias tables outside workspace/printers.py)
+        # 6a. Single canonical model normalizer (no duplicate alias tables outside bambu_core/printer_specs.py)
         self.assertIs(
             gui_slicer.normalize_printer_model,
+            printer_specs.normalize_printer_model,
+            "gui.slicer.normalize_printer_model must alias bambu_core.printer_specs.normalize_printer_model",
+        )
+        self.assertIs(
             ws_printers.normalize_printer_model,
-            "gui.slicer.normalize_printer_model must alias workspace.printers.normalize_printer_model",
+            printer_specs.normalize_printer_model,
+            "workspace.printers.normalize_printer_model must alias bambu_core.printer_specs.normalize_printer_model",
+        )
+        self.assertIs(
+            ws_printers.PRINTER_SPECS,
+            printer_specs.PRINTER_SPECS,
+            "workspace.printers.PRINTER_SPECS must alias bambu_core.printer_specs.PRINTER_SPECS",
         )
 
-        scan_roots = ("workspace", "gui", "cloud", "gcode_inspect")
+        scan_roots = ("bambu_core", "workspace", "gui", "cloud", "gcode_inspect")
         forbidden_table_names = frozenset({
             "_PRINTER_MODEL_ALIASES",
             "_MODEL_ID_ALIASES",
@@ -645,8 +661,8 @@ class ArchGuardsTest(unittest.TestCase):
                         src = fh.read()
                     tree = ast.parse(src, filename=rel)
                     for node in ast.walk(tree):
-                        # Guard 6a: duplicate Bambu model lookup dicts outside workspace/printers.py
-                        if rel != "workspace/printers.py":
+                        # Guard 6a: duplicate Bambu model lookup dicts outside bambu_core/printer_specs.py
+                        if rel != "bambu_core/printer_specs.py":
                             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
                                 for tgt in node.targets:
                                     if isinstance(tgt, ast.Name) and tgt.id in forbidden_table_names:
@@ -668,7 +684,7 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertEqual(
             dup_tables,
             [],
-            f"Duplicate Bambu printer model lookup table(s) found outside workspace/printers.py: {dup_tables}",
+            f"Duplicate Bambu printer model lookup table(s) found outside bambu_core/printer_specs.py: {dup_tables}",
         )
         self.assertEqual(
             excl_or_bugs,
@@ -1065,6 +1081,108 @@ class ArchGuardsTest(unittest.TestCase):
             violations,
             [],
             f"flush_to_disk must NEVER be called while holding WorkspaceHub.lock: {violations}",
+        )
+
+    # ==================== GUARD 10: ACYCLIC PACKAGE LAYERING ====================
+
+    def test_guard10_acyclic_package_layering(self):
+        def _collect_imports(fpath, pkg_name):
+            """Return list of (lineno, top_pkg, full_mod_or_name) for every import statement in fpath."""
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=rel)
+            hits = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        hits.append((node.lineno, top, alias.name))
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        base_mod = f"{pkg_name}.{node.module}" if node.module else pkg_name
+                        for alias in node.names:
+                            full = f"{base_mod}.{alias.name}" if not node.module else base_mod
+                            hits.append((node.lineno, pkg_name, full))
+                    elif node.module:
+                        top = node.module.split(".", 1)[0]
+                        hits.append((node.lineno, top, node.module))
+                        for alias in node.names:
+                            if alias.name != "*":
+                                hits.append((node.lineno, top, f"{node.module}.{alias.name}"))
+            return hits
+
+        def _iter_pkg_py(pkg_name):
+            root_dir = os.path.join(REPO_ROOT, pkg_name)
+            if not os.path.isdir(root_dir):
+                return []
+            out = []
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+                for fn in sorted(filenames):
+                    if fn.endswith(".py"):
+                        out.append(os.path.join(dirpath, fn))
+            return out
+
+        # 10a. bambu_core/ MUST be a zero-dependency leaf (ZERO imports from workspace/gui/cloud/gcode_inspect)
+        core_files = _iter_pkg_py("bambu_core")
+        self.assertGreaterEqual(len(core_files), 4, f"Expected bambu_core/ leaf modules, found: {core_files}")
+        core_forbidden = frozenset({"workspace", "gui", "cloud", "gcode_inspect"})
+        core_violations = []
+        for fpath in core_files:
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            for lineno, top, full in _collect_imports(fpath, "bambu_core"):
+                if top in core_forbidden:
+                    core_violations.append(f"{rel}:{lineno}: imports {full}")
+        self.assertEqual(
+            core_violations,
+            [],
+            "bambu_core/ must have ZERO imports from workspace/gui/cloud/gcode_inspect:\n"
+            + "\n".join(core_violations),
+        )
+
+        # 10b. gui/, cloud/, and gcode_inspect/ MUST have ZERO imports from workspace
+        upward_violations = []
+        for pkg in ("gui", "cloud", "gcode_inspect"):
+            for fpath in _iter_pkg_py(pkg):
+                rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                for lineno, top, full in _collect_imports(fpath, pkg):
+                    if top == "workspace":
+                        upward_violations.append(f"{rel}:{lineno}: imports {full}")
+        self.assertEqual(
+            upward_violations,
+            [],
+            "gui/, cloud/, and gcode_inspect/ must have ZERO upward imports from workspace:\n"
+            + "\n".join(upward_violations),
+        )
+
+        # 10c. ZERO circular imports among protected workspace/ module pairs
+        ws_mod_imports = {}
+        for fpath in _iter_pkg_py("workspace"):
+            mod_name = os.path.splitext(os.path.basename(fpath))[0]
+            targets = set()
+            for _, top, full in _collect_imports(fpath, "workspace"):
+                if top == "workspace" and "." in full:
+                    parts = full.split(".")
+                    if len(parts) >= 2:
+                        targets.add(parts[1])
+            ws_mod_imports[mod_name] = targets
+
+        protected_pairs = (
+            ("plate_ops", "plate_thumbs"),
+            ("printers", "filaments"),
+            ("printers", "layout"),
+            ("plate_ops", "slicer_settings_ops"),
+        )
+        cycle_violations = []
+        for mod_a, mod_b in protected_pairs:
+            a_imports_b = mod_b in ws_mod_imports.get(mod_a, set())
+            b_imports_a = mod_a in ws_mod_imports.get(mod_b, set())
+            if a_imports_b and b_imports_a:
+                cycle_violations.append(f"workspace.{mod_a} <-> workspace.{mod_b}")
+        self.assertEqual(
+            cycle_violations,
+            [],
+            f"Circular imports detected inside workspace/: {cycle_violations}",
         )
 
     # ==================== GUARD 11: SLICER SCHEMA & WRITE SAFETY ====================

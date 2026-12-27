@@ -42,9 +42,9 @@ def _canonical_bambu_model(text):
     if not text:
         return None
     try:
-        from workspace import printers as _ws_printers
-        key = _ws_printers.normalize_printer_model(text)
-        return key if key in _ws_printers.PRINTER_SPECS else None
+        from bambu_core import printer_specs as _printer_specs
+        key = _printer_specs.normalize_printer_model(text)
+        return key if key in _printer_specs.PRINTER_SPECS else None
     except Exception:
         return None
 

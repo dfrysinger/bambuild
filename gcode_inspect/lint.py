@@ -333,8 +333,8 @@ def _check_config(parsed, expect_plate=None):
         pm_str = cfg.get("printer_model") or cfg.get("printer_settings_id")
         if pm_str:
             try:
-                from workspace import printers as _ws_printers
-                if _ws_printers.printer_capabilities_for_model(pm_str).get("nozzle_count", 1) >= 2:
+                from bambu_core import printer_specs as _printer_specs
+                if _printer_specs.printer_capabilities_for_model(pm_str).get("nozzle_count", 1) >= 2:
                     is_multi_nozzle_printer = True
             except Exception:
                 pass

@@ -81,8 +81,8 @@ def _resolve_printer_geometry(printer_model=None, bed_mm=None, exclude_mm=None, 
             repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             if repo_root not in sys.path:
                 sys.path.insert(0, repo_root)
-            from workspace import printers as _ws_printers
-            caps = _ws_printers.printer_capabilities_for_model(printer_model)
+            from bambu_core import printer_specs as _printer_specs
+            caps = _printer_specs.printer_capabilities_for_model(printer_model)
             cb = caps.get("bed_mm")
             if isinstance(cb, (list, tuple)) and len(cb) >= 2:
                 bw, bd = float(cb[0]), float(cb[1])
@@ -247,8 +247,8 @@ def _pick_instance(instances, instance_id=None, printer_model=None, bed_mm=None)
             repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             if repo_root not in sys.path:
                 sys.path.insert(0, repo_root)
-            from workspace import printers as _ws_printers
-            norm_model = _ws_printers.normalize_printer_model(printer_model)
+            from bambu_core import printer_specs as _printer_specs
+            norm_model = _printer_specs.normalize_printer_model(printer_model)
         except Exception:
             norm_model = str(printer_model).strip().upper()
 

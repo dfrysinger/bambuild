@@ -23,7 +23,8 @@ import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
-from workspace import assembly, layout, plate_thumbs, threemf
+from bambu_core.bambu_profiles import BED_TYPES  # noqa: F401
+from workspace import assembly, layout, plate_thumbs, slicer_settings_ops, threemf
 
 MAX_ZIP_ENTRIES = threemf.MAX_ZIP_ENTRIES
 MAX_ZIP_UNCOMPRESSED_BYTES = threemf.MAX_ZIP_UNCOMPRESSED_BYTES
@@ -54,23 +55,14 @@ def _apply_3d_rotation_around(m, cx, cy, cz, quat=None, rx=0.0, ry=0.0, rz=0.0):
             out = threemf.mat_mul(_mat_rot_z(rz), out)
     return threemf.mat_mul(_mat_translate(cx, cy, cz), out)
 
-# Keys MUST match Bambu Studio's exact internal C++ BedType enum serialization strings
-# ("Textured PEI Plate", "High Temp Plate", "Supertack Plate", "Engineering Plate").
-# Using UI display labels like "Smooth PEI Plate / High Temp Plate" causes Bambu Studio CLI
-# to silently fall back to "Cool Plate" (35 C bed)!
-BED_TYPES = {
-    "Textured PEI Plate": {"label": "Textured PEI", "default_temp_c": 55, "asset": "plate-textured-pei.png"},
-    "High Temp Plate": {"label": "Smooth PEI", "default_temp_c": 55, "asset": "plate-smooth-pei.png"},
-    "Supertack Plate": {"label": "SuperTack", "default_temp_c": 45, "asset": "plate-supertack.png"},
-    "Engineering Plate": {"label": "Engineering", "default_temp_c": 100, "asset": "plate-engineering.png"},
-}
-
 NS_CORE = threemf.NS_CORE
 NS_PROD = threemf.NS_PROD
 
-# Backwards-compatible aliases to workspace.threemf & workspace.plate_thumbs
+# Backwards-compatible aliases to bambu_core.threemf & workspace.plate_thumbs
 Unsafe3MFError = threemf.Unsafe3MFError
 validate_3mf_zip = threemf.validate_3mf_zip
+_raw_copy_zip_entry = threemf._raw_copy_zip_entry
+_atomic_rewrite_3mf = threemf.atomic_rewrite_3mf
 _format_3mf_transform = threemf.format_transform
 _mat_translate = threemf.mat_translate
 _mat_rot_z = threemf.mat_rot_z
@@ -181,82 +173,6 @@ def _alloc_lowest_unused_plate_num(used_set):
     while n in used_set:
         n += 1
     return n
-
-
-def _raw_copy_zip_entry(src_fp, info, zout):
-    """Copy an unchanged ZIP entry's compressed payload verbatim without decompressing/recompressing.
-
-    Returns True on fast raw copy, or False when caller should fall back to standard read/writestr
-    (e.g., encrypted entries or ZIP64 >4 GiB bounds).
-    """
-    import copy as _copy
-    import struct as _struct
-    if (info.flag_bits & 0x01) != 0:
-        return False
-    cur_off = zout.fp.tell()
-    if info.compress_size >= 0xFFFFFFFF or info.file_size >= 0xFFFFFFFF or cur_off >= 0xFFFFFFFF:
-        return False
-    src_fp.seek(info.header_offset)
-    lfh = src_fp.read(30)
-    if len(lfh) != 30 or lfh[:4] != b"PK\x03\x04":
-        return False
-    fname_len, extra_len = _struct.unpack("<HH", lfh[26:30])
-    src_fp.seek(info.header_offset + 30 + fname_len + extra_len)
-
-    ni = _copy.copy(info)
-    # Clear data-descriptor bit since exact CRC & sizes are written directly in the local header
-    ni.flag_bits = ni.flag_bits & ~0x08
-    ni.header_offset = cur_off
-    zout.fp.write(ni.FileHeader(zip64=False))
-    remaining = info.compress_size
-    chunk_sz = 1048576
-    while remaining > 0:
-        buf = src_fp.read(chunk_sz if remaining > chunk_sz else remaining)
-        if not buf:
-            raise EOFError("unexpected EOF copying ZIP entry %s" % info.filename)
-        zout.fp.write(buf)
-        remaining -= len(buf)
-    zout.start_dir = zout.fp.tell()
-    zout.filelist.append(ni)
-    zout.NameToInfo[ni.filename] = ni
-    zout._didModify = True
-    return True
-
-
-def _atomic_rewrite_3mf(src_path, dst_path, overrides, drop_names=None):
-    """Rewrite a .3mf ZIP atomically (`dst.tmp` -> `os.replace`) with updated entries.
-
-    Unchanged entries (e.g. 50-300 MB 3D/Objects/*.model meshes) are raw-streamed verbatim
-    without decompression or recompression (~25ms vs ~1600ms and zero GIL contention).
-    """
-    drop = set(drop_names or ())
-    os.makedirs(os.path.dirname(os.path.abspath(dst_path)) or ".", exist_ok=True)
-    tmp_path = dst_path + ".tmp.%d" % os.getpid()
-    written = set()
-    try:
-        with open(src_path, "rb") as src_fp, zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(
-            tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
-        ) as zout:
-            for info in zin.infolist():
-                fn = info.filename
-                if fn in drop:
-                    continue
-                if fn in overrides:
-                    zout.writestr(fn, overrides[fn], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-                    written.add(fn)
-                else:
-                    if not _raw_copy_zip_entry(src_fp, info, zout):
-                        zout.writestr(fn, zin.read(fn), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-            for fn, data in overrides.items():
-                if fn not in written and fn not in drop:
-                    zout.writestr(fn, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-        os.replace(tmp_path, dst_path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
 
 def _next_numeric_id(used_ids):
@@ -2821,164 +2737,21 @@ class PlateWorkingSession:
                     pass
         return {"ok": True, "deleted": norm, "revision": rev}
 
-    _STRUCTURAL_XML_META_KEYS = frozenset({
-        "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
-        "top_file", "pick_file", "pattern_bbox_file", "name", "extruder", "source_file",
-        "source_object_id", "source_volume_id", "source_offset_x", "source_offset_y", "source_offset_z",
-        "matrix", "mesh_stat", "bam_origin", "bam_parked", "bam_hidden",
-    })
-
-    _PROTECTED_MACHINE_KEYS = frozenset({
-        "printer_model", "model_id", "bed_model", "printer_structure",
-        "printable_area", "printable_height", "bed_exclude_area",
-        "extruder_offset", "extruder_printable_area", "extruder_variant_list",
-    })
-
-    @classmethod
-    def _validate_slicer_setting_write(cls, key, value, scope):
-        if scope in ("plate", "object", "part") and key in cls._STRUCTURAL_XML_META_KEYS:
-            raise ValueError("cannot modify structural metadata key %r at %s scope" % (key, scope))
-        if key in cls._PROTECTED_MACHINE_KEYS:
-            raise ValueError("cannot modify protected machine key %r" % (key,))
-        if value is None:
-            return
-        if key == "curr_bed_type":
-            if value not in BED_TYPES:
-                raise ValueError("unsupported bed_type: %r" % (value,))
-            return
-        max_temp = None
-        if key.startswith("nozzle_temperature"):
-            max_temp = 380.0
-        elif "_plate_temp" in key or key.startswith("bed_temperature"):
-            max_temp = 150.0
-        elif key.startswith("chamber_temperature"):
-            max_temp = 100.0
-        if max_temp is not None:
-            items = value if isinstance(value, (list, tuple)) else [value]
-            if not items:
-                raise ValueError("%s cannot be empty" % key)
-            for item in items:
-                if isinstance(item, bool):
-                    raise ValueError("%s temperature value must be numeric: %r" % (key, item))
-                try:
-                    num = float(str(item).strip())
-                except (TypeError, ValueError):
-                    raise ValueError("%s temperature value must be numeric: %r" % (key, item))
-                if not math.isfinite(num) or num < 0 or num > max_temp:
-                    raise ValueError("%s temperature %r out of safe range [0, %d]C" % (key, item, int(max_temp)))
-
-    def _find_scope_el(self, ms_root, scope, plate_num=1, object_id=None, part_id=None):
-        if ms_root is None:
-            raise ValueError("Metadata/model_settings.config missing")
-        if scope == "plate":
-            for i, pl in enumerate(ms_root.findall("plate"), 1):
-                if int(_get_meta(pl, "plater_id", i)) == int(plate_num):
-                    return pl
-            raise ValueError("plate %s not found in model_settings.config" % plate_num)
-        oid = str(object_id or "").strip()
-        if not oid:
-            raise ValueError("object_id is required for scope %r" % scope)
-        obj_el = next((o for o in ms_root.findall("object") if str(o.get("id") or "") == oid), None)
-        if obj_el is None:
-            raise ValueError("object %r not found in model_settings.config" % oid)
-        if scope == "object":
-            return obj_el
-        if scope == "part":
-            spid = str(part_id or "").strip()
-            if not spid:
-                raise ValueError("part_id is required for scope 'part'")
-            pt_el = next((pt for pt in obj_el.findall("part") if str(pt.get("id") or "") == spid), None)
-            if pt_el is None:
-                raise ValueError("part %r not found on object %r" % (spid, oid))
-            return pt_el
-        raise ValueError("unsupported settings scope: %r" % scope)
-
-    def _extract_xml_settings(self, el):
-        out = {}
-        if el is None:
-            return out
-        for m in el.findall("metadata"):
-            k = m.get("key")
-            if k and k not in self._STRUCTURAL_XML_META_KEYS:
-                out[k] = m.get("value")
-        return out
+    _STRUCTURAL_XML_META_KEYS = slicer_settings_ops.STRUCTURAL_XML_META_KEYS
+    _PROTECTED_MACHINE_KEYS = slicer_settings_ops.PROTECTED_MACHINE_KEYS
+    _validate_slicer_setting_write = staticmethod(slicer_settings_ops.validate_slicer_setting_write)
+    _find_scope_el = staticmethod(slicer_settings_ops.find_scope_el)
+    _extract_xml_settings = staticmethod(slicer_settings_ops.extract_xml_settings)
+    _norm_setting_values_equal = staticmethod(slicer_settings_ops.norm_setting_values_equal)
+    _filament_slot_value = staticmethod(slicer_settings_ops.filament_slot_value)
+    _first_scalar = staticmethod(slicer_settings_ops.first_scalar)
+    _detect_filament_variant_factor = staticmethod(slicer_settings_ops.detect_filament_variant_factor)
 
     def get_slicer_settings(self, query=None, keys=None, object_id=None, scope=None, plate_num=1, part_id=None):
         """Read slicer settings at project, plate, object, or part scope."""
-        _, _, _, ms_root, cfg = self._read_xml_state()
-        cfg = cfg if isinstance(cfg, dict) else {}
-        eff_scope = str(scope or "").strip().lower()
-        if not eff_scope:
-            if object_id is not None and str(object_id).strip():
-                eff_scope = "part" if (part_id is not None and str(part_id).strip()) else "object"
-            else:
-                eff_scope = "project"
-
-        if eff_scope in ("plate", "object", "part"):
-            el = self._find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)
-            src = self._extract_xml_settings(el)
-        elif eff_scope == "project":
-            src = cfg
-        else:
-            raise ValueError("unsupported settings scope: %r" % eff_scope)
-
-        out = {}
-        key_set = set(str(k) for k in keys) if keys else None
-        q_low = str(query or "").strip().lower()
-        for k, v in sorted(src.items()):
-            if key_set is not None and k not in key_set:
-                continue
-            if q_low and q_low not in k.lower():
-                continue
-            out[k] = v
-        return {
-            "ok": True,
-            "scope": eff_scope,
-            "plate_num": int(plate_num) if eff_scope == "plate" else None,
-            "object_id": str(object_id) if object_id is not None else None,
-            "part_id": str(part_id) if part_id is not None else None,
-            "count": len(out),
-            "total_keys": len(src),
-            "settings": out,
-        }
-
-    @staticmethod
-    def _norm_setting_values_equal(a, b):
-        """Compare two slicer setting values, treating scalar vs uniform list (Bambu 2.9+) as equal."""
-        if a == b:
-            return True
-        if isinstance(a, list) and isinstance(b, list):
-            return [str(x) for x in a] == [str(x) for x in b]
-        if isinstance(a, list) and not isinstance(b, list):
-            sa = [str(x) for x in a]
-            return bool(sa) and all(x == str(b) for x in sa)
-        if isinstance(b, list) and not isinstance(a, list):
-            sb = [str(x) for x in b]
-            return bool(sb) and all(x == str(a) for x in sb)
-        return str(a) == str(b)
-
-    @staticmethod
-    def _filament_slot_value(raw_val, slot_idx, n_fils, k_var=1):
-        if isinstance(raw_val, list):
-            if k_var > 1 and n_fils > 0 and len(raw_val) == n_fils * k_var:
-                return raw_val[slot_idx * k_var]
-            if slot_idx < len(raw_val):
-                return raw_val[slot_idx]
-            return raw_val[0] if raw_val else ""
-        return raw_val
-
-    @staticmethod
-    def _first_scalar(val):
-        if isinstance(val, list):
-            return str(val[0]) if val else ""
-        return "" if val is None else str(val)
-
-    @staticmethod
-    def _detect_filament_variant_factor(cfg, n_fils):
-        fsi = cfg.get("filament_self_index")
-        if n_fils > 0 and isinstance(fsi, list) and len(fsi) > n_fils and (len(fsi) % n_fils) == 0:
-            return len(fsi) // n_fils
-        return 1
+        return slicer_settings_ops.get_slicer_settings(
+            self, query=query, keys=keys, object_id=object_id, scope=scope, plate_num=plate_num, part_id=part_id,
+        )
 
     def get_effective_slicer_state(
         self,
@@ -2990,126 +2763,15 @@ class PlateWorkingSession:
         machine_defaults=None,
     ):
         """Return full 4-tier cascade (Preset -> Project -> Plate -> Object -> Part), diffs, and child overrides."""
-        _, _, _, ms_root, cfg = self._read_xml_state()
-        cfg = dict(cfg) if isinstance(cfg, dict) else {}
-        pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
-        fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
-        mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
-
-        # Build filament slot descriptors for per-filament & flush matrix editors
-        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
-        ftypes = cfg.get("filament_type") if isinstance(cfg.get("filament_type"), list) else []
-        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
-        n_fil = max(len(fcols), len(ftypes), len(fids), len(fdefs), 1)
-        k_var = self._detect_filament_variant_factor(cfg, len(fids) or len(fcols) or len(fdefs))
-
-        # Merge effective defaults for UI display (machine -> filament per-slot -> process)
-        combined_defaults = dict(mdefs)
-        fil_keys = set()
-        for fd in fdefs:
-            fil_keys.update(fd.keys())
-        for fk in fil_keys:
-            if fk in pdefs:
-                continue
-            slot_vals = []
-            for idx in range(len(fdefs)):
-                if fk in fdefs[idx]:
-                    slot_vals.append(self._first_scalar(fdefs[idx][fk]))
-                elif slot_vals:
-                    slot_vals.append(slot_vals[0])
-                else:
-                    slot_vals.append("")
-            if slot_vals:
-                combined_defaults[fk] = slot_vals
-        combined_defaults.update(pdefs)
-
-        # Project-level modified keys (diff against process/filament/machine defaults union different_settings_to_system)
-        diff_list = cfg.get("different_settings_to_system")
-        diff_set = set()
-        if isinstance(diff_list, list):
-            for entry in diff_list:
-                if isinstance(entry, str):
-                    for tok in entry.split(";"):
-                        ts = tok.strip()
-                        if ts:
-                            diff_set.add(ts)
-        for k, dv in pdefs.items():
-            if k in cfg and not self._norm_setting_values_equal(cfg[k], dv):
-                diff_set.add(k)
-        for k, dv in mdefs.items():
-            if k in cfg and k not in pdefs and not self._norm_setting_values_equal(cfg[k], dv):
-                diff_set.add(k)
-        for idx, fd in enumerate(fdefs):
-            for k, dv in fd.items():
-                if k in cfg and k not in pdefs and k not in mdefs:
-                    sv = self._filament_slot_value(cfg[k], idx, max(len(fdefs), len(fids), 1), k_var=k_var)
-                    if not self._norm_setting_values_equal(sv, dv):
-                        diff_set.add(k)
-
-        plate_ov = {}
-        obj_ov = {}
-        part_ov = {}
-        child_overrides = {}  # key -> list of child override descriptors
-
-        if ms_root is not None:
-            for i, pl in enumerate(ms_root.findall("plate"), 1):
-                pnum = int(_get_meta(pl, "plater_id", i))
-                pm = self._extract_xml_settings(pl)
-                if pnum == int(plate_num):
-                    plate_ov = pm
-                pname = _get_meta(pl, "plater_name") or ("Plate %d" % pnum)
-                for k, v in pm.items():
-                    child_overrides.setdefault(k, []).append({
-                        "scope": "plate", "plate_num": pnum, "name": pname, "value": v,
-                    })
-
-            for obj_el in ms_root.findall("object"):
-                oid = str(obj_el.get("id") or "")
-                oname = _get_meta(obj_el, "name") or ("Object %s" % oid)
-                om = self._extract_xml_settings(obj_el)
-                if object_id is not None and str(object_id) == oid:
-                    obj_ov = om
-                for k, v in om.items():
-                    child_overrides.setdefault(k, []).append({
-                        "scope": "object", "object_id": oid, "name": oname, "value": v,
-                    })
-                for pt_el in obj_el.findall("part"):
-                    spid = str(pt_el.get("id") or "")
-                    ptname = _get_meta(pt_el, "name") or ("%s / Part %s" % (oname, spid))
-                    ptm = self._extract_xml_settings(pt_el)
-                    if object_id is not None and str(object_id) == oid and part_id is not None and str(part_id) == spid:
-                        part_ov = ptm
-                    for k, v in ptm.items():
-                        child_overrides.setdefault(k, []).append({
-                            "scope": "part", "object_id": oid, "part_id": spid, "name": ptname, "value": v,
-                        })
-
-        filaments_info = []
-        for idx in range(n_fil):
-            filaments_info.append({
-                "index": idx,
-                "slot_num": idx + 1,
-                "color": (fcols[idx] if idx < len(fcols) else "#888888") or "#888888",
-                "type": (ftypes[idx] if idx < len(ftypes) else "PLA") or "PLA",
-                "name": (fids[idx] if idx < len(fids) else ("Filament %d" % (idx + 1))) or ("Filament %d" % (idx + 1)),
-            })
-
-        return {
-            "ok": True,
-            "preset_id": str(cfg.get("print_settings_id") or ""),
-            "printer_settings_id": str(cfg.get("printer_settings_id") or ""),
-            "preset_defaults": combined_defaults,
-            "project": cfg,
-            "project_modified": sorted(diff_set),
-            "plate_num": int(plate_num),
-            "plate": plate_ov,
-            "object_id": str(object_id) if object_id is not None else None,
-            "object": obj_ov,
-            "part_id": str(part_id) if part_id is not None else None,
-            "part": part_ov,
-            "child_overrides": child_overrides,
-            "filaments": filaments_info,
-        }
+        return slicer_settings_ops.get_effective_slicer_state(
+            self,
+            plate_num=plate_num,
+            object_id=object_id,
+            part_id=part_id,
+            preset_defaults=preset_defaults,
+            filament_defaults=filament_defaults,
+            machine_defaults=machine_defaults,
+        )
 
     def update_slicer_settings(
         self,
@@ -3124,236 +2786,21 @@ class PlateWorkingSession:
         defer_disk=True,
     ):
         """Patch slicer settings at project, plate, object, or part scope with Undo/Redo & diff tracking."""
-        if not isinstance(settings, dict) or not settings:
-            raise ValueError("settings must be a non-empty JSON object")
-        _, _, _, ms_root, cfg = self._read_xml_state()
-        cfg = dict(cfg) if isinstance(cfg, dict) else {}
-        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)] if ms_root is not None else []
-
-        eff_scope = str(scope or "").strip().lower()
-        if not eff_scope:
-            if object_id is not None and str(object_id).strip():
-                eff_scope = "part" if (part_id is not None and str(part_id).strip()) else "object"
-            else:
-                eff_scope = "project"
-
-        if eff_scope not in ("project", "plate", "object", "part"):
-            raise ValueError("unsupported settings scope: %r" % eff_scope)
-
-        # Fail-closed validation across ALL keys before mutating XML or project config
-        for k, v in settings.items():
-            ks = str(k).strip()
-            if not ks:
-                continue
-            self._validate_slicer_setting_write(ks, v, eff_scope)
-
-        if eff_scope in ("plate", "object", "part"):
-            el = self._find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)
-            updated_keys = []
-            for k, v in settings.items():
-                ks = str(k).strip()
-                if not ks:
-                    continue
-                if v is None:
-                    _del_meta(el, ks)
-                else:
-                    _set_meta(el, ks, str(v))
-                updated_keys.append(ks)
-            inv_plates = [int(plate_num)] if eff_scope == "plate" else (plate_nums or None)
-            rev = self._commit_xml(
-                "Update %s settings (%d)" % (eff_scope, len(updated_keys)),
-                ms_root=ms_root,
-                invalidate_plates=inv_plates,
-                defer_disk=defer_disk,
-                structural=False,
-            )
-            return {
-                "ok": True,
-                "scope": eff_scope,
-                "plate_num": int(plate_num) if eff_scope == "plate" else None,
-                "object_id": str(object_id) if object_id is not None else None,
-                "part_id": str(part_id) if part_id is not None else None,
-                "updated_keys": updated_keys,
-                "revision": rev,
-            }
-
-        pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
-        fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
-        mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
-        fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
-        fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
-        n_fils = max(len(fids), len(fcols), len(fdefs))
-        k_var = self._detect_filament_variant_factor(cfg, n_fils)
-
-        fil_key_set = set()
-        for fd in fdefs:
-            fil_key_set.update(fd.keys())
-
-        def _classify_key(ks):
-            if ks in pdefs:
-                return "process"
-            if ks in fil_key_set:
-                return "filament"
-            if ks in mdefs:
-                return "machine"
-            if (ks.startswith("filament_") or ks.startswith("nozzle_temperature")
-                    or "_plate_temp" in ks or ks.startswith("bed_temperature")
-                    or ks.startswith("fan_") or ks.startswith("chamber_temperature")):
-                return "filament"
-            if ks.startswith(("machine_", "retract", "z_hop", "nozzle_", "deretract", "wipe")):
-                return "machine"
-            return "process"
-
-        # different_settings_to_system layout: [process_diffs, fil_0_diffs, ..., fil_N-1_diffs, machine_diffs]
-        raw_diffs = list(cfg.get("different_settings_to_system") or [])
-        need_len = max(len(raw_diffs), 2 + n_fils if (n_fils > 0 or mdefs) else 1)
-        while len(raw_diffs) < need_len:
-            raw_diffs.append("")
-        diff_sets = [
-            {x.strip() for x in str(entry or "").split(";") if x.strip()}
-            for entry in raw_diffs
-        ]
-        mach_slot = len(diff_sets) - 1
-
-        updated_keys = []
-        for k, v in settings.items():
-            ks = str(k).strip()
-            if not ks:
-                continue
-            cat = _classify_key(ks)
-            existing = cfg.get(ks)
-            if v is None:
-                # Reset restores true preset default and NEVER deletes the key via cfg.pop(ks, None)
-                if cat == "process" and ks in pdefs:
-                    dv = pdefs[ks]
-                    if isinstance(existing, list) and existing and not isinstance(dv, list):
-                        cfg[ks] = [str(dv)] * len(existing)
-                    else:
-                        cfg[ks] = list(dv) if isinstance(dv, list) else dv
-                elif cat == "filament" and ks in fil_key_set:
-                    restored = []
-                    slot_count = max(n_fils, len(fdefs), 1)
-                    use_kvar = k_var if (isinstance(existing, list) and k_var > 1 and len(existing) == slot_count * k_var) else 1
-                    for idx in range(slot_count):
-                        fd = fdefs[idx] if idx < len(fdefs) else (fdefs[0] if fdefs else {})
-                        if ks in fd:
-                            dv = fd[ks]
-                            if use_kvar > 1:
-                                vals_i = [str(x) for x in dv] if isinstance(dv, list) else [str(dv)]
-                                while len(vals_i) < use_kvar:
-                                    vals_i.append(vals_i[-1] if vals_i else "")
-                                restored.extend(vals_i[:use_kvar])
-                            else:
-                                restored.append(self._first_scalar(dv))
-                        elif isinstance(existing, list) and idx < len(existing):
-                            restored.append(str(existing[idx]))
-                    if restored:
-                        cfg[ks] = restored
-                elif cat == "machine" and ks in mdefs:
-                    dv = mdefs[ks]
-                    if isinstance(dv, list):
-                        if isinstance(existing, list) and existing:
-                            n_ext = len(existing)
-                            vals_m = [str(x) for x in dv]
-                            while len(vals_m) < n_ext:
-                                vals_m.append(vals_m[-1] if vals_m else "")
-                            cfg[ks] = vals_m[:n_ext]
-                        else:
-                            cfg[ks] = list(dv)
-                    else:
-                        cfg[ks] = dv
-                for ds in diff_sets:
-                    ds.discard(ks)
-            else:
-                # Preserve Bambu 2.9 list shape when updating list-typed process/filament/machine keys
-                if not isinstance(v, list) and isinstance(existing, list) and existing:
-                    written = [str(v)] * len(existing)
-                elif not isinstance(v, list) and cat == "process" and isinstance(pdefs.get(ks), list) and pdefs[ks]:
-                    written = [str(v)] * len(pdefs[ks])
-                elif not isinstance(v, list) and cat == "filament" and any(isinstance(fd.get(ks), list) for fd in fdefs):
-                    written = [str(v)] * max(1, n_fils)
-                elif isinstance(v, list) and cat == "process" and isinstance(existing, list) and len(v) == 1 and len(existing) > 1:
-                    written = [str(v[0])] * len(existing)
-                else:
-                    written = [str(x) for x in v] if isinstance(v, list) else v
-                cfg[ks] = written
-
-                if cat == "process":
-                    if ks in pdefs and self._norm_setting_values_equal(written, pdefs[ks]):
-                        diff_sets[0].discard(ks)
-                    else:
-                        diff_sets[0].add(ks)
-                elif cat == "filament":
-                    diff_sets[0].discard(ks)
-                    slot_count = max(n_fils, 1)
-                    for idx in range(slot_count):
-                        slot_i = 1 + idx
-                        if slot_i >= len(diff_sets):
-                            break
-                        sv = self._filament_slot_value(written, idx, slot_count, k_var=k_var)
-                        fd = fdefs[idx] if idx < len(fdefs) else {}
-                        if ks in fd and self._norm_setting_values_equal(sv, fd[ks]):
-                            diff_sets[slot_i].discard(ks)
-                        else:
-                            diff_sets[slot_i].add(ks)
-                else:
-                    diff_sets[0].discard(ks)
-                    if ks in mdefs and self._norm_setting_values_equal(written, mdefs[ks]):
-                        diff_sets[mach_slot].discard(ks)
-                    else:
-                        diff_sets[mach_slot].add(ks)
-            updated_keys.append(ks)
-
-        cfg["different_settings_to_system"] = [";".join(sorted(ds)) for ds in diff_sets]
-
-        rev = self._commit_xml(
-            "Update slicer settings (%d key%s)" % (len(updated_keys), "" if len(updated_keys) == 1 else "s"),
-            cfg=cfg,
-            invalidate_plates=plate_nums or None,
+        return slicer_settings_ops.update_slicer_settings(
+            self,
+            settings,
+            object_id=object_id,
+            scope=scope,
+            plate_num=plate_num,
+            part_id=part_id,
+            preset_defaults=preset_defaults,
+            filament_defaults=filament_defaults,
+            machine_defaults=machine_defaults,
             defer_disk=defer_disk,
-            structural=False,
         )
-        return {"ok": True, "scope": "project", "updated_keys": updated_keys, "revision": rev}
 
     def apply_process_preset(self, preset_name, resolved_defaults, keep_overrides=True, defer_disk=True):
         """Switch the project's base process preset while optionally preserving modified keys."""
-        if not preset_name or not isinstance(resolved_defaults, dict) or not resolved_defaults:
-            raise ValueError("preset_name and non-empty resolved_defaults are required")
-        _, _, _, ms_root, cfg = self._read_xml_state()
-        cfg = dict(cfg) if isinstance(cfg, dict) else {}
-        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)] if ms_root is not None else []
-
-        diff_list = list(cfg.get("different_settings_to_system") or [""])
-        kept = set()
-        if keep_overrides and diff_list:
-            kept = {x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()}
-
-        applied_count = 0
-        for k, v in resolved_defaults.items():
-            if keep_overrides and k in kept:
-                continue
-            cfg[k] = v
-            applied_count += 1
-
-        cfg["print_settings_id"] = str(preset_name)
-        if not keep_overrides:
-            diff_list[0] = ""
-        else:
-            # Drop any kept key that now matches the new preset default
-            diff_list[0] = ";".join(sorted(k for k in kept if k not in resolved_defaults or str(cfg.get(k)) != str(resolved_defaults[k])))
-        cfg["different_settings_to_system"] = diff_list
-
-        rev = self._commit_xml(
-            "Switch preset to %s" % preset_name,
-            cfg=cfg,
-            invalidate_plates=plate_nums or None,
-            defer_disk=defer_disk,
-            structural=False,
+        return slicer_settings_ops.apply_process_preset(
+            self, preset_name, resolved_defaults, keep_overrides=keep_overrides, defer_disk=defer_disk,
         )
-        return {
-            "ok": True,
-            "preset_id": str(preset_name),
-            "applied_keys": applied_count,
-            "kept_overrides": sorted(kept) if keep_overrides else [],
-            "revision": rev,
-        }

@@ -239,24 +239,24 @@ def _remap_exported_plate_num(out_abs, src_pnum, dst_pnum):
             pass
 
 
-def _import_slicer_catalog():
-    """Import canonical workspace.slicer_catalog SSOT (with repo-relative fallback when run directly)."""
+def _import_core_modules():
+    """Import canonical bambu_core leaf modules (with repo-relative fallback when run directly)."""
     try:
-        from workspace import slicer_catalog as ws_sc
-        return ws_sc
+        from bambu_core import bambu_profiles, printer_specs, threemf
+        return bambu_profiles, printer_specs, threemf
     except ImportError:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
-        from workspace import slicer_catalog as ws_sc
-        return ws_sc
+        from bambu_core import bambu_profiles, printer_specs, threemf
+        return bambu_profiles, printer_specs, threemf
 
 
-_ws_slicer_catalog = _import_slicer_catalog()
-_bambu_system_profile_dir = _ws_slicer_catalog.bambu_system_profile_dir
-_index_bambu_presets = _ws_slicer_catalog.index_bambu_presets
-_resolve_bambu_preset_raw = _ws_slicer_catalog.resolve_bambu_preset_raw
-_load_bambu_preset_chain = _ws_slicer_catalog.load_bambu_preset_chain
+_core_profiles, _core_printers, _core_threemf = _import_core_modules()
+_bambu_system_profile_dir = _core_profiles.bambu_system_profile_dir
+_index_bambu_presets = _core_profiles.index_bambu_presets
+_resolve_bambu_preset_raw = _core_profiles.resolve_bambu_preset_raw
+_load_bambu_preset_chain = _core_profiles.load_bambu_preset_chain
 
 
 def _write_flattened_bambu_preset(sys_dir, kind, preset_name, out_path, extra_overrides=None):
@@ -276,24 +276,8 @@ def _write_flattened_bambu_preset(sys_dir, kind, preset_name, out_path, extra_ov
     return out_path
 
 
-def _import_workspace_modules():
-    """Lazily import workspace.threemf and workspace.plate_ops (repo-relative fallback if needed)."""
-    try:
-        from workspace import plate_ops, threemf
-        return threemf, plate_ops
-    except ImportError:
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        try:
-            from workspace import plate_ops, threemf
-            return threemf, plate_ops
-        except ImportError:
-            return None, None
-
-
 def _fallback_validate_3mf_zip(path):
-    """Minimal fail-closed ZIP safety check when workspace.threemf is unavailable."""
+    """Minimal fail-closed ZIP safety check when bambu_core.threemf is unavailable."""
     ap = os.path.abspath(os.path.expanduser(path))
     if not os.path.isfile(ap) or not zipfile.is_zipfile(ap):
         raise SlicerError("not a valid .3mf ZIP archive: %s" % path, exit_code=64)
@@ -371,26 +355,12 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     return cfg, n_slots
 
 
-def _import_printers_module():
-    """Import canonical workspace.printers SSOT (with repo-relative fallback when run directly)."""
-    try:
-        from workspace import printers as ws_printers
-        return ws_printers
-    except ImportError:
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        if repo_root not in sys.path:
-            sys.path.insert(0, repo_root)
-        from workspace import printers as ws_printers
-        return ws_printers
-
-
-_ws_printers = _import_printers_module()
-normalize_printer_model = _ws_printers.normalize_printer_model
+normalize_printer_model = _core_printers.normalize_printer_model
 
 
 def resolve_machine_preset_for_model(printer_model, nozzle_mm="0.4", sys_dir=None):
     """Resolve `(preset_name, json_path)` in Bambu Studio's bundled system machine profiles."""
-    prefix = _ws_printers.slicer_machine_name_for_model(printer_model)
+    prefix = _core_printers.slicer_machine_name_for_model(printer_model)
     if not prefix:
         return None, None
     sdir = sys_dir or _bambu_system_profile_dir()
@@ -420,7 +390,7 @@ def resolve_process_preset_for_model(printer_model, orig_print_id=None, nozzle_m
     if not mach_name:
         return None, None
     p_idx = _index_bambu_presets(sdir, "process")
-    proc_tag = _ws_printers.process_preset_tag_for_model(printer_model)
+    proc_tag = _core_printers.process_preset_tag_for_model(printer_model)
 
     def _compat(doc):
         comp = doc.get("compatible_printers")
@@ -463,7 +433,7 @@ def resolve_filament_preset_for_model(printer_model, orig_fil_id=None, material=
     if not mach_name:
         return None, None
     f_idx = _index_bambu_presets(sdir, "filament")
-    fil_tag = _ws_printers.filament_preset_tag_for_model(printer_model)
+    fil_tag = _core_printers.filament_preset_tag_for_model(printer_model)
 
     def _compat(doc):
         if str(doc.get("instantiation", "true")).lower() == "false":
@@ -573,7 +543,7 @@ def _is_stale_runtime_machine_key(key):
 
 
 _PROTECTED_RETARGET_MACHINE_KEYS = (
-    _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    _core_profiles.PROTECTED_HARDWARE_KEYS
     | _MACHINE_CHAIN_SKIP_KEYS
     | frozenset({
         "printer_extruder_id", "printer_extruder_variant",
@@ -586,7 +556,7 @@ _PROTECTED_RETARGET_MACHINE_KEYS = (
 
 _RETARGET_SKIP_PROCESS_KEYS = (
     _MACHINE_CHAIN_SKIP_KEYS
-    | _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    | _core_profiles.PROTECTED_HARDWARE_KEYS
     | frozenset({
         "different_settings_to_system", "print_extruder_id", "print_extruder_variant",
         "filament_colour", "filament_type", "filament_vendor", "filament_ids",
@@ -598,7 +568,7 @@ _RETARGET_SKIP_PROCESS_KEYS = (
 
 _RETARGET_SKIP_FILAMENT_KEYS = (
     _MACHINE_CHAIN_SKIP_KEYS
-    | _ws_slicer_catalog.PROTECTED_HARDWARE_KEYS
+    | _core_profiles.PROTECTED_HARDWARE_KEYS
     | frozenset({
         "different_settings_to_system", "filament_settings_id", "filament_id",
         "filament_ids", "filament_colour", "default_filament_colour",
@@ -653,7 +623,7 @@ def _norm_setting_values_equal(a, b):
 
 def _clamp_thermal_value(key, val, target_model):
     """Clamp thermal setting values to target printer's PRINTER_MODEL_CAPABILITIES limits."""
-    caps = _ws_printers.PRINTER_MODEL_CAPABILITIES.get(target_model) or {}
+    caps = _core_printers.PRINTER_MODEL_CAPABILITIES.get(target_model) or {}
     if not caps or val is None:
         return val
     max_c = None
@@ -946,8 +916,8 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
 
         if mchain.get("printer_model"):
             new_cfg["printer_model"] = mchain["printer_model"]
-        elif _ws_printers.slicer_machine_name_for_model(target_model):
-            new_cfg["printer_model"] = _ws_printers.slicer_machine_name_for_model(target_model)
+        elif _core_printers.slicer_machine_name_for_model(target_model):
+            new_cfg["printer_model"] = _core_printers.slicer_machine_name_for_model(target_model)
         if mach_name:
             new_cfg["printer_settings_id"] = mach_name
         if mchain.get("printer_extruder_id"):
@@ -1051,7 +1021,7 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     if "bed_exclude_area" in mchain:
         new_cfg["bed_exclude_area"] = list(mchain["bed_exclude_area"])
     elif exclude_mm is not None:
-        ex0, ey0, ex1, ey1 = _ws_printers.resolve_exclude_mm(exclude_mm)
+        ex0, ey0, ex1, ey1 = _core_printers.resolve_exclude_mm(exclude_mm)
         if ex1 > ex0 + 0.1 and ey1 > ey0 + 0.1:
             sx0, sy0 = _format_num_str(ex0), _format_num_str(ey0)
             sx1, sy1 = _format_num_str(ex1), _format_num_str(ey1)
@@ -1110,19 +1080,8 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
                         overrides["3D/3dmodel.model"] = new_mxml
         except Exception:
             pass
-    _, plate_ops = _import_workspace_modules()
     try:
-        if plate_ops is not None and hasattr(plate_ops, "_atomic_rewrite_3mf"):
-            plate_ops._atomic_rewrite_3mf(path, retargeted_path, overrides)
-        else:
-            with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(
-                retargeted_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
-            ) as zout:
-                for info in zin.infolist():
-                    if info.filename in overrides:
-                        zout.writestr(info.filename, overrides[info.filename], compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
-                    else:
-                        zout.writestr(info.filename, zin.read(info.filename), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
+        _core_threemf.atomic_rewrite_3mf(path, retargeted_path, overrides)
     except Exception:
         return path, load_settings
 
@@ -1220,7 +1179,7 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
         orig_fid = orig_fil_ids[idx] if (orig_fil_ids and idx < len(orig_fil_ids)) else None
         src_fchain = _load_bambu_preset_chain(sys_dir, "filament", orig_fid) if orig_fid else {}
         if not src_fchain and orig_fid:
-            src_fchain = _ws_slicer_catalog.resolve_filament_preset(orig_fid)
+            src_fchain = _core_profiles.resolve_filament_preset(orig_fid)
 
         slot_keys = set(_parse_diff_slot(diff_list, 1 + idx))
         if src_fchain:
@@ -1442,7 +1401,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
 
     1. Validates .3mf ZIP safety (zip-slip, symlinks, size bounds, 3D/3dmodel.model).
     2. Validates embedded `curr_bed_type` (and optional `expected_bed_type`) against canonical
-       `workspace.plate_ops.BED_TYPES` so non-canonical UI labels fail closed (`exit_code=64`)
+       `bambu_core.bambu_profiles.BED_TYPES` so non-canonical UI labels fail closed (`exit_code=64`)
        instead of silently falling back to BambuStudio's 35 C Cool Plate.
     3. Sanitizes contiguous plate IDs and promotes minimal/generic .3mf files into full Bambu
        Studio projects inside `work_dir`.
@@ -1451,20 +1410,16 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
     if not os.path.isfile(path):
         raise SlicerError("no such file: %s" % path, exit_code=64)
 
-    threemf, plate_ops = _import_workspace_modules()
-    valid_bed_types = (set(plate_ops.BED_TYPES) | CLI_EXTRA_BED_TYPES) if plate_ops is not None else None
+    valid_bed_types = set(_core_profiles.BED_TYPES) | CLI_EXTRA_BED_TYPES
     if expected_bed_type:
         _validate_bed_type_value(expected_bed_type, valid_bed_types, "expected_bed_type")
 
     is_3mf = str(path).lower().endswith(".3mf")
     if is_3mf:
-        if threemf is not None:
-            try:
-                threemf.validate_3mf_zip(path)
-            except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
-                raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
-        else:
-            _fallback_validate_3mf_zip(path)
+        try:
+            _core_threemf.validate_3mf_zip(path)
+        except (_core_threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+            raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
 
         try:
             with zipfile.ZipFile(path, "r") as zin:
@@ -1544,25 +1499,17 @@ def _validate_3mf_input(path):
     """Fail-closed .3mf ZIP safety check before reading any archive entries."""
     if not str(path).lower().endswith(".3mf"):
         return
-    threemf, _ = _import_workspace_modules()
-    if threemf is not None:
-        try:
-            threemf.validate_3mf_zip(path)
-        except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
-            raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
-    else:
-        _fallback_validate_3mf_zip(path)
+    try:
+        _core_threemf.validate_3mf_zip(path)
+    except (_core_threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+        raise SlicerError("invalid .3mf archive: %s" % exc, exit_code=64)
 
 
 def verify_sliced_bed_type(gcode_3mf_path, expected_bed_type, plate_num=1):
     """Fail closed (`exit_code=6`) if sliced G-code emitted a missing or different bed type than requested."""
     if not expected_bed_type:
         return None, None
-    threemf, _ = _import_workspace_modules()
-    if threemf is not None:
-        actual_bed, actual_temp = threemf.read_gcode_bed_type(gcode_3mf_path, plate_num=plate_num)
-    else:
-        actual_bed, actual_temp = None, None
+    actual_bed, actual_temp = _core_threemf.read_gcode_bed_type(gcode_3mf_path, plate_num=plate_num)
     if not actual_bed:
         raise SlicerError(
             "Slicer output missing curr_bed_type metadata (requested %s)" % expected_bed_type,

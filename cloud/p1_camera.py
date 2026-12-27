@@ -54,8 +54,8 @@ def camera_protocol_for_model(model):
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
-    from workspace import printers as _ws_printers
-    return _ws_printers.camera_protocol_for_model(model)
+    from bambu_core import printer_specs as _printer_specs
+    return _printer_specs.camera_protocol_for_model(model)
 
 
 def build_rtsps_url(ip, code, port=RTSPS_PORT, cam="liveview", user="bblp"):

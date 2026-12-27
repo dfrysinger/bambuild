@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-build & CI public-repository hygiene guard (CHK-01 / I6).
 
-Scans workspace/, gui/, docs/, and tests/ in bam-agent for accidental personal
+Scans bambu_core/, workspace/, gui/, docs/, and tests/ in bam-agent for accidental personal
 paths, Tailscale hostnames, personal smart-plug entity IDs, host hardware model
 names, or raw secrets/tokens. Exits 0 when clean, 1 on any violation.
 Run with `--self-test` to prove a synthetic violation fails closed.
@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-SCAN_DIRS = ("workspace", "gui", "docs", "tests")
+SCAN_DIRS = ("bambu_core", "workspace", "gui", "docs", "tests")
 TEXT_EXTS = {
     ".py", ".js", ".mjs", ".html", ".css", ".md", ".json", ".txt", ".sh", ".yml", ".yaml", ".webmanifest",
 }
@@ -90,7 +90,7 @@ def main(argv=None):
         for rel, lineno, rule, snippet in hits:
             print(f"HYGIENE_FAIL {rel}:{lineno} [{rule}] matched {snippet!r}", file=sys.stderr)
         return 1
-    print("HYGIENE_PASS: zero violations across workspace/, gui/, docs/, tests/")
+    print("HYGIENE_PASS: zero violations across bambu_core/, workspace/, gui/, docs/, tests/")
     return 0
 
 
