@@ -216,13 +216,13 @@ export function isFullWidthWidget(field) {
 export function bindFieldControlEvents(container, { getField, getValue, onCommit, onOpenCodeEditor }) {
   if (!container) return;
 
-  const commitNum = (key, rawVal, isInt, field) => {
+  const commitNum = (key, rawVal, isInt, field, el) => {
     let n = Number(rawVal);
     if (!Number.isFinite(n)) return;
     if (field?.min != null) n = Math.max(Number(field.min), n);
     if (field?.max != null) n = Math.min(Number(field.max), n);
     const out = isInt ? String(Math.round(n)) : String(Number(n.toFixed(4)));
-    onCommit(key, out);
+    onCommit(key, out, el);
   };
 
   container.addEventListener('change', (e) => {
@@ -233,11 +233,11 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     const field = getField(key);
 
     if (el.classList.contains('ss-inp-bool')) {
-      onCommit(key, el.checked ? '1' : '0');
+      onCommit(key, el.checked ? '1' : '0', el);
     } else if (el.classList.contains('ss-select')) {
-      onCommit(key, el.value);
+      onCommit(key, el.value, el);
     } else if (el.classList.contains('ss-inp-num')) {
-      commitNum(key, el.value, el.dataset.int === '1', field);
+      commitNum(key, el.value, el.dataset.int === '1', field, el);
     } else if (el.classList.contains('ss-inp-pct') || el.classList.contains('ss-range')) {
       const n = Math.max(field?.min ?? 0, Math.min(field?.max ?? 100, Number(el.value) || 0));
       const row = el.closest('.ss-pct-wrap');
@@ -247,12 +247,12 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
         if (rng && rng !== el) rng.value = String(n);
         if (num && num !== el) num.value = String(n);
       }
-      onCommit(key, `${Number(n.toFixed(2))}%`);
+      onCommit(key, `${Number(n.toFixed(2))}%`, el);
     } else if (el.classList.contains('ss-inp-fop') || el.classList.contains('ss-inp-str')) {
-      onCommit(key, el.value.trim());
+      onCommit(key, el.value.trim(), el);
     } else if (el.classList.contains('ss-inp-arr')) {
       const count = Number(el.dataset.count) || 1;
-      const cur = getValue(key);
+      const cur = getValue(key, el);
       const next = Array.isArray(cur) ? cur.map(String) : new Array(count).fill(normalizeScalar(cur));
       while (next.length < count) next.push(next[0] ?? '0');
       const idx = Number(el.dataset.idx) || 0;
@@ -266,16 +266,16 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
         }
       }
       next[idx] = v;
-      onCommit(key, next);
+      onCommit(key, next, el);
     } else if (el.classList.contains('ss-inp-mat')) {
       const total = Number(el.dataset.total) || 1;
-      const cur = getValue(key);
+      const cur = getValue(key, el);
       const next = Array.isArray(cur) ? cur.map(String) : new Array(total).fill('0');
       while (next.length < total) next.push('0');
       const idx = Number(el.dataset.idx) || 0;
       const n = Math.max(0, Math.min(900, Math.round(Number(el.value) || 0)));
       next[idx] = String(n);
-      onCommit(key, next);
+      onCommit(key, next, el);
     }
   });
 
@@ -295,7 +295,7 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
     const field = getField(key);
 
     if (btn.classList.contains('ss-seg-btn')) {
-      onCommit(key, btn.dataset.val ?? '');
+      onCommit(key, btn.dataset.val ?? '', btn);
       return;
     }
     if (btn.classList.contains('ss-step-btn')) {
@@ -303,27 +303,27 @@ export function bindFieldControlEvents(container, { getField, getValue, onCommit
       const step = Number(btn.dataset.step) || 1;
       const isInt = btn.dataset.int === '1';
       const inp = btn.closest('.ss-num-wrap')?.querySelector('.ss-inp-num');
-      const cur = Number(inp?.value ?? normalizeScalar(getValue(key)));
+      const cur = Number(inp?.value ?? normalizeScalar(getValue(key, btn)));
       const base = Number.isFinite(cur) ? cur : 0;
       const next = Number((base + dir * step).toFixed(4));
       if (inp) inp.value = String(isInt ? Math.round(next) : next);
-      commitNum(key, next, isInt, field);
+      commitNum(key, next, isInt, field, btn);
       return;
     }
     if (btn.classList.contains('ss-mat-scale')) {
       const factor = Number(btn.dataset.factor) || 1;
-      const cur = getValue(key);
+      const cur = getValue(key, btn);
       if (!Array.isArray(cur) || !cur.length) return;
       const next = cur.map((x) => {
         const n = Number(x);
         if (!Number.isFinite(n) || n <= 0) return '0';
         return String(Math.max(0, Math.min(900, Math.round(n * factor))));
       });
-      onCommit(key, next);
+      onCommit(key, next, btn);
       return;
     }
     if (btn.classList.contains('ss-code-edit')) {
-      onOpenCodeEditor?.(field, normalizeScalar(getValue(key)));
+      onOpenCodeEditor?.(field, normalizeScalar(getValue(key, btn)), btn);
     }
   });
 }

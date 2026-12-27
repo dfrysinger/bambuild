@@ -3533,7 +3533,7 @@ class WorkspaceHub:
         scope = body.get("scope")
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            pn = int(pl["plate_num"])
+            pn = int(body.get("plate_num") or pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
             preset_id = str((cfg or {}).get("print_settings_id") or "")
         pdefs = slicer_catalog.resolve_process_preset(preset_id) if preset_id else {}
