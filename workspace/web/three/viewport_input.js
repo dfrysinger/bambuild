@@ -211,7 +211,9 @@ export function bindViewportInput() {
     const SNAP_ALIGN = 2.2;
     const guideY = Math.max(0.25, dMinY + 0.25);
 
+    const enforceCollision = Boolean(this.buildPlateMode);
     const wouldCollide = (tx, tz) => {
+      if (!enforceCollision) return false;
       const cMinX = dMinX + tx, cMaxX = dMaxX + tx;
       const cMinZ = dMinZ + tz, cMaxZ = dMaxZ + tz;
       for (const ob of otherBoxes) {
@@ -223,39 +225,41 @@ export function bindViewportInput() {
       return false;
     };
 
-    // Pass 1: Collision avoidance (smooth bumper push-out along shallower penetration axis; slides cleanly along walls)
+    // Pass 1: AABB collision avoidance — ONLY on Print Build Plate (never block interlocking parts in Assembly View!)
     let contactGuideX = null;
     let contactGuideZ = null;
-    for (let iter = 0; iter < 2; iter += 1) {
-      let pushed = false;
-      for (const ob of otherBoxes) {
-        if (ob.initialOverlap) continue;
-        const cMinX = dMinX + dx, cMaxX = dMaxX + dx, cMidX = dMidX + dx;
-        const cMinZ = dMinZ + dz, cMaxZ = dMaxZ + dz, cMidZ = dMidZ + dz;
-        const ovX = Math.min(cMaxX, ob.maxX + clearance) - Math.max(cMinX, ob.minX - clearance);
-        const ovZ = Math.min(cMaxZ, ob.maxZ + clearance) - Math.max(cMinZ, ob.minZ - clearance);
-        if (ovX > 0.02 && ovZ > 0.02) {
-          pushed = true;
-          if (ovX <= ovZ) {
-            if (cMidX < ob.midX) {
-              dx = (ob.minX - clearance) - dMaxX;
-              contactGuideX = { x: ob.minX - clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
+    if (enforceCollision) {
+      for (let iter = 0; iter < 2; iter += 1) {
+        let pushed = false;
+        for (const ob of otherBoxes) {
+          if (ob.initialOverlap) continue;
+          const cMinX = dMinX + dx, cMaxX = dMaxX + dx, cMidX = dMidX + dx;
+          const cMinZ = dMinZ + dz, cMaxZ = dMaxZ + dz, cMidZ = dMidZ + dz;
+          const ovX = Math.min(cMaxX, ob.maxX + clearance) - Math.max(cMinX, ob.minX - clearance);
+          const ovZ = Math.min(cMaxZ, ob.maxZ + clearance) - Math.max(cMinZ, ob.minZ - clearance);
+          if (ovX > 0.02 && ovZ > 0.02) {
+            pushed = true;
+            if (ovX <= ovZ) {
+              if (cMidX < ob.midX) {
+                dx = (ob.minX - clearance) - dMaxX;
+                contactGuideX = { x: ob.minX - clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
+              } else {
+                dx = (ob.maxX + clearance) - dMinX;
+                contactGuideX = { x: ob.maxX + clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
+              }
             } else {
-              dx = (ob.maxX + clearance) - dMinX;
-              contactGuideX = { x: ob.maxX + clearance * 0.5, z0: Math.min(cMinZ, ob.minZ) - 4, z1: Math.max(cMaxZ, ob.maxZ) + 4, kind: 'flush' };
-            }
-          } else {
-            if (cMidZ < ob.midZ) {
-              dz = (ob.minZ - clearance) - dMaxZ;
-              contactGuideZ = { z: ob.minZ - clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
-            } else {
-              dz = (ob.maxZ + clearance) - dMinZ;
-              contactGuideZ = { z: ob.maxZ + clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
+              if (cMidZ < ob.midZ) {
+                dz = (ob.minZ - clearance) - dMaxZ;
+                contactGuideZ = { z: ob.minZ - clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
+              } else {
+                dz = (ob.maxZ + clearance) - dMinZ;
+                contactGuideZ = { z: ob.maxZ + clearance * 0.5, x0: Math.min(cMinX, ob.minX) - 4, x1: Math.max(cMaxX, ob.maxX) + 4, kind: 'flush' };
+              }
             }
           }
         }
+        if (!pushed) break;
       }
-      if (!pushed) break;
     }
 
     // Pass 2: Magnetic Face-to-Face & Edge/Centerline Auto-Snap on X and Z independently
@@ -1008,10 +1012,23 @@ export function bindViewportInput() {
         if (!this.buildPlateMode && this.findContactPlaneContext) {
           const cd = this.findContactPlaneContext(nav.dragIds);
           if (cd) {
-            const p0 = raycastWorldPlane(nav.x0, nav.y0, cd.plane);
-            if (p0) {
+            const camDir = new THREE.Vector3();
+            this.camera.getWorldDirection(camDir);
+            const edgeOn = Math.abs(camDir.dot(cd.ctx.planeNormalWorld)) < 0.25;
+            if (edgeOn && nav.startBedPt) {
+              // Viewing a vertical contacting wall edge-on (e.g. TOP view over a clevis/hinge tongue):
+              // raycast onto the horizontal bed plane so movement never blows up, while STILL snapping
+              // along the contacting wall's bolt holes & seams!
               nav.contactDrag = cd;
-              nav.startPlanePt = p0;
+              nav.contactUseBedRay = true;
+              nav.startPlanePt = nav.startBedPt;
+            } else if (!edgeOn) {
+              const p0 = raycastWorldPlane(nav.x0, nav.y0, cd.plane);
+              if (p0) {
+                nav.contactDrag = cd;
+                nav.contactUseBedRay = false;
+                nav.startPlanePt = p0;
+              }
             }
           }
         }
@@ -1019,13 +1036,17 @@ export function bindViewportInput() {
 
       const bypassSnap = Boolean(!nav.isTouch && e.altKey);
       if (nav.contactDrag && nav.startPlanePt) {
-        const curPt = raycastWorldPlane(e.clientX, e.clientY, nav.contactDrag.plane);
+        const curPt = nav.contactUseBedRay
+          ? this._raycastBedPlane(e.clientX, e.clientY)
+          : raycastWorldPlane(e.clientX, e.clientY, nav.contactDrag.plane);
         if (curPt && curPt.distanceTo(nav.startPlanePt) < 1500) {
           const ctx = nav.contactDrag.ctx;
           const deltaW = curPt.clone().sub(nav.startPlanePt);
           const rawU = ctx.initU + deltaW.dot(ctx.uAxisWorld);
           const rawV = ctx.initV + deltaW.dot(ctx.vAxisWorld);
-          const solved = !bypassSnap
+          const rawN = nav.contactUseBedRay ? deltaW.dot(ctx.planeNormalWorld) : 0;
+          const pulledOffWall = nav.contactUseBedRay && Math.abs(rawN) > 2.5;
+          const solved = (!bypassSnap && !pulledOffWall)
             ? ctx.solveSnap(rawU, rawV, 0)
             : { x: rawU, y: rawV, spinDeg: null, segments: [], rings: [], label: '', snapKey: '' };
           const qTotal = (solved.spinDeg != null && Math.abs(solved.spinDeg) > 1e-4)
@@ -1034,7 +1055,9 @@ export function bindViewportInput() {
           const hasRot = (1 - Math.abs(qTotal.w)) > 1e-7;
           const du = solved.x - ctx.initU;
           const dv = solved.y - ctx.initV;
-          const dn = (solved.snapKey || solved.spinDeg != null) ? -ctx.initGap : 0;
+          const dn = pulledOffWall
+            ? rawN
+            : (nav.contactUseBedRay ? 0 : ((solved.snapKey || solved.spinDeg != null) ? -ctx.initGap : 0));
           const dCad = ctx.uAxis.clone().multiplyScalar(du)
             .addScaledVector(ctx.vAxis, dv)
             .addScaledVector(ctx.nBCad, dn);

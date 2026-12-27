@@ -995,9 +995,11 @@ export function findContactingFacePair(dragMeshes, neighborGroups, { maxGapMm = 
         const fb = facesB[j];
         const dot = fa.normalWorld.dot(fb.normalWorld);
         if (dot > minOppDot) continue;
-        // Signed separation along fb's outward normal
-        const sep = Math.abs(fa.pointWorld.clone().sub(fb.pointWorld).dot(fb.normalWorld));
-        if (sep > maxGapMm) continue;
+        // Signed separation along fb's outward normal: must be front-to-front (rejects
+        // back-to-back / floor-brim overlaps where face A sits behind face B's outward normal)
+        const signedSep = fa.pointWorld.clone().sub(fb.pointWorld).dot(fb.normalWorld);
+        if (signedSep < -0.08 || signedSep > maxGapMm) continue;
+        const sep = Math.abs(signedSep);
         // Require 3D face bounding boxes to overlap (within 2.5mm tolerance)
         expandBox.copy(fb.box).expandByScalar(2.5);
         if (!expandBox.intersectsBox(fa.box)) continue;

@@ -745,6 +745,14 @@ export function createAssemblyTools(opts) {
         slideV = alns[0].y;
         lockedHoles = alns[0].count;
       }
+    } else if (profA?.circlesCad?.length === 1 && profB?.circlesCad?.length === 1) {
+      const cA = projectCirclesCad(profA.circlesCad, pB, uAxis, vAxis, qBase, pA);
+      const cB = projectCirclesCad(profB.circlesCad, pB, uAxis, vAxis);
+      if (cA.length === 1 && cB.length === 1 && Math.abs(cA[0].r - cB[0].r) <= 0.35) {
+        slideU = cB[0].u - cA[0].u;
+        slideV = cB[0].v - cA[0].v;
+        lockedHoles = 1;
+      }
     }
 
     const d = pB.clone()
@@ -815,7 +823,9 @@ export function createAssemblyTools(opts) {
     asmView.selectParts(movingIds);
     const msg = mode === 'point'
       ? 'Snapped point-to-point'
-      : (tf.lockedHoles >= 2 ? `Mated faces · locked ${tf.lockedHoles} holes` : 'Mated faces — drag to position');
+      : (tf.lockedHoles >= 2
+        ? `Mated faces · locked ${tf.lockedHoles} holes`
+        : (tf.lockedHoles === 1 ? 'Mated faces · aligned hole' : 'Mated faces — drag to position'));
     await commitAssembleTransforms(payload, msg);
   }
 
