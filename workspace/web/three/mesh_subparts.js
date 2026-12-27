@@ -153,6 +153,79 @@ export function getMeshTopology(geom) {
     if (shellCounts[s] > shellCounts[mainShellId]) mainShellId = s;
   }
 
+  // Precompute crisp planar face clusters (<= 3.5 deg & <= 0.15 mm coplanar) so flat CAD faces
+  // stop cleanly at fillets/chamfers, and curved surfaces (fillets, bores) never bleed into flat walls!
+  const triArea = new Float32Array(nTris);
+  for (let t = 0; t < nTris; t++) {
+    const o0 = t * 9;
+    const ax = arr[o0 + 3] - arr[o0], ay = arr[o0 + 4] - arr[o0 + 1], az = arr[o0 + 5] - arr[o0 + 2];
+    const bx = arr[o0 + 6] - arr[o0], by = arr[o0 + 7] - arr[o0 + 1], bz = arr[o0 + 8] - arr[o0 + 2];
+    triArea[t] = 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+  }
+  const flatFaceId = new Int32Array(nTris);
+  flatFaceId.fill(-1);
+  const flatFaceArea = [];
+  const flatFaceIsFlat = [];
+  const cosPlanar = Math.cos((3.5 * Math.PI) / 180);
+  const cosSharp = Math.cos((18 * Math.PI) / 180);
+  let nextFlat = 0;
+  for (let start = 0; start < nTris; start++) {
+    if (flatFaceId[start] !== -1) continue;
+    const fid = nextFlat++;
+    const snx = fNorm[start * 3], sny = fNorm[start * 3 + 1], snz = fNorm[start * 3 + 2];
+    const oS = start * 9;
+    const spx = arr[oS], spy = arr[oS + 1], spz = arr[oS + 2];
+    flatFaceId[start] = fid;
+    let qh = 0, qt = 0;
+    queue[qt++] = start;
+    let areaSum = 0;
+    let hasSmoothBoundary = false;
+    while (qh < qt) {
+      const t = queue[qh++];
+      areaSum += triArea[t];
+      for (let k = 0; k < 3; k++) {
+        const nt = triAdj[t * 3 + k];
+        if (nt === -1) continue;
+        if (flatFaceId[nt] === fid) continue;
+        const dot = snx * fNorm[nt * 3] + sny * fNorm[nt * 3 + 1] + snz * fNorm[nt * 3 + 2];
+        if (flatFaceId[nt] === -1 && dot >= cosPlanar) {
+          const on = nt * 9;
+          const cx = (arr[on] + arr[on + 3] + arr[on + 6]) / 3;
+          const cy = (arr[on + 1] + arr[on + 4] + arr[on + 7]) / 3;
+          const cz = (arr[on + 2] + arr[on + 5] + arr[on + 8]) / 3;
+          if (Math.abs((cx - spx) * snx + (cy - spy) * sny + (cz - spz) * snz) <= 0.15) {
+            flatFaceId[nt] = fid;
+            queue[qt++] = nt;
+            continue;
+          }
+        }
+        if (dot >= cosSharp) hasSmoothBoundary = true;
+      }
+      const ex = extraAdj.get(t);
+      if (ex) {
+        for (let i = 0; i < ex.length; i++) {
+          const nt = ex[i];
+          if (flatFaceId[nt] === fid) continue;
+          const dot = snx * fNorm[nt * 3] + sny * fNorm[nt * 3 + 1] + snz * fNorm[nt * 3 + 2];
+          if (flatFaceId[nt] === -1 && dot >= cosPlanar) {
+            const on = nt * 9;
+            const cx = (arr[on] + arr[on + 3] + arr[on + 6]) / 3;
+            const cy = (arr[on + 1] + arr[on + 4] + arr[on + 7]) / 3;
+            const cz = (arr[on + 2] + arr[on + 5] + arr[on + 8]) / 3;
+            if (Math.abs((cx - spx) * snx + (cy - spy) * sny + (cz - spz) * snz) <= 0.15) {
+              flatFaceId[nt] = fid;
+              queue[qt++] = nt;
+              continue;
+            }
+          }
+          if (dot >= cosSharp) hasSmoothBoundary = true;
+        }
+      }
+    }
+    flatFaceArea.push(areaSum);
+    flatFaceIsFlat.push(areaSum >= 2.0 || (qt >= 2 && !hasSmoothBoundary));
+  }
+
   const topo = {
     nTris,
     fNorm,
@@ -161,6 +234,9 @@ export function getMeshTopology(geom) {
     shellId,
     shellCounts,
     mainShellId,
+    flatFaceId,
+    flatFaceArea,
+    flatFaceIsFlat,
     minY,
     maxY,
     height: maxY - minY,
@@ -328,7 +404,7 @@ function tryExtractThinBedTab(geom, topo, seedTri, hiddenMask) {
   }
   // Safety: never let a thin-tab extraction consume > 45% of the entire part
   if (tris.length < 3 || tris.length > topo.nTris * 0.45) return null;
-  return { kind: 'tab', label: 'Thin Tab', tris };
+  return { kind: 'tab', label: 'Tab', tris };
 }
 
 /**
@@ -357,8 +433,27 @@ export function pickSubRegionAtTri(geom, seedTri, hiddenMask = null, creaseDeg =
     return { ...tab, canHide: true, seedTri };
   }
 
-  // Level 3: Sharp-crease connected surface patch (universal foundation for painting/coloring/hiding)
-  const cosLim = Math.cos((creaseDeg * Math.PI) / 180);
+  // Level 3A: Crisp planar CAD face (stops cleanly at fillets, chamfers, and creases!)
+  const fid = topo.flatFaceId[seedTri];
+  if (fid >= 0 && topo.flatFaceIsFlat[fid]) {
+    const tris = [];
+    for (let t = 0; t < topo.nTris; t++) {
+      if (topo.flatFaceId[t] === fid && !(hiddenMask && hiddenMask[t])) tris.push(t);
+    }
+    if (tris.length > 0) {
+      return {
+        kind: 'face',
+        label: 'Face',
+        tris,
+        canHide: tris.length < topo.nTris * 0.92,
+        seedTri,
+      };
+    }
+  }
+
+  // Level 3B: Curved / smooth surface patch (fillets, cylindrical bores, organic meshes)
+  // Bounded by sharp creases AND never bleeds across tangents into adjacent large flat faces!
+  const cosLim = Math.cos((Math.min(creaseDeg, 24) * Math.PI) / 180);
   const visited = new Uint8Array(topo.nTris);
   const tris = [];
   const stack = [seedTri];
@@ -374,6 +469,8 @@ export function pickSubRegionAtTri(geom, seedTri, hiddenMask = null, creaseDeg =
     for (let i = 0; i < nbrs.length; i++) {
       const nt = nbrs[i];
       if (visited[nt] || (hiddenMask && hiddenMask[nt])) continue;
+      const nfid = topo.flatFaceId[nt];
+      if (nfid >= 0 && topo.flatFaceIsFlat[nfid]) continue;
       const dot = nx * topo.fNorm[nt * 3] + ny * topo.fNorm[nt * 3 + 1] + nz * topo.fNorm[nt * 3 + 2];
       if (dot >= cosLim) {
         visited[nt] = 1;
@@ -384,7 +481,7 @@ export function pickSubRegionAtTri(geom, seedTri, hiddenMask = null, creaseDeg =
 
   return {
     kind: 'region',
-    label: 'Face Region',
+    label: 'Surface',
     tris,
     canHide: tris.length > 0 && tris.length < topo.nTris * 0.92,
     seedTri,
