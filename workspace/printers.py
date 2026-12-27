@@ -87,6 +87,15 @@ AMS3P_UNIT_ID = 33
 AMS_HT_UNIT_IDS = range(128, 136)
 RACK_SLOT_COUNTS = {6: 9, 7: 7}
 _SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|R[1-9]|A[1-9]|[B-D][1-4])$")
+CANONICAL_AMS_SLOTS = (
+    "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9",
+    "B1", "B2", "B3", "B4",
+    "C1", "C2", "C3", "C4",
+    "D1", "D2", "D3", "D4",
+    "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9",
+    "HT1", "HT2", "HT3", "HT4", "HT5", "HT6", "HT7", "HT8",
+    "EXT",
+)
 _SAFE_CAM_ID_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 CAMERA_LABELS = {
     "liveview": "Chamber",

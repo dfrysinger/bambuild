@@ -698,6 +698,330 @@ class ArchGuardsTest(unittest.TestCase):
             f"Frontend JS exclude_mm empty-array fallback bug found in: {js_excl_bugs}",
         )
 
+    # ==================== GUARD 7: MCP / CLI / HTTP CONTRACT & TOKEN BUDGET ====================
+
+    def test_guard7_mcp_cli_http_contract_and_token_budget(self):
+        import importlib.machinery
+        import importlib.util
+        from workspace import cli_bridge, printers
+
+        def _load_script(mod_name, rel_path):
+            full = os.path.join(REPO_ROOT, rel_path)
+            loader = importlib.machinery.SourceFileLoader(mod_name, full)
+            spec = importlib.util.spec_from_loader(mod_name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+
+        mcp = _load_script("bam_agent_mcp_guard7", "bam-agent-mcp")
+        agentctl = _load_script("agentctl_guard7", "agentctl")
+        real_parser = agentctl.build_parser()
+        bridge_parser = cli_bridge.build_parser()
+
+        # 7a. Token budget ceiling: compact JSON schema <= 24,000 bytes
+        compact_bytes = len(json.dumps(mcp.TOOLS, separators=(",", ":")))
+        self.assertLessEqual(
+            compact_bytes,
+            24_000,
+            f"bam-agent-mcp TOOLS compact schema is {compact_bytes} bytes (budget <= 24,000)",
+        )
+
+        # 7b. Canonical AMS slot SSOT alignment (including R1..R9, A5..A9, HT1..HT8, EXT)
+        self.assertEqual(
+            tuple(mcp.ALL_AMS_SLOTS),
+            tuple(printers.CANONICAL_AMS_SLOTS),
+            "bam-agent-mcp ALL_AMS_SLOTS must match workspace.printers.CANONICAL_AMS_SLOTS",
+        )
+        for sl in mcp.ALL_AMS_SLOTS:
+            self.assertIsNotNone(printers._SLOT_LABEL_RE.fullmatch(sl), f"slot {sl!r} fails _SLOT_LABEL_RE")
+            printers.parse_ams_slot(sl)
+
+        # 7c. Every MCP tool and every enum action builds valid argv accepted by agentctl's real ArgumentParser
+        sample_args_by_tool = {
+            "printer_hms": {},
+            "printer_dry_status": {},
+            "printer_load": {"slot": "A1", "dry_run": True},
+            "printer_unload": {"slot": "A1", "dry_run": True},
+            "printer_file_info": {"file": "/tmp/a.3mf"},
+            "printer_slice": {"file": "/tmp/a.3mf", "plate": 1, "timelapse": True},
+            "printer_lint": {"file": "/tmp/a.gcode.3mf", "plate": 1},
+            "printer_slice_diff": {"old_file": "/tmp/a.gcode.3mf", "new_file": "/tmp/b.gcode.3mf"},
+            "printer_layer_view": {"file": "/tmp/a.gcode.3mf", "layer": 1, "out_path": "/tmp/view.png"},
+            "workspace_open": {"file": "/tmp/a.3mf", "world": "print", "open_browser": False},
+            "workspace_see": {"out_path": "/tmp/see.png", "timeout_s": 2.0},
+            "workspace_render": {"view": "iso", "world": "assembly", "out_path": "/tmp/ren.png"},
+            "workspace_point": {"world": "print", "layer": 2, "view_preset": "top"},
+            "workspace_palette": {"apply": {"p1": {"hex": "#FF0000"}}},
+            "makerworld_info": {"model": "3709942"},
+            "makerworld_download": {"model": "3709942", "out_dir": "/tmp/mw"},
+            "makerworld_parts": {"file": "/tmp/a.3mf"},
+            "makerworld_remix": {"file": "/tmp/a.3mf", "out_path": "/tmp/out.3mf", "picks": ["1:1"]},
+        }
+        action_samples = {
+            "workspace_project": {
+                "details": {},
+                "set_details": {"updates": {"Title": "T"}},
+                "aux": {"path": "Auxiliaries/a.png", "out_path": "/tmp/aux.png"},
+                "put_aux": {"path": "Auxiliaries/a.md", "text": "# Hi"},
+                "delete_aux": {"path": "Auxiliaries/a.md"},
+                "recent": {"auto_start": True},
+                "open": {"path": "/tmp/a.3mf", "open_browser": False},
+                "close": {},
+                "rename": {"name": "NewName"},
+                "revert": {},
+                "fs_list": {"path": "/tmp"},
+                "fs_favorites": {"fav_op": "list"},
+            },
+            "workspace_assembly": {
+                "meta": {},
+                "subparts": {"part_id": "p1"},
+                "features": {"part_id": "p1"},
+                "lay_flat": {"part_id": "p1", "direction": "+z"},
+                "mate_faces": {"moving_part_id": "p1", "target_part_id": "p2"},
+                "hinge_rotate": {"part_ids": ["p1"], "angle_deg": 30},
+                "transform": {"transforms": [{"object_id": "1", "dx_mm": 1}]},
+                "reset": {},
+                "groups": {"groups": []},
+                "hidden_subregions": {"items": []},
+                "color": {"part_ids": ["p1"], "hex": "#112233"},
+            },
+            "workspace_plate": {
+                "list": {},
+                "meta": {},
+                "select": {"plate_id": "pl_1"},
+                "create": {"name": "P2"},
+                "delete": {"plate_id": "pl_1"},
+                "merge": {"source_plate_id": "pl_2", "target_plate_id": "pl_1"},
+                "consolidate": {"plate_ids": ["pl_1"]},
+                "transform": {"transforms": [{"object_id": "1", "dx_mm": 5}]},
+                "lay_flat": {"part_id": "p1", "direction": "-z"},
+                "duplicate": {"part_ids": ["p1"], "count": 2, "dry_run": True},
+                "move_parts": {"part_ids": ["p1"], "target_plate_id": "new"},
+                "visibility": {"part_ids": ["p1"], "hidden": True},
+                "color": {"part_ids": ["p1"], "hex": "#FF0000"},
+                "delete_parts": {"part_ids": ["p1"]},
+                "bed_type": {"bed_type": "Textured PEI Plate"},
+                "prime_tower": {"enabled": True},
+                "violations": {},
+                "autofix": {"repack": True},
+                "undo": {},
+                "redo": {},
+                "flush": {},
+                "slice": {"plate_id": "pl_1"},
+                "slice_cancel": {"cancel_all": True},
+                "slice_prioritize": {"plate_id": "pl_1"},
+                "layer_gcode": {"layer": 1},
+                "settings_get": {"query": "infill"},
+                "settings_set": {"settings": {"layer_height": "0.2"}},
+                "settings_schema": {"scope": "project"},
+                "settings_state": {"plate_id": "pl_1"},
+                "preset": {"preset_id": "0.20mm Standard @BBL X1C"},
+            },
+            "workspace_pins": {
+                "list": {},
+                "add": {"x": 10, "y": 20, "note": "n"},
+                "update": {"pin_id": "P1", "resolved": True},
+                "comment": {"pin_id": "P1", "text": "ok"},
+                "delete": {"pin_id": "P1"},
+            },
+            "fleet_printer": {
+                "list": {},
+                "overview": {"auto_start": True},
+                "capabilities": {},
+                "select": {"printer_id": "p1s"},
+                "status": {"printer_id": "p1s"},
+                "dashboard": {"printer_id": "p1s"},
+                "camera": {"printer_id": "p1s", "out_path": "/tmp/cam.jpg"},
+                "wake": {"printer_id": "p1s"},
+                "cycle_plug": {"printer_id": "p1s"},
+                "auto_power": {"printer_id": "p1s"},
+                "control": {"printer_id": "p1s", "control_action": "light", "on": True},
+                "videos": {"printer_id": "p1s"},
+            },
+            "fleet_filaments": {
+                "list": {},
+                "profiles": {"material": "PLA"},
+                "spool": {"spool": {"id": "s1"}, "spool_op": "toggle"},
+                "ams_override": {"printer_id": "p1s", "slot": "R1", "material": "PLA"},
+            },
+            "fleet_print": {
+                "context": {"plate_id": "pl_1"},
+                "pick_ams": {"slot": "R1", "model_idx": 0},
+                "start": {"plate_id": "pl_1", "mapping": ["R1", "EXT"], "dry_run": True},
+                "cancel": {"printer_id": "p1s"},
+                "dismiss": {"printer_id": "p1s"},
+                "job": {"printer_id": "p1s"},
+                "history": {"limit": 10},
+                "history_detail": {"printer_id": "p1s", "clip_id": "c1"},
+            },
+        }
+
+        for tool in mcp.TOOLS:
+            tname = tool["name"]
+            props = tool["inputSchema"].get("properties") or {}
+            act_prop = props.get("action")
+            if isinstance(act_prop, dict) and "enum" in act_prop:
+                self.assertIn(tname, action_samples, f"Guard7 missing action_samples entry for {tname}")
+                for act in act_prop["enum"]:
+                    self.assertIn(act, action_samples[tname], f"Guard7 missing sample for {tname}.{act}")
+                    call_args = dict(action_samples[tname][act], action=act)
+                    argv, _ = mcp.build_argv(tname, call_args)
+                    real_parser.parse_args(argv)
+                    if argv and argv[0] in ("workspace", "fleet"):
+                        bridge_parser.parse_args(argv)
+                # Exercise every control_action enum value for fleet_printer
+                if tname == "fleet_printer":
+                    for cact in props["control_action"]["enum"]:
+                        argv, _ = mcp.build_argv(
+                            "fleet_printer",
+                            {"action": "control", "printer_id": "p1s", "control_action": cact},
+                        )
+                        real_parser.parse_args(argv)
+                        bridge_parser.parse_args(argv)
+            else:
+                self.assertIn(tname, sample_args_by_tool, f"Guard7 missing sample_args entry for {tname}")
+                argv, _ = mcp.build_argv(tname, sample_args_by_tool[tname])
+                real_parser.parse_args(argv)
+                if argv and argv[0] in ("workspace", "fleet"):
+                    bridge_parser.parse_args(argv)
+
+        # 7d. Every /api/... route literal in workspace/cli_bridge.py matches a real route in workspace/http_routes.py
+        routes_path = os.path.join(REPO_ROOT, "workspace", "http_routes.py")
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            routes_tree = ast.parse(fh.read(), filename="workspace/http_routes.py")
+
+        exact_routes = set()
+        prefix_suffix_routes = []
+
+        def _extract_str_call(call_node, attr_name):
+            if (
+                isinstance(call_node, ast.Call)
+                and isinstance(call_node.func, ast.Attribute)
+                and call_node.func.attr == attr_name
+                and call_node.args
+                and isinstance(call_node.args[0], ast.Constant)
+                and isinstance(call_node.args[0].value, str)
+            ):
+                return call_node.args[0].value
+            return None
+
+        for node in ast.walk(routes_tree):
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                for side in (node.left, node.comparators[0]):
+                    if isinstance(side, ast.Constant) and isinstance(side.value, str) and side.value.startswith("/api/"):
+                        exact_routes.add(side.value)
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+                pref = suff = None
+                for v in node.values:
+                    p_hit = _extract_str_call(v, "startswith")
+                    if p_hit and p_hit.startswith("/api/"):
+                        pref = p_hit
+                    s_hit = _extract_str_call(v, "endswith")
+                    if s_hit:
+                        suff = s_hit
+                if pref and suff:
+                    prefix_suffix_routes.append((pref, suff))
+            if isinstance(node, ast.If):
+                p_hit = _extract_str_call(node.test, "startswith")
+                if p_hit and p_hit.startswith("/api/"):
+                    prefix_suffix_routes.append((p_hit, ""))
+
+        bridge_path = os.path.join(REPO_ROOT, "workspace", "cli_bridge.py")
+        with open(bridge_path, "r", encoding="utf-8") as fh:
+            bridge_tree = ast.parse(fh.read(), filename="workspace/cli_bridge.py")
+
+        bridge_routes = set()
+        for node in ast.walk(bridge_tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("/api/"):
+                bridge_routes.add(node.value)
+        self.assertGreaterEqual(len(bridge_routes), 40, "Expected >= 40 /api/ routes in workspace/cli_bridge.py")
+
+        unmatched = []
+        for raw_r in sorted(bridge_routes):
+            norm = raw_r
+            if norm.endswith("%s") and not norm.endswith("/%s"):
+                norm = norm[:-2]
+            norm = norm.replace("%s", "X").replace("%d", "1")
+            if norm.endswith("/"):
+                norm = norm + "X"
+            matched = (norm in exact_routes) or any(
+                norm.startswith(pref) and (not suff or norm.endswith(suff))
+                for pref, suff in prefix_suffix_routes
+            )
+            if not matched:
+                unmatched.append(raw_r)
+        self.assertEqual(
+            unmatched,
+            [],
+            f"Route literals in workspace/cli_bridge.py not handled in workspace/http_routes.py: {unmatched}",
+        )
+
+    # ==================== GUARD 8: MCP DESTRUCTIVE HINTS & SAFETY ====================
+
+    def test_guard8_mcp_destructive_hints_and_safety(self):
+        import importlib.machinery
+        import importlib.util
+
+        mcp_path = os.path.join(REPO_ROOT, "bam-agent-mcp")
+        loader = importlib.machinery.SourceFileLoader("bam_agent_mcp_guard8", mcp_path)
+        spec = importlib.util.spec_from_loader("bam_agent_mcp_guard8", loader)
+        mcp = importlib.util.module_from_spec(spec)
+        loader.exec_module(mcp)
+
+        destructive_re = re.compile(
+            r"\b(?:delete|revert|stop|plug|cycle_plug|start|reset|"
+            r"temp_nozzle|temp_bed|temp_chamber|delete_parts|delete_aux)\b",
+            re.I,
+        )
+
+        def _collect_enum_strings(schema):
+            out = []
+            if isinstance(schema, dict):
+                if isinstance(schema.get("enum"), list):
+                    out.extend(str(x) for x in schema["enum"])
+                for v in schema.values():
+                    out.extend(_collect_enum_strings(v))
+            elif isinstance(schema, list):
+                for v in schema:
+                    out.extend(_collect_enum_strings(v))
+            return out
+
+        bad_hints = []
+        bad_readonly = []
+        for tool in mcp.TOOLS:
+            name = tool["name"]
+            ann = tool.get("annotations") or {}
+            if ann.get("readOnlyHint") is True and ann.get("destructiveHint") is not False:
+                bad_readonly.append(name)
+            haystack = [name, tool.get("description") or ""] + _collect_enum_strings(tool.get("inputSchema") or {})
+            hits = sorted({m.group(0).lower() for s in haystack for m in destructive_re.finditer(s)})
+            if hits and ann.get("destructiveHint") is not True:
+                bad_hints.append(f"{name} (verbs={hits}, destructiveHint={ann.get('destructiveHint')!r})")
+
+        self.assertEqual(
+            bad_hints,
+            [],
+            "MCP tools exposing destructive/physical verbs MUST set destructiveHint=True:\n" + "\n".join(bad_hints),
+        )
+        self.assertEqual(
+            bad_readonly,
+            [],
+            f"Read-only MCP tools must set destructiveHint=False: {bad_readonly}",
+        )
+
+        # Safety contract: dry_run on fleet_print start emits --dry-run, and dry_run on unsupported workspace_plate actions fails closed
+        fp_argv, _ = mcp.build_argv("fleet_print", {"action": "start", "plate_id": "pl_1", "dry_run": True})
+        self.assertIn("--dry-run", fp_argv)
+        for bad_act, extra in (
+            ("delete", {"plate_id": "pl_1"}),
+            ("delete_parts", {"part_ids": ["p1"]}),
+            ("settings_set", {"settings": {"layer_height": "0.2"}}),
+            ("preset", {"preset_id": "0.20mm Standard @BBL X1C"}),
+            ("slice", {"plate_id": "pl_1"}),
+        ):
+            with self.assertRaises(ValueError, msg=f"workspace_plate.{bad_act} must reject dry_run=True"):
+                mcp.build_argv("workspace_plate", dict(extra, action=bad_act, dry_run=True))
+
     # ==================== GUARD 9: NO FLUSH_TO_DISK INSIDE HUB LOCK ====================
 
     def test_guard9_no_flush_to_disk_inside_hub_lock(self):

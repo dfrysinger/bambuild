@@ -1,6 +1,7 @@
 """Client helpers for starting and communicating with workspace/server.py."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -12,8 +13,23 @@ SERVER_SCRIPT = os.path.join(HERE, "server.py")
 DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
 
 
+def _default_port():
+    env_p = os.environ.get("BAM_WORKSPACE_PORT")
+    if env_p:
+        return int(env_p)
+    return DEFAULT_PORT
+
+
 def base_url(port=None):
-    return "http://127.0.0.1:%d" % (port or DEFAULT_PORT)
+    return "http://127.0.0.1:%d" % (port or _default_port())
+
+
+def _is_timeout_error(exc):
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return isinstance(exc.reason, (TimeoutError, socket.timeout))
+    return False
 
 
 def req_json(method, path, body=None, port=None, timeout=15):
@@ -26,11 +42,25 @@ def req_json(method, path, body=None, port=None, timeout=15):
             return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as e:
         try:
-            return e.code, json.loads(e.read() or b"{}")
+            body_bytes = e.read()
+        finally:
+            e.close()
+        try:
+            return e.code, json.loads(body_bytes or b"{}")
         except ValueError:
             return e.code, {"ok": False, "error": "HTTP %d" % e.code}
-    except (urllib.error.URLError, ConnectionError, OSError):
-        return None, None
+    except (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+        if _is_timeout_error(e):
+            return None, {
+                "ok": False,
+                "timeout": True,
+                "error": "workspace request timed out after %ss for %s %s" % (timeout, method, path),
+            }
+        return None, {
+            "ok": False,
+            "unreachable": True,
+            "error": "workspace server unreachable for %s %s" % (method, path),
+        }
 
 
 def req_bytes(method, path, port=None, timeout=20):
@@ -43,9 +73,15 @@ def req_bytes(method, path, port=None, timeout=20):
             return resp.status, resp.read(), hdrs
     except urllib.error.HTTPError as e:
         hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else ())}
-        return e.code, e.read(), hdrs
-    except (urllib.error.URLError, ConnectionError, OSError):
-        return None, b"", {}
+        try:
+            raw = e.read()
+        finally:
+            e.close()
+        return e.code, raw, hdrs
+    except (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout, OSError) as e:
+        if _is_timeout_error(e):
+            return None, b"", {"x-client-error": "timeout"}
+        return None, b"", {"x-client-error": "unreachable"}
 
 
 def is_running(port=None):
@@ -54,7 +90,7 @@ def is_running(port=None):
 
 
 def ensure_running(port=None, wait_s=6.0):
-    p = port or DEFAULT_PORT
+    p = port or _default_port()
     if is_running(p):
         return base_url(p)
     log_dir = os.path.expanduser("~/Library/Application Support/printer-gateway")

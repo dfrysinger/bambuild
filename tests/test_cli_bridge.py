@@ -390,6 +390,185 @@ class CliBridgeTest(unittest.TestCase):
             sess.undo(defer_disk=False)
             self.assertNotIn("wall_loops", sess.get_slicer_settings(object_id="1")["settings"])
 
+    def test_real_http_routes_hub_end_to_end_status_codes_and_dry_run(self):
+        from workspace import cli_bridge, client as ws_client, http_routes, server as ws_server
+
+        with tempfile.TemporaryDirectory(prefix="bam_bridge_e2e_") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG", "BAM_WORKSPACE_PORT")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-real", "name": "P1S Real", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+
+            src_3mf = os.path.join(td, "box.3mf")
+            verts = [
+                (110, 110, 0), (130, 110, 0), (130, 130, 0), (110, 130, 0),
+                (110, 110, 12), (130, 110, 12), (130, 130, 12), (110, 130, 12),
+            ]
+            tris = [
+                (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+            ]
+            assembly.write_assembly_3mf(
+                [{"name": "RealBox", "vertices": verts, "triangles": tris, "color_hex": "#44AAEE"}],
+                src_3mf,
+                title="Bridge E2E",
+            )
+
+            hub = ws_server.WorkspaceHub()
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(hub))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            os.environ["BAM_WORKSPACE_PORT"] = str(port)
+            try:
+                # 200: open, list, render, pins, settings, capabilities, R1 ams-override, fleet print start --dry-run
+                rc, d = cli_bridge.dispatch_argv(["workspace", "open", src_3mf, "--world", "print", "--no-browser"])
+                self.assertEqual(rc, 0, d)
+                self.assertTrue(d["ok"])
+                pl_id = d["state"]["active_plate_id"]
+
+                rc, d = cli_bridge.dispatch_argv(["workspace", "plate", "list"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(d["active_plate_id"], pl_id)
+
+                png_out = os.path.join(td, "e2e.png")
+                rc, d = cli_bridge.dispatch_argv(["workspace", "render", "--world", "print", "--view", "iso", "--width", "240", "--height", "180", "--out", png_out])
+                self.assertEqual(rc, 0, d)
+                with open(png_out, "rb") as fh:
+                    self.assertTrue(fh.read().startswith(b"\x89PNG\r\n\x1a\n"))
+
+                rc, d = cli_bridge.dispatch_argv(["fleet", "printer", "capabilities"])
+                self.assertEqual(rc, 0)
+                self.assertIn("models", d)
+
+                rc, d = cli_bridge.dispatch_argv(["fleet", "filaments", "ams-override", "p1s-real", "R1", "--material", "PLA"])
+                self.assertEqual(rc, 0, d)
+                self.assertEqual(d["override"]["slot"], "R1")
+
+                # 400: bad plate select & dry_run on non-duplicate HTTP route
+                rc, d = cli_bridge.dispatch_argv(["workspace", "plate", "select", "pl_does_not_exist"])
+                self.assertEqual(rc, 4)
+                self.assertFalse(d["ok"])
+
+                code400, body400 = ws_client.req_json("POST", "/api/plates/settings", {"settings": {"layer_height": "0.2"}, "dry_run": True}, port=port)
+                self.assertEqual(code400, 400)
+                self.assertFalse(body400["ok"])
+                self.assertIn("dry_run", body400["error"])
+
+                # 403: host path policy denied via fs-list on /etc
+                rc, d = cli_bridge.dispatch_argv(["workspace", "project", "fs-list", "--path", "/etc"])
+                self.assertEqual(rc, 4)
+                self.assertFalse(d["ok"])
+                self.assertIn("denied", d["error"].lower())
+
+                # 404: unknown printer status
+                rc, d = cli_bridge.dispatch_argv(["fleet", "printer", "status", "printer-missing"])
+                self.assertEqual(rc, 4)
+                self.assertFalse(d["ok"])
+
+                # fleet print start --dry-run passes dry_run=True all the way to hub.start_print_job
+                captured = {}
+                orig_start = hub.start_print_job
+
+                def _spy_start(body):
+                    captured.update(body)
+                    return {"ok": True, "dry_run": bool(body.get("dry_run")), "job": {"state": "dry_run_ok"}}
+
+                hub.start_print_job = _spy_start
+                try:
+                    rc, d = cli_bridge.dispatch_argv(["fleet", "print", "start", "--plate-id", pl_id, "--printer-id", "p1s-real", "--dry-run"])
+                    self.assertEqual(rc, 0, d)
+                    self.assertTrue(captured.get("dry_run"))
+                    self.assertTrue(d.get("dry_run"))
+                finally:
+                    hub.start_print_job = orig_start
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_client_and_cli_bridge_distinguish_timeout_from_unreachable(self):
+        import socket
+        import time
+        from workspace import cli_bridge, client as ws_client
+
+        class _SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                time.sleep(0.8)
+                try:
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # Timeout case: /health is fast, /api/state is slow -> must report timeout, NEVER unreachable
+            code, res = ws_client.req_json("GET", "/api/state", port=port, timeout=0.15)
+            self.assertIsNone(code)
+            self.assertTrue(res.get("timeout"))
+            self.assertFalse(res.get("unreachable"))
+            self.assertIn("timed out", res["error"].lower())
+            self.assertNotIn("unreachable", res["error"].lower())
+
+            bridge_res = cli_bridge._call_json("GET", "/api/state", port=port, timeout=0.15)
+            self.assertFalse(bridge_res["ok"])
+            self.assertTrue(bridge_res.get("timeout"))
+            self.assertEqual(bridge_res["exit_code"], 6)
+            self.assertIn("timed out", bridge_res["error"].lower())
+            self.assertNotIn("unreachable", bridge_res["error"].lower())
+
+            b_code, b_raw, b_hdrs = ws_client.req_bytes("GET", "/api/render/3d", port=port, timeout=0.15)
+            self.assertIsNone(b_code)
+            self.assertEqual(b_raw, b"")
+            self.assertEqual(b_hdrs.get("x-client-error"), "timeout")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Unreachable case: bind and immediately close an ephemeral port -> connection refused
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+
+        u_code, u_res = ws_client.req_json("GET", "/api/state", port=dead_port, timeout=1.0)
+        self.assertIsNone(u_code)
+        self.assertTrue(u_res.get("unreachable"))
+        self.assertFalse(u_res.get("timeout"))
+        self.assertIn("unreachable", u_res["error"].lower())
+
+        ub_code, ub_raw, ub_hdrs = ws_client.req_bytes("GET", "/api/render/3d", port=dead_port, timeout=1.0)
+        self.assertIsNone(ub_code)
+        self.assertEqual(ub_raw, b"")
+        self.assertEqual(ub_hdrs.get("x-client-error"), "unreachable")
+
 
 if __name__ == "__main__":
     unittest.main()

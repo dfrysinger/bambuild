@@ -1074,10 +1074,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.assembly_mate(self._read_json()))
                 return
             if p == "/api/plates/settings":
-                self._send_json(200, hub.update_slicer_settings(self._read_json()))
+                body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/plates/settings")
+                self._send_json(200, hub.update_slicer_settings(body))
                 return
             if p == "/api/slicer/preset":
-                self._send_json(200, hub.apply_slicer_preset(self._read_json()))
+                body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/slicer/preset")
+                self._send_json(200, hub.apply_slicer_preset(body))
                 return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))
@@ -1089,7 +1095,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.plate_edit("visibility", self._read_json()))
                 return
             if p == "/api/plates/parts/color":
-                self._send_json(200, hub.set_parts_color(self._read_json()))
+                body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/plates/parts/color")
+                self._send_json(200, hub.set_parts_color(body))
                 return
             if p == "/api/plates/parts/delete":
                 self._send_json(200, hub.plate_edit("delete_parts", self._read_json()))
@@ -1099,6 +1108,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/plates/delete-bulk":
                 body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/plates/delete-bulk")
                 self._send_json(200, hub.remove_plates(body.get("plate_ids") or []))
                 return
             if p == "/api/plates/merge":
@@ -1131,7 +1142,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(500, {"ok": False, "error": str(exc), "save_status": st.get("save_status"), "state": st})
                 return
             if p == "/api/slice/run":
-                self._send_json(200, hub.start_background_slice(self._read_json()))
+                body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/slice/run")
+                self._send_json(200, hub.start_background_slice(body))
                 return
             if p == "/api/slice/cancel":
                 body = self._read_json()

@@ -3,11 +3,24 @@
 Keeps `agentctl` thin and provides a single source of truth for CLI argument parsing
 and HTTP dispatch against `workspace/server.py` (`127.0.0.1:8012`).
 """
+import argparse
 import json
 import os
 import urllib.parse
 
 from workspace import client as ws_client
+
+
+class _CliParseError(ValueError):
+    """Raised by _BridgeArgumentParser instead of calling sys.exit()."""
+
+
+class _BridgeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise _CliParseError(message)
+
+    def exit(self, status=0, message=None):
+        raise _CliParseError((message or "").strip() or ("parser exited with %d" % status))
 
 
 def _parse_json_arg(raw, label="payload"):
@@ -51,7 +64,19 @@ def _call_json(method, path, body=None, port=None, timeout=30, auto_start=False)
         return err
     code, res = ws_client.req_json(method, path, body=body, port=port, timeout=timeout)
     if code is None:
-        return {"ok": False, "error": "workspace server unreachable for %s %s" % (method, path), "exit_code": 6}
+        if isinstance(res, dict) and res.get("timeout"):
+            return {
+                "ok": False,
+                "timeout": True,
+                "error": res.get("error") or ("workspace request timed out after %ss for %s %s" % (timeout, method, path)),
+                "exit_code": 6,
+            }
+        return {
+            "ok": False,
+            "unreachable": True,
+            "error": (res.get("error") if isinstance(res, dict) and res.get("error") else "workspace server unreachable for %s %s" % (method, path)),
+            "exit_code": 6,
+        }
     if not isinstance(res, dict):
         res = {"ok": code == 200, "data": res}
     if code != 200:
@@ -62,6 +87,18 @@ def _call_json(method, path, body=None, port=None, timeout=30, auto_start=False)
     res.setdefault("ok", True)
     res["exit_code"] = 0
     return res
+
+
+def _bytes_error(code, raw, hdrs, label, timeout):
+    if code is None:
+        if (hdrs or {}).get("x-client-error") == "timeout":
+            return {"ok": False, "timeout": True, "error": "%s timed out after %ss" % (label, timeout), "exit_code": 6}
+        return {"ok": False, "unreachable": True, "error": "workspace server unreachable for %s" % label, "exit_code": 6}
+    try:
+        j = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+    except ValueError:
+        j = {}
+    return {"ok": False, "error": j.get("error") or ("%s failed (HTTP %s)" % (label, code)), "exit_code": 4 if 400 <= code < 500 else 6}
 
 
 def _qs(params):
@@ -77,8 +114,68 @@ def _split_csv(raw):
 
 # ==================== ARGUMENT PARSERS ====================
 
+def register_workspace_command(sub):
+    """Attach top-level `agentctl workspace` and all its subcommands."""
+    ws = sub.add_parser("workspace", help="shared interactive 2D slice & 3D color-studio workspace")
+    wsub = ws.add_subparsers(dest="ws_cmd", required=True)
+    register_workspace_subcommands(wsub)
+    return ws
+
+
 def register_workspace_subcommands(wsub):
-    """Attach `project`, `assembly`, `plate`, and `pins` subcommands onto `agentctl workspace`."""
+    """Attach all `workspace` subcommands (`open`, `see`, `point`, `palette`, `render`, `project`, `assembly`, `plate`, `pins`)."""
+
+    # --- workspace open / see / point / palette ---
+    w = wsub.add_parser("open", help="open a 3D/slice file in the shared interactive browser workspace")
+    w.add_argument("file")
+    w.add_argument("--mode", choices=["slice", "assembly"])
+    w.add_argument("--world", choices=["assembly", "print"])
+    w.add_argument("--append", action="store_true", help="append plate(s) instead of replacing")
+    w.add_argument("--plate", type=int)
+    w.add_argument("--port", type=int)
+    w.add_argument("--no-browser", action="store_true")
+
+    w = wsub.add_parser("see", help="capture current browser viewport (or headless fallback) PNG + state")
+    w.add_argument("--out", help="output PNG path")
+    w.add_argument("--timeout", type=float, default=4.0)
+    w.add_argument("--port", type=int)
+
+    w = wsub.add_parser("point", help="direct the open workspace to any world, plate, layer, move, seam, finding, part, or camera")
+    w.add_argument("--world", choices=["assembly", "print"])
+    w.add_argument("--plate-id", help="Print Plate ID (e.g. pl_1) to activate")
+    w.add_argument("--plate-view", choices=["3d_model", "3d_sliced"], help="Print plate 3D view mode")
+    w.add_argument("--mode", choices=["slice", "assembly"])
+    w.add_argument("--layer", type=int)
+    w.add_argument("--move", type=int, help="Extrusion move index within layer to scrub & zoom to")
+    w.add_argument("--seam", action="store_true", help="Enable seams and zoom to seam on active layer")
+    w.add_argument("--seam-index", type=int, default=0, help="Seam marker index on active layer")
+    w.add_argument("--color-mode", choices=["feature", "filament", "speed", "flow", "temp", "fan", "height", "width", "support", "seam"])
+    w.add_argument("--below", choices=["solid", "ghost", "single"], help="Lower-layer display mode")
+    w.add_argument("--top-2d", choices=["true", "false"], help="Toggle smooth 2D Top overhead view")
+    w.add_argument("--gcode", choices=["true", "false"], help="Open or close the G-code overlay drawer")
+    w.add_argument("--show-seams", choices=["true", "false"], help="Show or hide 3D seam markers")
+    w.add_argument("--point", help="Auto-zoom to CAD/bed point x,y[,z] in mm")
+    w.add_argument("--radius", type=float, help="Zoom framing span in mm (default 14)")
+    w.add_argument("--bbox", help="Zoom box x0,y0,x1,y1 in mm")
+    w.add_argument("--part", help="Part ID or part name to select & frame in Assembly")
+    w.add_argument("--finding", help="Lint finding ID (e.g. F001) to highlight & zoom to")
+    w.add_argument("--explode", type=float, help="3D explode amount 0.0..1.0")
+    w.add_argument("--camera-pos", help="3D camera pos x,y,z")
+    w.add_argument("--camera-target", help="3D camera target x,y,z")
+    w.add_argument("--view-preset", choices=["iso", "iso_front", "iso_back", "iso_left", "iso_right", "front", "back", "left", "right", "top", "bottom"], help="Snap 3D camera to a standard angle")
+    w.add_argument("--panel", choices=["none", "project_details", "printer_dashboard", "history", "print_dialog", "settings", "filaments"], help="Open or close a UI panel/modal")
+    w.add_argument("--printer-id", help="Printer ID when opening printer_dashboard panel")
+    w.add_argument("--pin-id", help="Focus and open a specific pin popover (e.g. P1)")
+    w.add_argument("--hud", choices=["true", "false"], help="Show or hide canvas HUD")
+    w.add_argument("--pin", help="drop an agent pin at x,y (slice) or x,y,z (assembly)")
+    w.add_argument("--note", help="short message/pin note shown to the user")
+    w.add_argument("--port", type=int)
+
+    w = wsub.add_parser("palette", help="read, apply, or export Assembly Color Studio palette")
+    w.add_argument("--apply", help="JSON string or path to palette JSON mapping part_id -> {hex, finish, ...}")
+    w.add_argument("--export-json", help="write current palette to JSON path")
+    w.add_argument("--export-3mf", help="write recolored .3mf copy to path")
+    w.add_argument("--port", type=int)
 
     # --- workspace render ---
     rn = wsub.add_parser("render", help="render a headless 3D PNG of Assembly or Print Plate from any angle (or 2x2 contact sheet)")
@@ -584,6 +681,7 @@ def register_fleet_command(sub):
     p.add_argument("--mapping", help="optional JSON array (or path) of AMS slot mappings")
     p.add_argument("--no-level", action="store_true")
     p.add_argument("--timelapse", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="validate and prepare print job without sending to printer")
     p.add_argument("--port", type=int)
 
     p = fpsub.add_parser("cancel", help="cancel an active workspace print job")
@@ -612,17 +710,237 @@ def register_fleet_command(sub):
 
 # ==================== EXECUTION HANDLERS ====================
 
-def handle_workspace_extended(a):
-    """Execute `agentctl workspace <project|assembly|plate|pins>` and return result dict (with exit_code)."""
+def build_parser():
+    """Build a standalone parser for `workspace ...` and `fleet ...` commands (used in-process by bam-agent-mcp)."""
+    p = _BridgeArgumentParser(prog="agentctl", add_help=False)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    register_workspace_command(sub)
+    register_fleet_command(sub)
+    return p
+
+
+def dispatch_argv(argv):
+    """Parse and execute a `workspace ...` or `fleet ...` CLI argv in-process.
+
+    Returns (exit_code, result_dict) without spawning a subprocess or calling sys.exit().
+    """
+    parser = build_parser()
     try:
-        return _handle_workspace_extended_impl(a)
+        args = parser.parse_args(list(argv))
+    except _CliParseError as e:
+        return 64, {"ok": False, "error": str(e), "exit_code": 64}
+    if args.cmd == "workspace":
+        res = handle_workspace(args)
+    elif args.cmd == "fleet":
+        res = handle_fleet(args)
+    else:
+        res = {"ok": False, "error": "unsupported command: %s" % args.cmd, "exit_code": 64}
+    if not isinstance(res, dict):
+        res = {"ok": False, "error": "unexpected non-dict bridge response", "exit_code": 6}
+    code = int(res.get("exit_code", 0 if res.get("ok") else 6))
+    res.setdefault("exit_code", code)
+    return code, res
+
+
+def handle_workspace(a):
+    """Execute `agentctl workspace <open|see|point|palette|render|project|assembly|plate|pins>`."""
+    try:
+        return _handle_workspace_impl(a)
     except (ValueError, OSError) as e:
         return {"ok": False, "error": str(e), "exit_code": 64}
 
 
-def _handle_workspace_extended_impl(a):
+handle_workspace_extended = handle_workspace
+
+
+def _handle_workspace_impl(a):
     port = getattr(a, "port", None)
     wcmd = a.ws_cmd
+
+    if wcmd == "open":
+        try:
+            url = ws_client.ensure_running(port=port)
+        except RuntimeError as e:
+            return {"ok": False, "error": str(e), "exit_code": 6}
+        open_body = {
+            "file": os.path.abspath(os.path.expanduser(a.file)),
+            "mode": a.mode,
+            "plate": a.plate,
+        }
+        if a.world:
+            open_body["world"] = a.world
+        if a.append:
+            open_body["append_plate"] = True
+        res = _call_json("POST", "/api/open", open_body, port=port, timeout=60)
+        if not res.get("ok"):
+            return res
+        res["url"] = url
+        if not a.no_browser and (res.get("state") or {}).get("clients", 0) == 0:
+            ws_client.open_browser(url)
+        return res
+
+    if wcmd == "see":
+        body = {"timeout_s": a.timeout}
+        if a.out:
+            body["out_path"] = os.path.abspath(os.path.expanduser(a.out))
+        return _call_json("POST", "/api/see", body, port=port, timeout=a.timeout + 10)
+
+    if wcmd == "point":
+        body = {}
+        use_focus = False
+        if a.world:
+            body["world"] = a.world
+        if a.plate_id:
+            body["plate_id"] = a.plate_id
+        if a.plate_view:
+            body["plate_view"] = a.plate_view
+        if a.mode:
+            body["mode"] = a.mode
+        if a.layer is not None:
+            body["layer"] = a.layer
+        if a.move is not None:
+            body["seg"] = a.move
+            use_focus = True
+        if a.seam:
+            body["seam"] = True
+            body["seam_index"] = a.seam_index
+            use_focus = True
+        if a.color_mode:
+            body["color_mode"] = a.color_mode
+        if a.below:
+            body["below_mode"] = a.below
+        if a.top_2d:
+            body["top_2d"] = (a.top_2d == "true")
+        if a.gcode:
+            body["gcode_open"] = (a.gcode == "true")
+        if a.show_seams:
+            body["show_seams"] = (a.show_seams == "true")
+        if a.radius is not None:
+            body["radius"] = a.radius
+        if a.point:
+            try:
+                vals = [float(x) for x in a.point.split(",")]
+                if len(vals) not in (2, 3):
+                    raise ValueError
+                body["point"] = vals
+                use_focus = True
+            except ValueError:
+                return {"ok": False, "error": "point must be x,y or x,y,z", "exit_code": 64}
+        if a.bbox:
+            try:
+                vals = [float(x) for x in a.bbox.split(",")]
+                if len(vals) != 4:
+                    raise ValueError
+                body["bbox"] = vals
+                body["viewport_2d"] = {"bbox": vals}
+                use_focus = True
+            except ValueError:
+                return {"ok": False, "error": "bbox must be x0,y0,x1,y1", "exit_code": 64}
+        if a.part is not None:
+            if a.part:
+                body["part_name"] = a.part
+                body["part_id"] = a.part if a.part.startswith("p") and "_" in a.part else None
+                use_focus = True
+            else:
+                body.setdefault("selection", {})["part_id"] = None
+        if a.finding:
+            body["finding_id"] = a.finding.upper()
+            use_focus = True
+        if a.explode is not None:
+            body["explode"] = max(0.0, min(1.0, a.explode))
+        if a.camera_pos or a.camera_target:
+            cam = {}
+            if a.camera_pos:
+                try:
+                    vals = [float(x) for x in a.camera_pos.split(",")]
+                    if len(vals) != 3:
+                        raise ValueError
+                    cam["pos"] = vals
+                except ValueError:
+                    return {"ok": False, "error": "camera-pos must be x,y,z: %r" % a.camera_pos, "exit_code": 64}
+            if a.camera_target:
+                try:
+                    vals = [float(x) for x in a.camera_target.split(",")]
+                    if len(vals) != 3:
+                        raise ValueError
+                    cam["target"] = vals
+                except ValueError:
+                    return {"ok": False, "error": "camera-target must be x,y,z: %r" % a.camera_target, "exit_code": 64}
+            body["camera_3d"] = cam
+            use_focus = True
+        if a.view_preset:
+            body["view_preset"] = a.view_preset
+            use_focus = True
+        if a.panel:
+            body["panel"] = a.panel
+            use_focus = True
+        if a.printer_id:
+            body["printer_id"] = a.printer_id
+            use_focus = True
+        if a.pin_id:
+            body["pin_id"] = a.pin_id
+            use_focus = True
+        if a.hud:
+            body["hud_visible"] = (a.hud == "true")
+            use_focus = True
+        pin_coords = None
+        if a.pin:
+            try:
+                pin_coords = [float(x) for x in a.pin.split(",")]
+                if len(pin_coords) not in (2, 3):
+                    raise ValueError
+            except ValueError:
+                return {"ok": False, "error": "pin must be x,y or x,y,z: %r" % a.pin, "exit_code": 64}
+        if a.note is not None:
+            body["note"] = a.note
+        endpoint = "/api/focus" if use_focus else "/api/state"
+        if not use_focus:
+            body["source"] = "agent"
+        res = _call_json("POST", endpoint, body, port=port)
+        if not res.get("ok"):
+            return res
+        if pin_coords is not None:
+            pin_body = {"author": "agent", "note": a.note or "", "x": pin_coords[0], "y": pin_coords[1]}
+            if len(pin_coords) >= 3:
+                pin_body["z"] = pin_coords[2]
+            if a.layer is not None:
+                pin_body["layer"] = a.layer
+            if a.part:
+                pin_body["part_id"] = a.part
+            pin_res = _call_json("POST", "/api/pins", pin_body, port=port)
+            if isinstance(pin_res, dict) and pin_res.get("ok"):
+                res["pin"] = pin_res.get("pin")
+        return res
+
+    if wcmd == "palette":
+        pal_data = None
+        if a.apply:
+            pal_data = _parse_json_arg(a.apply, "apply")
+            if not isinstance(pal_data, dict):
+                return {"ok": False, "error": "invalid --apply palette JSON: palette JSON must be an object", "exit_code": 64}
+            if "palette" in pal_data and isinstance(pal_data["palette"], dict):
+                pal_data = pal_data["palette"]
+        if pal_data is not None:
+            res = _call_json("POST", "/api/state", {"palette": pal_data, "source": "agent"}, port=port)
+            if not res.get("ok"):
+                return res
+        if a.export_json or a.export_3mf:
+            ebody = {}
+            if a.export_json:
+                ebody["out_json"] = os.path.abspath(os.path.expanduser(a.export_json))
+            if a.export_3mf:
+                ebody["out_3mf"] = os.path.abspath(os.path.expanduser(a.export_3mf))
+            return _call_json("POST", "/api/export/palette", ebody, port=port, timeout=30)
+        st = _call_json("GET", "/api/state", port=port)
+        if not st.get("ok"):
+            return st
+        return {
+            "ok": True,
+            "file": st.get("file"),
+            "palette": st.get("palette", {}),
+            "selection": st.get("selection"),
+            "exit_code": 0,
+        }
 
     if wcmd == "render":
         err = _ensure_ws(port=port)
@@ -643,13 +961,9 @@ def _handle_workspace_extended_impl(a):
             "pins": "0" if a.no_pins else "1",
             "grid": "0" if a.no_grid else "1",
         })
-        code, raw, _ = ws_client.req_bytes("GET", "/api/render/3d" + q, port=port, timeout=60)
+        code, raw, hdrs = ws_client.req_bytes("GET", "/api/render/3d" + q, port=port, timeout=60)
         if code != 200 or not raw:
-            try:
-                j = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
-            except ValueError:
-                j = {}
-            return {"ok": False, "error": j.get("error") or ("HTTP %s" % code), "exit_code": 4}
+            return _bytes_error(code, raw, hdrs, "GET /api/render/3d", 60)
         dest = os.path.abspath(os.path.expanduser(a.out))
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         with open(dest, "wb") as fh:
@@ -674,11 +988,7 @@ def _handle_workspace_extended_impl(a):
             q = _qs({"path": a.path, "project_id": a.project_id})
             code, raw, hdrs = ws_client.req_bytes("GET", "/api/project/aux" + q, port=port, timeout=30)
             if code != 200:
-                try:
-                    j = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
-                except ValueError:
-                    j = {}
-                return {"ok": False, "error": j.get("error") or ("HTTP %s" % code), "exit_code": 4}
+                return _bytes_error(code, raw, hdrs, "GET /api/project/aux", 30)
             dest = os.path.abspath(os.path.expanduser(a.out))
             os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
             with open(dest, "wb") as fh:
@@ -1095,7 +1405,7 @@ def _handle_fleet_impl(a):
                 port=port, timeout=30,
             )
             if code != 200 or not raw:
-                return {"ok": False, "error": "camera snapshot unavailable (HTTP %s)" % code, "exit_code": 4}
+                return _bytes_error(code, raw, hdrs, "GET /api/printers/%s/camera/snapshot" % pid_enc, 30)
             dest = os.path.abspath(os.path.expanduser(a.out))
             os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
             with open(dest, "wb") as fh:
@@ -1184,6 +1494,7 @@ def _handle_fleet_impl(a):
                 "printer_id": a.printer_id,
                 "bed_leveling": not a.no_level,
                 "timelapse": bool(a.timelapse),
+                "dry_run": bool(a.dry_run),
             }
             if a.mapping:
                 m = _parse_json_arg(a.mapping, "mapping")

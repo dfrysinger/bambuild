@@ -4860,6 +4860,8 @@ class WorkspaceHub:
 
     def plate_edit(self, op, body):
         """Dispatch a non-destructive .3mf plate edit, broadcast updated state, and return result."""
+        if op != "duplicate" and isinstance(body, dict) and body.get("dry_run"):
+            raise ValueError("dry_run is only supported for 'duplicate', not %r" % op)
         if op == "consolidate" and str(body.get("engine") or "outline_2d") == "bambu_cli":
             return self._plate_edit_bambu_cli_arrange(body)
         self._preflush_plate_edit_sessions(op, body)
