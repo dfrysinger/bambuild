@@ -680,7 +680,7 @@ def _clamp_thermal_value(key, val, target_model):
     max_c = None
     if key.startswith("nozzle_temperature"):
         max_c = caps.get("max_nozzle_temp_c")
-    elif "_plate_temp" in key or key.startswith("bed_temperature"):
+    elif ("_plate_temp" in key or key.startswith("bed_temperature")) and key != "bed_temperature_formula":
         max_c = caps.get("max_bed_temp_c")
     elif key.startswith("chamber_temperature"):
         max_c = caps.get("chamber_temp_max_c") if caps.get("chamber_heater") else 0
@@ -703,15 +703,19 @@ def _clamp_thermal_value(key, val, target_model):
 
 def _match_list_shape(val, target_template):
     """Align a user override's scalar/list shape to the target preset template's shape."""
+    def _s(x):
+        return ("1" if x else "0") if isinstance(x, bool) else str(x)
     if isinstance(target_template, list):
         n = max(1, len(target_template))
         if isinstance(val, list):
             if not val:
                 return list(target_template)
-            return [str(val[i]) if i < len(val) else str(val[-1]) for i in range(n)]
-        return [str(val)] * n
+            return [_s(val[i]) if i < len(val) else _s(val[-1]) for i in range(n)]
+        return [_s(val)] * n
     if isinstance(val, list):
-        return str(val[0]) if val else ""
+        return _s(val[0]) if val else ""
+    if isinstance(val, bool):
+        return "1" if val else "0"
     return str(val) if isinstance(val, (int, float)) else val
 
 
@@ -1236,6 +1240,15 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
     # mistaken for a user override against the source filament preset.
     src_cfg = scfg if isinstance(scfg, dict) else cfg
     target_model = normalize_printer_model(printer_model)
+    # Same-printer rewrite (e.g. prime tower OOB clamp only): keep the .3mf's own filament config
+    # intact so custom/third-party filament parameters are never overwritten by system fallbacks.
+    if (
+        isinstance(scfg, dict)
+        and scfg.get("printer_model")
+        and normalize_printer_model(scfg.get("printer_model")) == target_model
+        and orig_fil_ids == fil_ids
+    ):
+        return load_filaments
     diff_list = src_cfg.get("different_settings_to_system") if isinstance(src_cfg.get("different_settings_to_system"), list) else []
     n_fils = len(fil_ids)
     fsi = cfg.get("filament_self_index")

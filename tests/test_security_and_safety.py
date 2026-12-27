@@ -312,12 +312,30 @@ class SecurityAndSafetyTest(unittest.TestCase):
             pm.set_chamber_temp(h2d, -1)
         with self.assertRaises(ValueError):
             pm.set_bed_temp(h2d, float("nan"))
+        with self.assertRaises(ValueError):
+            pm.set_nozzle_temp(h2d, True)
+        with self.assertRaises(ValueError):
+            pm.set_bed_temp(h2d, False)
         self.assertEqual(http.calls, [], "rejected thermal targets must NEVER send HTTP requests to printer")
 
         # 0 turns heaters OFF cleanly
         self.assertEqual(pm.set_bed_temp(h2d, 0)["target"], 0)
         self.assertEqual(pm.set_nozzle_temp(h2d, 0)["target"], 0)
         self.assertEqual(pm.set_chamber_temp(h2d, 0)["target"], 0)
+
+    def test_write_path_policy_blocks_home_dotfiles_and_launchagents(self):
+        home = os.path.expanduser("~")
+        for bad_write in (
+            os.path.join(home, ".zshrc"),
+            os.path.join(home, "Library", "LaunchAgents", "com.evil.plist"),
+            os.path.join(home, ".bam-agent", "printers.json"),
+            os.path.join(home, ".config", "something.json"),
+        ):
+            with self.assertRaises(http_routes.HostPathDeniedError, msg=f"write should be denied for {bad_write}"):
+                http_routes.validate_host_path(bad_write, purpose="write")
+        # Temp writes remain allowed
+        tmp_ok = http_routes.validate_host_path(os.path.join(tempfile.gettempdir(), "out.png"), purpose="write")
+        self.assertTrue(tmp_ok.endswith("out.png"))
 
     # ---------- 5. Slicer Settings Write Validation ----------
 

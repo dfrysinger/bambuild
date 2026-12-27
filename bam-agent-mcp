@@ -640,6 +640,11 @@ def _require_slot(args, allowed=SLOTS):
     return s
 
 
+def _opt_arg(flag, val):
+    s = str(val)
+    return ["%s=%s" % (flag, s)] if s.startswith("-") else [flag, s]
+
+
 def _require_str(args, key):
     v = args.get(key)
     if not v or not isinstance(v, str) or not v.strip():
@@ -954,7 +959,7 @@ def build_argv(name, args):
         if args.get("pin"):
             argv += ["--pin", ",".join(str(v) for v in args["pin"])]
         if args.get("note") is not None:
-            argv += ["--note", str(args["note"])]
+            argv += _opt_arg("--note", args["note"])
         return argv, None
     if name == "workspace_palette":
         argv = ["workspace", "palette"]
@@ -991,7 +996,7 @@ def build_argv(name, args):
             elif args.get("source_path"):
                 argv += ["--source", os.path.abspath(os.path.expanduser(str(args["source_path"])))]
             elif args.get("text") is not None:
-                argv += ["--text", str(args["text"])]
+                argv += _opt_arg("--text", args["text"])
             else:
                 raise ValueError("provide text, source_path, or render_view for put_aux")
             if args.get("project_id"):
@@ -1438,9 +1443,9 @@ def build_argv(name, args):
             if args.get("z") is not None:
                 argv += ["--z", str(_require_num(args, "z"))]
             if args.get("title") is not None:
-                argv += ["--title", str(args["title"])]
+                argv += _opt_arg("--title", args["title"])
             if args.get("note") is not None:
-                argv += ["--note", str(args["note"])]
+                argv += _opt_arg("--note", args["note"])
             if args.get("author"):
                 argv += ["--author", str(args["author"])]
             if args.get("mode"):
@@ -1457,9 +1462,9 @@ def build_argv(name, args):
         if act == "update":
             argv = ["workspace", "pins", "update", _require_str(args, "pin_id")]
             if args.get("title") is not None:
-                argv += ["--title", str(args["title"])]
+                argv += _opt_arg("--title", args["title"])
             if args.get("note") is not None:
-                argv += ["--note", str(args["note"])]
+                argv += _opt_arg("--note", args["note"])
             if args.get("resolved") is not None:
                 if not isinstance(args["resolved"], bool):
                     raise ValueError("resolved must be a boolean")
@@ -1472,7 +1477,7 @@ def build_argv(name, args):
                 argv += ["--z", str(_require_num(args, "z"))]
             return argv, None
         if act == "comment":
-            argv = ["workspace", "pins", "comment", _require_str(args, "pin_id"), "--text", _require_str(args, "text")]
+            argv = ["workspace", "pins", "comment", _require_str(args, "pin_id")] + _opt_arg("--text", _require_str(args, "text"))
             if args.get("author"):
                 argv += ["--author", str(args["author"])]
             return argv, None

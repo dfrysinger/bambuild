@@ -874,6 +874,8 @@ class PrinterManager:
 
     @staticmethod
     def _validate_target_temp(target_c, min_on, max_c):
+        if isinstance(target_c, bool):
+            raise ValueError("temperature target must be numeric")
         val = float(target_c)
         if not math.isfinite(val):
             raise ValueError("temperature target must be finite")

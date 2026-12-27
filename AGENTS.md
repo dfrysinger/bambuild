@@ -21,15 +21,19 @@ Keep this repository **simple, modular, zero-build, and SSOT-driven**. Do not in
   - `gui/slicer.py`: headless Bambu Studio CLI gateway (`prepare_3mf_for_cli`, `verify_sliced_bed_type`, `slice_file`).
   - `gui/device.py` / `gui/printjob.py` / `gui/bsapp.py` / `gui/server.py`: macOS GUI automation (`bsgui` `:8011`). Never fall back to in-process GUI driving on socket timeout; never click destructive dialogs blindly on OCR failure; enforce bed (`0..110 °C`) and nozzle (`0..300 °C`) heater bounds.
   - `gcode_inspect/parser.py`: **SSOT** for `GcodeModalState` and `VIEW_SKIP_FEATURES`.
+- **Shared zero-dependency leaf (`bambu_core/`):**
+  - `bambu_core/threemf.py`: **SSOT** for 3MF XML helpers, 4x4 affine math, ZIP validation (`validate_3mf_zip`), atomic 3MF rewriting (`atomic_rewrite_3mf`), capability detection, and G-code bed-type reading.
+  - `bambu_core/printer_specs.py`: **SSOT** for `PRINTER_MODEL_CAPABILITIES`, `AMS_TYPE_NAMES`, `RACK_SLOT_COUNTS`, `normalize_printer_model`, and `parse_ams_slot`.
+  - `bambu_core/bambu_profiles.py`: **SSOT** for `BED_TYPES`, `PROTECTED_HARDWARE_KEYS`, and Bambu Studio system profile discovery/inheritance.
 - **BamBuild workspace backend (`workspace/`):**
-  - `workspace/threemf.py`: **SSOT** for 3MF XML helpers, 4x4 affine math, ZIP validation (`validate_3mf_zip`), capability detection, and G-code bed-type reading.
-  - `workspace/plate_ops.py` + `workspace/plate_thumbs.py` + `workspace/layout.py`: `BED_TYPES` **SSOT**, non-destructive `working.3mf` WAL/undo sessions, Pillow thumbnails, 2D concave packer.
+  - `workspace/threemf.py` & `workspace/printers.py`: thin re-export shims over `bambu_core/` plus live printer adapters and fleet orchestration.
+  - `workspace/plate_ops.py` + `workspace/slicer_settings_ops.py` + `workspace/slicer_catalog.py` + `workspace/plate_thumbs.py` + `workspace/layout.py`: non-destructive `working.3mf` WAL/undo sessions, 4-tier slicer settings cascade/validation, runtime Bambu Studio schema reconciliation, Pillow thumbnails, and 2D concave packer.
   - `workspace/slice_stream.py`: **SSOT** for `S3D_SCHEMA_VERSION`, `INTERIOR_FEATURES`, `s3d_v5_i16` binary packing, and frustum region streaming.
-  - `workspace/http_routes.py`: thin HTTP/SSE/Range router with injected `hub`. Keep `Accept-Ranges: bytes` on `200`/`206`/`416` MP4 responses and never send `Cache-Control: no-store` on recorded clips.
+  - `workspace/http_routes.py`: thin HTTP/SSE/Range router with injected `hub`, origin CSRF checks, and host path policy. Keep `Accept-Ranges: bytes` on `200`/`206`/`416` MP4 responses and never send `Cache-Control: no-store` on recorded clips.
   - `workspace/printers.py` + `workspace/print_pipeline.py` + `workspace/auto_power.py` + `workspace/video_recorder.py`: hardware reconciliation (`reconcile_power_and_cloud_status`), single-lane slicer/print orchestrator, shared `_AUTOMATION_STORE_LOCK` for `automation.json`, typed MQTT telemetry coercion.
 - **BamBuild workspace frontend (`workspace/web/`, native ES modules):**
-  - `shared/utils.js` + `shared/api.js`: **SSOT** for `escHtml`, `safeCssColor`, `safeClassToken`, `acceptRevision`, `expandRigidObjectIds`, `translateCameraTargetRigid`, `showToast`, formatters, and `apiGet`/`apiPost`/`apiDelete`. Always use relative `./...` imports.
-  - `app.js` / `blob_cache.js` / `gcode_inspector.js` / `filament_studio.js` / `scrubbers.js` / `ui_motion.js`: workspace orchestration, IDB cache, G-code inspector, filament studio, dual-gear scrubbers, `installTouchScrollGuard`.
+  - `shared/utils.js` + `shared/api.js` + `shared/cad_coords.js`: **SSOT** for `escHtml`, `safeCssColor`, `safeClassToken`, `acceptRevision`, `createModeCoordinator`, `expandRigidObjectIds`, `translateCameraTargetRigid`, CAD↔Three.js coordinate helpers, `showToast`, formatters, and `apiGet`/`apiPost`/`apiDelete`. Always use relative `./...` imports.
+  - `app.js` / `pin_controller.js` / `settings_ui.js` / `settings_widgets.js` / `blob_cache.js` / `gcode_inspector.js` / `filament_studio.js` / `scrubbers.js` / `ui_motion.js`: workspace orchestration, 3D pins, schema-driven slicer settings inspector, IDB cache, G-code inspector, filament studio, dual-gear scrubbers, `installTouchScrollGuard`.
   - `plates_ui.js` / `plate_canvas_tools.js` / `print_ui.js` / `dashboard_ui.js` / `history_ui.js` / `open_project_ui.js`: sidebar drawers and modal/panel UIs.
   - `assembly_view.js` + `three/{bead_geometry,slice_engine,pin_layer,viewport_input,bambu_plate}.js` + `telemetry.js`: Three.js viewport, shared GLSL cutaway chunks, 3D pins, gestures, procedural Bambu plates, wall-clock rAF + GPU telemetry.
 

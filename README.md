@@ -102,11 +102,11 @@ works in-process.
 
 ## MCP server
 
-`bam-agent-mcp` exposes every `agentctl` read, slicer inspection (`printer_lint`, `printer_slice_diff`,
-`printer_layer_view`), shared interactive workspace (`workspace_open`, `workspace_see`, `workspace_point`,
-`workspace_palette`), MakerWorld lookup/download/remix (`makerworld_info`, `makerworld_download`,
-`makerworld_parts`, `makerworld_remix`), and printer action as an [MCP](https://modelcontextprotocol.io) stdio server with zero
-extra dependencies (Python 3 standard library only). `printer_camera`, `printer_layer_view`, and `workspace_see`
+`bam-agent-mcp` exposes fleet printer/AMS/print workflows (`fleet_printer`, `fleet_filaments`, `fleet_print`), slicer inspection (`printer_lint`, `printer_slice_diff`,
+`printer_layer_view`), shared interactive workspace (`workspace_open`, `workspace_see`, `workspace_render`, `workspace_point`,
+`workspace_palette`, `workspace_project`, `workspace_assembly`, `workspace_plate`, `workspace_pins`), MakerWorld lookup/download/remix (`makerworld_info`, `makerworld_download`,
+`makerworld_parts`, `makerworld_remix`), and printer diagnostics as an [MCP](https://modelcontextprotocol.io) stdio server with zero
+extra dependencies (Python 3 standard library only). `fleet_printer(action="camera")`, `printer_layer_view`, `workspace_render`, and `workspace_see`
 return inline image blocks so multimodal agents can inspect the build plate, sliced layers, and whatever the user
 is currently zoomed into in the browser.
 
@@ -207,7 +207,8 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `cloud/makerworld.py` — MakerWorld design lookup, authenticated Bambu Cloud `.3mf` download, part inspector, and collision-free plate remixer.
 - `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
 - `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
-- `workspace/` — localhost HTTP+SSE BamBuild shared workspace bridge (`server.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
+- `bambu_core/` — zero-dependency leaf SSOT for 3MF XML/ZIP primitives (`threemf.py`), printer/AMS capabilities (`printer_specs.py`), and Bambu Studio profile discovery (`bambu_profiles.py`).
+- `workspace/` — localhost HTTP+SSE BamBuild shared workspace bridge (`server.py`, `http_routes.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), 4-tier slicer settings (`slicer_settings_ops.py`, `slicer_catalog.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
 
 > **Runtime compatibility note:** Executable names (`agentctl`, `bam-agent-mcp`), LaunchAgent labels (`com.bam-agent.*` / `com.bambu-printer.*`), and local state directories (`~/.bam-agent/`, `~/.config/bam-agent/`, `~/.config/bambu-printer/`) intentionally retain their original paths so existing services, macOS permissions, and MCP registrations continue working seamlessly.
 

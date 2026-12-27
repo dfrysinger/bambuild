@@ -19,26 +19,25 @@
   - Resolves `inherits` chains to compute exact system defaults for every printer/nozzle preset.
   - **Older BS build (fail-closed):** keys absent from the installed bundle's `fdm_*_common.json` / presets are automatically hidden.
   - **Newer BS build (forward-compatible):** unknown keys present in the installed bundle or active `.3mf` have their widget type auto-inferred (`bool`, `percent`, `float`, `per_extruder_array`, `string`) and appear under `Installed Slicer / New` (and in Search).
-  - **Hardware filtering:** consults `workspace.printers.PRINTER_MODEL_CAPABILITIES` (SSOT) to hide chamber-heater controls on unheated printers, hide dual-nozzle controls on single-nozzle printers, and clamp max bed/nozzle temperatures.
+  - **Hardware filtering:** consults `bambu_core.printer_specs.PRINTER_MODEL_CAPABILITIES` (SSOT) to hide chamber-heater controls on unheated printers, hide dual-nozzle controls on single-nozzle printers, and clamp max bed/nozzle temperatures.
 
-### 2. Four-Tier Scope Cascade & `.3mf` Persistence (`workspace/plate_ops.py`)
+### 2. Four-Tier Scope Cascade & `.3mf` Persistence (`workspace/slicer_settings_ops.py` + `workspace/plate_ops.py`)
 | Tier | `.3mf` Location | Scope |
 |---|---|---|
 | 0. System Preset | `BambuStudio.app/Contents/Resources/profiles/BBL/` | Read-only baseline resolved via `inherits` |
 | 1. Project (Global) | `Metadata/project_settings.config` + `different_settings_to_system` | All global process, filament, and machine overrides |
-| 2. Plate | `Metadata/model_settings.config` → `<plate><metadata>` | `curr_bed_type`, `print_sequence`, `first_layer_print_sequence`, `spiral_mode`, `timelapse_type` |
-| 3. Object / Part | `Metadata/model_settings.config` → `<object>` / `<part><metadata>` | Physical per-object/part overrides (walls, infill, supports, brim, speeds, fuzzy skin, ironing, scarf seam, elephant foot, extruder) |
+| 2. Plate | `Metadata/model_settings.config` → `<plate><metadata>` | `curr_bed_type`, `print_sequence`, `spiral_mode`, `timelapse_type` |
+| 3. Object / Part | `Metadata/model_settings.config` → `<object>` / `<part><metadata>` | Physical per-object/part overrides (walls, infill, supports, brim, speeds, fuzzy skin, ironing, scarf seam, elephant foot) |
 
 Every mutation uses `PlateWorkingSession._commit_xml()` with WAL durability, full Undo/Redo, and automatic G-code invalidation for affected plates.
 
 ### 3. Unified Inspector UX (`settings_widgets.js` + `settings_ui.js`)
 - Lives in `#right-panel` alongside `Filaments` via a segmented **`Filaments | Settings`** header (works identically in desktop sidebar and mobile drawer across Assembly, Print Model, and Print Sliced).
-- **Top controls:**
-  - Segmented **Scope Switcher** (`Project` · `Plate` · `Part`) with child-override badges (`N parts override`).
-  - **Fuzzy Search bar** (searches all tiers by label, key, group, and aliases).
-  - **Process Preset Picker** filtered to active printer model + nozzle diameter.
-  - **View tabs:** `Essentials` (top ~25 everyday settings) · `Quality` · `Strength` · `Speed` · `Support` · `Others` · `Filament` · `Printer`.
-  - Filter chips: `Modified (N)` and `Advanced`.
+- **Top-to-bottom hierarchy:**
+  1. **Universal Search bar** (searches across all tabs, tiers, and scopes).
+  2. **Base Process Preset picker** (root baseline for `Project → Plate → Part`, filtered to active printer model + nozzle diameter).
+  3. **Scope Switcher** (`Project` · `Plate` · `Part`) + global cross-scope **`Mod (N)`** audit toggle + **`Adv`** chip.
+  4. **Horizontally scrollable category subtabs:** `Essentials` · `Quality` · `Strength` · `Speed` · `Support` · `Others` · `Filament` · `Printer`.
 - **8 Generalized Widget Primitives (`settings_widgets.js`):**
   1. `bool` — toggle switch (`"0"` / `"1"`)
   2. `enum` — segmented chips (≤ 3 options) or clean select picker

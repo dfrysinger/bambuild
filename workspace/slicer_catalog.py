@@ -120,7 +120,15 @@ def _infer_unknown_field(key, sample_val, category="process"):
     else:
         if is_list:
             mark_list = True
-        if sval in ("0", "1"):
+        _num_toks = (
+            "speed", "distance", "length", "height", "width", "offset", "threshold",
+            "ratio", "gap", "time", "count", "loops", "temp", "flow", "angle",
+            "radius", "density", "diameter", "volume", "weight", "rate", "factor",
+            "scale", "acceleration", "jerk", "margin", "spacing", "clearance",
+            "overlap", "size", "depth", "thickness", "layers", "hop", "percent",
+        )
+        looks_num = any(t in key.split("_") for t in _num_toks)
+        if sval in ("0", "1") and not looks_num:
             ftype = "bool"
         elif re.fullmatch(r"-?\d+(?:\.\d+)?%", sval):
             ftype = "percent"
@@ -295,7 +303,7 @@ def _apply_thermal_and_bed_bounds(f, bed_opts, max_noz_c, max_bed_c, max_ch_c):
         f["enum_options"] = bed_opts
     elif k.startswith("nozzle_temperature"):
         f["max"] = max_noz_c
-    elif "_plate_temp" in k or k.startswith("bed_temperature"):
+    elif ("_plate_temp" in k or k.startswith("bed_temperature")) and k != "bed_temperature_formula":
         f["max"] = max_bed_c
     elif k.startswith("chamber_temperature") and max_ch_c > 0:
         f["max"] = max_ch_c

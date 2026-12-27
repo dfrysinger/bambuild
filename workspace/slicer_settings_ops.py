@@ -20,6 +20,24 @@ STRUCTURAL_XML_META_KEYS = frozenset({
 PROTECTED_MACHINE_KEYS = PROTECTED_HARDWARE_KEYS
 
 
+def _is_bed_temp_key(key):
+    return ("_plate_temp" in key or key.startswith("bed_temperature")) and key != "bed_temperature_formula"
+
+
+def _coerce_scalar_str(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    return str(v)
+
+
+def _normalize_setting_val(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, list):
+        return [_coerce_scalar_str(x) for x in v]
+    return v
+
+
 def validate_slicer_setting_write(key, value, scope):
     """Fail-closed validation before mutating XML or project_settings.config."""
     if scope in ("plate", "object", "part") and key in STRUCTURAL_XML_META_KEYS:
@@ -35,7 +53,7 @@ def validate_slicer_setting_write(key, value, scope):
     max_temp = None
     if key.startswith("nozzle_temperature"):
         max_temp = 380.0
-    elif "_plate_temp" in key or key.startswith("bed_temperature"):
+    elif _is_bed_temp_key(key):
         max_temp = 150.0
     elif key.startswith("chamber_temperature"):
         max_temp = 100.0
@@ -340,7 +358,7 @@ def _classify_project_key(ks, pdefs, fil_key_set, mdefs):
     if ks in mdefs:
         return "machine"
     if (ks.startswith("filament_") or ks.startswith("nozzle_temperature")
-            or "_plate_temp" in ks or ks.startswith("bed_temperature")
+            or _is_bed_temp_key(ks)
             or ks.startswith("fan_") or ks.startswith("chamber_temperature")):
         return "filament"
     if ks.startswith(("machine_", "retract", "z_hop", "nozzle_", "deretract", "wipe")):
@@ -397,7 +415,7 @@ def update_slicer_settings(
             if v is None:
                 threemf.del_meta(el, ks)
             else:
-                threemf.set_meta(el, ks, str(v))
+                threemf.set_meta(el, ks, _coerce_scalar_str(v))
             updated_keys.append(ks)
         inv_plates = [int(plate_num)] if eff_scope == "plate" else (plate_nums or None)
         rev = session._commit_xml(
@@ -509,25 +527,26 @@ def update_slicer_settings(
                 if di not in preserve_diff_slots:
                     ds.discard(ks)
         else:
+            nv = _normalize_setting_val(v)
             # Preserve Bambu 2.9 list shape and variant-expanded array lengths when updating keys
-            if not isinstance(v, list) and isinstance(existing, list) and existing:
-                written = [str(v)] * len(existing)
-            elif not isinstance(v, list) and cat == "process" and isinstance(pdefs.get(ks), list) and pdefs[ks]:
-                written = [str(v)] * len(pdefs[ks])
-            elif not isinstance(v, list) and cat == "filament" and any(isinstance(fd.get(ks), list) for fd in fdefs):
-                written = [str(v)] * max(1, n_fils * k_var)
-            elif isinstance(v, list) and cat == "process" and isinstance(existing, list) and len(v) == 1 and len(existing) > 1:
-                written = [str(v[0])] * len(existing)
-            elif isinstance(v, list) and isinstance(existing, list) and len(v) > 0 and len(existing) > len(v):
-                if (len(existing) % len(v)) == 0:
-                    stride = len(existing) // len(v)
+            if not isinstance(nv, list) and isinstance(existing, list) and existing:
+                written = [_coerce_scalar_str(nv)] * len(existing)
+            elif not isinstance(nv, list) and cat == "process" and isinstance(pdefs.get(ks), list) and pdefs[ks]:
+                written = [_coerce_scalar_str(nv)] * len(pdefs[ks])
+            elif not isinstance(nv, list) and cat == "filament" and any(isinstance(fd.get(ks), list) for fd in fdefs):
+                written = [_coerce_scalar_str(nv)] * max(1, n_fils * k_var)
+            elif isinstance(nv, list) and cat == "process" and isinstance(existing, list) and len(nv) == 1 and len(existing) > 1:
+                written = [_coerce_scalar_str(nv[0])] * len(existing)
+            elif isinstance(nv, list) and isinstance(existing, list) and len(nv) > 0 and len(existing) > len(nv):
+                if (len(existing) % len(nv)) == 0:
+                    stride = len(existing) // len(nv)
                     written = []
-                    for item in v:
-                        written.extend([str(item)] * stride)
+                    for item in nv:
+                        written.extend([_coerce_scalar_str(item)] * stride)
                 else:
-                    written = [str(x) for x in v] + [str(x) for x in existing[len(v):]]
+                    written = [_coerce_scalar_str(x) for x in nv] + [str(x) for x in existing[len(nv):]]
             else:
-                written = [str(x) for x in v] if isinstance(v, list) else v
+                written = [_coerce_scalar_str(x) for x in nv] if isinstance(nv, list) else nv
             cfg[ks] = written
 
             if cat == "process":
@@ -588,7 +607,13 @@ def apply_process_preset(session, preset_name, resolved_defaults, keep_overrides
     for k, v in resolved_defaults.items():
         if keep_overrides and k in kept:
             continue
-        cfg[k] = v
+        existing = cfg.get(k)
+        if not isinstance(v, list) and isinstance(existing, list) and existing:
+            cfg[k] = [_coerce_scalar_str(v)] * len(existing)
+        elif isinstance(v, list):
+            cfg[k] = list(v)
+        else:
+            cfg[k] = v
         applied_count += 1
 
     cfg["print_settings_id"] = str(preset_name)
@@ -597,7 +622,7 @@ def apply_process_preset(session, preset_name, resolved_defaults, keep_overrides
     else:
         # Drop any kept key that now matches the new preset default
         diff_list[0] = ";".join(
-            sorted(k for k in kept if k not in resolved_defaults or str(cfg.get(k)) != str(resolved_defaults[k]))
+            sorted(k for k in kept if k not in resolved_defaults or not norm_setting_values_equal(cfg.get(k), resolved_defaults[k]))
         )
     cfg["different_settings_to_system"] = diff_list
 

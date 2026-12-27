@@ -83,6 +83,18 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
         if _is_within_root(canon, cfg_root, case_insensitive=True):
             if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
                 raise HostPathDeniedError("access denied for sensitive credential file")
+        if purpose == "write":
+            # Block writes to persistence/config/shell dotfiles in $HOME outside temp dirs
+            write_denied_dirs = (
+                os.path.realpath(os.path.join(home, "Library", "LaunchAgents")),
+                os.path.realpath(os.path.join(home, ".bam-agent")),
+                os.path.realpath(os.path.join(home, ".config")),
+            )
+            for wd in write_denied_dirs:
+                if _is_within_root(canon, wd, case_insensitive=True):
+                    raise HostPathDeniedError("write access denied for protected configuration path")
+            if os.path.dirname(canon) == home and base_l.startswith("."):
+                raise HostPathDeniedError("write access denied for home dotfile")
 
     roots = [home] + list(temp_roots)
     env_roots = os.environ.get("BAM_ALLOWED_ROOTS") or ""
@@ -745,9 +757,21 @@ class Handler(BaseHTTPRequestHandler):
             if not meta or meta["format"] != "gltf":
                 self._send_json(404, {"ok": False, "error": "no gltf loaded"})
                 return
-            ctype = "model/gltf-binary" if meta["file"].lower().endswith(".glb") else "model/gltf+json"
-            with open(meta["file"], "rb") as fh:
-                data = fh.read()
+            gltf_path = _validate_hub_path(hub, meta["file"], purpose="read")
+            is_glb = gltf_path.lower().endswith(".glb")
+            ctype = "model/gltf-binary" if is_glb else "model/gltf+json"
+            st_size = os.path.getsize(gltf_path)
+            if st_size > self.MAX_UPLOAD_BODY_BYTES:
+                raise _PayloadTooLargeError("gltf file too large")
+            with open(gltf_path, "rb") as fh:
+                head = fh.read(4)
+                if is_glb:
+                    if head != b"glTF":
+                        raise ValueError("invalid GLB binary header")
+                else:
+                    if not head.lstrip().startswith(b"{"):
+                        raise ValueError("invalid glTF JSON header")
+                data = head + fh.read()
             self._send_bytes(200, data, ctype)
             return
         if p == "/api/filaments":
@@ -1093,6 +1117,8 @@ class Handler(BaseHTTPRequestHandler):
                     data_bytes = base64.b64decode(str(body["content_b64"]))
                 elif body.get("source_path"):
                     sp = _validate_hub_path(hub, body["source_path"], purpose="read")
+                    if os.path.getsize(sp) > 48 * 1024 * 1024:
+                        raise ValueError("attachment exceeds 48 MB limit")
                     with open(sp, "rb") as fh:
                         data_bytes = fh.read()
                 elif body.get("text") is not None:
@@ -1470,7 +1496,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.delete_project_aux(body.get("path"), project_id=body.get("project_id")))
                 return
             if u.path.startswith("/api/pins/"):
-                pid = u.path.rsplit("/", 1)[-1]
+                pid = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
                 st = hub.delete_pin(pid)
                 self._send_json(200, {"ok": True, "state": st})
                 return

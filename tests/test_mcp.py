@@ -525,6 +525,19 @@ class McpServerTest(unittest.TestCase):
         self.assertIn("in-process dispatch error: boom in bridge", p201["error"])
         self.assertEqual(r202, {"jsonrpc": "2.0", "id": 202, "result": {}})
 
+    def test_leading_dash_free_text_flags_parse_cleanly(self):
+        from workspace import cli_bridge
+        parser = cli_bridge.build_parser()
+        for tool, args in (
+            ("workspace_project", {"action": "put_aux", "path": "Auxiliaries/guide.md", "text": "---\n- bullet"}),
+            ("workspace_pins", {"action": "comment", "pin_id": "P1", "text": "-bullet item"}),
+            ("workspace_pins", {"action": "add", "x": 10, "y": 20, "title": "-leading", "note": "--note"}),
+            ("workspace_point", {"note": "---"}),
+        ):
+            argv, _ = mcp.build_argv(tool, args)
+            parsed = parser.parse_args(argv)
+            self.assertIsNotNone(parsed)
+
 
 if __name__ == "__main__":
     unittest.main()

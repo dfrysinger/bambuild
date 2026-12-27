@@ -592,6 +592,31 @@ def infer_field_from_samples(key, values, category_hint="process"):
     enum_opts = None
     mark_list = False
 
+    _numeric_tokens = (
+        "speed", "distance", "length", "height", "width", "offset", "threshold",
+        "ratio", "gap", "time", "count", "loops", "temp", "flow", "angle",
+        "radius", "density", "diameter", "volume", "weight", "rate", "factor",
+        "scale", "acceleration", "jerk", "margin", "spacing", "clearance",
+        "overlap", "size", "depth", "thickness", "layers", "hop", "percent",
+    )
+    key_parts = set(key.split("_"))
+    looks_numeric = (key != "bed_temperature_formula") and (
+        any(t in key_parts for t in _numeric_tokens)
+        or any(key.endswith("_" + t) for t in _numeric_tokens)
+    )
+
+    if not unit:
+        if "speed" in key:
+            unit = "mm/s"
+        elif "acceleration" in key:
+            unit = "mm/s²"
+        elif "temp" in key and key != "bed_temperature_formula":
+            unit = "°C"
+        elif "angle" in key:
+            unit = "°"
+        elif any(t in key for t in ("width", "height", "distance", "thickness", "length", "radius", "gap", "offset", "hop")):
+            unit = "mm"
+
     if "gcode" in key:
         ftype = "code"
         if is_list:
@@ -607,7 +632,7 @@ def infer_field_from_samples(key, values, category_hint="process"):
     else:
         if is_list:
             mark_list = True
-        if uniq and set(uniq) <= {"0", "1"}:
+        if uniq and set(uniq) <= {"0", "1"} and not unit and not looks_numeric:
             ftype = "bool"
         elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?%", u) for u in uniq):
             ftype = "percent"
@@ -616,24 +641,12 @@ def infer_field_from_samples(key, values, category_hint="process"):
             ftype = "float_or_percent"
             unit = "mm"
         elif uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
-            ftype = "int"
+            ftype = "float" if (unit in ("mm", "mm/s") or "ratio" in key_parts or "factor" in key_parts) else "int"
         elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?", u) for u in uniq):
             ftype = "float"
         elif 2 <= len(uniq) <= 18 and all(len(u) <= 40 and "\n" not in u and "{" not in u for u in uniq):
             ftype = "enum"
             enum_opts = [{"value": u, "label": humanize_key(u)} for u in uniq]
-
-    if not unit:
-        if "speed" in key:
-            unit = "mm/s"
-        elif "acceleration" in key:
-            unit = "mm/s²"
-        elif "temp" in key:
-            unit = "°C"
-        elif "angle" in key:
-            unit = "°"
-        elif any(t in key for t in ("width", "height", "distance", "thickness", "length", "radius", "gap", "offset", "hop")):
-            unit = "mm"
 
     tab = {"filament": "filament", "machine": "printer"}.get(category_hint, "others")
     group = "General"

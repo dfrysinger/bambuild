@@ -2044,12 +2044,26 @@ class WorkspaceHub:
         self._schedule_save_session(immediate=True)
         return st
 
-    def close_project(self, project_id):
-        """Close all plates of a project cleanly: flush working edits, stash its pins, keep files on disk."""
+    def _resolve_project_id_locked(self, project_id=None):
         pid = str(project_id or "").strip()
-        if not pid:
-            raise ValueError("project_id required")
+        if pid:
+            return pid
+        active_pid = str(self.state.get("assembly_project_id") or "").strip()
+        if active_pid:
+            return active_pid
+        ap = self.state.get("active_plate_id")
+        if ap:
+            pl = next((x for x in self.plates if x.get("id") == ap), None)
+            if pl is not None:
+                return str(self._plate_project_id_locked(pl) or "").strip()
+        return ""
+
+    def close_project(self, project_id=None):
+        """Close all plates of a project cleanly: flush working edits, stash its pins, keep files on disk."""
         with self.lock:
+            pid = self._resolve_project_id_locked(project_id)
+            if not pid:
+                raise ValueError("project_id required")
             proj_plates = [pl for pl in self.plates if self._plate_project_id_locked(pl) == pid]
             if not proj_plates:
                 return {"ok": True, "closed": 0, "state": self.snapshot_state()}
@@ -2117,12 +2131,12 @@ class WorkspaceHub:
         self._schedule_save_session(immediate=True)
         return {"ok": True, "closed": len(plate_ids), "project_id": pid, "state": st}
 
-    def revert_project(self, project_id):
+    def revert_project(self, project_id=None):
         """Discard working copy edits for a project and reload cleanly from its untouched source file."""
-        pid = str(project_id or "").strip()
-        if not pid:
-            raise ValueError("project_id required")
         with self.lock:
+            pid = self._resolve_project_id_locked(project_id)
+            if not pid:
+                raise ValueError("project_id required")
             proj_plates = [pl for pl in self.plates if self._plate_project_id_locked(pl) == pid]
             if not proj_plates:
                 raise KeyError("project not found: %s" % pid)
@@ -2137,20 +2151,24 @@ class WorkspaceHub:
             if sess is not None:
                 self.plate_source_map.pop(sess.working_path, None)
             self.plate_source_map.pop(work_file, None)
+            self._project_assembly_cache = None
         for pl_id in plate_ids:
             self.orchestrator.cancel_slice(plate_id=pl_id)
         plate_ops.clear_working_copy_for_source(src_file)
         with self.lock:
             self.plates = [pl for pl in self.plates if pl["id"] not in plate_ids]
+            self._project_assembly_cache = None
         st = self.open_file(src_file, world="print", append_plate=bool(self.plates), activate=True, resume_working=False)
         return {"ok": True, "reverted": True, "project_id": pid, "state": st}
 
     def rename_project(self, project_id, name):
-        pid = str(project_id or "").strip()
         clean = str(name or "").strip()[:80]
-        if not pid or not clean:
+        if not clean:
             raise ValueError("project_id and name required")
         with self.lock:
+            pid = self._resolve_project_id_locked(project_id)
+            if not pid:
+                raise ValueError("project_id and name required")
             self.project_names[pid] = clean
             for r in self.recent_projects:
                 if r.get("project_id") == pid:
@@ -2837,6 +2855,7 @@ class WorkspaceHub:
             xml_ov = sess.get_xml_overrides() if sess is not None else None
             cache_key = (
                 asm_f,
+                getattr(sess, "session_uid", "") if sess else "",
                 int(sess.geometry_rev) if sess else 1,
                 int(sess.layout_rev) if sess else 0,
                 "" if sess else self._file_sig(asm_f),
@@ -2854,6 +2873,7 @@ class WorkspaceHub:
                 xml_ov = sess.get_xml_overrides() if sess is not None else None
                 cache_key = (
                     asm_f,
+                    getattr(sess, "session_uid", "") if sess else "",
                     int(sess.geometry_rev) if sess else 1,
                     int(sess.layout_rev) if sess else 0,
                     "" if sess else self._file_sig(asm_f),
@@ -3336,7 +3356,11 @@ class WorkspaceHub:
             return False
         ck, cached_asm = self._project_assembly_cache
         valid_paths = {sess.working_path, getattr(sess, "source_path", None)}
-        if ck[0] not in valid_paths or ck[1] != int(sess.geometry_rev):
+        sess_uid = getattr(sess, "session_uid", "")
+        valid_uid = (len(ck) >= 5) and (
+            ck[1] == sess_uid or (ck[0] == getattr(sess, "source_path", None) and ck[1] == "")
+        )
+        if not valid_uid or ck[0] not in valid_paths or ck[2] != int(sess.geometry_rev):
             self._project_assembly_cache = None
             return False
         try:
@@ -3413,7 +3437,7 @@ class WorkspaceHub:
                 p["finish"] = filaments.infer_finish(p.get("filament") or "", p.get("material") or "", "")
 
         cached_asm["has_bambu_assemble"] = bool(asm_inst_map)
-        new_ck = (sess.working_path, int(sess.geometry_rev), int(sess.layout_rev), "")
+        new_ck = (sess.working_path, getattr(sess, "session_uid", ""), int(sess.geometry_rev), int(sess.layout_rev), "")
         self._project_assembly_cache = (new_ck, cached_asm)
         return True
 
@@ -3470,7 +3494,7 @@ class WorkspaceHub:
                         k = f"{tp}:{hx}"
                         if k not in fil_map:
                             fil_map[k] = {"hex": hx or "#888888", "material": tp, "name": str(f.get("name") or f.get("filament") or tp)}
-            printer_model = self.state.get("printer_model") or ""
+            printer_model = self._selected_printer_model_locked()
             nozzle_mm = self.state.get("nozzle_mm") or ""
             asm_parts_count = 0
             if self._project_assembly_cache is not None and self._project_assembly_cache[0][0] == path:
@@ -3555,15 +3579,18 @@ class WorkspaceHub:
         res["project_id"] = target_pid or ""
         return res
 
+    def _selected_printer_model_locked(self, printer_id=None):
+        pr_id = printer_id or self.orchestrator.selected_printer_id
+        try:
+            pr = self.printer_mgr.get(pr_id) if pr_id else {}
+        except KeyError:
+            pr = {}
+        return str((pr or {}).get("model") or "").strip()
+
     def get_slicer_schema(self, plate_id=None, printer_id=None, scope=None):
         """Return version- & hardware-reconciled slicer schema + process presets for UI & MCP."""
         with self.lock:
-            pr_id = printer_id or self.orchestrator.selected_printer_id
-            try:
-                pr = self.printer_mgr.get(pr_id)
-            except KeyError:
-                pr = {}
-            model = str((pr or {}).get("model") or self.state.get("printer_model") or "P1S")
+            model = self._selected_printer_model_locked(printer_id) or "P1S"
             nozzle = str(self.state.get("nozzle_mm") or "0.4")
             extra_cfg = None
             try:
@@ -3617,6 +3644,9 @@ class WorkspaceHub:
             m = x.get("_loaded_mesh")
             if isinstance(m, dict):
                 nm = self._clone_mesh_meta_snapshot(m)
+                if m.get("buffers") and not m.get("_buffers_stale"):
+                    nm["buffers"] = m["buffers"]
+                    nm["_buffers_stale"] = False
                 if bt_x:
                     nm["bed_type"] = bt_x
                 nm["prime_tower_cfg"] = dict(pt_cfg)
@@ -3636,7 +3666,7 @@ class WorkspaceHub:
             sess, pl = self._ensure_plate_session_locked(plate_id)
             pn = int(pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
-            printer_model = self.state.get("printer_model") or ""
+            printer_model = self._selected_printer_model_locked()
         pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
         with self.lock:
             res = sess.get_effective_slicer_state(
@@ -3692,7 +3722,7 @@ class WorkspaceHub:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
-            printer_model = self.state.get("printer_model") or ""
+            printer_model = self._selected_printer_model_locked()
         pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
         with self.lock:
             res = sess.update_slicer_settings(
@@ -3939,9 +3969,15 @@ class WorkspaceHub:
                         if self.state.get("plate_view") in ("3d_sliced", "overlay", "2d"):
                             self.state["plate_view"] = "3d_model"
 
-            if self._project_assembly_cache is not None and self._project_assembly_cache[0][0] == sess.working_path:
+            sess_uid = getattr(sess, "session_uid", "")
+            if (
+                self._project_assembly_cache is not None
+                and len(self._project_assembly_cache[0]) >= 5
+                and self._project_assembly_cache[0][0] == sess.working_path
+                and self._project_assembly_cache[0][1] == sess_uid
+            ):
                 _patch_mesh_colors(self._project_assembly_cache[1])
-                new_ck = (sess.working_path, int(sess.geometry_rev), int(sess.layout_rev), "")
+                new_ck = (sess.working_path, sess_uid, int(sess.geometry_rev), int(sess.layout_rev), "")
                 self._project_assembly_cache = (new_ck, self._project_assembly_cache[1])
             else:
                 self._project_assembly_cache = None
@@ -4077,7 +4113,7 @@ class WorkspaceHub:
             mesh = pl.get("_loaded_mesh")
             if mesh is None and self.state.get("active_plate_id") == pl["id"]:
                 mesh = self.print_loaded_mesh
-            if mesh is not None:
+            if mesh is not None and not mesh.get("_buffers_stale") and (mesh.get("buffers") or not mesh.get("parts")):
                 return mesh
             fpath = pl.get("file")
             pnum = pl.get("plate_num") or 1
@@ -5414,7 +5450,7 @@ class WorkspaceHub:
                 max_c = None
                 if fk.startswith("nozzle_temperature"):
                     max_c = caps.get("max_nozzle_temp_c")
-                elif "_plate_temp" in fk or fk.startswith("bed_temperature"):
+                elif ("_plate_temp" in fk or fk.startswith("bed_temperature")) and fk != "bed_temperature_formula":
                     max_c = caps.get("max_bed_temp_c")
                 elif fk.startswith("chamber_temperature"):
                     max_c = caps.get("chamber_temp_max_c") if caps.get("chamber_heater") else 0

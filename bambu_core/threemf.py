@@ -8,6 +8,8 @@ import math
 import os
 import re
 import struct
+import threading
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -110,7 +112,7 @@ def atomic_rewrite_3mf(src_path, dst_path, overrides, drop_names=None):
     """
     drop = set(drop_names or ())
     os.makedirs(os.path.dirname(os.path.abspath(dst_path)) or ".", exist_ok=True)
-    tmp_path = dst_path + ".tmp.%d" % os.getpid()
+    tmp_path = "%s.tmp.%d.%d.%s" % (dst_path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
     written = set()
     try:
         with open(src_path, "rb") as src_fp, zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(

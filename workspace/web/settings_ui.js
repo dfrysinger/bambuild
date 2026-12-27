@@ -934,20 +934,23 @@ export function createSettingsUI({
     const plId = activePlateId();
     if (!plId || !presetId) return;
     await writeQueue.runExclusive(async () => {
+      batchPreModInfo.clear();
       const scrollSnap = captureScrollState($('settings-panel-host'));
-      if (!sessionPresetBackup && slicerState?.preset_id && slicerState.preset_id !== presetId) {
+      const prevPresetBackup = sessionPresetBackup;
+      let nextPresetBackup = prevPresetBackup;
+      if (!prevPresetBackup && slicerState?.preset_id && slicerState.preset_id !== presetId) {
         const snapProj = {};
         for (const k of (slicerState.project_modified || [])) {
           if (slicerState.project && k in slicerState.project) {
             snapProj[k] = cloneVal(slicerState.project[k]);
           }
         }
-        sessionPresetBackup = {
+        nextPresetBackup = {
           presetId: slicerState.preset_id,
           projectOverrides: snapProj,
         };
-      } else if (sessionPresetBackup && sessionPresetBackup.presetId === presetId) {
-        sessionPresetBackup = null;
+      } else if (prevPresetBackup && prevPresetBackup.presetId === presetId) {
+        nextPresetBackup = null;
       }
 
       inFlightCommits += 1;
@@ -957,6 +960,7 @@ export function createSettingsUI({
           preset_id: presetId,
           keep_overrides: keepOverrides,
         });
+        sessionPresetBackup = nextPresetBackup;
         if (res?.state) {
           recordHandledStateRev(res.state);
           suppressWorkspaceRefresh = true;
@@ -971,6 +975,7 @@ export function createSettingsUI({
         await refresh({ forceSchema: true, scrollSnap });
         toast('Switched preset', 1500);
       } catch (err) {
+        sessionPresetBackup = prevPresetBackup;
         toast(`Preset switch failed: ${err.message}`, 2400);
         await refresh({ scrollSnap });
       } finally {
@@ -994,6 +999,7 @@ export function createSettingsUI({
     sessionEdits.clear();
     sessionPresetBackup = null;
     await writeQueue.runExclusive(async () => {
+      batchPreModInfo.clear();
       const scrollSnap = captureScrollState($('settings-panel-host'));
 
       inFlightCommits += 1;

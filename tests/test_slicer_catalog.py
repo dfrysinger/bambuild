@@ -860,6 +860,80 @@ class SlicerCatalogTest(unittest.TestCase):
             # Slot 1 WAS genuinely user-overridden (95 vs src default) -> must be carried and clamped to A1 mini's 80C cap!
             self.assertEqual(d1.get(bed_key), ["80"], "genuine user thermal override must be preserved and clamped to target cap")
 
+    def test_schema_numeric_types_bed_formula_bool_coercion_and_render_buffers_preserved(self):
+        """Verify numeric keys are not misclassified as bool, bed_temperature_formula enum works,
+        Python bools coerce to '1'/'0', and slicer setting edits keep in-RAM print mesh buffers alive."""
+        from workspace import assembly, server as ws_server, slicer_settings_ops
+
+        # 1. Numeric keys with 0/1 defaults must NOT be bool, and bed_temperature_formula must be enum with no °C/max
+        schema = slicer_catalog.reconcile_schema("A1 mini", app_path="/nonexistent/studio.app")
+        by_key = {f["key"]: f for f in schema["fields"]}
+        for num_k in ("travel_speed_z", "small_perimeter_threshold", "top_solid_infill_flow_ratio", "slowdown_start_height"):
+            self.assertIn(num_k, by_key)
+            self.assertNotEqual(by_key[num_k]["type"], "bool", f"{num_k} must not be classified as bool")
+        btf = by_key.get("bed_temperature_formula")
+        self.assertIsNotNone(btf)
+        self.assertEqual(btf["type"], "enum")
+        self.assertNotIn("unit", btf)
+        self.assertNotIn("max", btf)
+
+        # 2. bed_temperature_formula accepted by validator & Python bools coerced to "1"/"0"
+        slicer_settings_ops.validate_slicer_setting_write("bed_temperature_formula", "by_highest_temp", "project")
+        with tempfile.TemporaryDirectory(prefix="bam_rev_buf_") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "a1m-t", "name": "A1 mini", "model": "A1_MINI", "bed_mm": [180, 180]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            try:
+                hub = ws_server.WorkspaceHub()
+                hub.select_printer("a1m-t")
+                src = os.path.join(td, "cube.3mf")
+                verts = [
+                    (80, 80, 0), (100, 80, 0), (100, 100, 0), (80, 100, 0),
+                    (80, 80, 10), (100, 80, 10), (100, 100, 10), (80, 100, 10),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "Cube", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                    src, title="Cube",
+                )
+                hub.open_file(src, world="print")
+                pl = hub.plates[0]
+                mesh_before = hub._get_print_mesh_data(pl["id"])
+                self.assertTrue(mesh_before and mesh_before.get("buffers"))
+
+                # Resolve selected printer model properly (not "")
+                with hub.lock:
+                    self.assertEqual(hub._selected_printer_model_locked(), "A1_MINI")
+
+                # Patch with Python bool + bed_temperature_formula and verify buffers stay intact!
+                res = hub.update_slicer_settings({
+                    "plate_id": pl["id"],
+                    "scope": "project",
+                    "settings": {"enable_support": True, "bed_temperature_formula": "by_highest_temp"},
+                })
+                self.assertTrue(res["ok"])
+                mesh_after = hub._get_print_mesh_data(pl["id"])
+                self.assertTrue(mesh_after and mesh_after.get("buffers"), "mesh buffers must survive slicer setting edit")
+                self.assertFalse(mesh_after.get("_buffers_stale"))
+                st = hub.get_slicer_state(plate_id=pl["id"])
+                en_sup = st["project"].get("enable_support")
+                self.assertIn(en_sup, ("1", ["1"]))
+                self.assertEqual(st["project"].get("bed_temperature_formula"), "by_highest_temp")
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
