@@ -337,6 +337,66 @@ class AssemblyGeomParityTest(unittest.TestCase):
         self.assertTrue(res_asm["ok"])
         self.assertEqual(res_asm["solved"]["transform"]["dz_mm"], 0.0, "Assembly-world lay_flat must keep dz_mm=0")
 
+    def test_print_world_lay_flat_uses_live_pose_and_multi_subpart_unsampled_min_z(self):
+        """C2-2 & C2-3: Print-world unpack applies live pose vs buf_pose, and drop_to_bed scans all sibling sub-parts."""
+        from unittest import mock
+        from workspace import server as ws_server
+
+        def _box_buf(x0, y0, z0, x1, y1, z1):
+            verts = [
+                (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+                (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+            ]
+            tris = [
+                (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+            ]
+            return _pack_mesh_buffer(verts, tris)
+
+        # Multi-subpart build item (object_id="10", instance_id=0):
+        # Sub-part A: [0..20] x [0..10] x [0..30]; Sub-part B (protruding foot): [20..35] x [0..10] x [0..5]
+        # Baked at buf_pose=(cx=17.5, cy=5, rot=0, scale=1), then moved/rotated/scaled in live pose:
+        #   cx=120, cy=130, rot_z_deg=90 (+X baked -> +Y live!), scale_z=1.5
+        buf_a = _box_buf(0.0, 0.0, 0.0, 20.0, 10.0, 30.0)
+        buf_b = _box_buf(20.0, 0.0, 0.0, 35.0, 10.0, 5.0)
+        buf_pose = {"cx": 17.5, "cy": 5.0, "rot_z_deg": 0.0, "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0}
+        live_pose = {"cx": 120.0, "cy": 130.0, "rot_z_deg": 90.0, "scale": 1.0, "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.5}
+        meta_a = {"id": "p10_a", "name": "Body", "object_id": "10", "instance_id": 0, "buf_pose": buf_pose, "pose": live_pose}
+        meta_b = {"id": "p10_b", "name": "Foot", "object_id": "10", "instance_id": 0, "buf_pose": buf_pose, "pose": live_pose}
+
+        # Verify live vertex unpacking reflects +90° Z rotation, XY translation to (120, 130), and 1.5x Z scale
+        live_tris_a = assembly.unpack_world_triangles(buf_a, part_meta=meta_a)
+        live_tris_b = assembly.unpack_world_triangles(buf_b, part_meta=meta_b)
+        max_z_a = max(pt[2] for tri in live_tris_a for pt in tri)
+        max_y_b = max(pt[1] for tri in live_tris_b for pt in tri)
+        self.assertAlmostEqual(max_z_a, 45.0, delta=1e-3, msg="1.5x Z scale on 30mm body must give 45mm live height")
+        self.assertAlmostEqual(max_y_b, 130.0 + (35.0 - 17.5), delta=1e-3, msg="+90deg Z rotation maps baked +X foot to live +Y")
+
+        # Wire via server.WorkspaceHub.assembly_mate(world="print", op="lay_flat", direction="+y"):
+        # Laying Body's live +Y face flat onto -Z puts Foot at the very bottom!
+        mesh_data = {"parts": [meta_a, meta_b], "buffers": {"p10_a": buf_a, "p10_b": buf_b}}
+        hub = object.__new__(ws_server.WorkspaceHub)
+        hub._get_print_mesh_data = mock.MagicMock(return_value=mesh_data)
+        hub.plate_edit = mock.MagicMock(return_value={"ok": True})
+
+        res = hub.assembly_mate({"op": "lay_flat", "world": "print", "part_id": "p10_a", "direction": "+y"})
+        self.assertTrue(res["ok"])
+        tf = res["solved"]["transform"]
+        # Pivot must be in live coordinates around cx=120, cy~122.5, cz=22.5 (NOT baked cx=10, cy=5, cz=15!)
+        self.assertAlmostEqual(tf["pivot"][0], 120.0, delta=0.5)
+        self.assertAlmostEqual(tf["pivot"][2], 22.5, delta=0.5)
+
+        all_post_z = [
+            _apply_transform_pt(pt, tf)[2]
+            for tri in (live_tris_a + live_tris_b)
+            for pt in tri
+        ]
+        # Minimum Z across BOTH Body and Foot MUST be 0.0 (Foot must NOT sink to -15mm below bed!)
+        self.assertAlmostEqual(min(all_post_z), 0.0, delta=1e-3)
+        body_post_z = [_apply_transform_pt(pt, tf)[2] for tri in live_tris_a for pt in tri]
+        self.assertAlmostEqual(min(body_post_z), 15.0, delta=1e-2, msg="Body rests 15mm above bed on its 15mm protruding foot")
+
 
 if __name__ == "__main__":
     unittest.main()

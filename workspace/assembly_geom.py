@@ -355,11 +355,12 @@ _DIR_VECTORS = {
 }
 
 
-def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None, drop_to_bed=False):
+def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None, drop_to_bed=False, sibling_parts=None):
     """Compute quaternion & pivot to rotate a chosen face flat onto CAD -Z (build plate).
 
-    When `drop_to_bed=True`, rotates the part's world vertices by the computed quaternion about
-    `pivot` and sets `dz_mm = -min_z` so the part seats flush at `Z = 0.0`.
+    When `drop_to_bed=True`, rotates all unsampled world vertices of the part (plus any
+    `sibling_parts` sharing its rigid build item) by the computed quaternion about `pivot`
+    and sets `dz_mm = -min_z` so the entire build item seats flush at `Z = 0.0`.
     """
     feat = extract_part_features(buf, part_meta=part_meta, max_faces=16)
     if not feat.get("ok") or not feat.get("faces"):
@@ -390,13 +391,24 @@ def solve_lay_flat(buf, part_meta=None, face_idx=None, direction=None, drop_to_b
     pivot = tuple(feat["center"])
     dz_mm = 0.0
     if drop_to_bed:
-        tris = assembly.unpack_world_triangles(buf, part_meta=part_meta, max_tris=60000)
+        items_to_scan = [(part_meta, buf)]
+        seen_pids = {str(part_meta.get("id") or "")} if isinstance(part_meta, dict) and part_meta.get("id") else set()
+        for sp_meta, sp_buf in (sibling_parts or ()):
+            sp_id = str(sp_meta.get("id") or "") if isinstance(sp_meta, dict) else ""
+            if sp_id and sp_id in seen_pids:
+                continue
+            if sp_id:
+                seen_pids.add(sp_id)
+            if sp_buf:
+                items_to_scan.append((sp_meta, sp_buf))
         min_z = float("inf")
-        for p0, p1, p2 in tris:
-            for pt in (p0, p1, p2):
-                rz = pivot[2] + _quat_rotate_vec(q, _v_sub(pt, pivot))[2]
-                if rz < min_z:
-                    min_z = rz
+        for item_meta, item_buf in items_to_scan:
+            tris = assembly.unpack_world_triangles(item_buf, part_meta=item_meta, max_tris=None)
+            for p0, p1, p2 in tris:
+                for pt in (p0, p1, p2):
+                    rz = pivot[2] + _quat_rotate_vec(q, _v_sub(pt, pivot))[2]
+                    if rz < min_z:
+                        min_z = rz
         if min_z != float("inf"):
             dz_mm = round(-min_z, 4)
 

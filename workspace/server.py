@@ -3091,7 +3091,64 @@ class WorkspaceHub:
             out_parts.append(info)
         return {"ok": True, "part_count": len(out_parts), "parts": out_parts}
 
-    def assembly_features(self, part_id=None, hinges_for=None, world=None, plate_id=None):
+    def _resolve_assembly_moving_parts(self, parts, refs, target_world="assembly", skip_group=False, exclude_keys=None, strict=True):
+        """Resolve part reference(s) into ordered unique parts, expanding Rigid Groups in Assembly world."""
+        def _find_part(ref):
+            return next(
+                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
+                None,
+            )
+
+        groups = []
+        if target_world != "print" and not bool(skip_group):
+            with self.lock:
+                asm_f, _, _, is_explicit = self._active_assembly_source_locked()
+                sess_g = self._session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
+                if sess_g is not None:
+                    groups = sess_g.get_assembly_groups()
+
+        def _group_member_keys(oid, iid):
+            s_oid = str(oid or "")
+            n_iid = int(iid or 0)
+            for g in groups:
+                members = g.get("members") or ()
+                if any(str(m.get("oid") or "") == s_oid and int(m.get("iid") or 0) == n_iid for m in members):
+                    return [(str(m.get("oid") or ""), int(m.get("iid") or 0)) for m in members if m.get("oid")]
+            return [(s_oid, n_iid)]
+
+        def _find_part_by_key(oid, iid):
+            s_oid = str(oid or "")
+            n_iid = int(iid or 0)
+            return next(
+                (p for p in parts if str(p.get("object_id") or "") == s_oid and int(p.get("instance_id") or 0) == n_iid),
+                None,
+            )
+
+        excl = set(exclude_keys or ())
+        targets = []
+        seen_k = set()
+        ref_list = refs if isinstance(refs, (list, tuple)) else [refs]
+        for ref in ref_list:
+            p = _find_part(ref)
+            if not p:
+                if strict:
+                    raise ValueError("part not found: %s" % ref)
+                continue
+            k = (str(p.get("object_id") or ""), int(p.get("instance_id") or 0))
+            if k not in seen_k and k not in excl:
+                seen_k.add(k)
+                targets.append(p)
+            for gk in _group_member_keys(*k):
+                if gk in seen_k or gk in excl:
+                    continue
+                gp = _find_part_by_key(*gk)
+                if not gp:
+                    continue
+                seen_k.add(gk)
+                targets.append(gp)
+        return targets
+
+    def assembly_features(self, part_id=None, hinges_for=None, world=None, plate_id=None, skip_group=False):
         """Extract planar faces, circular bolt holes, and optional 1-DOF shared hinge axes."""
         target_world = world or "assembly"
         a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
@@ -3122,12 +3179,12 @@ class WorkspaceHub:
             res["parts"] = feats
 
         if hinges_for:
-            h_ids = []
-            for ref in (hinges_for if isinstance(hinges_for, (list, tuple)) else [hinges_for]):
-                found = _find_part(ref)
-                if found:
-                    h_ids.append(found["id"])
-            res["hinges"] = assembly_geom.detect_hinges([(p, buffers.get(p["id"])) for p in parts], h_ids)
+            h_targets = self._resolve_assembly_moving_parts(
+                parts, hinges_for, target_world=target_world, skip_group=skip_group, strict=False,
+            )
+            res["hinges"] = assembly_geom.detect_hinges(
+                [(p, buffers.get(p["id"])) for p in parts], [p["id"] for p in h_targets]
+            )
         return res
 
     def assembly_mate(self, body):
@@ -3136,6 +3193,7 @@ class WorkspaceHub:
         op = str(body.get("op") or "").strip().lower()
         target_world = str(body.get("world") or "assembly").strip().lower()
         plate_id = body.get("plate_id")
+        skip_group = bool(body.get("skip_group"))
         a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
         if not a:
             raise ValueError("no 3D model or assembly loaded")
@@ -3148,31 +3206,6 @@ class WorkspaceHub:
                 None,
             )
 
-        groups = []
-        if target_world != "print" and not bool(body.get("skip_group")):
-            with self.lock:
-                asm_f, _, _, is_explicit = self._active_assembly_source_locked()
-                sess_g = self._session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
-                if sess_g is not None:
-                    groups = sess_g.get_assembly_groups()
-
-        def _group_member_keys(oid, iid):
-            s_oid = str(oid or "")
-            n_iid = int(iid or 0)
-            for g in groups:
-                members = g.get("members") or ()
-                if any(str(m.get("oid") or "") == s_oid and int(m.get("iid") or 0) == n_iid for m in members):
-                    return [(str(m.get("oid") or ""), int(m.get("iid") or 0)) for m in members if m.get("oid")]
-            return [(s_oid, n_iid)]
-
-        def _find_part_by_key(oid, iid):
-            s_oid = str(oid or "")
-            n_iid = int(iid or 0)
-            return next(
-                (p for p in parts if str(p.get("object_id") or "") == s_oid and int(p.get("instance_id") or 0) == n_iid),
-                None,
-            )
-
         if op == "lay_flat":
             ref = body.get("part_id")
             if not ref:
@@ -3180,16 +3213,41 @@ class WorkspaceHub:
             p = _find_part(ref)
             if not p:
                 raise ValueError("part not found: %s" % ref)
+            sibling_parts = None
+            if target_world == "print":
+                p_oid = str(p.get("object_id") or "")
+                p_iid = int(p.get("instance_id") or 0)
+                if p_oid:
+                    sibling_parts = [
+                        (sp, buffers.get(sp["id"]))
+                        for sp in parts
+                        if sp["id"] != p["id"]
+                        and str(sp.get("object_id") or "") == p_oid
+                        and int(sp.get("instance_id") or 0) == p_iid
+                        and buffers.get(sp["id"])
+                    ]
             solved = assembly_geom.solve_lay_flat(
                 buffers.get(p["id"]), part_meta=p,
                 face_idx=body.get("face_idx"), direction=body.get("direction"),
                 drop_to_bed=(target_world == "print"),
+                sibling_parts=sibling_parts,
             )
             tf = solved["transform"]
             if target_world == "print":
                 applied = self.plate_edit("transform", {"plate_id": plate_id, "transforms": [tf]})
             else:
-                applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": [tf]})
+                tfs = [tf]
+                p_key = (str(p.get("object_id") or ""), int(p.get("instance_id") or 0))
+                seen_keys = {p_key}
+                for gp in self._resolve_assembly_moving_parts(
+                    parts, [p["id"]], target_world=target_world, skip_group=skip_group, strict=True,
+                ):
+                    gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
+                    if gk in seen_keys:
+                        continue
+                    seen_keys.add(gk)
+                    tfs.append(dict(tf, object_id=gk[0], instance_id=gk[1], part_id=gp["id"]))
+                applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": tfs})
             return {"ok": True, "op": "lay_flat", "world": target_world, "solved": solved, "applied": applied}
 
         if op == "mate_faces":
@@ -3213,15 +3271,15 @@ class WorkspaceHub:
                 align_holes=bool(body.get("align_holes", True)),
             )
             tfs = [solved["transform"]]
-            mp_key = (str(mp.get("object_id")), int(mp.get("instance_id") or 0))
-            tp_key = (str(tp.get("object_id")), int(tp.get("instance_id") or 0))
+            mp_key = (str(mp.get("object_id") or ""), int(mp.get("instance_id") or 0))
+            tp_key = (str(tp.get("object_id") or ""), int(tp.get("instance_id") or 0))
             seen_keys = {mp_key}
             # Auto-carry rigid assembly group siblings along with the moving part (unless skip_group=True)
-            for gk in _group_member_keys(*mp_key):
-                if gk in seen_keys or gk == tp_key:
-                    continue
-                gp = _find_part_by_key(*gk)
-                if not gp:
+            for gp in self._resolve_assembly_moving_parts(
+                parts, [mp["id"]], target_world=target_world, skip_group=skip_group, exclude_keys={tp_key}, strict=True,
+            ):
+                gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
+                if gk in seen_keys:
                     continue
                 seen_keys.add(gk)
                 tfs.append(dict(solved["transform"], object_id=gk[0], instance_id=gk[1], part_id=gp["id"]))
@@ -3231,7 +3289,7 @@ class WorkspaceHub:
                 ep = _find_part(eref)
                 if not ep:
                     continue
-                ek = (str(ep.get("object_id")), int(ep.get("instance_id") or 0))
+                ek = (str(ep.get("object_id") or ""), int(ep.get("instance_id") or 0))
                 if ek in seen_keys:
                     continue
                 seen_keys.add(ek)
@@ -3244,24 +3302,9 @@ class WorkspaceHub:
             if not refs:
                 raise ValueError("part_id or part_ids required for hinge_rotate")
             angle_deg = float(body.get("angle_deg") or 0.0)
-            targets = []
-            seen_k = set()
-            for ref in refs:
-                p = _find_part(ref)
-                if not p:
-                    raise ValueError("part not found: %s" % ref)
-                k = (str(p.get("object_id")), int(p.get("instance_id") or 0))
-                if k not in seen_k:
-                    seen_k.add(k)
-                    targets.append(p)
-                for gk in _group_member_keys(*k):
-                    if gk in seen_k:
-                        continue
-                    gp = _find_part_by_key(*gk)
-                    if not gp:
-                        continue
-                    seen_k.add(gk)
-                    targets.append(gp)
+            targets = self._resolve_assembly_moving_parts(
+                parts, refs, target_world=target_world, skip_group=skip_group, strict=True,
+            )
             pivot = body.get("pivot")
             axis = body.get("axis")
             if not (pivot and axis):
@@ -3700,11 +3743,9 @@ class WorkspaceHub:
         if op == "hidden_subregions":
             items = body.get("items") or []
             with self.lock:
-                import copy as _copy
-                pins_before = _copy.deepcopy(self.state.get("pins") or [])
                 sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
                 pn = int(body.get("plate_num") or pl["plate_num"])
-                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
+                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, None)
                 rev_before = sess.revision
                 res = sess.set_hidden_subregions(items, defer_disk=True)
                 if sess.revision != rev_before:
@@ -3720,11 +3761,9 @@ class WorkspaceHub:
         if op == "groups":
             groups = body.get("groups") or []
             with self.lock:
-                import copy as _copy
-                pins_before = _copy.deepcopy(self.state.get("pins") or [])
                 sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
                 pn = int(body.get("plate_num") or pl["plate_num"])
-                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
+                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, None)
                 rev_before = sess.revision
                 res = sess.set_assembly_groups(groups, defer_disk=True)
                 if sess.revision != rev_before:
@@ -5187,8 +5226,9 @@ class WorkspaceHub:
                         pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
                         top_meta = sess.undo_stack[-1].get("meta") if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
                         top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
                         cur_meta = (
-                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
                             if top_asm_only
                             else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
                         )
@@ -5196,9 +5236,10 @@ class WorkspaceHub:
                         if not res.get("ok"):
                             return res
                         restored_meta = res.pop("restored_meta", None)
+                        restored_omit_pins = isinstance(restored_meta, dict) and bool(restored_meta.get("assembly_only")) and restored_meta.get("pins") is None
                         if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
                             self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
-                        elif pin_snap is not None:
+                        elif pin_snap is not None and not restored_omit_pins:
                             self.state["pins"] = pin_snap
                         if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
                             fast_xml_mode = True
@@ -5228,8 +5269,9 @@ class WorkspaceHub:
                     elif op == "redo":
                         top_meta = sess.redo_stack[-1].get("meta") if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
                         top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
+                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
                         cur_meta = (
-                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": pins_before_edit, "plate_num": pn, "assembly_only": True}
+                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
                             if top_asm_only
                             else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
                         )

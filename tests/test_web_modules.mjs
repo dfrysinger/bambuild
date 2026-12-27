@@ -10,6 +10,7 @@ import {
   escHtml,
   expandRigidObjectIds,
   expandAssemblySelectionIds,
+  hashBufPose,
   translateCameraTargetRigid,
   safeCssColor,
   safeClassToken,
@@ -1108,6 +1109,63 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
   );
   assert.match(extHtml, /data-idx="0"[^>]*value="0\.8"/);
   assert.match(extHtml, /data-idx="1"[^>]*value="1\.2"/);
+}
+
+// 15. Chunk 2 (C2-4, C2-6, C2-7, C2-9a): print_mesh buf_pose hash, fenced hidden_subregions, pending-queue undo, & resetNav drag rollback
+{
+  // C2-4: hashBufPose produces deterministic compact hashes that change whenever buf_pose changes
+  const bp1 = { cx: 128, cy: 128, rot_z_deg: 0, scale: 1, scale_x: 1, scale_y: 1, scale_z: 1 };
+  const bp2 = { cx: 140, cy: 128, rot_z_deg: 0, scale: 1, scale_x: 1, scale_y: 1, scale_z: 1 };
+  const bp3 = { cx: 128, cy: 128, rot_z_deg: 90, scale: 1, scale_x: 1, scale_y: 1, scale_z: 1 };
+  const bp4 = { cx: 128, cy: 128, rot_z_deg: 0, scale: 1, scale_x: 1, scale_y: 1, scale_z: 1.5 };
+  assert.equal(hashBufPose(null), '');
+  assert.ok(hashBufPose(bp1).length > 0);
+  assert.equal(hashBufPose(bp1), hashBufPose({ ...bp1 }));
+  assert.notEqual(hashBufPose(bp1), hashBufPose(bp2), 'hashBufPose must distinguish cx change');
+  assert.notEqual(hashBufPose(bp1), hashBufPose(bp3), 'hashBufPose must distinguish rot_z_deg change');
+  assert.notEqual(hashBufPose(bp1), hashBufPose(bp4), 'hashBufPose must distinguish scale_z change');
+
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  const vpSrc = fs.readFileSync(path.join(webDir, 'three/viewport_input.js'), 'utf8');
+
+  // C2-4: print_mesh cache key and version query include hashBufPose(p.buf_pose)
+  assert.match(appSrc, /hashBufPose\(p\.buf_pose\)/);
+  assert.match(appSrc, /print_mesh:\$\{CACHE_SCHEMA_VER\}:\$\{vTag\}:\$\{pid\}/);
+
+  // C2-6: persistHiddenSubRegionItems captures origPlateId & origFile before enqueueAsmEdit and fences d.state
+  const persistIdx = appSrc.indexOf('async function persistHiddenSubRegionItems');
+  const persistSnippet = appSrc.slice(persistIdx, persistIdx + 900);
+  assert.ok(persistIdx > 0);
+  assert.match(persistSnippet, /const origPlateId\s*=\s*state\?\.active_plate_id \|\| null;/);
+  assert.match(persistSnippet, /const origFile\s*=\s*state\?\.file \|\| null;/);
+  assert.ok(
+    persistSnippet.indexOf('origPlateId') < persistSnippet.indexOf('enqueueAsmEdit'),
+    'origPlateId must be captured before enqueueAsmEdit',
+  );
+  assert.match(persistSnippet, /plate_id:\s*origPlateId/);
+  assert.match(persistSnippet, /if\s*\(d\.state\s*&&\s*state\?\.file\s*===\s*origFile\)/);
+
+  // C2-9a: triggerUndo awaits asmEditQueue when pendingAsmEditCount > 0 before checking can_undo / can_redo
+  const undoIdx = appSrc.indexOf('async function triggerUndo');
+  const undoSnippet = appSrc.slice(undoIdx, undoIdx + 950);
+  assert.ok(undoIdx > 0);
+  assert.match(undoSnippet, /if\s*\(pendingAsmEditCount\s*>\s*0\)/);
+  assert.ok(
+    undoSnippet.indexOf('await asmEditQueue') < undoSnippet.indexOf('state?.can_undo'),
+    'triggerUndo must await asmEditQueue before checking state?.can_undo',
+  );
+
+  // C2-7: resetNav rolls back active part_drag & gizmo_drag BEFORE clearing this._nav
+  const resetIdx = vpSrc.indexOf('const resetNav = () =>');
+  const resetSnippet = vpSrc.slice(resetIdx, resetIdx + 550);
+  assert.ok(resetIdx > 0);
+  assert.match(resetSnippet, /rollbackActiveDrag\(this\._nav\)/);
+  assert.ok(
+    resetSnippet.indexOf('rollbackActiveDrag(this._nav)') < resetSnippet.indexOf('this._nav = null'),
+    'resetNav must roll back active drags before nulling this._nav',
+  );
+  assert.match(vpSrc, /const rollbackActiveDrag\s*=\s*\(nav\)\s*=>/);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

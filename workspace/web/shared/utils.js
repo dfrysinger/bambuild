@@ -350,3 +350,27 @@ export function showToast(msg, opts = 2400) {
     el.classList.add('hidden');
   }, ms);
 }
+
+/** Compact FNV-1a base36 hash of a print part's baked `buf_pose` for IndexedDB mesh cache keying. */
+export function hashBufPose(bp) {
+  if (!bp || typeof bp !== 'object') return '';
+  const sc = Number(bp.scale ?? 1.0);
+  const vals = [
+    Number(bp.cx || 0),
+    Number(bp.cy || 0),
+    Number(bp.rot_z_deg || 0),
+    sc,
+    Number(bp.scale_x ?? sc),
+    Number(bp.scale_y ?? sc),
+    Number(bp.scale_z ?? sc),
+  ];
+  let h = 2166136261;
+  for (let i = 0; i < vals.length; i += 1) {
+    const s = String(Math.round(vals[i] * 10000));
+    for (let k = 0; k < s.length; k += 1) {
+      h = Math.imul(h ^ s.charCodeAt(k), 16777619);
+    }
+    h = Math.imul(h ^ 44, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}

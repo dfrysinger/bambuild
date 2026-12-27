@@ -2450,6 +2450,238 @@ class PlateTransformAndPinTests(unittest.TestCase):
             else:
                 os.environ["BAM_WORK_DIR"] = orig_work
 
+    def test_assembly_groups_and_hidden_subregions_undo_redo_preserve_pins(self):
+        """C2-1: Undoing/redoing Rigid Group or Hidden Sub-Region edits must never clobber workspace pins."""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "asm_pins_preserve.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+                hub.open_file(src, world="print", resume_working=False)
+                pl_id = hub.plates[0]["id"]
+
+                # 1. Rigid Group edit (>=2 members) -> add pin P1 -> undo -> P1 MUST survive -> add P2 -> redo -> P1 & P2 survive!
+                hub.assembly_edit("groups", {
+                    "plate_id": pl_id,
+                    "groups": [{"id": "g1", "name": "Grp1", "members": [{"oid": "5", "iid": 0}, {"oid": "6", "iid": 0}]}],
+                })
+                self.assertEqual(len(hub.snapshot_state()["assembly_groups"]), 1)
+                hub.state["pins"] = [{"id": "pin_1", "text": "Keep me after group undo"}]
+                u1 = hub.plate_edit("undo", {"plate_id": pl_id})
+                self.assertTrue(u1["ok"])
+                self.assertEqual([p["id"] for p in hub.state["pins"]], ["pin_1"])
+                self.assertEqual(hub.snapshot_state()["assembly_groups"], [])
+
+                hub.state["pins"].append({"id": "pin_2", "text": "Keep me after group redo"})
+                r1 = hub.plate_edit("redo", {"plate_id": pl_id})
+                self.assertTrue(r1["ok"])
+                self.assertEqual([p["id"] for p in hub.state["pins"]], ["pin_1", "pin_2"])
+                self.assertEqual(len(hub.snapshot_state()["assembly_groups"]), 1)
+
+                # 2. Hidden Sub-Region edit -> add pin P3 -> undo -> P1..P3 survive -> redo -> P1..P3 survive!
+                hub.assembly_edit("hidden_subregions", {
+                    "plate_id": pl_id,
+                    "items": [{"oid": "5", "iid": 0, "seed_tri": 0, "n_tris": 12}],
+                })
+                hub.state["pins"].append({"id": "pin_3", "text": "Keep me after subregion undo"})
+                u2 = hub.plate_edit("undo", {"plate_id": pl_id})
+                self.assertTrue(u2["ok"])
+                self.assertEqual([p["id"] for p in hub.state["pins"]], ["pin_1", "pin_2", "pin_3"])
+                self.assertEqual(hub.snapshot_state()["hidden_subregions"], [])
+
+                r2 = hub.plate_edit("redo", {"plate_id": pl_id})
+                self.assertTrue(r2["ok"])
+                self.assertEqual([p["id"] for p in hub.state["pins"]], ["pin_1", "pin_2", "pin_3"])
+                self.assertEqual(len(hub.snapshot_state()["hidden_subregions"]), 1)
+
+                for s in hub.plate_sessions.values():
+                    s.flush_to_disk(wait=True)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
+    def test_assembly_lay_flat_expands_rigid_groups_and_hinge_features_match_hinge_rotate(self):
+        """C2-5 & C2-9b: Assembly lay_flat expands Rigid Groups; assembly_features & hinge_rotate share group expansion."""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "rigid_group_layflat_hinge.3mf")
+            # Build 3 objects:
+            # - oid=5 (moving A): 10x10x4 solid block at x=[30..40], y=[5..15], z=[4.2..8.2] (NO holes)
+            # - oid=6 (rigid group sibling B): 20x20x4 plate with 1 hole at (10,10) in z=[4.2..8.2]
+            # - oid=7 (stationary base C): 20x20x4 plate with coaxial hole at (10,10) in z=[0..4]
+            from tests.test_assembly_geom import _make_plate_with_holes_mesh
+
+            def _mesh_xml(verts, tris):
+                v_xml = "".join('<vertex x="%.4f" y="%.4f" z="%.4f"/>' % v for v in verts)
+                t_xml = "".join('<triangle v1="%d" v2="%d" v3="%d"/>' % t for t in tris)
+                return (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+                    '<resources><object id="1" type="model"><mesh>'
+                    f'<vertices>{v_xml}</vertices><triangles>{t_xml}</triangles>'
+                    '</mesh></object></resources><build/></model>'
+                )
+
+            v_a = [
+                (30, 5, 4.2), (40, 5, 4.2), (40, 15, 4.2), (30, 15, 4.2),
+                (30, 5, 8.2), (40, 5, 8.2), (40, 15, 8.2), (30, 15, 8.2),
+            ]
+            t_a = [
+                (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+            ]
+            v_b, t_b = _make_plate_with_holes_mesh(4.2, 8.2, [(10.0, 10.0, 3.0)], cell_size=20.0, segs=16)
+            v_c, t_c = _make_plate_with_holes_mesh(0.0, 4.0, [(10.0, 10.0, 3.0)], cell_size=20.0, segs=16)
+
+            root_model = """<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+       xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="5" type="model"><components><component p:path="/3D/Objects/obj_a.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+    <object id="6" type="model"><components><component p:path="/3D/Objects/obj_b.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+    <object id="7" type="model"><components><component p:path="/3D/Objects/obj_c.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+  </resources>
+  <build>
+    <item objectid="5" transform="1 0 0 0 1 0 0 0 1 100 100 0"/>
+    <item objectid="6" transform="1 0 0 0 1 0 0 0 1 100 100 0"/>
+    <item objectid="7" transform="1 0 0 0 1 0 0 0 1 100 100 0"/>
+  </build>
+</model>"""
+            ms_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <object id="5"><metadata key="name" value="PartA"/><part id="1" subtype="normal_part"><metadata key="name" value="PartA"/></part></object>
+  <object id="6"><metadata key="name" value="PartB"/><part id="1" subtype="normal_part"><metadata key="name" value="PartB"/></part></object>
+  <object id="7"><metadata key="name" value="BaseC"/><part id="1" subtype="normal_part"><metadata key="name" value="BaseC"/></part></object>
+  <plate>
+    <metadata key="plater_id" value="1"/>
+    <model_instance><metadata key="object_id" value="5"/><metadata key="instance_id" value="0"/></model_instance>
+    <model_instance><metadata key="object_id" value="6"/><metadata key="instance_id" value="0"/></model_instance>
+    <model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance>
+  </plate>
+</config>"""
+            with zipfile.ZipFile(src, "w") as z:
+                z.writestr("3D/3dmodel.model", root_model)
+                z.writestr("3D/Objects/obj_a.model", _mesh_xml(v_a, t_a))
+                z.writestr("3D/Objects/obj_b.model", _mesh_xml(v_b, t_b))
+                z.writestr("3D/Objects/obj_c.model", _mesh_xml(v_c, t_c))
+                z.writestr("Metadata/model_settings.config", ms_xml)
+                z.writestr("Metadata/project_settings.config", json.dumps({"filament_colour": ["#4F8A6E"]}))
+
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.orchestrator.cancel_slice = lambda **kw: None
+                hub.open_file(src, world="print", resume_working=False)
+                hub.assembly_edit("groups", {
+                    "groups": [{"id": "grp_ab", "name": "A+B", "members": [{"oid": "5", "iid": 0}, {"oid": "6", "iid": 0}]}],
+                })
+
+                # C2-9b: PartA (oid=5) has no hole of its own, only its rigid group sibling PartB (oid=6) hinges with BaseC (oid=7).
+                # assembly_features(hinges_for="5") MUST expand the rigid group and find the exact hinge axis!
+                feats = hub.assembly_features(hinges_for="5")
+                self.assertTrue(feats["ok"])
+                self.assertEqual(len(feats["hinges"]), 1, "assembly_features must expand Rigid Group for hinges_for")
+                h0 = feats["hinges"][0]
+                self.assertAlmostEqual(h0["pivot"][0], 110.0, delta=0.2)
+                self.assertAlmostEqual(h0["pivot"][1], 110.0, delta=0.2)
+
+                # Calling hinge_rotate with hinge_idx=0 on PartA MUST select that exact same hinge axis & move both A and B!
+                h_res = hub.assembly_mate({"op": "hinge_rotate", "part_id": "5", "hinge_idx": 0, "angle_deg": 30.0})
+                self.assertTrue(h_res["ok"])
+                self.assertEqual(h_res["solved"]["pivot"], h0["pivot"])
+                self.assertEqual(h_res["solved"]["axis"], h0["axis"])
+                moved_oids = {str(t["object_id"]) for t in h_res["solved"]["transforms"]}
+                self.assertEqual(moved_oids, {"5", "6"})
+
+                # C2-5: Assembly-world lay_flat on PartA MUST rotate both PartA and rigid group sibling PartB together!
+                def _centers():
+                    return {str(p["object_id"]): tuple(p["center"]) for p in hub.assembly_meta()["parts"]}
+
+                def _dist(a, b):
+                    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+                c_before = _centers()
+                d_before = _dist(c_before["5"], c_before["6"])
+                lf = hub.assembly_mate({"op": "lay_flat", "world": "assembly", "part_id": "5", "direction": "+x"})
+                self.assertTrue(lf["ok"])
+                c_after = _centers()
+                self.assertGreater(_dist(c_before["6"], c_after["6"]), 5.0, "Rigid group sibling oid=6 must rotate with lay_flat")
+                self.assertAlmostEqual(_dist(c_after["5"], c_after["6"]), d_before, places=1)
+                self.assertAlmostEqual(_dist(c_before["7"], c_after["7"]), 0.0, places=2)
+
+                # And skip_group=True on lay_flat rotates ONLY PartA!
+                lf_skip = hub.assembly_mate({
+                    "op": "lay_flat", "world": "assembly", "part_id": "5", "direction": "+y", "skip_group": True,
+                })
+                self.assertTrue(lf_skip["ok"])
+                c_skip = _centers()
+                self.assertAlmostEqual(_dist(c_after["6"], c_skip["6"]), 0.0, places=2)
+
+                for s in hub.plate_sessions.values():
+                    s.flush_to_disk(wait=True)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
+    def test_session_uid_persists_with_empty_stacks_and_rotates_on_crash_journal_recovery(self):
+        """C2-8: session_uid persists even when undo/redo stacks are empty, and rotates on crash-journal recovery."""
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "crash_uid.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            work_root = os.path.join(td, "work")
+
+            # 1. Fresh session with empty undo/redo stacks persists undo_history.json.gz + session_uid
+            sess1 = plate_ops.PlateWorkingSession(src, work_root=work_root)
+            uid1 = sess1.session_uid
+            self.assertTrue(os.path.isfile(sess1.history_path))
+            self.assertEqual(sess1.undo_stack, [])
+            self.assertEqual(sess1.redo_stack, [])
+
+            # Reopening working.3mf cleanly preserves session_uid even with empty stacks!
+            sess2 = plate_ops.PlateWorkingSession(sess1.working_path, work_root=work_root)
+            self.assertEqual(sess2.session_uid, uid1)
+
+            # Explicit save with empty stacks must NOT delete undo_history.json.gz
+            sess2._save_history_locked()
+            self.assertTrue(os.path.isfile(sess2.history_path))
+
+            # 2. Simulate an unflushed deferred edit (crash leaving pending_journal.json on disk)
+            sess2.transform_assemble(
+                [{"object_id": "5", "instance_id": 0, "dz_mm": 12.5}],
+                defer_disk=True,
+            )
+            # Cancel background timer to simulate hard SIGKILL before flush_to_disk ran
+            if sess2._flush_timer is not None:
+                sess2._flush_timer.cancel()
+                sess2._flush_timer = None
+            rev_before_crash = sess2.layout_rev
+            self.assertTrue(os.path.isfile(sess2.journal_path))
+
+            # Replay journal on restart -> MUST rotate session_uid and bump layout_rev!
+            replayed = plate_ops.recover_pending_journal(sess2.working_path)
+            self.assertTrue(replayed)
+            self.assertFalse(os.path.isfile(sess2.journal_path))
+
+            sess3 = plate_ops.PlateWorkingSession(sess2.working_path, work_root=work_root)
+            self.assertNotEqual(sess3.session_uid, uid1, "Crash-journal recovery must rotate session_uid")
+            self.assertGreater(sess3.layout_rev, rev_before_crash)
+
+            # Subsequent clean restart preserves the rotated session_uid
+            sess4 = plate_ops.PlateWorkingSession(sess3.working_path, work_root=work_root)
+            self.assertEqual(sess4.session_uid, sess3.session_uid)
+
 
 if __name__ == "__main__":
     unittest.main()

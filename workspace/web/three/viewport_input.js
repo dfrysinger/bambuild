@@ -82,6 +82,40 @@ export function bindViewportInput() {
     return null;
   };
 
+  const rollbackActiveDrag = (nav) => {
+    if (!nav) return false;
+    this.clearDragSnapGuides?.();
+    if (nav.mode === 'gizmo_drag') {
+      this.transformGizmo?.setActiveAxis(null);
+      document.getElementById('z-rot-hud')?.classList.add('hidden');
+      const rings = document.getElementById('z-rot-rings');
+      if (rings) { rings.classList.add('hidden'); delete rings.dataset.axis; }
+      this.cb.onGizmoDragEnd?.(nav.axis);
+      this.markDirty(2);
+      return true;
+    }
+    if (nav.mode === 'part_drag') {
+      if (nav.moved) {
+        if (nav.contactDrag) {
+          this.revertAssemblePreview?.();
+        } else if (nav.startPositions) {
+          for (const [sid, p0] of nav.startPositions) {
+            const rec = this.partMeshes.get(sid);
+            if (rec) rec.mesh.position.copy(p0);
+          }
+          this._refreshSelectionBoxes();
+          this.markDirty(2);
+        }
+        if (nav.startPins?.length) {
+          for (const sp of nav.startPins) sp.mesh.position.copy(sp.pos);
+          this._updatePinScales();
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+
   const resetNav = () => {
     clearLongPress();
     clearSingleTap();
@@ -89,6 +123,7 @@ export function bindViewportInput() {
       this.clearMovingPin();
       this.clearPinPreview();
     }
+    rollbackActiveDrag(this._nav);
     this.clearDragSnapGuides?.();
     this._touches.clear();
     this._nav = null;
@@ -1279,32 +1314,7 @@ export function bindViewportInput() {
     }
 
     if (cancelled) {
-      this.clearDragSnapGuides?.();
-      if (nav.mode === 'gizmo_drag') {
-        this.transformGizmo?.setActiveAxis(null);
-        document.getElementById('z-rot-hud')?.classList.add('hidden');
-        const rings = document.getElementById('z-rot-rings');
-        if (rings) { rings.classList.add('hidden'); delete rings.dataset.axis; }
-        this.cb.onGizmoDragEnd?.(nav.axis);
-        return;
-      }
-      if (nav.mode === 'part_drag' && nav.moved) {
-        if (nav.contactDrag) {
-          this.revertAssemblePreview?.();
-        } else {
-          for (const [sid, p0] of nav.startPositions) {
-            const rec = this.partMeshes.get(sid);
-            if (rec) rec.mesh.position.copy(p0);
-          }
-          this._refreshSelectionBoxes();
-          this.markDirty(2);
-        }
-        if (nav.startPins?.length) {
-          for (const sp of nav.startPins) sp.mesh.position.copy(sp.pos);
-          this._updatePinScales();
-        }
-        return;
-      }
+      if (rollbackActiveDrag(nav)) return;
       if (nav.moved && nav.mode !== 'part_drag') {
         this.cb.onCameraChange(this.getCameraState());
       }

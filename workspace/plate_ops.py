@@ -263,6 +263,45 @@ def recover_pending_journal(working_path):
     drops = set(payload.get("drops") or ())
     if overrides or drops:
         _atomic_rewrite_3mf(ap, ap, overrides, drop_names=drops)
+    # Rotate session_uid and bump layout_rev in persisted history so post-crash restarts
+    # never collide with pre-crash browser/thumbnail caches.
+    hpath = os.path.join(os.path.dirname(ap), HISTORY_FILENAME)
+    data = {}
+    if os.path.isfile(hpath):
+        try:
+            with open(hpath, "rb") as f:
+                loaded = json.loads(gzip.decompress(f.read()).decode("utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    old_uid = str(data.get("session_uid") or "").strip()
+    new_uid = uuid.uuid4().hex[:8]
+    while new_uid == old_uid:
+        new_uid = uuid.uuid4().hex[:8]
+    j_rev = int(payload.get("revision") or 1)
+    data["v"] = 1
+    data["session_uid"] = new_uid
+    data["revision"] = max(int(data.get("revision") or 1), j_rev) + 1
+    data["geometry_rev"] = max(1, int(data.get("geometry_rev") or 1))
+    data["layout_rev"] = max(int(data.get("layout_rev") or 1), j_rev) + 1
+    data.setdefault("snap_seq", 0)
+    data.setdefault("undo", [])
+    data.setdefault("redo", [])
+    htmp = "%s.%d.%s.tmp" % (hpath, os.getpid(), uuid.uuid4().hex[:6])
+    try:
+        raw_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        with open(htmp, "wb") as f:
+            f.write(gzip.compress(raw_bytes, compresslevel=1))
+        os.replace(htmp, hpath)
+    except Exception as exc:
+        sys.stderr.write("[plate_ops] failed to rotate session_uid during journal recovery for %s: %s\n" % (ap, exc))
+    finally:
+        if os.path.exists(htmp):
+            try:
+                os.remove(htmp)
+            except OSError:
+                pass
     try:
         os.remove(jpath)
     except OSError:
@@ -333,6 +372,8 @@ class PlateWorkingSession:
         self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
         if reopen_existing:
             self._load_history_locked()
+        else:
+            self._save_history_locked()
         self_ref = weakref.ref(self)
         atexit.register(PlateWorkingSession._atexit_flush_ref, self_ref)
 
@@ -461,17 +502,10 @@ class PlateWorkingSession:
         return None
 
     def _save_history_locked(self):
-        """Persist bounded undo/redo history atomically alongside working.3mf (best-effort, ~10-30 KB gzipped)."""
+        """Persist session metadata (session_uid, layout_rev, geometry_rev) & bounded undo/redo history atomically."""
         try:
             u_out = [x for x in (self._serialize_history_entry(e) for e in self.undo_stack[-MAX_UNDO_DEPTH:]) if x]
             r_out = [x for x in (self._serialize_history_entry(e) for e in self.redo_stack[-MAX_UNDO_DEPTH:]) if x]
-            if not u_out and not r_out:
-                if os.path.isfile(self.history_path):
-                    try:
-                        os.remove(self.history_path)
-                    except OSError:
-                        pass
-                return
             payload = {
                 "v": 1,
                 "session_uid": str(self.session_uid or ""),

@@ -1389,7 +1389,11 @@ def write_assembly_3mf(parts, out_3mf, title="Assembled Model"):
 
 
 def _mesh_delta_matrix(part_meta):
-    """Return 4x4 delta matrix `asm_mat * inv(buf_mat)` if `part_meta` has a live pose delta, else None."""
+    """Return 4x4 live delta matrix from baked buffer coordinates to current world coordinates, else None.
+
+    Supports both Assembly-world (`asm_mat * inv(buf_mat)`) and Print-world (`pose` vs `buf_pose`:
+    translation `(cx, cy)`, Z rotation `rot_z_deg`, and local pre-rotation scale `(scale_x, scale_y, scale_z)`).
+    """
     if not isinstance(part_meta, dict):
         return None
     cur_m = part_meta.get("asm_mat")
@@ -1399,6 +1403,46 @@ def _mesh_delta_matrix(part_meta):
             inv_b = threemf.mat_inv(buf_m)
             if inv_b is not None:
                 return threemf.mat_mul(cur_m, inv_b)
+        return None
+    cur_p = part_meta.get("pose")
+    buf_p = part_meta.get("buf_pose")
+    if isinstance(cur_p, dict) and isinstance(buf_p, dict):
+        bcx = float(buf_p.get("cx") or 0.0)
+        bcy = float(buf_p.get("cy") or 0.0)
+        brot = float(buf_p.get("rot_z_deg") or 0.0)
+        bs = float(buf_p.get("scale") if buf_p.get("scale") is not None else 1.0) or 1.0
+        bsx = float(buf_p.get("scale_x") if buf_p.get("scale_x") is not None else bs) or 1.0
+        bsy = float(buf_p.get("scale_y") if buf_p.get("scale_y") is not None else bs) or 1.0
+        bsz = float(buf_p.get("scale_z") if buf_p.get("scale_z") is not None else bs) or 1.0
+
+        ccx = float(cur_p.get("cx") if cur_p.get("cx") is not None else bcx)
+        ccy = float(cur_p.get("cy") if cur_p.get("cy") is not None else bcy)
+        crot = float(cur_p.get("rot_z_deg") if cur_p.get("rot_z_deg") is not None else brot)
+        cs = float(cur_p.get("scale") if cur_p.get("scale") is not None else bs) or 1.0
+        csx = float(cur_p.get("scale_x") if cur_p.get("scale_x") is not None else cs)
+        csy = float(cur_p.get("scale_y") if cur_p.get("scale_y") is not None else cs)
+        csz = float(cur_p.get("scale_z") if cur_p.get("scale_z") is not None else cs)
+
+        rel_sx = csx / bsx
+        rel_sy = csy / bsy
+        rel_sz = csz / bsz
+        d_deg = (crot - brot) % 360.0
+        if d_deg > 180.0:
+            d_deg -= 360.0
+        if (
+            abs(ccx - bcx) > 1e-6
+            or abs(ccy - bcy) > 1e-6
+            or abs(d_deg) > 1e-6
+            or abs(rel_sx - 1.0) > 1e-6
+            or abs(rel_sy - 1.0) > 1e-6
+            or abs(rel_sz - 1.0) > 1e-6
+        ):
+            m = threemf.mat_translate(-bcx, -bcy, 0.0)
+            if abs(rel_sx - 1.0) > 1e-6 or abs(rel_sy - 1.0) > 1e-6 or abs(rel_sz - 1.0) > 1e-6:
+                m = threemf.mat_mul(threemf.mat_scale(rel_sx, rel_sy, rel_sz), m)
+            if abs(d_deg) > 1e-6:
+                m = threemf.mat_mul(threemf.mat_rot_z(d_deg), m)
+            return threemf.mat_mul(threemf.mat_translate(ccx, ccy, 0.0), m)
     return None
 
 

@@ -20,6 +20,7 @@ import {
   describeAssemblySelection,
   escHtml,
   expandAssemblySelectionIds,
+  hashBufPose,
   safeCssColor,
   safeClassToken,
   showToast as toast,
@@ -526,14 +527,16 @@ function getSavedSubRegionItems() {
 async function persistHiddenSubRegionItems(items) {
   const clean = Array.isArray(items) ? items : [];
   if (state?.assembly_is_project) {
+    const origPlateId = state?.active_plate_id || null;
+    const origFile = state?.file || null;
     state.hidden_subregions = clean;
     await enqueueAsmEdit(async () => {
       try {
         const d = await apiPost('/api/assembly/hidden-subregions', {
-          plate_id: state?.active_plate_id || null,
+          plate_id: origPlateId,
           items: clean,
         });
-        if (d.state) {
+        if (d.state && state?.file === origFile) {
           state = { ...(state || {}), ...d.state };
           advanceContiguousStateRev(d.state);
           renderSaveStatusBar();
@@ -2525,9 +2528,16 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         showLoading(plTitle, 20, 'Loading 3D model mesh');
       }
       const hiddenFromMeta = (pm.parts || []).filter((p) => p.hidden).map((p) => p.id);
+      const printBufHash = new Map();
+      for (const p of (pm.parts || [])) {
+        const bh = hashBufPose(p.buf_pose);
+        if (bh) printBufHash.set(p.id, bh);
+      }
       const fetchPart = (pid) => {
-        const pk = sig ? `print_mesh:${CACHE_SCHEMA_VER}:${sig}:${pid}` : '';
-        return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}${plQuery}`, sig, loadSig);
+        const bh = printBufHash.get(pid) || '';
+        const vTag = sig ? (bh ? `${sig}:${bh}` : sig) : bh;
+        const pk = vTag ? `print_mesh:${CACHE_SCHEMA_VER}:${vTag}:${pid}` : '';
+        return cachedBuffer(pk, `/api/print/mesh/${encodeURIComponent(pid)}${plQuery}`, vTag, loadSig);
       };
       try {
         await printView.loadAssembly(printMeta, null, (done, total) => {
@@ -3462,9 +3472,14 @@ async function triggerUndo(isRedo = false) {
     else doUndo();
     return;
   }
-  if (state?.assembly_is_project && (isRedo ? state?.can_redo : state?.can_undo)) {
-    if (isRedo) await platesUI?.doPlateRedo?.(asmEditQueue);
-    else await platesUI?.doPlateUndo?.(asmEditQueue);
+  if (state?.assembly_is_project) {
+    if (pendingAsmEditCount > 0) {
+      try { await asmEditQueue; } catch (_) {}
+    }
+    if (isRedo ? state?.can_redo : state?.can_undo) {
+      if (isRedo) await platesUI?.doPlateRedo?.(asmEditQueue);
+      else await platesUI?.doPlateUndo?.(asmEditQueue);
+    }
   }
 }
 $('btn-undo').onclick = () => { triggerUndo(false); };
