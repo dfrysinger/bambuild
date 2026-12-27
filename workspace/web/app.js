@@ -584,10 +584,39 @@ function handleSubPartTap(cx, cy, world = null) {
     exitSubPartDrill();
     return;
   }
+  // Scoped strictly to one part at a time: tapping a different part exits sub-selection and selects that part!
+  if (subPartSel?.partId && reg.partId !== subPartSel.partId) {
+    exitSubPartDrill();
+    view.cb?.onSelectPart?.(reg.partId, false);
+    return;
+  }
   subPartSel = { ...reg, world: w };
   view.selectParts([reg.partId]);
   view.setSubRegionHighlight?.(reg.partId, reg.tris);
   renderContextChip();
+}
+
+function startAlignFromSubPart() {
+  if (!subPartSel?.partId || !subPartSel.pointWorld || !subPartSel.normalWorld) return;
+  const pickA = {
+    partId: subPartSel.partId,
+    objectId: subPartSel.objectId ?? null,
+    instanceId: subPartSel.instanceId ?? 0,
+    partName: subPartSel.partName || 'Part',
+    pointWorld: subPartSel.pointWorld,
+    normalWorld: subPartSel.normalWorld,
+    pointCad: subPartSel.pointCad,
+    normalCad: subPartSel.normalCad,
+  };
+  exitSubPartDrill();
+  asmTools?.openSnapMode?.('face', [pickA.partId], pickA);
+}
+
+async function layFlatFromSubPart() {
+  if (!subPartSel?.partId || !subPartSel.normalCad) return;
+  const { partId, normalCad, world } = subPartSel;
+  exitSubPartDrill();
+  await asmTools?.layFaceFlatOneShot?.([partId], normalCad, world);
 }
 
 function hideSelectedSubRegion() {
@@ -602,6 +631,7 @@ function hideSelectedSubRegion() {
     const saved = getSavedSubRegionItems();
     saved.push({ oid, iid, seed_tri: seedTri, n_tris: nTris, part_id: partId });
     persistHiddenSubRegionItems(saved);
+    subPartDrillActive = false;
     subPartSel = null;
     asmView.setSubRegionHighlight?.(null);
     toast(`Hid ${label.toLowerCase()} (Assembly View only)`, 1500);
@@ -1581,26 +1611,53 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
-    if (subPartDrillActive) {
-      const pid = subPartSel?.partId || [...asmView.selectedIds][0] || null;
-      const partRec = (asmMeta?.parts || []).find((p) => p.id === pid);
-      const pName = subPartSel?.partName || partRec?.name || 'Sub-part';
-      const hidTris = pid ? (asmView.getPartHiddenTriCount?.(pid) || 0) : 0;
+    if (subPartDrillActive && subPartSel) {
+      const pid = subPartSel.partId;
+      const pName = subPartSel.partName || (asmMeta?.parts || []).find((p) => p.id === pid)?.name || 'Part';
+      const isProj = Boolean(state?.assembly_is_project);
+      const isRemovableTab = subPartSel.kind === 'shell' || subPartSel.kind === 'tab';
+      let primaryAct = null;
+      if (isRemovableTab && subPartSel.canHide) {
+        primaryAct = {
+          label: 'Hide',
+          title: 'Hide this shell/tab in Assembly View only (Print View untouched)',
+          onClick: () => hideSelectedSubRegion(),
+        };
+      } else if (isProj && subPartSel.pointWorld && subPartSel.normalWorld) {
+        primaryAct = {
+          label: 'Align Face',
+          title: 'Use this face as Face A and tap a target face to mate',
+          onClick: () => startAlignFromSubPart(),
+        };
+      } else if (subPartSel.canHide) {
+        primaryAct = {
+          label: 'Hide',
+          title: 'Hide this region in Assembly View only',
+          onClick: () => hideSelectedSubRegion(),
+        };
+      }
       showChip({
         dotBg: '#38bdf8',
-        label: subPartSel ? `${pName} · ${subPartSel.label}` : `${pName} · Tap sub-part`,
-        act: (subPartSel?.canHide)
-          ? {
-            label: 'Hide',
-            title: 'Hide this shell/region in Assembly View only (Print View untouched)',
-            onClick: () => hideSelectedSubRegion(),
-          }
-          : (hidTris > 0 ? {
-            label: 'Restore',
-            title: 'Show all hidden shells/tabs on this part',
-            onClick: () => restorePartSubRegions(pid),
-          } : null),
-        multi: { active: true, onClick: () => exitSubPartDrill() },
+        label: `${pName} · ${subPartSel.label}`,
+        act: primaryAct,
+        onMore: () => asmTools?.openSubPartContextMenu?.(subPartSel, {
+          onAlignFace: isProj ? () => startAlignFromSubPart() : null,
+          onLayFlat: isProj ? () => layFlatFromSubPart() : null,
+          onHide: subPartSel.canHide ? () => hideSelectedSubRegion() : null,
+          onRestore: () => { exitSubPartDrill(); restorePartSubRegions(pid); },
+          onColor: () => {
+            exitSubPartDrill();
+            const first = filamentStudio.describePartFilament(pid);
+            filamentStudio.openPopover(swBtn, {
+              anchorKey: 'selection',
+              targetIds: [pid],
+              title: `Filament for ${pName}`,
+              excludeKey: first.key,
+            });
+          },
+          onSelectPart: () => exitSubPartDrill(),
+        }),
+        onClear: () => exitSubPartDrill(),
       });
       return;
     }
@@ -1696,14 +1753,34 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
-    if (subPartDrillActive) {
-      const pid = subPartSel?.partId || [...printView.selectedIds][0] || null;
-      const partRec = (printMeta?.parts || []).find((p) => p.id === pid);
-      const pName = subPartSel?.partName || partRec?.name || 'Sub-part';
+    if (subPartDrillActive && subPartSel) {
+      const pid = subPartSel.partId;
+      const pName = subPartSel.partName || (printMeta?.parts || []).find((p) => p.id === pid)?.name || 'Part';
+      const objIds = platesUI?.expandObjectIds ? platesUI.expandObjectIds(pid) : [pid];
       showChip({
         dotBg: '#38bdf8',
-        label: subPartSel ? `${pName} · ${subPartSel.label}` : `${pName} · Tap sub-part`,
-        multi: { active: true, onClick: () => exitSubPartDrill() },
+        label: `${pName} · ${subPartSel.label}`,
+        act: subPartSel.normalCad ? {
+          label: 'Lay Flat',
+          title: 'Rotate part so this face sits flat on the build plate',
+          onClick: () => layFlatFromSubPart(),
+        } : null,
+        onMore: () => asmTools?.openSubPartContextMenu?.(subPartSel, {
+          onLayFlat: subPartSel.normalCad ? () => layFlatFromSubPart() : null,
+          onColor: () => {
+            exitSubPartDrill();
+            const first = filamentStudio.describePartFilament(objIds[0], 'print');
+            filamentStudio.openPopover(swBtn, {
+              world: 'print',
+              anchorKey: 'print-selection',
+              targetIds: objIds,
+              title: `Filament for ${pName}`,
+              excludeKey: first.key,
+            });
+          },
+          onSelectPart: () => exitSubPartDrill(),
+        }),
+        onClear: () => exitSubPartDrill(),
       });
       return;
     }

@@ -3788,9 +3788,32 @@ export class AssemblyView {
       : h.faceIndex;
     const region = pickSubRegionAtTri(geom, origTri, rec.hiddenTriMask || null);
     if (!region) return null;
+    const ptW = h.point.clone();
+    let nW = new THREE.Vector3(0, 1, 0);
+    if (h.face?.normal) {
+      const nMat = new THREE.Matrix3().getNormalMatrix(h.object.matrixWorld);
+      nW = h.face.normal.clone().applyMatrix3(nMat).normalize();
+    }
+    const { cx, cy, cz } = this.originOffset;
+    const pointCad = [
+      +(ptW.x + cx).toFixed(3),
+      +(-ptW.z + cy).toFixed(3),
+      +(ptW.y + cz).toFixed(3),
+    ];
+    const normalCad = [
+      +nW.x.toFixed(5),
+      +(-nW.z).toFixed(5),
+      +nW.y.toFixed(5),
+    ];
     return {
       partId,
+      objectId: rec?.meta?.object_id != null ? String(rec.meta.object_id) : null,
+      instanceId: rec?.meta?.instance_id ?? 0,
       partName: rec.meta?.name || partId,
+      pointWorld: ptW,
+      normalWorld: nW,
+      pointCad,
+      normalCad,
       ...region,
     };
   }

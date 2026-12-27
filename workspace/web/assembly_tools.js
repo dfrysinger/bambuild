@@ -10,7 +10,9 @@ import {
   computeSmartMateRotationRad,
   projectHullBoundsCad,
   projectCirclesCad,
+  projectSeamsCad,
   findHoleAlignments,
+  solveMatedPlaneSnap,
 } from './three/snap_geometry.js';
 
 export function createAssemblyTools(opts) {
@@ -243,6 +245,100 @@ export function createAssemblyTools(opts) {
         }
       };
     });
+  }
+
+  function openSubPartContextMenu(subSel, {
+    onAlignFace = null,
+    onLayFlat = null,
+    onHide = null,
+    onRestore = null,
+    onColor = null,
+    onSelectPart = null,
+  } = {}) {
+    if (!subSel?.partId) return;
+    const menu = $('asm-ctx-menu');
+    if (!menu) return;
+    const st = getState();
+    const isProj = Boolean(st?.assembly_is_project);
+    const inAsm = subSel.world !== 'print';
+    const meta = metaForWorld(inAsm ? 'assembly' : 'print');
+    const p0 = (meta?.parts || []).find((p) => p.id === subSel.partId);
+    const swHex = p0?.color_hex || '#8e9089';
+    const hidTris = inAsm ? (asmView.getPartHiddenTriCount?.(subSel.partId) || 0) : 0;
+
+    menu.innerHTML = `
+      <div class="pcm-head"><strong>${escapeHtml(subSel.partName || 'Part')}</strong><span>${escapeHtml(subSel.label || 'Sub-part')}</span></div>
+      ${inAsm && isProj && onAlignFace ? `<button class="pcm-item" data-act="align-face"><span>Align Face-to-Face…</span><span class="pcm-hint">◫</span></button>` : ''}
+      ${onLayFlat && (inAsm ? isProj : true) ? `<button class="pcm-item" data-act="lay-flat"><span>Lay Face Flat</span><span class="pcm-hint">⤓</span></button>` : ''}
+      ${inAsm && subSel.canHide && onHide ? `<button class="pcm-item" data-act="hide-sub"><span>Hide ${escapeHtml(subSel.label || 'Sub-part')}</span><span class="pcm-hint">👁</span></button>` : ''}
+      ${inAsm && hidTris > 0 && onRestore ? `<button class="pcm-item" data-act="restore-sub"><span>Restore Hidden Sub-Parts</span><span class="pcm-hint">↺</span></button>` : ''}
+      ${onColor ? `<button class="pcm-item sep" data-act="color-part"><span>Color / Filament…</span><span class="pcm-swatch-dot" style="background:${safeCssColor(swHex)}"></span></button>` : ''}
+      ${onSelectPart ? `<button class="pcm-item" data-act="whole-part"><span>Select Whole Part</span><span class="pcm-hint">⬚</span></button>` : ''}
+    `;
+    menu.classList.remove('hidden');
+    ctxMenuOpen = true;
+
+    menu.querySelectorAll('.pcm-item').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        closeContextMenu();
+        if (act === 'align-face') onAlignFace?.();
+        else if (act === 'lay-flat') onLayFlat?.();
+        else if (act === 'hide-sub') onHide?.();
+        else if (act === 'restore-sub') onRestore?.();
+        else if (act === 'color-part') onColor?.();
+        else if (act === 'whole-part') onSelectPart?.();
+      };
+    });
+  }
+
+  async function layFaceFlatOneShot(partIds, normalCad, world = null) {
+    if (!Array.isArray(normalCad) || normalCad.length < 3) return;
+    const st = getState();
+    const targetWorld = world || (st?.world === 'print' ? 'print' : 'assembly');
+    if (targetWorld === 'assembly' && !st?.assembly_is_project) {
+      toast('Lay Flat is available on .3mf projects', 2200);
+      return;
+    }
+    const expanded = expandObjectIdsForWorld(partIds, targetWorld);
+    if (!expanded.length) return;
+    const nCur = new THREE.Vector3(...normalCad).normalize();
+    const down = new THREE.Vector3(0, 0, -1);
+    const qFlat = new THREE.Quaternion();
+    const dot = nCur.dot(down);
+    if (dot < -0.9999) {
+      qFlat.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+    } else if (dot < 0.9999) {
+      qFlat.setFromUnitVectors(nCur, down);
+    }
+    const pivot = computeGroupCenterCadForWorld(expanded, targetWorld);
+    const view = viewForWorld(targetWorld);
+    const res = view.previewAssembleTransform(expanded, {
+      quatCad: [qFlat.x, qFlat.y, qFlat.z, qFlat.w],
+      pivotCad: pivot,
+      dropToBed: targetWorld === 'print',
+    });
+    const dz = targetWorld === 'print' ? (Number(res?.dzDropMm) || 0) : 0;
+    const tgts = buildObjectTargetsForWorld(expanded, targetWorld);
+    const payload = tgts.map((t) => ({
+      ...t,
+      quat: [
+        Number(qFlat.x.toFixed(6)),
+        Number(qFlat.y.toFixed(6)),
+        Number(qFlat.z.toFixed(6)),
+        Number(qFlat.w.toFixed(6)),
+      ],
+      pivot,
+      dz_mm: Number(dz.toFixed(4)),
+    }));
+    view.commitAssemblePreview();
+    if (targetWorld === 'print') {
+      await onCommitPrintTransform?.(payload);
+      toast('Laid face flat on plate', 1500);
+    } else {
+      await commitAssembleTransforms(payload, 'Laid face flat');
+    }
   }
 
   document.addEventListener('pointerdown', (e) => {
@@ -484,7 +580,7 @@ export function createAssemblyTools(opts) {
   // Face/Point Snap ONLY mates two tapped surfaces (or points) and immediately commits + exits
   // into normal Assembly View so all dragging & magnetic snapping use ONE universal drag engine!
 
-  function openSnapMode(mode, preselectedIds = null) {
+  function openSnapMode(mode, preselectedIds = null, prePickA = null) {
     const st = getState();
     if (!st?.assembly_is_project) {
       toast('Snap alignment is available on .3mf projects', 2200);
@@ -495,6 +591,17 @@ export function createAssemblyTools(opts) {
     snapMovingIds = preselectedIds?.length ? expandAsmObjectIds(preselectedIds) : [];
     snapPickA = null;
     snapProfileA = null;
+    if (prePickA?.partId && prePickA.pointWorld && prePickA.normalWorld) {
+      snapPickA = prePickA;
+      snapMovingIds = expandAsmObjectIds([prePickA.partId]);
+      snapProfileA = snapMode === 'face'
+        ? (asmView.analyzeSnapFace?.(snapMovingIds, prePickA.pointWorld, prePickA.normalWorld) || null)
+        : null;
+      asmView.selectParts(snapMovingIds);
+      asmView.setToolOverlay(snapMode === 'face'
+        ? { faces: [{ world: prePickA.pointWorld, normal: prePickA.normalWorld, color: 0x38bdf8 }] }
+        : { points: [{ world: prePickA.pointWorld, color: 0x38bdf8 }] });
+    }
     $('sel-float-chip')?.classList.add('hidden');
     renderSnapBar();
     updateSnapRotHandle();
@@ -754,6 +861,48 @@ export function createAssemblyTools(opts) {
         lockedHoles = 1;
       }
     }
+    if (!lockedHoles) {
+      // Priority 3: Match faces by shape/centroid & seam alignment instead of literal tap pixel!
+      const movingFace = projectHullBoundsCad(profA?.faceHullCad || profA?.partHullCad, pB, uAxis, vAxis, qBase, pA);
+      const targetFace = projectHullBoundsCad(profB?.faceHullCad || profB?.partHullCad, pB, uAxis, vAxis);
+      const movingPart = projectHullBoundsCad(profA?.partHullCad, pB, uAxis, vAxis, qBase, pA);
+      const targetPart = projectHullBoundsCad(profB?.partHullCad, pB, uAxis, vAxis);
+      const movingSeams = projectSeamsCad(profA?.seamsCad, pB, uAxis, vAxis, qBase, pA);
+      const targetSeams = projectSeamsCad(profB?.seamsCad, pB, uAxis, vAxis);
+      if (movingFace && targetFace) {
+        const mW = Math.max(0.5, movingFace.maxU - movingFace.minU);
+        const mD = Math.max(0.5, movingFace.maxV - movingFace.minV);
+        const tW = Math.max(0.5, targetFace.maxU - targetFace.minU);
+        const tD = Math.max(0.5, targetFace.maxV - targetFace.minV);
+        const hugeTarget = (tW > mW * 2.5) && (tD > mD * 2.5);
+        let seedU;
+        let seedV;
+        if (!hugeTarget) {
+          seedU = targetFace.midU - movingFace.midU;
+          seedV = targetFace.midV - movingFace.midV;
+        } else {
+          const minSu = targetFace.minU - movingFace.minU;
+          const maxSu = targetFace.maxU - movingFace.maxU;
+          const minSv = targetFace.minV - movingFace.minV;
+          const maxSv = targetFace.maxV - movingFace.maxV;
+          seedU = minSu <= maxSu ? Math.max(minSu, Math.min(maxSu, 0)) : (targetFace.midU - movingFace.midU);
+          seedV = minSv <= maxSv ? Math.max(minSv, Math.min(maxSv, 0)) : (targetFace.midV - movingFace.midV);
+        }
+        const solved = solveMatedPlaneSnap(seedU, seedV, {
+          movingFace,
+          movingPart,
+          targetFace,
+          targetPart,
+          movingSeams,
+          targetSeams,
+          movingCircles: projectCirclesCad(profA?.circlesCad, pB, uAxis, vAxis, qBase, pA),
+          targetCircles: projectCirclesCad(profB?.circlesCad, pB, uAxis, vAxis),
+          curSpinDeg: 0,
+        });
+        slideU = solved.x;
+        slideV = solved.y;
+      }
+    }
 
     const d = pB.clone()
       .addScaledVector(uAxis, slideU)
@@ -834,8 +983,8 @@ export function createAssemblyTools(opts) {
     if (!bar || !snapMode) return;
     const isFace = snapMode === 'face';
     const stepText = !snapPickA
-      ? (isFace ? '1/2 · Tap face to move' : '1/2 · Tap point to move')
-      : (isFace ? `2/2 · Tap target face for "${snapPickA.partName}"` : `2/2 · Tap target point for "${snapPickA.partName}"`);
+      ? (isFace ? 'Tap face to move' : 'Tap point to move')
+      : (isFace ? `Tap target face for "${snapPickA.partName}"` : `Tap target point for "${snapPickA.partName}"`);
 
     bar.innerHTML = `
       <div class="dup-head">
@@ -1092,6 +1241,8 @@ export function createAssemblyTools(opts) {
     isMeasureOpen: () => measureOpen,
     isStepsOpen: () => stepsOpen,
     openContextMenu,
+    openSubPartContextMenu,
+    layFaceFlatOneShot,
     closeContextMenu,
     openPoseDock,
     closePoseDock,
