@@ -169,17 +169,19 @@ def extract_project_details(threemf_path, xml_overrides=None):
                     else:
                         other_files.append(rec)
 
-            for cand in (
-                "Auxiliaries/.thumbnails/thumbnail_3mf.png",
-                "Auxiliaries/.thumbnails/thumbnail_middle.png",
-            ):
-                if cand in name_set:
-                    cover_path = cand
-                    break
-            if not cover_path and model_pictures:
+            if model_pictures:
                 cover_path = model_pictures[0]["path"]
-            if not cover_path and "Metadata/plate_1.png" in name_set:
-                cover_path = "Metadata/plate_1.png"
+            elif profile_pictures:
+                cover_path = profile_pictures[0]["path"]
+            else:
+                for cand in (
+                    "Auxiliaries/.thumbnails/thumbnail_3mf.png",
+                    "Auxiliaries/.thumbnails/thumbnail_middle.png",
+                    "Metadata/plate_1.png",
+                ):
+                    if cand in name_set:
+                        cover_path = cand
+                        break
     except Exception:
         pass
 

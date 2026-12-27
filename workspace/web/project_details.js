@@ -168,10 +168,13 @@ export function createProjectDetailsModal({ $, toast }) {
       `<span class="proj-fil-chip"><i style="background:${safeCssColor(f.hex)}"></i>${escapeHtml(f.name || f.material)}</span>`
     )).join('');
 
-    const allPics = [
-      ...(d.model_pictures || []).map((p) => ({ ...p, group: 'Model', url: auxUrl(pid, p.path, mt) })),
-      ...(d.profile_pictures || []).map((p) => ({ ...p, group: 'Profile', url: auxUrl(pid, p.path, mt) })),
-    ];
+    const seenPicNames = new Set();
+    const allPics = [];
+    for (const p of [...(d.model_pictures || []), ...(d.profile_pictures || [])]) {
+      if (!p?.path || seenPicNames.has(p.name)) continue;
+      seenPicNames.add(p.name);
+      allPics.push({ ...p, url: auxUrl(pid, p.path, mt) });
+    }
     const galleryHtml = allPics.length ? `
       <section class="proj-det-sec">
         <div class="proj-det-sec-title">Pictures <span class="badge">${allPics.length}</span></div>

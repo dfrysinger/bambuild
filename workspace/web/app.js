@@ -3733,11 +3733,13 @@ for (const id of [
   'printer-dashboard',
   'print-history',
   'open-project-modal',
+  'project-details-modal',
   'mob-scrim',
   'print-drawer-scrim',
   'printer-dashboard-scrim',
   'print-history-scrim',
   'open-project-scrim',
+  'project-details-scrim',
 ]) {
   installTouchScrollGuard($(id));
 }
