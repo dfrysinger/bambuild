@@ -153,10 +153,10 @@
       desc: 'Assign 8+ filament colors across AMS, AMS 2 Pro, AMS-HT, and 7/9-slot racks with live spool sync.',
     },
     {
-      label: 'Fleet Dashboard',
+      label: 'Print & AMS',
       src: 'shots/view-dashboard.webp',
-      alt: 'BamBuild Fleet Dashboard for an H2D Dual-Nozzle printer with Chamber, Nozzle, and BirdsEye cameras and 3 AMS units',
-      desc: 'Monitor dual-nozzle thermals, Chamber/Nozzle/BirdsEye cameras, and multi-AMS fleets from one browser.',
+      alt: 'BamBuild Print & AMS drawer over the 3D baseplate showing H2D Dual-Nozzle status, live AMS filament mapping, bed calibration, and preheat clamping',
+      desc: 'Map live AMS filament slots, configure bed calibration and preheat clamping, and dispatch prints across your fleet in one tap.',
     },
   ];
 
