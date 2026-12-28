@@ -14,7 +14,6 @@ import { installTouchScrollGuard } from './ui_motion.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
 import {
-  acceptRevision,
   assemblyObjKey,
   createModeCoordinator,
   describeAssemblySelection,
@@ -41,12 +40,13 @@ import { createFilamentStudio } from './filament_studio.js';
 import { createAssemblyTools } from './assembly_tools.js';
 import { createGcodeInspector } from './gcode_inspector.js';
 import { createPinController } from './pin_controller.js';
+import { createSubpartDrillController } from './subpart_drill.js';
+import { createSseSyncController } from './sse_sync.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
 const $ = (id) => document.getElementById(id);
 
 let state = null;
-const stateRevTracker = { bootId: null, rev: -1 };
 let lastActivePrinterId = null;
 let settingsUI = null;
 let sidebarPrintersOverview = [];
@@ -66,7 +66,7 @@ const canvasMode = createModeCoordinator({
   idle: 'idle',
   handlers: {
     multi_select: { exit: () => _exitMultiSelectMode() },
-    subpart: { exit: () => exitSubPartDrill() },
+    subpart: { exit: () => subpartDrill?.exitSubPartDrill?.() },
     pose: { exit: () => asmTools?.closePoseDock?.({ revert: true }) },
     snap_face: { exit: () => asmTools?.closeSnapMode?.() },
     snap_point: { exit: () => asmTools?.closeSnapMode?.() },
@@ -156,12 +156,10 @@ const APP_LOAD_STEPS = [
   { id: 'build', timeoutMs: 8000 },
 ];
 let pinController = null;
+let subpartDrill = null;
+let sseSync = null;
 let undoStack = [];
 let redoStack = [];
-let suppressPushDepth = 0;
-const isPushSuppressed = () => suppressPushDepth > 0;
-let pushTimer = null;
-let lastAppliedFocusSeq = 0;
 let mobDrawer = null; // 'left' | 'right' | null
 let hudHidden = false;
 let printHiddenParts = new Set();
@@ -357,56 +355,6 @@ function hideLoading({ immediate = false } = {}) {
   });
 }
 
-let pendingPushPatch = {};
-function cancelPendingPushState() {
-  clearTimeout(pushTimer);
-  pushTimer = null;
-  pendingPushPatch = {};
-}
-function pushStateDebounced(patch, delay = 140) {
-  if (isPushSuppressed() || plateSwitchPending) return;
-  pendingPushPatch = { ...pendingPushPatch, ...patch };
-  clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => {
-    const merged = pendingPushPatch;
-    pendingPushPatch = {};
-    pushState(merged);
-  }, delay);
-}
-
-function isFreshPartialState(st) {
-  if (!st || typeof st !== 'object') return false;
-  if (st.server_boot_id && stateRevTracker.retiredBoots?.has(st.server_boot_id)) return false;
-  if (st.server_boot_id && stateRevTracker.bootId && st.server_boot_id !== stateRevTracker.bootId) return false;
-  if (typeof st.state_rev === 'number' && st.state_rev < stateRevTracker.rev) return false;
-  return true;
-}
-
-function advanceContiguousStateRev(st) {
-  // Only advance stateRevTracker on a contiguous rev + 1 for the same bootId so partial HTTP
-  // responses never jump across a revision gap and discard queued SSE events.
-  if (
-    st
-    && typeof st.state_rev === 'number'
-    && (!stateRevTracker.bootId || st.server_boot_id === stateRevTracker.bootId)
-    && st.state_rev === stateRevTracker.rev + 1
-  ) {
-    acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev);
-  }
-}
-
-async function pushState(patch) {
-  if (isPushSuppressed() || plateSwitchPending) return;
-  try {
-    const body = { ...patch, source: 'browser' };
-    if (state?.active_plate_id && !body.for_plate_id) {
-      body.for_plate_id = state.active_plate_id;
-    }
-    const d = await apiPost('/api/state', body);
-    advanceContiguousStateRev(d?.state);
-  } catch (_) {}
-}
-
 let optimisticPlateCanUndo = false;
 
 let saveRetryInFlight = false;
@@ -455,7 +403,7 @@ function updateUndoRedoBtns() {
       const canSessionUndo = Boolean(state?.assembly_is_project && (state?.can_undo || pendingAsmEditCount > 0));
       const canSessionRedo = Boolean(state?.assembly_is_project && state?.can_redo);
       const canPoseUndo = Boolean(asmTools?.hasActivePosePreview?.());
-      const canSubUndo = !state?.assembly_is_project && subPartUndoStack.length > 0;
+      const canSubUndo = !state?.assembly_is_project && Boolean(subpartDrill?.hasUndo?.());
       if (u) u.disabled = !(canPoseUndo || canSubUndo || undoStack.length > 0 || canSessionUndo);
       if (r) r.disabled = !(redoStack.length > 0 || canSessionRedo);
     }
@@ -510,265 +458,12 @@ function doRedo() {
   toast('Redid color change', 1500);
 }
 
-// ==================== UNIVERSAL DOUBLE-TAP SUB-PART DRILL-IN (ASSEMBLY VIEW) ====================
-// Shared sub-region selection primitive (topological shells, thin bed tabs, sharp-crease face regions)
-// powering built-in brim/support hiding today and sub-part coloring / support painting in the future.
-const HIDDEN_SUBREGIONS_KEY = 'bam_hidden_subregions_v1';
-let subPartSel = null; // { partId, partName, kind, label, tris, canHide, seedTri } | null
-let subPartDrillActive = false;
-let asmGroupDrillKey = null; // "oid:iid" when double-tapped into a single member of a Rigid Group
-let subPartUndoStack = []; // [{ partId, seedTri, tris, label }]
-
-function subRegionStorageKey() {
-  // Stable fallback key for standalone non-project STLs (filename only — never volatile temp path/mtime!)
-  const f = state?.assembly_file || '';
-  const base = f.split('/').pop() || '';
-  return base ? `file:${base}` : '';
-}
-
-function getSavedSubRegionItems() {
-  if (state?.assembly_is_project) {
-    return Array.isArray(state?.hidden_subregions) ? state.hidden_subregions.slice() : [];
-  }
-  const key = subRegionStorageKey();
-  if (!key) return [];
-  try {
-    const all = JSON.parse(localStorage.getItem(HIDDEN_SUBREGIONS_KEY) || '{}');
-    return Array.isArray(all[key]) ? all[key] : [];
-  } catch (_) {
-    return [];
-  }
-}
-
-async function persistHiddenSubRegionItems(items) {
-  const clean = Array.isArray(items) ? items : [];
-  if (state?.assembly_is_project) {
-    const origPlateId = state?.active_plate_id || null;
-    const origFile = state?.file || null;
-    state.hidden_subregions = clean;
-    await enqueueAsmEdit(async () => {
-      try {
-        const d = await apiPost('/api/assembly/hidden-subregions', {
-          plate_id: origPlateId,
-          items: clean,
-        });
-        if (d.state && state?.file === origFile) {
-          state = { ...(state || {}), ...d.state };
-          advanceContiguousStateRev(d.state);
-          renderSaveStatusBar();
-          updateUndoRedoBtns();
-        }
-      } catch (_) {}
-    });
-    return;
-  }
-  const key = subRegionStorageKey();
-  if (!key) return;
-  try {
-    const all = JSON.parse(localStorage.getItem(HIDDEN_SUBREGIONS_KEY) || '{}');
-    if (clean.length) all[key] = clean;
-    else delete all[key];
-    const keys = Object.keys(all);
-    while (keys.length > 25) delete all[keys.shift()];
-    localStorage.setItem(HIDDEN_SUBREGIONS_KEY, JSON.stringify(all));
-  } catch (_) {}
-}
-
-function resolvePartIdForSubRegion(item) {
-  const parts = asmMeta?.parts || [];
-  if (item?.oid) {
-    const iid = Number(item.iid || 0);
-    const byObj = parts.find((p) => String(p.object_id ?? '') === String(item.oid) && Number(p.instance_id ?? 0) === iid);
-    if (byObj) return byObj.id;
-  }
-  if (item?.part_id && asmView.partMeshes.has(item.part_id)) return item.part_id;
-  if (item?.partId && asmView.partMeshes.has(item.partId)) return item.partId;
-  return null;
-}
-
-function applySavedHiddenSubRegions({ resetUndo = true } = {}) {
-  if (resetUndo) {
-    subPartSel = null;
-    subPartDrillActive = false;
-    exitCanvasMode('subpart');
-    subPartUndoStack = [];
-    asmView.setSubRegionHighlight?.(null);
-  }
-  asmView.restoreAllHiddenSubRegions?.();
-  const saved = getSavedSubRegionItems();
-  for (const item of saved) {
-    const pid = resolvePartIdForSubRegion(item);
-    const seedTri = item?.seed_tri ?? item?.seedTri;
-    const nTris = Number(item?.n_tris ?? item?.nTris ?? 0);
-    if (!pid || seedTri == null) continue;
-    if (nTris && asmView.getPartTriCount?.(pid) !== nTris) continue;
-    const reg = asmView.pickSubRegionBySeed?.(pid, seedTri);
-    if (reg?.tris?.length && reg.canHide) {
-      asmView.hideSubRegionTriangles?.(pid, reg.tris);
-    }
-  }
-}
-
-function exitSubPartDrill() {
-  if (!subPartDrillActive && !subPartSel) return;
-  subPartDrillActive = false;
-  subPartSel = null;
-  exitCanvasMode('subpart');
-  asmView.setSubRegionHighlight?.(null);
-  printView.setSubRegionHighlight?.(null);
-  renderContextChip();
-  platesUI?.renderSelectionUI?.();
-}
-
-function enterSubPartAt(cx, cy, world = null) {
-  const w = world || (state?.world === 'print' ? 'print' : 'assembly');
-  if (w === 'print' && state?.plate_view !== '3d_model') return false;
-  const view = w === 'print' ? printView : asmView;
-  const reg = view.pickSubRegionAtClient?.(cx, cy);
-  if (!reg) return false;
-  filamentStudio.closePopover();
-  // Stage 1 double-tap drill-in: if a Rigid Group is currently selected in Assembly View,
-  // double-tapping a member first drills into that individual member part (double-tap again for faces)!
-  if (w === 'assembly' && state?.assembly_is_project && asmMeta?.parts) {
-    const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
-    const selDesc = describeAssemblySelection([...asmView.selectedIds], asmMeta.parts, groups);
-    const hitPart = asmMeta.parts.find((p) => p.id === reg.partId);
-    const hitKey = assemblyObjKey(hitPart);
-    if (selDesc.activeGroup && hitKey && asmGroupDrillKey !== hitKey) {
-      asmGroupDrillKey = hitKey;
-      const memberIds = expandAssemblySelectionIds([reg.partId], asmMeta.parts, groups, { drilledObjKey: hitKey });
-      asmView.selectParts(memberIds);
-      if (navigator.vibrate) navigator.vibrate(10);
-      filamentStudio.renderAll();
-      renderPlateList();
-      renderContextChip();
-      toast(`Drilled into ${reg.partName} · double-tap again for faces`, 1600);
-      return true;
-    }
-  }
-  setCanvasMode('subpart');
-  subPartDrillActive = true;
-  subPartSel = { ...reg, world: w };
-  view.selectParts([reg.partId]);
-  view.setSubRegionHighlight?.(reg.partId, reg.tris);
-  if (navigator.vibrate) navigator.vibrate(12);
-  renderContextChip();
-  platesUI?.renderSelectionUI?.();
-  updateUndoRedoBtns();
-  return true;
-}
-
-function handleSubPartTap(cx, cy, world = null) {
-  if (!subPartDrillActive) return;
-  const w = world || subPartSel?.world || (state?.world === 'print' ? 'print' : 'assembly');
-  const view = w === 'print' ? printView : asmView;
-  const reg = view.pickSubRegionAtClient?.(cx, cy);
-  if (!reg) {
-    exitSubPartDrill();
-    return;
-  }
-  // Scoped strictly to one part at a time: tapping a different part exits sub-selection and selects that part!
-  if (subPartSel?.partId && reg.partId !== subPartSel.partId) {
-    exitSubPartDrill();
-    view.cb?.onSelectPart?.(reg.partId, false);
-    return;
-  }
-  subPartSel = { ...reg, world: w };
-  view.selectParts([reg.partId]);
-  view.setSubRegionHighlight?.(reg.partId, reg.tris);
-  renderContextChip();
-}
-
-function startAlignFromSubPart() {
-  if (!subPartSel?.partId || !subPartSel.pointWorld || !subPartSel.normalWorld) return;
-  const pickA = {
-    partId: subPartSel.partId,
-    objectId: subPartSel.objectId ?? null,
-    instanceId: subPartSel.instanceId ?? 0,
-    partName: subPartSel.partName || 'Part',
-    pointWorld: subPartSel.pointWorld,
-    normalWorld: subPartSel.normalWorld,
-    pointCad: subPartSel.pointCad,
-    normalCad: subPartSel.normalCad,
-  };
-  exitSubPartDrill();
-  asmTools?.openSnapMode?.('face', [pickA.partId], pickA);
-}
-
-async function layFlatFromSubPart() {
-  if (!subPartSel?.partId || !subPartSel.normalCad) return;
-  const { partId, normalCad, world } = subPartSel;
-  exitSubPartDrill();
-  await asmTools?.layFaceFlatOneShot?.([partId], normalCad, world);
-}
-
-function hideSelectedSubRegion() {
-  if (!subPartSel?.partId || !subPartSel.tris?.length || !subPartSel.canHide) return;
-  const { partId, tris, label, seedTri } = subPartSel;
-  const nTris = asmView.getPartTriCount?.(partId) || 0;
-  const metaP = (asmMeta?.parts || []).find((p) => p.id === partId);
-  const oid = metaP?.object_id != null ? String(metaP.object_id) : partId;
-  const iid = Number(metaP?.instance_id ?? 0);
-  if (asmView.hideSubRegionTriangles?.(partId, tris)) {
-    if (!state?.assembly_is_project) {
-      subPartUndoStack.push({ partId, oid, iid, seedTri, tris, label, nTris });
-    }
-    const saved = getSavedSubRegionItems();
-    saved.push({ oid, iid, seed_tri: seedTri, n_tris: nTris, part_id: partId });
-    persistHiddenSubRegionItems(saved);
-    subPartDrillActive = false;
-    subPartSel = null;
-    exitCanvasMode('subpart');
-    asmView.setSubRegionHighlight?.(null);
-    toast(`Hid ${label.toLowerCase()} (Assembly View only)`, 1500);
-    renderContextChip();
-    updateUndoRedoBtns();
-  }
-}
-
-function undoHiddenSubRegion() {
-  const last = subPartUndoStack.pop();
-  if (!last) return false;
-  asmView.unhideSubRegionTriangles?.(last.partId, last.tris);
-  const saved = getSavedSubRegionItems();
-  const idx = saved.findLastIndex((s) => (
-    String(s.oid || s.part_id || s.partId || '') === String(last.oid || last.partId)
-    && Number(s.seed_tri ?? s.seedTri) === Number(last.seedTri)
-  ));
-  if (idx >= 0) {
-    saved.splice(idx, 1);
-    persistHiddenSubRegionItems(saved);
-  }
-  toast(`Restored ${last.label?.toLowerCase() || 'sub-part'}`, 1400);
-  renderContextChip();
-  updateUndoRedoBtns();
-  return true;
-}
-
-function restorePartSubRegions(partId) {
-  if (!partId) return;
-  const metaP = (asmMeta?.parts || []).find((p) => p.id === partId);
-  const oid = metaP?.object_id != null ? String(metaP.object_id) : partId;
-  const iid = Number(metaP?.instance_id ?? 0);
-  asmView.restoreAllHiddenSubRegions?.(partId);
-  subPartUndoStack = subPartUndoStack.filter((x) => x.partId !== partId);
-  const saved = getSavedSubRegionItems().filter((s) => !(
-    (s.oid && String(s.oid) === oid && Number(s.iid ?? 0) === iid)
-    || s.part_id === partId
-    || s.partId === partId
-  ));
-  persistHiddenSubRegionItems(saved);
-  toast('Restored hidden sub-parts', 1400);
-  renderContextChip();
-  updateUndoRedoBtns();
-}
-
 const asmView = new AssemblyView($('assembly-host'), {
   onRender: () => asmTools?.updateSnapRotHandle?.(),
   onCameraChange: (cam) => pushStateDebounced({ camera_3d: cam, camera_assembly: cam }, 200),
-  isSubPartMode: () => subPartDrillActive,
-  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'assembly'),
-  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'assembly'),
+  isSubPartMode: () => Boolean(subpartDrill?.isActive?.()),
+  onDoubleTapPart: (cx, cy) => subpartDrill.enterSubPartAt(cx, cy, 'assembly'),
+  onSubPartTap: (cx, cy) => subpartDrill.handleSubPartTap(cx, cy, 'assembly'),
   onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
   onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
   onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
@@ -778,7 +473,7 @@ const asmView = new AssemblyView($('assembly-host'), {
   onSelectPart: (pid, additive = false) => {
     filamentStudio.closePopover();
     if (!pid) {
-      asmGroupDrillKey = null;
+      subpartDrill.clearGroupDrillKey();
       asmView.selectParts([]);
     } else {
       // SSOT expansion: expands across sibling sub-parts of (object_id, instance_id) AND Rigid Groups
@@ -786,12 +481,14 @@ const asmView = new AssemblyView($('assembly-host'), {
       const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
       const hitPart = (asmMeta?.parts || []).find((p) => p.id === pid);
       const hitKey = assemblyObjKey(hitPart);
-      if (asmGroupDrillKey && hitKey !== asmGroupDrillKey) asmGroupDrillKey = null;
+      if (subpartDrill.getGroupDrillKey() && hitKey !== subpartDrill.getGroupDrillKey()) {
+        subpartDrill.clearGroupDrillKey();
+      }
       const pickIds = (state?.assembly_is_project && asmMeta?.parts)
-        ? expandAssemblySelectionIds([pid], asmMeta.parts, groups, { drilledObjKey: asmGroupDrillKey })
+        ? expandAssemblySelectionIds([pid], asmMeta.parts, groups, { drilledObjKey: subpartDrill.getGroupDrillKey() })
         : [pid];
       if (additive) {
-        asmGroupDrillKey = null;
+        subpartDrill.clearGroupDrillKey();
         const next = new Set(asmView.selectedIds);
         const allIn = pickIds.every((id) => next.has(id));
         for (const id of pickIds) { if (allIn) next.delete(id); else next.add(id); }
@@ -807,7 +504,7 @@ const asmView = new AssemblyView($('assembly-host'), {
   onHoldTapMultiSelect: (pid) => {
     if (!pid) return;
     filamentStudio.closePopover();
-    asmGroupDrillKey = null;
+    subpartDrill.clearGroupDrillKey();
     const groups = Array.isArray(state?.assembly_groups) ? state.assembly_groups : [];
     const pickIds = (state?.assembly_is_project && asmMeta?.parts)
       ? expandAssemblySelectionIds([pid], asmMeta.parts, groups)
@@ -936,9 +633,9 @@ const printView = new AssemblyView($('print-host'), {
   getVisibleInsets: () => visibleCanvasInsets('print'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
   isMultiSelectMode: () => multiSelectMode,
-  isSubPartMode: () => subPartDrillActive,
-  onDoubleTapPart: (cx, cy) => enterSubPartAt(cx, cy, 'print'),
-  onSubPartTap: (cx, cy) => handleSubPartTap(cx, cy, 'print'),
+  isSubPartMode: () => Boolean(subpartDrill?.isActive?.()),
+  onDoubleTapPart: (cx, cy) => subpartDrill.enterSubPartAt(cx, cy, 'print'),
+  onSubPartTap: (cx, cy) => subpartDrill.handleSubPartTap(cx, cy, 'print'),
   onGizmoDragStart: (axis) => asmTools?.handleGizmoDragStart?.(axis),
   onGizmoRotate: (axis, deg) => asmTools?.handleGizmoRotate?.(axis, deg),
   onGizmoZLift: (dz) => asmTools?.handleGizmoZLift?.(dz),
@@ -956,6 +653,66 @@ const printView = new AssemblyView($('print-host'), {
     toast(`L${mv.layer} · move ${mv.segInLayer}/${scrubbers.getActiveLayerSegMax()}`, 1200);
   },
 }, { meshBaseUrl: '/api/print/mesh', buildPlateMode: true });
+
+sseSync = createSseSyncController({
+  $,
+  getState: () => state,
+  getPlateSwitchPending: () => plateSwitchPending,
+  getSliceMeta: () => sliceMeta,
+  setSliceMeta: (next) => { sliceMeta = next; },
+  getAsmMeta: () => asmMeta,
+  getPrintMeta: () => printMeta,
+  asmView,
+  printView,
+  active3DView,
+  getScrubbers: () => scrubbers,
+  getFilamentStudio: () => filamentStudio,
+  getPlatesUI: () => platesUI,
+  getPrintUI: () => printUI,
+  getProjectDetailsUI: () => projectDetailsUI,
+  getDashboardUI: () => dashboardUI,
+  getHistoryUI: () => historyUI,
+  setHudHidden,
+  closePinPopover: (opts) => closePinPopover(opts),
+  openPinPopover: (pin) => openPinPopover(pin),
+  setRightPanelTab,
+  isMobileViewport,
+  setMobDrawer,
+  setPlateView,
+  setSliceColorMode,
+  updateSliceLegend,
+  renderFindingList,
+  setSeamsVisible,
+  onLoaded: (payload) => handleLoaded(payload),
+  onRemoteState: (payload) => applyRemoteState(payload),
+});
+const {
+  cancelPendingPushState,
+  pushStateDebounced,
+  pushState,
+  isFreshPartialState,
+  advanceContiguousStateRev,
+} = sseSync;
+
+subpartDrill = createSubpartDrillController({
+  getState: () => state,
+  setState: (next) => { state = next; },
+  getAsmMeta: () => asmMeta,
+  getPrintMeta: () => printMeta,
+  asmView,
+  printView,
+  getFilamentStudio: () => filamentStudio,
+  getPlatesUI: () => platesUI,
+  getAsmTools: () => asmTools,
+  setCanvasMode,
+  exitCanvasMode,
+  enqueueAsmEdit,
+  advanceContiguousStateRev,
+  renderContextChip,
+  renderPlateList,
+  renderSaveStatusBar,
+  updateUndoRedoBtns,
+});
 
 const filamentStudio = createFilamentStudio({
   $,
@@ -1063,8 +820,8 @@ function resetTransientCanvasUI({ clearPrintSel = false, clearAsmSel = false } =
   closeColorMenu();
   exitCanvasMode();
   multiSelectMode = false;
-  asmGroupDrillKey = null;
-  exitSubPartDrill();
+  subpartDrill.clearGroupDrillKey();
+  subpartDrill.exitSubPartDrill();
   printView.cancelActiveInput?.();
   asmView.cancelActiveInput?.();
   asmTools?.closeAllModes?.();
@@ -1403,54 +1160,9 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
-    if (subPartDrillActive && subPartSel) {
-      const pid = subPartSel.partId;
-      const pName = subPartSel.partName || (asmMeta?.parts || []).find((p) => p.id === pid)?.name || 'Part';
-      const isProj = Boolean(state?.assembly_is_project);
-      const isRemovableTab = subPartSel.kind === 'shell' || subPartSel.kind === 'tab';
-      let primaryAct = null;
-      if (isRemovableTab && subPartSel.canHide) {
-        primaryAct = {
-          label: 'Hide',
-          title: 'Hide this shell/tab in Assembly View only (Print View untouched)',
-          onClick: () => hideSelectedSubRegion(),
-        };
-      } else if (isProj && subPartSel.pointWorld && subPartSel.normalWorld) {
-        primaryAct = {
-          label: 'Align Face',
-          title: 'Use this face as Face A and tap a target face to mate',
-          onClick: () => startAlignFromSubPart(),
-        };
-      } else if (subPartSel.canHide) {
-        primaryAct = {
-          label: 'Hide',
-          title: 'Hide this region in Assembly View only',
-          onClick: () => hideSelectedSubRegion(),
-        };
-      }
-      showChip({
-        dotBg: '#38bdf8',
-        label: `${pName} · ${subPartSel.label}`,
-        act: primaryAct,
-        onMore: () => asmTools?.openSubPartContextMenu?.(subPartSel, {
-          onAlignFace: isProj ? () => startAlignFromSubPart() : null,
-          onLayFlat: isProj ? () => layFlatFromSubPart() : null,
-          onHide: subPartSel.canHide ? () => hideSelectedSubRegion() : null,
-          onRestore: () => { exitSubPartDrill(); restorePartSubRegions(pid); },
-          onColor: () => {
-            exitSubPartDrill();
-            const first = filamentStudio.describePartFilament(pid);
-            filamentStudio.openPopover(swBtn, {
-              anchorKey: 'selection',
-              targetIds: [pid],
-              title: `Filament for ${pName}`,
-              excludeKey: first.key,
-            });
-          },
-          onSelectPart: () => exitSubPartDrill(),
-        }),
-        onClear: () => exitSubPartDrill(),
-      });
+    const subChip = subpartDrill.getChipConfig('assembly', swBtn);
+    if (subChip) {
+      showChip(subChip);
       return;
     }
     const ids = [...asmView.selectedIds];
@@ -1507,7 +1219,7 @@ function renderContextChip() {
         primaryAct = {
           label: 'Restore',
           title: 'Restore hidden shells/tabs on this part',
-          onClick: () => restorePartSubRegions(ids[0]),
+          onClick: () => subpartDrill.restorePartSubRegions(ids[0]),
         };
       }
       showChip({
@@ -1526,7 +1238,7 @@ function renderContextChip() {
         act: primaryAct,
         onClear: () => {
           setMultiSelectMode(false);
-          asmGroupDrillKey = null;
+          subpartDrill.clearGroupDrillKey();
           filamentStudio.closePopover();
           asmView.selectParts([]);
           filamentStudio.renderColorGroups();
@@ -1566,35 +1278,9 @@ function renderContextChip() {
       chip.classList.add('hidden');
       return;
     }
-    if (subPartDrillActive && subPartSel) {
-      const pid = subPartSel.partId;
-      const pName = subPartSel.partName || (printMeta?.parts || []).find((p) => p.id === pid)?.name || 'Part';
-      const objIds = platesUI?.expandObjectIds ? platesUI.expandObjectIds(pid) : [pid];
-      showChip({
-        dotBg: '#38bdf8',
-        label: `${pName} · ${subPartSel.label}`,
-        act: subPartSel.normalCad ? {
-          label: 'Lay Flat',
-          title: 'Rotate part so this face sits flat on the build plate',
-          onClick: () => layFlatFromSubPart(),
-        } : null,
-        onMore: () => asmTools?.openSubPartContextMenu?.(subPartSel, {
-          onLayFlat: subPartSel.normalCad ? () => layFlatFromSubPart() : null,
-          onColor: () => {
-            exitSubPartDrill();
-            const first = filamentStudio.describePartFilament(objIds[0], 'print');
-            filamentStudio.openPopover(swBtn, {
-              world: 'print',
-              anchorKey: 'print-selection',
-              targetIds: objIds,
-              title: `Filament for ${pName}`,
-              excludeKey: first.key,
-            });
-          },
-          onSelectPart: () => exitSubPartDrill(),
-        }),
-        onClear: () => exitSubPartDrill(),
-      });
+    const subChip = subpartDrill.getChipConfig('print', swBtn);
+    if (subChip) {
+      showChip(subChip);
       return;
     }
     const ids = [...printView.selectedIds];
@@ -2327,7 +2013,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
     loadedAsmKey = targetKey;
     loadedAsmGeoKey = targetGeoKey;
     asmView.syncPartMetadata(asmMeta);
-    applySavedHiddenSubRegions({ resetUndo: false });
+    subpartDrill.applySavedHiddenSubRegions({ resetUndo: false });
     filamentStudio.renderColorGroups();
     filamentStudio.renderPartList();
     filamentStudio.renderSelectedPartControls();
@@ -2368,7 +2054,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   await asmView.loadAssembly(asmMeta, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
   }, fetchPart);
-  applySavedHiddenSubRegions();
+  subpartDrill.applySavedHiddenSubRegions();
   if (Array.isArray(st.hidden_parts) && st.hidden_parts.length) asmView.setHiddenParts(st.hidden_parts);
   if (typeof st.explode === 'number' && st.explode > 0) {
     $('explode-slider').value = String(Math.round(st.explode * 100));
@@ -2741,9 +2427,9 @@ function onActivePrinterChanged(st) {
 
 async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   if (!st) return;
-  const prevBootId = stateRevTracker.bootId;
-  if (!acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev)) return;
-  if (prevBootId && stateRevTracker.bootId && prevBootId !== stateRevTracker.bootId) {
+  const rev = sseSync.acceptFullStateRevision(st);
+  if (!rev.accepted) return;
+  if (rev.bootChanged) {
     lastHandledLoadedVersion = -1;
   }
   if (st?.restoring) {
@@ -2841,12 +2527,12 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     // Keep the centered slicer progress card seamlessly running through step 2 ('load_3d')!
     printUI?.beginSlice3DLoad?.(st.active_plate_id);
   }
-  suppressPushDepth += 1;
+  sseSync.beginSuppressPush();
   let suppressReleased = false;
   const releaseSuppress = () => {
     if (!suppressReleased) {
       suppressReleased = true;
-      suppressPushDepth = Math.max(0, suppressPushDepth - 1);
+      sseSync.endSuppressPush();
     }
   };
   try {
@@ -2949,13 +2635,13 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
       loadPrintWorld(st, plateKey, { showUi: false })
         .then(async (stillLatest) => {
           if (!stillLatest) return;
-          suppressPushDepth += 1;
+          sseSync.beginSuppressPush();
           try {
             renderPlateList();
             await switchWorld(targetWorld, false, { skipLoad: true });
             renderPins();
           } finally {
-            suppressPushDepth = Math.max(0, suppressPushDepth - 1);
+            sseSync.endSuppressPush();
           }
         })
         .catch((err) => { console.warn('loadPrintWorld failed:', err); })
@@ -3016,137 +2702,16 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
   // Keep IndexedDB tidy in the background (retains current assembly, active plate, and active slice)
   blobCache.prune([st.assembly_sig, st.print_sig, st.slice_cache_key]).catch(() => {});
 
-  if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
-    await applyRemoteFocus(st.focus, st);
-  }
-}
-
-async function applyRemoteFocus(focus, st) {
-  if (!focus) return;
-  if (focus.seq) lastAppliedFocusSeq = focus.seq;
-  if (typeof focus.hud_visible === 'boolean') {
-    setHudHidden(!focus.hud_visible);
-  }
-  if (focus.panel) {
-    const pnl = String(focus.panel).toLowerCase();
-    if (pnl === 'none' || pnl === 'close') {
-      projectDetailsUI?.close?.();
-      dashboardUI?.close?.();
-      historyUI?.close?.();
-      printUI?.closeModal?.();
-      closePinPopover();
-    } else if (pnl === 'project_details') {
-      projectDetailsUI?.open?.(st?.assembly_project_id || null);
-    } else if (pnl === 'printer_dashboard') {
-      dashboardUI?.open?.(focus.printer_id || st?.selected_printer_id || null);
-    } else if (pnl === 'history') {
-      historyUI?.open?.();
-    } else if (pnl === 'print_dialog') {
-      printUI?.openPrintModal?.();
-    } else if (pnl === 'settings') {
-      setRightPanelTab('settings');
-      if (isMobileViewport()) setMobDrawer('right');
-    } else if (pnl === 'filaments') {
-      setRightPanelTab('filaments');
-      if (isMobileViewport()) setMobDrawer('right');
-    }
-  }
-  if (focus.view_preset) {
-    const presetDirs = {
-      iso: [0.75, 0.58, 0.85],
-      iso_front: [0.75, 0.58, 0.85],
-      iso_back: [-0.75, 0.58, -0.85],
-      iso_left: [-0.85, 0.58, 0.75],
-      iso_right: [0.85, 0.58, -0.75],
-      front: [0, 0.12, 1],
-      back: [0, 0.12, -1],
-      right: [1, 0.12, 0],
-      left: [-1, 0.12, 0],
-      top: [0, 1, 0.01],
-      bottom: [0, -1, 0.01],
-    };
-    const dir = presetDirs[String(focus.view_preset).toLowerCase()];
-    if (dir) active3DView().snapView(dir, true, true);
-  }
-  if (focus.camera_3d && (focus.camera_3d.pos || focus.camera_3d.target)) {
-    active3DView().setCameraState(focus.camera_3d);
-  }
-  if (focus.pin_id && Array.isArray(state?.pins)) {
-    const pin = state.pins.find((p) => p.id === focus.pin_id);
-    if (pin) {
-      if (pin.x != null && pin.y != null) {
-        active3DView().focusCadPoint(pin.x, pin.y, pin.z ?? 0, focus.radius || 22, null, true);
-      }
-      const proj = active3DView().projectPinToClient?.(pin);
-      openPinPopover({ ...pin, screenX: proj?.x, screenY: proj?.y });
-      return;
-    }
-  }
-  if (focus.finding_id && sliceMeta?.lint?.findings) {
-    const f = sliceMeta.lint.findings.find((x) => x.id === focus.finding_id);
-    if (f) {
-      if (state?.selection) state.selection.finding_id = f.id;
-      const idx = sliceMeta.layers.indexOf(f.layer);
-      if (state.plate_view === '3d_model') await setPlateView('3d_sliced', false);
-      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false, immediateRaw: true });
-      const cm3d = st?.color_mode || (f.category === 'SPEED_JUMP' ? 'speed' : (f.category === 'SEAM_GAP' ? 'seam' : 'feature'));
-      setSliceColorMode(cm3d, false);
-      printView.setHighlightedFinding(f);
-      scrubbers.paintProgMinimap();
-      updateSliceLegend();
-      if (f.bbox) printView.focusCadBbox(f.bbox, f.z || 0, true);
-      renderFindingList();
-      return;
-    }
-  }
-  if ((focus.part_id || focus.part_name) && asmMeta) {
-    const targetName = (focus.part_name || '').toLowerCase();
-    const part = focus.part_id
-      ? (asmMeta.parts || []).find((p) => p.id === focus.part_id)
-      : (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase() === targetName)
-        || (asmMeta.parts || []).find((p) => (p.name || '').toLowerCase().includes(targetName));
-    if (part) {
-      asmView.selectParts([part.id]);
-      filamentStudio.renderColorGroups();
-      filamentStudio.renderPartList();
-      filamentStudio.renderSelectedPartControls();
-      asmView.frameSelection(true);
-      return;
-    }
-  }
-  if (state?.world === 'print' && printView.slice3d) {
-    if (focus.layer != null && sliceMeta) {
-      const idx = sliceMeta.layers.indexOf(focus.layer);
-      if (idx >= 0) await scrubbers.setActiveLayerIndex(idx, { sync: false, prog: focus.seg ?? undefined, avoidClipping: false });
-    }
-    if (focus.seg != null) {
-      scrubbers.setLayerProgression(focus.seg);
-      printView.focusSliceMove(scrubbers.getActiveLayerIdx(), focus.seg, focus.radius || 14, true);
-      return;
-    }
-    if (focus.seam) {
-      setSeamsVisible(true);
-      printView.focusSliceSeam(scrubbers.getActiveLayerIdx(), focus.seam_index || 0, focus.radius || 12, true);
-      return;
-    }
-    if (Array.isArray(focus.bbox) && focus.bbox.length === 4) {
-      const lay = scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()];
-      printView.focusCadBbox(focus.bbox, focus.z ?? lay?.z ?? 0, true);
-      return;
-    }
-  }
-  if (Array.isArray(focus.point) && focus.point.length >= 2) {
-    const lay = scrubbers.getLayerList()[scrubbers.getActiveLayerIdx()];
-    const zVal = focus.point[2] ?? focus.z ?? lay?.z ?? 0;
-    active3DView().focusCadPoint(focus.point[0], focus.point[1], zVal, focus.radius || 14, focus.view_dir || null, true);
+  if (sseSync.shouldApplyFocus(st.focus)) {
+    await sseSync.applyRemoteFocus(st.focus, st);
   }
 }
 
 async function applyRemoteState(st) {
   if (!st) return;
-  const prevBootId = stateRevTracker.bootId;
-  if (!acceptRevision(stateRevTracker, st.server_boot_id, st.state_rev)) return;
-  if (prevBootId && stateRevTracker.bootId && prevBootId !== stateRevTracker.bootId) {
+  const rev = sseSync.acceptFullStateRevision(st);
+  if (!rev.accepted) return;
+  if (rev.bootChanged) {
     lastHandledLoadedVersion = -1;
   }
   const plateKey = buildPlateKey(st);
@@ -3161,7 +2726,7 @@ async function applyRemoteState(st) {
   if (needAsmMetaSync && pendingAsmEditCount === 0 && !asmView.isInteractingWithParts?.()) {
     loadAssemblyWorld(st, { showUi: false }).catch(() => {});
   }
-  suppressPushDepth += 1;
+  sseSync.beginSuppressPush();
   try {
     const prevWorld = state.world;
     const prevPv = state.plate_view;
@@ -3268,182 +2833,15 @@ async function applyRemoteState(st) {
       filamentStudio.renderSelectedPartControls();
       renderPlateList();
     }
-    if (st.focus?.seq && st.focus.seq !== lastAppliedFocusSeq) {
-      await applyRemoteFocus(st.focus, st);
+    if (sseSync.shouldApplyFocus(st.focus)) {
+      await sseSync.applyRemoteFocus(st.focus, st);
     }
     renderPins();
     updateWorldPip();
     if (st.note) toast(`Agent: ${st.note}`, 3200);
   } finally {
-    suppressPushDepth = Math.max(0, suppressPushDepth - 1);
+    sseSync.endSuppressPush();
   }
-}
-
-async function handleCaptureRequest(req) {
-  if (!state) return;
-  const blob = await active3DView().capturePngBlob();
-  if (!blob) return;
-  await fetch(`/api/snapshot?id=${encodeURIComponent(req.id)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'image/png', 'X-Capture-Id': req.id },
-    body: blob,
-  });
-}
-
-function connectSSE() {
-  const dot = $('sync-dot');
-  let offlineTimer = null;
-  let curState = 'reconnecting';
-  let es = null;
-  let reconnectTimer = null;
-  let reconnectDelayMs = 1000;
-  let sseEventChain = Promise.resolve();
-
-  const enqueueSseEvent = (fn) => {
-    sseEventChain = sseEventChain
-      .then(fn)
-      .catch((err) => { console.warn('SSE event handler failed:', err); });
-  };
-
-  const setSyncState = (next) => {
-    curState = next;
-    if (!dot) return;
-    dot.classList.remove('online', 'reconnecting', 'offline');
-    dot.classList.add(next);
-    if (next === 'online') {
-      clearTimeout(offlineTimer);
-      offlineTimer = null;
-      dot.title = 'Connected';
-    } else if (next === 'reconnecting') {
-      dot.title = 'Reconnecting…';
-      if (!offlineTimer) {
-        offlineTimer = setTimeout(() => {
-          offlineTimer = null;
-          if (curState === 'reconnecting') setSyncState('offline');
-        }, 6000);
-      }
-    } else {
-      dot.title = 'Disconnected — retrying…';
-    }
-  };
-
-  const scheduleReconnect = () => {
-    if (reconnectTimer) return;
-    const delay = reconnectDelayMs;
-    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15000);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      openStream();
-    }, delay);
-  };
-
-  const openStream = () => {
-    if (es) {
-      try { es.close(); } catch (_) {}
-      es = null;
-    }
-    setSyncState('reconnecting');
-    const curEs = new EventSource('/api/events');
-    es = curEs;
-    curEs.onopen = () => {
-      if (es !== curEs) return;
-      reconnectDelayMs = 1000;
-      setSyncState('online');
-    };
-    curEs.onerror = () => {
-      if (es !== curEs) return;
-      if (curState === 'online') setSyncState('reconnecting');
-      if (curEs.readyState === EventSource.CLOSED) {
-        try { curEs.close(); } catch (_) {}
-        es = null;
-        scheduleReconnect();
-      }
-    };
-    const safeParseSse = (raw) => {
-      try { return JSON.parse(raw); } catch (_) { return null; }
-    };
-    curEs.addEventListener('loaded', (e) => {
-      if (es !== curEs) return;
-      setSyncState('online');
-      const payload = safeParseSse(e.data);
-      if (payload) enqueueSseEvent(() => handleLoaded(payload));
-    });
-    curEs.addEventListener('state', (e) => {
-      if (es !== curEs) return;
-      setSyncState('online');
-      const payload = safeParseSse(e.data);
-      if (payload) enqueueSseEvent(() => applyRemoteState(payload));
-    });
-    curEs.addEventListener('capture_request', (e) => {
-      if (es !== curEs) return;
-      const payload = safeParseSse(e.data);
-      if (payload) handleCaptureRequest(payload);
-    });
-    curEs.addEventListener('slice_progress', (e) => {
-      if (es !== curEs) return;
-      const payload = safeParseSse(e.data);
-      if (payload) printUI?.onSliceProgressEvent(payload);
-    });
-    curEs.addEventListener('slice_queue', (e) => {
-      if (es !== curEs) return;
-      const sq = safeParseSse(e.data);
-      if (!sq) return;
-      const accepted = printUI ? printUI.onSliceQueueEvent(sq) !== false : true;
-      if (!accepted) return;
-      if (state) state.slice_queue = sq;
-      platesUI?.renderPlatesDrawer();
-    });
-    curEs.addEventListener('lint_ready', async (e) => {
-      if (es !== curEs) return;
-      try {
-        const info = JSON.parse(e.data || '{}');
-        const targetPid = info.plate_id || state?.active_plate_id || '';
-        try {
-          const fresh = await apiGet('/api/state');
-          // Read-only staleness check: do NOT advance stateRevTracker here, since we only copy
-          // projects/plates and must not drop a full SSE loaded/state event queued in sseQueue.
-          const sameBoot = !fresh.server_boot_id || !stateRevTracker.bootId || fresh.server_boot_id === stateRevTracker.bootId;
-          const isFresh = !sameBoot || typeof fresh.state_rev !== 'number' || fresh.state_rev >= stateRevTracker.rev;
-          if (state && fresh.projects && isFresh) {
-            state.projects = fresh.projects;
-            state.plates = fresh.plates || state.plates;
-            platesUI?.renderPlatesDrawer();
-          }
-        } catch (_) {}
-        if (info.plate_id && state?.active_plate_id && info.plate_id !== state.active_plate_id) return;
-        const pq = targetPid ? `?plate_id=${encodeURIComponent(targetPid)}` : '';
-        try {
-          const nextMeta = await apiGet(`/api/slice/meta${pq}`);
-          if (targetPid && state?.active_plate_id && targetPid !== state.active_plate_id) return;
-          sliceMeta = nextMeta;
-          if (nextMeta.prime_tower !== undefined) {
-            if (printMeta) printMeta.prime_tower = nextMeta.prime_tower;
-            printView.setPrimeTower?.(nextMeta.prime_tower);
-          }
-          renderFindingList();
-        } catch (_) {}
-        printUI?.onLintReady?.();
-      } catch (_) {}
-    });
-    curEs.addEventListener('print_job', (e) => {
-      if (es !== curEs) return;
-      printUI?.onPrintJobEvent(JSON.parse(e.data));
-    });
-  };
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return;
-    if (!es || es.readyState === EventSource.CLOSED) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-      reconnectDelayMs = 1000;
-      openStream();
-    } else if (es.readyState !== EventSource.OPEN) {
-      setSyncState('reconnecting');
-    }
-  });
-
-  openStream();
 }
 
 // --- UI Event Bindings ---
@@ -3484,8 +2882,8 @@ async function triggerUndo(isRedo = false) {
     else await platesUI?.doPlateUndo?.(pendingPlateEditPromise);
     return;
   }
-  if (!isRedo && !state?.assembly_is_project && subPartUndoStack.length > 0) {
-    undoHiddenSubRegion();
+  if (!isRedo && !state?.assembly_is_project && subpartDrill.hasUndo()) {
+    subpartDrill.undoHiddenSubRegion();
     return;
   }
   if (isRedo ? redoStack.length > 0 : undoStack.length > 0) {
@@ -3750,9 +3148,9 @@ asmTools = createAssemblyTools({
   onRenderPrintSelectionUI: () => platesUI?.renderSelectionUI?.(),
   enqueueAsmEdit,
   onSnapChanged: () => updateUndoRedoBtns(),
-  getDrilledObjKey: () => asmGroupDrillKey,
+  getDrilledObjKey: () => subpartDrill.getGroupDrillKey(),
   isMultiSelectMode: () => multiSelectMode,
-  isSubPartMode: () => subPartDrillActive,
+  isSubPartMode: () => subpartDrill.isActive(),
   onCanvasModeChange: (mode) => setCanvasMode(mode),
   onCanvasModeExit: (mode) => exitCanvasMode(mode),
   onOpenColorPicker: (ids, anchorEl) => {
@@ -4130,7 +3528,7 @@ platesUI = createPlatesUI({
   onSetMultiSelectMode: (val) => setMultiSelectMode(val),
   onOpenRotateGizmo: (ids) => asmTools?.openPoseDock?.(ids, 'print'),
   isRotateGizmoOpen: () => Boolean(asmTools?.isPoseDockOpen?.()),
-  isSubPartMode: () => subPartDrillActive,
+  isSubPartMode: () => subpartDrill.isActive(),
   onCanvasModeChange: (mode) => setCanvasMode(mode),
   onCanvasModeExit: (mode) => exitCanvasMode(mode),
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
@@ -4495,4 +3893,4 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 filamentStudio.loadFilaments();
-connectSSE();
+sseSync.connectSSE();

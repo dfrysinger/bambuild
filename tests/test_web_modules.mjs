@@ -401,15 +401,22 @@ import {
     );
   }
 
-  // Finding 5: partial HTTP responses in app.js use advanceContiguousStateRev instead of direct acceptRevision
+  // Finding 5: partial HTTP responses use advanceContiguousStateRev instead of direct acceptRevision
   const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
-  const directCalls = [...appSrc.matchAll(/acceptRevision\(\s*stateRevTracker\b/g)];
+  const sseSrc = fs.readFileSync(path.join(webDir, 'sse_sync.js'), 'utf8');
+  assert.equal(
+    [...appSrc.matchAll(/acceptRevision\(\s*stateRevTracker\b/g)].length,
+    0,
+    'app.js must delegate stateRevTracker revision gating to sse_sync.js',
+  );
+  const directCalls = [...sseSrc.matchAll(/acceptRevision\(\s*stateRevTracker\b/g)];
   assert.equal(
     directCalls.length,
-    3,
-    `Expected exactly 3 acceptRevision(stateRevTracker, ...) sites (advanceContiguousStateRev, applyRemoteState, handleLoaded), got ${directCalls.length}`,
+    2,
+    `Expected exactly 2 acceptRevision(stateRevTracker, ...) sites in sse_sync.js (acceptFullStateRevision, advanceContiguousStateRev), got ${directCalls.length}`,
   );
-  assert.match(appSrc, /function advanceContiguousStateRev\(st\)/);
+  assert.match(sseSrc, /function advanceContiguousStateRev\(st\)/);
+  assert.match(sseSrc, /function acceptFullStateRevision\(st\)/);
 }
 
 // 6. Slice R2 regression guards (unified undo, phantom cleanup removal, AssemblyView cleanup, rigid groups)
@@ -439,14 +446,16 @@ import {
   assert.match(avSrc, /this\.transformGizmo\?\.dispose\?\.\(\);/);
   assert.match(avSrc, /this\.setSubRegionHighlight\?\.\(null\);/);
 
-  // app.js unifies Undo/Redo through triggerUndo, prevents .3mf subPartUndoStack double-undo, and resets drill/input
+  // app.js unifies Undo/Redo through triggerUndo; subpart_drill.js prevents .3mf subPartUndoStack double-undo and resets drill/input
   const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  const subSrc = fs.readFileSync(path.join(webDir, 'subpart_drill.js'), 'utf8');
   assert.match(appSrc, /async function triggerUndo\(isRedo = false\)/);
   assert.match(appSrc, /\$\('btn-undo'\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*triggerUndo\(false\);\s*\};/);
   assert.match(appSrc, /\$\('btn-redo'\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*triggerUndo\(true\);\s*\};/);
   assert.match(appSrc, /await triggerUndo\(e\.shiftKey\);/);
-  assert.match(appSrc, /if\s*\(!state\?\.assembly_is_project\)\s*\{\s*\n\s*subPartUndoStack\.push\(/);
-  assert.match(appSrc, /asmGroupDrillKey\s*=\s*null;/);
+  assert.match(subSrc, /if\s*\(!state\?\.assembly_is_project\)\s*\{\s*\n\s*subPartUndoStack\.push\(/);
+  assert.match(subSrc, /asmGroupDrillKey\s*=\s*null;/);
+  assert.match(appSrc, /subpartDrill\.clearGroupDrillKey\(\);/);
   assert.match(appSrc, /printView\.cancelActiveInput\?\.\(\);/);
   assert.match(appSrc, /asmView\.cancelActiveInput\?\.\(\);/);
 
@@ -1137,9 +1146,10 @@ import {
   assert.match(appSrc, /hashBufPose\(p\.buf_pose\)/);
   assert.match(appSrc, /print_mesh:\$\{CACHE_SCHEMA_VER\}:\$\{vTag\}:\$\{pid\}/);
 
-  // C2-6: persistHiddenSubRegionItems captures origPlateId & origFile before enqueueAsmEdit and fences d.state
-  const persistIdx = appSrc.indexOf('async function persistHiddenSubRegionItems');
-  const persistSnippet = appSrc.slice(persistIdx, persistIdx + 900);
+  // C2-6: persistHiddenSubRegionItems in subpart_drill.js captures origPlateId & origFile before enqueueAsmEdit and fences d.state
+  const subSrc = fs.readFileSync(path.join(webDir, 'subpart_drill.js'), 'utf8');
+  const persistIdx = subSrc.indexOf('async function persistHiddenSubRegionItems');
+  const persistSnippet = subSrc.slice(persistIdx, persistIdx + 950);
   assert.ok(persistIdx > 0);
   assert.match(persistSnippet, /const origPlateId\s*=\s*state\?\.active_plate_id \|\| null;/);
   assert.match(persistSnippet, /const origFile\s*=\s*state\?\.file \|\| null;/);
@@ -1148,7 +1158,7 @@ import {
     'origPlateId must be captured before enqueueAsmEdit',
   );
   assert.match(persistSnippet, /plate_id:\s*origPlateId/);
-  assert.match(persistSnippet, /if\s*\(d\.state\s*&&\s*state\?\.file\s*===\s*origFile\)/);
+  assert.match(persistSnippet, /if\s*\(d\.state\s*&&\s*curState\?\.file\s*===\s*origFile\)/);
 
   // C2-9a: triggerUndo awaits asmEditQueue when pendingAsmEditCount > 0 before checking can_undo / can_redo
   const undoIdx = appSrc.indexOf('async function triggerUndo');

@@ -38,7 +38,7 @@ if REPO not in sys.path:
 from gcode_inspect import lint as gc_lint, parser as gc_parser, view as gc_view
 from workspace import (
     assembly,
-    assembly_geom,
+    assembly_service,
     auto_power,
     filaments,
     http_routes,
@@ -48,6 +48,7 @@ from workspace import (
     print_pipeline,
     printers,
     project_meta,
+    session_store,
     slicer_catalog,
     slice_stream,
     slice_summary,
@@ -191,257 +192,13 @@ class WorkspaceHub:
             self._persist_path = persist_path
 
     def _schedule_save_session(self, immediate=False):
-        if not self._persist_path or self._restoring:
-            return
-        if immediate:
-            if self._save_timer is not None:
-                self._save_timer.cancel()
-                self._save_timer = None
-            self.save_session()
-            return
-        if self._save_timer is not None:
-            self._save_timer.cancel()
-        t = threading.Timer(0.45, self.save_session)
-        t.daemon = True
-        self._save_timer = t
-        t.start()
+        return session_store.schedule_save_session(self, immediate=immediate)
 
     def save_session(self, strict=False):
-        path = self._persist_path
-        if not path or self._restoring:
-            return
-        with self.lock:
-            self._capture_active_plate_view_locked()
-            active_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
-            data = {
-                "assembly_file": self._explicit_assembly_file,
-                "plates": [
-                    {
-                        "id": pl["id"],
-                        "file": pl["file"],
-                        "source_file": self._plate_source_file_locked(pl),
-                        "plate_num": pl["plate_num"],
-                        "printer_id": pl.get("printer_id"),
-                        "view_state": pl.get("view_state"),
-                    }
-                    for pl in self.plates
-                ],
-                "project_names": dict(self.project_names),
-                "project_printers": dict(self.project_printers),
-                "recent_projects": list(self.recent_projects[:20]),
-                "favorite_folders": list(self.favorite_folders[:10]),
-                "last_browse_dir": self.last_browse_dir,
-                "stashed_project_pins": self.stashed_project_pins,
-                "active_plate_file": active_pl["file"] if active_pl else None,
-                "active_plate_num": active_pl["plate_num"] if active_pl else None,
-                "world": self.state.get("world"),
-                "plate_view": self.state.get("plate_view"),
-                "layer": self.state.get("layer"),
-                "seg_in_layer": self.state.get("seg_in_layer"),
-                "color_mode": self.state.get("color_mode"),
-                "show_ghost": self.state.get("show_ghost"),
-                "show_seams": self.state.get("show_seams"),
-                "show_travels": self.state.get("show_travels"),
-                "below_mode": self.state.get("below_mode"),
-                "top_2d": self.state.get("top_2d"),
-                "gcode_open": self.state.get("gcode_open"),
-                "camera_3d": self.state.get("camera_3d"),
-                "camera_assembly": self.state.get("camera_assembly"),
-                "camera_print": self.state.get("camera_print"),
-                "explode": self.state.get("explode"),
-                "hidden_parts": self.state.get("hidden_parts"),
-                "palette": self.state.get("palette"),
-                "pins": self.state.get("pins"),
-                "pin_seq": self._pin_seq,
-                "manual_ams_picks": self._manual_ams_picks,
-                "orchestrator": self.orchestrator.export_persisted_state(),
-            }
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-                tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, separators=(",", ":"))
-                os.replace(tmp, path)
-            except Exception:
-                if strict:
-                    raise
+        return session_store.save_session(self, strict=strict)
 
     def restore_session(self):
-        path = self._persist_path
-        if not path or not os.path.isfile(path):
-            return False
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return False
-        self._restoring = True
-        defer_asm_file = None
-        try:
-            with self.lock:
-                self.state["recovery_warning"] = None
-                if isinstance(data.get("project_names"), dict):
-                    self.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
-                if isinstance(data.get("project_printers"), dict):
-                    self.project_printers = {str(k): str(v) for k, v in data["project_printers"].items() if k and v}
-                if isinstance(data.get("recent_projects"), list):
-                    self.recent_projects = [dict(r) for r in data["recent_projects"][:20] if isinstance(r, dict) and r.get("path")]
-                if isinstance(data.get("favorite_folders"), list):
-                    self.favorite_folders = [dict(f) for f in data["favorite_folders"][:10] if isinstance(f, dict) and f.get("path")]
-                if isinstance(data.get("last_browse_dir"), str) and data["last_browse_dir"]:
-                    self.last_browse_dir = data["last_browse_dir"]
-                if isinstance(data.get("stashed_project_pins"), dict):
-                    self.stashed_project_pins = {
-                        str(k): [dict(p) for p in v if isinstance(p, dict)]
-                        for k, v in data["stashed_project_pins"].items()
-                        if isinstance(v, list)
-                    }
-            asm_file = data.get("assembly_file")
-            saved_world = data.get("world")
-            if asm_file and os.path.exists(asm_file):
-                if saved_world == "assembly":
-                    try:
-                        self.open_file(asm_file, world="assembly")
-                    except Exception:
-                        pass
-                else:
-                    # Keep Print World startup instant: hydrate Assembly World in background after active plate is live
-                    defer_asm_file = asm_file
-            plates = data.get("plates") or []
-            loaded_any_plate = False
-            old_plate_id_map = {}
-            migrated_plate_ids = False
-            for idx, pl in enumerate(plates):
-                pf = pl.get("file")
-                if pf and os.path.exists(pf):
-                    try:
-                        saved_id = str(pl.get("id") or "")
-                        stable_id = saved_id if self._is_stable_plate_id(saved_id) else None
-                        saved_src = pl.get("source_file") or pf
-                        # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
-                        self.open_file(
-                            pf, world="print", plate=pl.get("plate_num"),
-                            append_plate=loaded_any_plate, activate=False,
-                            plate_id=stable_id, source_file=saved_src, resume_working=False,
-                        )
-                        loaded_any_plate = True
-                        with self.lock:
-                            match_p = next((x for x in reversed(self.plates) if x["file"] == os.path.abspath(pf) and (pl.get("plate_num") is None or x["plate_num"] == pl.get("plate_num"))), None)
-                            if match_p is not None:
-                                if saved_id:
-                                    old_plate_id_map[saved_id] = match_p["id"]
-                                    if saved_id != match_p["id"]:
-                                        migrated_plate_ids = True
-                                if pl.get("printer_id"):
-                                    match_p["printer_id"] = str(pl["printer_id"])
-                                if isinstance(pl.get("view_state"), dict):
-                                    vs_clean = json.loads(json.dumps(pl["view_state"]))
-                                    if not match_p.get("has_gcode"):
-                                        vs_clean["layer"] = None
-                                        vs_clean["seg_in_layer"] = None
-                                    match_p["view_state"] = vs_clean
-                    except Exception:
-                        pass
-            with self.lock:
-                act_file = data.get("active_plate_file")
-                act_num = data.get("active_plate_num")
-                target_pl = None
-                if act_file and self.plates:
-                    target_pl = next((x for x in self.plates if x["file"] == act_file and (act_num is None or x["plate_num"] == act_num)), None)
-                if target_pl is None and self.plates:
-                    target_pl = self.plates[-1]
-                if target_pl is not None:
-                    self.state["world"] = "print"
-                    self._activate_plate_locked(target_pl["id"], preferred_view=data.get("plate_view"))
-                    if self.loaded_assembly is None and self.print_loaded_mesh:
-                        self.state["palette"] = {
-                            p["id"]: {
-                                "name": p["name"],
-                                "hex": p["color_hex"],
-                                "finish": p["finish"],
-                                "filament": p.get("filament") or "",
-                                "ams_slot": None,
-                            }
-                            for p in self.print_loaded_mesh["parts"]
-                        }
-                for k in (
-                    "world", "plate_view", "layer", "seg_in_layer", "color_mode",
-                    "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
-                    "gcode_open", "camera_3d", "camera_assembly", "camera_print",
-                    "explode", "hidden_parts",
-                ):
-                    if k in data and data[k] is not None:
-                        self.state[k] = data[k]
-                if self._explicit_assembly_file and isinstance(data.get("palette"), dict) and data["palette"]:
-                    merged = dict(self.state["palette"])
-                    merged.update(data["palette"])
-                    self.state["palette"] = merged
-                if isinstance(data.get("pins"), list):
-                    remapped_pins = []
-                    for pin in data["pins"]:
-                        if not isinstance(pin, dict):
-                            continue
-                        p_copy = dict(pin)
-                        if p_copy.get("mode") in ("print", "slice"):
-                            match_p = None
-                            pf = p_copy.get("plate_file")
-                            pn = p_copy.get("plate_num")
-                            if pf:
-                                apf = os.path.abspath(pf)
-                                match_p = next((x for x in self.plates if x["file"] == apf and (pn is None or x["plate_num"] == pn)), None)
-                            if match_p is None and p_copy.get("plate_id"):
-                                mapped_id = old_plate_id_map.get(str(p_copy["plate_id"])) or str(p_copy["plate_id"])
-                                match_p = next((x for x in self.plates if x["id"] == mapped_id), None)
-                            if match_p is not None:
-                                p_copy["plate_id"] = match_p["id"]
-                                p_copy["plate_file"] = match_p["file"]
-                                p_copy["plate_num"] = match_p["plate_num"]
-                                p_copy["plate_name"] = match_p.get("name") or p_copy.get("plate_name") or ""
-                        remapped_pins.append(p_copy)
-                    self.state["pins"] = remapped_pins
-                if isinstance(data.get("pin_seq"), int):
-                    self._pin_seq = max(self._pin_seq, data["pin_seq"])
-                if isinstance(data.get("manual_ams_picks"), dict):
-                    valid_pids = {x["id"] for x in self.plates}
-                    restored_picks = {}
-                    for raw_pid, slot_map in data["manual_ams_picks"].items():
-                        if not isinstance(slot_map, dict):
-                            continue
-                        mapped_pid = old_plate_id_map.get(str(raw_pid), str(raw_pid))
-                        if mapped_pid in valid_pids:
-                            restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
-                    self._manual_ams_picks = restored_picks
-                self._sync_active_world_fields()
-                self._bump_state_rev_locked()
-        finally:
-            self._restoring = False
-        if migrated_plate_ids:
-            self._schedule_save_session(immediate=True)
-        if defer_asm_file:
-            def _bg_load_asm(fp):
-                try:
-                    asm = assembly.load(fp)
-                    with self.lock:
-                        if self.loaded_assembly is None:
-                            self.loaded_assembly = asm
-                            self._explicit_assembly_file = os.path.abspath(fp)
-                            self.state["assembly_file"] = os.path.abspath(fp)
-                            self.state["has_assembly"] = True
-                            self.state["has_assembly_world"] = True
-                            self._sync_active_world_fields()
-                            self._bump_state_rev_locked()
-                except Exception:
-                    pass
-            threading.Thread(target=_bg_load_asm, args=(defer_asm_file,), daemon=True).start()
-        if isinstance(data.get("orchestrator"), dict):
-            try:
-                self.orchestrator.recover_orphaned_jobs(data["orchestrator"])
-            except Exception:
-                pass
-        act_pid = self.state.get("active_plate_id")
-        if act_pid:
-            self._sync_remembered_printer_for_plate(act_pid)
-        return True
+        return session_store.restore_session(self)
 
     def get_selected_printer_ams_spools(self, printer_id=None):
         """Return Live AMS spools for the active/requested printer (virtual or hardware, with overrides)."""
@@ -759,23 +516,7 @@ class WorkspaceHub:
         return self._default_project_name(src_path, fallback_plate_name=fallback_plate_name)
 
     def _record_recent_project_locked(self, src_path, name=None, plate_count=None):
-        if not src_path:
-            return
-        ap = os.path.abspath(os.path.expanduser(src_path))
-        pid = self._project_id_for_source(ap)
-        prev = next((r for r in self.recent_projects if os.path.abspath(r.get("path", "")) == ap), None)
-        disp = name or self.project_names.get(pid) or (prev.get("name") if prev else None) or self._default_project_name(ap)
-        entry = {
-            "path": ap,
-            "project_id": pid,
-            "name": disp,
-            "dir": os.path.dirname(ap),
-            "last_opened": int(time.time()),
-            "plate_count": int(plate_count) if plate_count is not None else (prev.get("plate_count") if prev else None),
-        }
-        self.recent_projects = [r for r in self.recent_projects if os.path.abspath(r.get("path", "")) != ap]
-        self.recent_projects.insert(0, entry)
-        self.recent_projects = self.recent_projects[:self.MAX_RECENT_PROJECTS]
+        return session_store.record_recent_project_locked(self, src_path, name=name, plate_count=plate_count)
 
     def _public_projects_locked(self):
         pins = self.state.get("pins") or []
@@ -2201,173 +1942,29 @@ class WorkspaceHub:
         return {"ok": True, "project_id": pid, "name": clean, "state": st}
 
     def list_recent_projects(self):
-        with self.lock:
-            open_srcs = {self._plate_source_file_locked(pl) for pl in self.plates}
-            items = []
-            for r in self.recent_projects:
-                ap = os.path.abspath(os.path.expanduser(r.get("path") or ""))
-                if not ap:
-                    continue
-                exists = os.path.isfile(ap)
-                pid = r.get("project_id") or self._project_id_for_source(ap)
-                _, det_wp = plate_ops.working_copy_path_for_source(ap) if ap.lower().endswith(".3mf") else ("", "")
-                has_edits = bool(det_wp and det_wp != ap and os.path.isfile(det_wp))
-                items.append({
-                    "path": ap,
-                    "project_id": pid,
-                    "name": self.project_names.get(pid) or r.get("name") or self._default_project_name(ap),
-                    "dir": os.path.dirname(ap),
-                    "last_opened": r.get("last_opened"),
-                    "plate_count": r.get("plate_count"),
-                    "exists": exists or has_edits,
-                    "is_open": ap in open_srcs,
-                    "has_working_edits": has_edits,
-                })
-        return {"ok": True, "recent": items}
+        return session_store.list_recent_projects(self)
 
     def remove_recent_project(self, path):
-        ap = os.path.abspath(os.path.expanduser(path or ""))
-        with self.lock:
-            self.recent_projects = [r for r in self.recent_projects if os.path.abspath(os.path.expanduser(r.get("path") or "")) != ap]
-        self._schedule_save_session(immediate=True)
-        return self.list_recent_projects()
+        return session_store.remove_recent_project(self, path)
 
     def _fs_presets(self):
-        home = os.path.expanduser("~")
-        cands = [
-            ("Home", home),
-            ("Downloads", os.path.join(home, "Downloads")),
-            ("Desktop", os.path.join(home, "Desktop")),
-            ("Documents", os.path.join(home, "Documents")),
-        ]
-        return [{"label": lbl, "path": os.path.abspath(p)} for lbl, p in cands if os.path.isdir(p)]
+        return session_store.fs_presets()
 
     def validate_host_path(self, path, purpose="read"):
         """Validate a host filesystem path against the strict allow/deny policy."""
         return validate_host_path(path, purpose=purpose)
 
     def fs_list(self, raw_path=None):
-        home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
-        if raw_path:
-            target = self.validate_host_path(raw_path, purpose="list")
-        else:
-            with self.lock:
-                cand = self.last_browse_dir
-            target = home
-            if cand and os.path.isdir(cand):
-                try:
-                    target = self.validate_host_path(cand, purpose="list")
-                except HostPathDeniedError:
-                    target = home
-        if not os.path.isdir(target):
-            raise FileNotFoundError("folder not found: %s" % target)
-
-        with self.lock:
-            open_srcs = {self._plate_source_file_locked(pl) for pl in self.plates}
-            favs = [dict(f) for f in self.favorite_folders[:self.MAX_FAVORITE_FOLDERS]]
-
-        dirs = []
-        files = []
-        scan_err = [None]
-        done_ev = threading.Event()
-
-        def _do_scan():
-            try:
-                with os.scandir(target) as it:
-                    for entry in it:
-                        name = entry.name
-                        if name.startswith("."):
-                            continue
-                        try:
-                            st = entry.stat()
-                        except OSError:
-                            continue
-                        full = os.path.abspath(entry.path)
-                        if entry.is_dir():
-                            dirs.append({"name": name, "path": full, "mtime": int(st.st_mtime)})
-                        elif entry.is_file():
-                            ext = os.path.splitext(name)[1].lower()
-                            if ext in self.SUPPORTED_PROJECT_EXTS:
-                                files.append({
-                                    "name": name,
-                                    "path": full,
-                                    "ext": ext,
-                                    "size": int(st.st_size),
-                                    "mtime": int(st.st_mtime),
-                                    "is_open": full in open_srcs,
-                                })
-            except PermissionError:
-                scan_err[0] = "Permission denied for %s — grant folder access on the host computer." % target
-            except OSError as exc:
-                scan_err[0] = str(exc)
-            finally:
-                done_ev.set()
-
-        t_scan = threading.Thread(target=_do_scan, daemon=True)
-        t_scan.start()
-        if not done_ev.wait(2.5):
-            scan_err[0] = "Waiting for macOS permission on %s — approve the access prompt on the host Mac or choose another folder." % target
-
-        if scan_err[0] is None:
-            with self.lock:
-                self.last_browse_dir = target
-            self._schedule_save_session(immediate=False)
-
-        dirs.sort(key=lambda d: d["name"].lower())
-        files.sort(key=lambda f: (-f["mtime"], f["name"].lower()))
-        parent = os.path.dirname(target)
-        if parent == target:
-            parent = None
-        fav_paths = {os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) for f in favs}
-        return {
-            "ok": True,
-            "path": target,
-            "parent": parent,
-            "home": home,
-            "presets": self._fs_presets(),
-            "favorites": favs,
-            "max_favorites": self.MAX_FAVORITE_FOLDERS,
-            "is_favorite": target in fav_paths,
-            "dirs": dirs,
-            "files": files,
-            "folder_error": scan_err[0],
-        }
+        return session_store.fs_list(self, raw_path=raw_path)
 
     def fs_list_favorites(self):
-        with self.lock:
-            favs = [dict(f) for f in self.favorite_folders[:self.MAX_FAVORITE_FOLDERS]]
-        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
+        return session_store.fs_list_favorites(self)
 
     def fs_add_favorite(self, raw_path, label=None):
-        ap = self.validate_host_path(raw_path, purpose="list")
-        if not ap or not os.path.isdir(ap):
-            raise FileNotFoundError("folder not found: %s" % (raw_path or ""))
-        lbl = str(label or "").strip() or os.path.basename(ap) or ap
-        with self.lock:
-            existing = next(
-                (f for f in self.favorite_folders if os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) == ap),
-                None,
-            )
-            if existing is not None:
-                existing["label"] = lbl
-            else:
-                if len(self.favorite_folders) >= self.MAX_FAVORITE_FOLDERS:
-                    raise ValueError("maximum of %d favorite folders reached" % self.MAX_FAVORITE_FOLDERS)
-                self.favorite_folders.append({"path": ap, "label": lbl})
-            favs = [dict(f) for f in self.favorite_folders]
-        self._schedule_save_session(immediate=True)
-        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
+        return session_store.fs_add_favorite(self, raw_path, label=label)
 
     def fs_remove_favorite(self, raw_path):
-        ap = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_path or "").strip())))
-        with self.lock:
-            self.favorite_folders = [
-                f for f in self.favorite_folders
-                if os.path.realpath(os.path.abspath(os.path.expanduser(f.get("path") or ""))) != ap
-            ]
-            favs = [dict(f) for f in self.favorite_folders]
-        self._schedule_save_session(immediate=True)
-        return {"ok": True, "favorites": favs, "max_favorites": self.MAX_FAVORITE_FOLDERS}
+        return session_store.fs_remove_favorite(self, raw_path)
 
     def update_state(self, patch, source="agent"):
         plate_switched = False
@@ -2861,234 +2458,16 @@ class WorkspaceHub:
         return out
 
     def _ensure_project_assembly(self):
-        """Lazily load and cache the active project's Bambu Studio `<assemble>` 3D view.
-
-        Parses outside `self.lock` so the HTTP server stays responsive while loading multi-plate 3MFs.
-        """
-        with self.lock:
-            if self.loaded_assembly is not None and self._explicit_assembly_file:
-                return self.loaded_assembly
-            asm_f, _, _, _ = self._active_assembly_source_locked()
-            if not asm_f:
-                return self.print_loaded_mesh
-            sess = self._session_for_file_locked(asm_f)
-            xml_ov = sess.get_xml_overrides() if sess is not None else None
-            cache_key = (
-                asm_f,
-                getattr(sess, "session_uid", "") if sess else "",
-                int(sess.geometry_rev) if sess else 1,
-                int(sess.layout_rev) if sess else 0,
-                "" if sess else self._file_sig(asm_f),
-            )
-            if self._project_assembly_cache is not None and self._project_assembly_cache[0] == cache_key:
-                return self._project_assembly_cache[1]
-        with self._assembly_load_lock:
-            with self.lock:
-                if self.loaded_assembly is not None and self._explicit_assembly_file:
-                    return self.loaded_assembly
-                asm_f, _, _, _ = self._active_assembly_source_locked()
-                if not asm_f:
-                    return self.print_loaded_mesh
-                sess = self._session_for_file_locked(asm_f)
-                xml_ov = sess.get_xml_overrides() if sess is not None else None
-                cache_key = (
-                    asm_f,
-                    getattr(sess, "session_uid", "") if sess else "",
-                    int(sess.geometry_rev) if sess else 1,
-                    int(sess.layout_rev) if sess else 0,
-                    "" if sess else self._file_sig(asm_f),
-                )
-                if self._project_assembly_cache is not None and self._project_assembly_cache[0] == cache_key:
-                    return self._project_assembly_cache[1]
-            loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
-            with self.lock:
-                self._project_assembly_cache = (cache_key, loaded)
-            return loaded
+        return assembly_service.ensure_project_assembly(self)
 
     def _assembly_thumb_key_locked(self):
-        asm_f, _, _, is_explicit = self._active_assembly_source_locked()
-        if not asm_f:
-            return None
-        if is_explicit:
-            return ("explicit", asm_f, self._file_sig(asm_f))
-        sess = self._session_for_file_locked(asm_f)
-        return (
-            "project",
-            asm_f,
-            str(getattr(sess, "session_uid", "") or "") if sess else "",
-            int(sess.geometry_rev) if sess else 1,
-            int(sess.layout_rev) if sess else 0,
-            "" if sess else self._file_sig(asm_f),
-        )
+        return assembly_service.assembly_thumb_key_locked(self)
 
     def assembly_thumb(self, project_id=None):
-        """Return a cached isometric 3D PNG thumbnail of the active or named project's Assembly.
-
-        Uses RAM + disk cache (~2ms across restarts) and fast embedded .3mf cover PNG fallback for
-        heavy inactive projects (>1.5MB) so opening the project list NEVER triggers multi-second
-        XML mesh parses across 10+ background projects.
-        """
-        with self.lock:
-            active_proj_id = self.state.get("assembly_project_id")
-            use_active = (not project_id) or (project_id == active_proj_id)
-            other_file = None
-            other_xml_ov = None
-            other_thumb_file = None
-            other_cached_pl_thumb = None
-            if use_active:
-                if not self.state.get("has_assembly_world"):
-                    return None
-                sig = self._assembly_thumb_key_locked()
-                if sig is None:
-                    return None
-                cached = self._assembly_thumb_cache.get(sig)
-                if cached is not None:
-                    return cached
-            else:
-                pl = next((x for x in self.plates if self._plate_project_id_locked(x) == project_id), None)
-                if not pl:
-                    return None
-                other_file = pl["file"]
-                other_thumb_file = pl.get("thumb_file")
-                other_cached_pl_thumb = pl.get("_generated_thumb")
-                sess = self._session_for_file_locked(other_file)
-                other_xml_ov = sess.get_xml_overrides() if sess is not None else None
-                sig = (
-                    "project",
-                    other_file,
-                    str(getattr(sess, "session_uid", "") or "") if sess else "",
-                    int(sess.geometry_rev) if sess else 1,
-                    int(sess.layout_rev) if sess else 0,
-                    "" if sess else self._file_sig(other_file),
-                )
-                cached = self._assembly_thumb_cache.get(sig)
-                if cached is not None:
-                    return cached
-
-        # Check persistent disk cache before doing any 3MF parsing or rendering
-        disk_key = ("asm_thumb_v2", sig)
-        disk_png = plate_thumbs.disk_thumb_get(disk_key)
-        if disk_png is not None:
-            with self.lock:
-                if len(self._assembly_thumb_cache) >= 24:
-                    self._assembly_thumb_cache.pop(next(iter(self._assembly_thumb_cache)))
-                self._assembly_thumb_cache[sig] = disk_png
-            return disk_png
-
-        # For heavy inactive projects (>1.5MB 3MF), serve their embedded cover/plate PNG in ~2ms
-        # instead of parsing millions of triangles just for a sidebar thumbnail. Once the user opens
-        # that project, `use_active=True` renders & caches the exact live 3D assembled view to disk!
-        if not use_active and other_file:
-            try:
-                fsize = os.path.getsize(other_file)
-            except OSError:
-                fsize = 0
-            if fsize > 1_500_000:
-                fast_png = plate_thumbs.read_embedded_3mf_thumb(other_file, preferred_entry=other_thumb_file) or other_cached_pl_thumb
-                if fast_png:
-                    return fast_png
-
-        with self._thumb_render_sem:
-            if use_active:
-                asm = self._ensure_project_assembly()
-            else:
-                try:
-                    asm = assembly.load(other_file, use_assemble=True, xml_overrides=other_xml_ov)
-                except Exception:
-                    asm = None
-            if not asm:
-                return None
-            try:
-                png = plate_thumbs.render_assembly_thumb_png(asm, size=180)
-            except Exception:
-                png = None
-        if png:
-            plate_thumbs.disk_thumb_put(disk_key, png)
-            with self.lock:
-                if len(self._assembly_thumb_cache) >= 24:
-                    self._assembly_thumb_cache.pop(next(iter(self._assembly_thumb_cache)))
-                self._assembly_thumb_cache[sig] = png
-        return png
+        return assembly_service.assembly_thumb(self, project_id=project_id)
 
     def part_thumb(self, scope, part_ids, plate_id=None):
-        """Return a cached isometric 3D PNG thumbnail for one part (or multi-color object sub-parts)."""
-        pids = tuple(str(x).strip() for x in (part_ids or ()) if str(x).strip())
-        if not pids:
-            return None
-        scope = (scope or "plate").strip().lower()
-        with self.lock:
-            if scope == "assembly":
-                if not self.state.get("has_assembly_world"):
-                    return None
-                rev_sig = self._assembly_thumb_key_locked()
-                if rev_sig is None:
-                    return None
-                ck = ("assembly", rev_sig, pids)
-                cached = self._part_thumb_cache.get(ck)
-                if cached is not None:
-                    return cached
-                pl_mesh = None
-                pl_file = None
-                pl_num = None
-                pl_xml_ov = None
-            else:
-                target_pid = plate_id or self.state.get("active_plate_id")
-                pl = next((x for x in self.plates if x["id"] == target_pid), None)
-                if not pl:
-                    return None
-                pl_file = pl["file"]
-                pl_num = pl.get("plate_num") or 1
-                sess = self._session_for_file_locked(pl_file)
-                pl_xml_ov = sess.get_xml_overrides() if sess is not None else None
-                rev_sig = (
-                    pl["id"],
-                    pl_file,
-                    pl_num,
-                    str(getattr(sess, "session_uid", "") or "") if sess else "",
-                    int(sess.geometry_rev) if sess else 1,
-                    int(sess.layout_rev) if sess else 0,
-                    "" if sess else self._file_sig(pl_file),
-                )
-                ck = ("plate", rev_sig, pids)
-                cached = self._part_thumb_cache.get(ck)
-                if cached is not None:
-                    return cached
-                pl_mesh = pl.get("_loaded_mesh") or (
-                    self.print_loaded_mesh if self.state.get("active_plate_id") == pl["id"] else None
-                )
-
-        disk_key = ("part_thumb_v2", ck)
-        disk_png = plate_thumbs.disk_thumb_get(disk_key)
-        if disk_png is not None:
-            with self.lock:
-                if len(self._part_thumb_cache) >= 256:
-                    self._part_thumb_cache.pop(next(iter(self._part_thumb_cache)))
-                self._part_thumb_cache[ck] = disk_png
-            return disk_png
-
-        with self._thumb_render_sem:
-            if scope == "assembly":
-                src_data = self._ensure_project_assembly()
-            else:
-                src_data = pl_mesh
-                if src_data is None and pl_file:
-                    try:
-                        src_data = assembly.load(pl_file, plate_num=pl_num, xml_overrides=pl_xml_ov)
-                    except Exception:
-                        src_data = None
-            if not src_data:
-                return None
-            try:
-                png = plate_thumbs.render_parts_thumb_png(src_data, part_ids=pids, size=72)
-            except Exception:
-                png = None
-        if png:
-            plate_thumbs.disk_thumb_put(disk_key, png)
-            with self.lock:
-                if len(self._part_thumb_cache) >= 256:
-                    self._part_thumb_cache.pop(next(iter(self._part_thumb_cache)))
-                self._part_thumb_cache[ck] = png
-        return png
+        return assembly_service.part_thumb(self, scope, part_ids, plate_id=plate_id)
 
     def assembly_meta(self):
         a = self._ensure_project_assembly()
@@ -3109,357 +2488,23 @@ class WorkspaceHub:
         return a["buffers"].get(part_id)
 
     def assembly_subparts(self, part_id=None):
-        """Return connected triangle shells for one or all assembly parts (for semantic hide/inspection)."""
-        a = self._ensure_project_assembly()
-        if not a:
-            return {"ok": False, "error": "no assembly loaded"}
-        parts = list(a.get("parts") or ())
-        buffers = a.get("buffers") or {}
-        if part_id:
-            target = next(
-                (p for p in parts if p.get("id") == part_id or p.get("name") == part_id),
-                None,
-            )
-            if not target:
-                return {"ok": False, "error": "assembly part not found: %s" % part_id}
-            buf = buffers.get(target["id"])
-            return assembly.analyze_mesh_subparts(buf, part_meta=target)
-        out_parts = []
-        for p in parts:
-            buf = buffers.get(p.get("id"))
-            info = assembly.analyze_mesh_subparts(buf, part_meta=p)
-            out_parts.append(info)
-        return {"ok": True, "part_count": len(out_parts), "parts": out_parts}
+        return assembly_service.assembly_subparts(self, part_id=part_id)
 
     def _resolve_assembly_moving_parts(self, parts, refs, target_world="assembly", skip_group=False, exclude_keys=None, strict=True):
-        """Resolve part reference(s) into ordered unique parts, expanding Rigid Groups in Assembly world."""
-        def _find_part(ref):
-            return next(
-                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
-                None,
-            )
-
-        groups = []
-        if target_world != "print" and not bool(skip_group):
-            with self.lock:
-                asm_f, _, _, is_explicit = self._active_assembly_source_locked()
-                sess_g = self._session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
-                if sess_g is not None:
-                    groups = sess_g.get_assembly_groups()
-
-        def _group_member_keys(oid, iid):
-            s_oid = str(oid or "")
-            n_iid = int(iid or 0)
-            for g in groups:
-                members = g.get("members") or ()
-                if any(str(m.get("oid") or "") == s_oid and int(m.get("iid") or 0) == n_iid for m in members):
-                    return [(str(m.get("oid") or ""), int(m.get("iid") or 0)) for m in members if m.get("oid")]
-            return [(s_oid, n_iid)]
-
-        def _find_part_by_key(oid, iid):
-            s_oid = str(oid or "")
-            n_iid = int(iid or 0)
-            return next(
-                (p for p in parts if str(p.get("object_id") or "") == s_oid and int(p.get("instance_id") or 0) == n_iid),
-                None,
-            )
-
-        excl = set(exclude_keys or ())
-        targets = []
-        seen_k = set()
-        ref_list = refs if isinstance(refs, (list, tuple)) else [refs]
-        for ref in ref_list:
-            p = _find_part(ref)
-            if not p:
-                if strict:
-                    raise ValueError("part not found: %s" % ref)
-                continue
-            k = (str(p.get("object_id") or ""), int(p.get("instance_id") or 0))
-            if k not in seen_k and k not in excl:
-                seen_k.add(k)
-                targets.append(p)
-            for gk in _group_member_keys(*k):
-                if gk in seen_k or gk in excl:
-                    continue
-                gp = _find_part_by_key(*gk)
-                if not gp:
-                    continue
-                seen_k.add(gk)
-                targets.append(gp)
-        return targets
+        return assembly_service.resolve_assembly_moving_parts(
+            self, parts, refs, target_world=target_world, skip_group=skip_group, exclude_keys=exclude_keys, strict=strict,
+        )
 
     def assembly_features(self, part_id=None, hinges_for=None, world=None, plate_id=None, skip_group=False):
-        """Extract planar faces, circular bolt holes, and optional 1-DOF shared hinge axes."""
-        target_world = world or "assembly"
-        a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
-        if not a:
-            return {"ok": False, "error": "no 3D model or assembly loaded"}
-        parts = list(a.get("parts") or ())
-        buffers = a.get("buffers") or {}
-
-        def _find_part(ref):
-            return next(
-                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
-                None,
-            )
-
-        res = {"ok": True, "world": target_world}
-        if part_id:
-            target = _find_part(part_id)
-            if not target:
-                return {"ok": False, "error": "part not found: %s" % part_id}
-            res.update(assembly_geom.extract_part_features(buffers.get(target["id"]), part_meta=target))
-        else:
-            feats = []
-            for p in parts:
-                if p.get("hidden"):
-                    continue
-                feats.append(assembly_geom.extract_part_features(buffers.get(p["id"]), part_meta=p, max_faces=8))
-            res["part_count"] = len(feats)
-            res["parts"] = feats
-
-        if hinges_for:
-            h_targets = self._resolve_assembly_moving_parts(
-                parts, hinges_for, target_world=target_world, skip_group=skip_group, strict=False,
-            )
-            res["hinges"] = assembly_geom.detect_hinges(
-                [(p, buffers.get(p["id"])) for p in parts], [p["id"] for p in h_targets]
-            )
-        return res
+        return assembly_service.assembly_features(
+            self, part_id=part_id, hinges_for=hinges_for, world=world, plate_id=plate_id, skip_group=skip_group,
+        )
 
     def assembly_mate(self, body):
-        """Semantic 3D geometry operations: lay_flat, mate_faces, or hinge_rotate, persisted to .3mf."""
-        body = body if isinstance(body, dict) else {}
-        op = str(body.get("op") or "").strip().lower()
-        target_world = str(body.get("world") or "assembly").strip().lower()
-        plate_id = body.get("plate_id")
-        skip_group = bool(body.get("skip_group"))
-        a = self._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else self._ensure_project_assembly()
-        if not a:
-            raise ValueError("no 3D model or assembly loaded")
-        parts = list(a.get("parts") or ())
-        buffers = a.get("buffers") or {}
-
-        def _find_part(ref):
-            return next(
-                (p for p in parts if p.get("id") == ref or p.get("name") == ref or str(p.get("object_id")) == str(ref)),
-                None,
-            )
-
-        if op == "lay_flat":
-            ref = body.get("part_id")
-            if not ref:
-                raise ValueError("part_id is required for lay_flat")
-            p = _find_part(ref)
-            if not p:
-                raise ValueError("part not found: %s" % ref)
-            sibling_parts = None
-            if target_world == "print":
-                p_oid = str(p.get("object_id") or "")
-                p_iid = int(p.get("instance_id") or 0)
-                if p_oid:
-                    sibling_parts = [
-                        (sp, buffers.get(sp["id"]))
-                        for sp in parts
-                        if sp["id"] != p["id"]
-                        and str(sp.get("object_id") or "") == p_oid
-                        and int(sp.get("instance_id") or 0) == p_iid
-                        and buffers.get(sp["id"])
-                    ]
-            solved = assembly_geom.solve_lay_flat(
-                buffers.get(p["id"]), part_meta=p,
-                face_idx=body.get("face_idx"), direction=body.get("direction"),
-                drop_to_bed=(target_world == "print"),
-                sibling_parts=sibling_parts,
-            )
-            tf = solved["transform"]
-            if target_world == "print":
-                applied = self.plate_edit("transform", {"plate_id": plate_id, "transforms": [tf]})
-            else:
-                tfs = [tf]
-                p_key = (str(p.get("object_id") or ""), int(p.get("instance_id") or 0))
-                seen_keys = {p_key}
-                for gp in self._resolve_assembly_moving_parts(
-                    parts, [p["id"]], target_world=target_world, skip_group=skip_group, strict=True,
-                ):
-                    gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
-                    if gk in seen_keys:
-                        continue
-                    seen_keys.add(gk)
-                    tfs.append(dict(tf, object_id=gk[0], instance_id=gk[1], part_id=gp["id"]))
-                applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": tfs})
-            return {"ok": True, "op": "lay_flat", "world": target_world, "solved": solved, "applied": applied}
-
-        if op == "mate_faces":
-            m_ref = body.get("moving_part_id")
-            t_ref = body.get("target_part_id")
-            if not m_ref or not t_ref:
-                raise ValueError("moving_part_id and target_part_id are required for mate_faces")
-            mp = _find_part(m_ref)
-            tp = _find_part(t_ref)
-            if not mp:
-                raise ValueError("moving part not found: %s" % m_ref)
-            if not tp:
-                raise ValueError("target part not found: %s" % t_ref)
-            solved = assembly_geom.solve_mate_faces(
-                buffers.get(mp["id"]), mp,
-                buffers.get(tp["id"]), tp,
-                moving_face_idx=int(body.get("moving_face_idx") or 0),
-                target_face_idx=int(body.get("target_face_idx") or 0),
-                twist_deg=float(body.get("twist_deg") or 0.0),
-                offset_mm=float(body.get("offset_mm") or 0.0),
-                align_holes=bool(body.get("align_holes", True)),
-            )
-            tfs = [solved["transform"]]
-            mp_key = (str(mp.get("object_id") or ""), int(mp.get("instance_id") or 0))
-            tp_key = (str(tp.get("object_id") or ""), int(tp.get("instance_id") or 0))
-            seen_keys = {mp_key}
-            # Auto-carry rigid assembly group siblings along with the moving part (unless skip_group=True)
-            for gp in self._resolve_assembly_moving_parts(
-                parts, [mp["id"]], target_world=target_world, skip_group=skip_group, exclude_keys={tp_key}, strict=True,
-            ):
-                gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
-                if gk in seen_keys:
-                    continue
-                seen_keys.add(gk)
-                tfs.append(dict(solved["transform"], object_id=gk[0], instance_id=gk[1], part_id=gp["id"]))
-            # Optionally carry explicit rigid sibling part_ids along with the moving part
-            extra_ids = body.get("move_with_part_ids") or []
-            for eref in extra_ids:
-                ep = _find_part(eref)
-                if not ep:
-                    continue
-                ek = (str(ep.get("object_id") or ""), int(ep.get("instance_id") or 0))
-                if ek in seen_keys:
-                    continue
-                seen_keys.add(ek)
-                tfs.append(dict(solved["transform"], object_id=ek[0], instance_id=ek[1], part_id=ep["id"]))
-            applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": tfs})
-            return {"ok": True, "op": "mate_faces", "solved": solved, "applied": applied}
-
-        if op == "hinge_rotate":
-            refs = body.get("part_ids") or ([body["part_id"]] if body.get("part_id") else [])
-            if not refs:
-                raise ValueError("part_id or part_ids required for hinge_rotate")
-            angle_deg = float(body.get("angle_deg") or 0.0)
-            targets = self._resolve_assembly_moving_parts(
-                parts, refs, target_world=target_world, skip_group=skip_group, strict=True,
-            )
-            pivot = body.get("pivot")
-            axis = body.get("axis")
-            if not (pivot and axis):
-                hinges = assembly_geom.detect_hinges(
-                    [(p, buffers.get(p["id"])) for p in parts], [p["id"] for p in targets]
-                )
-                if not hinges:
-                    raise ValueError("no coaxial hinge axis detected (pass explicit pivot and axis)")
-                h_idx = int(body.get("hinge_idx") or 0)
-                if not (0 <= h_idx < len(hinges)):
-                    raise ValueError("hinge_idx %d out of range (0..%d)" % (h_idx, len(hinges) - 1))
-                pivot = hinges[h_idx]["pivot"]
-                axis = hinges[h_idx]["axis"]
-            solved = assembly_geom.solve_hinge_rotate(pivot, axis, angle_deg, targets)
-            applied = self.assembly_edit("transform", {"plate_id": plate_id, "transforms": solved["transforms"]})
-            return {"ok": True, "op": "hinge_rotate", "solved": solved, "applied": applied}
-
-        raise ValueError("unsupported assembly mate op: %r (use lay_flat, mate_faces, or hinge_rotate)" % op)
+        return assembly_service.assembly_mate(self, body)
 
     def _sync_project_assembly_from_xml_locked(self, sess):
-        """Sync cached project assembly poses & colors directly from in-memory session XML in <1ms.
-
-        Keeps binary mesh `buffers` & `buf_mat` frozen so Assembly moves, rotates, snaps, color
-        changes, and XML Undo/Redo NEVER re-parse the 3MF ZIP or trigger a mesh reload!
-        Returns True if cache was updated in place, False if cache was absent or geometry_rev changed.
-        """
-        import xml.etree.ElementTree as ET
-        if sess is None or self._project_assembly_cache is None:
-            return False
-        ck, cached_asm = self._project_assembly_cache
-        valid_paths = {sess.working_path, getattr(sess, "source_path", None)}
-        sess_uid = getattr(sess, "session_uid", "")
-        valid_uid = (len(ck) >= 5) and (
-            ck[1] == sess_uid or (ck[0] == getattr(sess, "source_path", None) and ck[1] == "")
-        )
-        if not valid_uid or ck[0] not in valid_paths or ck[2] != int(sess.geometry_rev):
-            self._project_assembly_cache = None
-            return False
-        try:
-            _, _, build_el, ms_root, cfg = sess._read_xml_state()
-        except Exception:
-            self._project_assembly_cache = None
-            return False
-        # Build (oid, inst_idx) -> baseline build transform
-        build_inst_mat = {}
-        ic = {}
-        if build_el is not None:
-            for it in build_el:
-                if threemf.local_tag(it.tag) != "item":
-                    continue
-                oid = str(it.get("objectid") or "").strip()
-                if not oid:
-                    continue
-                iid = ic.get(oid, 0)
-                ic[oid] = iid + 1
-                build_inst_mat[(oid, iid)] = threemf.parse_transform(it.get("transform"))
-
-        ms_bytes = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True)
-        asm_inst_map, _ = assembly._parse_model_settings_assemble(ms_bytes)
-        ms_parts = assembly._parse_model_settings_parts(ms_bytes)
-        fil_cols = list((cfg or {}).get("filament_colour") or [])
-        fil_types = list((cfg or {}).get("filament_type") or [])
-        fil_ids = list((cfg or {}).get("filament_settings_id") or [])
-
-        for p in (cached_asm.get("parts") or []):
-            oid = str(p.get("object_id") or "")
-            iid = int(p.get("instance_id") or 0)
-            key = (oid, iid)
-            ai = asm_inst_map.get(key)
-            new_inst = ai["transform"] if ai is not None else build_inst_mat.get(key)
-            buf_inst = p.get("buf_inst_mat")
-            buf_mat = p.get("buf_mat")
-            buf_bb = p.get("buf_bbox")
-            if new_inst is not None and buf_inst and buf_mat:
-                delta = threemf.mat_mul(new_inst, threemf.mat_inv(buf_inst))
-                p["asm_mat"] = [round(float(v), 6) for v in threemf.mat_mul(delta, buf_mat)]
-                if buf_bb and len(buf_bb) >= 6:
-                    xs, ys, zs = [], [], []
-                    for bx in (buf_bb[0], buf_bb[3]):
-                        for by in (buf_bb[1], buf_bb[4]):
-                            for bz in (buf_bb[2], buf_bb[5]):
-                                xs.append(delta[0] * bx + delta[1] * by + delta[2] * bz + delta[3])
-                                ys.append(delta[4] * bx + delta[5] * by + delta[6] * bz + delta[7])
-                                zs.append(delta[8] * bx + delta[9] * by + delta[10] * bz + delta[11])
-                    p["bbox"] = [round(min(xs), 3), round(min(ys), 3), round(min(zs), 3),
-                                 round(max(xs), 3), round(max(ys), 3), round(max(zs), 3)]
-                    p["center"] = [
-                        round((p["bbox"][0] + p["bbox"][3]) * 0.5, 3),
-                        round((p["bbox"][1] + p["bbox"][4]) * 0.5, 3),
-                        round((p["bbox"][2] + p["bbox"][5]) * 0.5, 3),
-                    ]
-            if ai is not None and ai.get("offset") is not None:
-                p["assemble_offset"] = [round(float(v), 3) for v in ai["offset"][:3]]
-
-            # Also sync per-part filament/color and hidden/parked flags from XML so Undo/Redo stays instant
-            om = ms_parts.get(oid) or {}
-            p["hidden"] = bool(om.get("hidden"))
-            p["parked"] = bool(om.get("parked"))
-            spid = str(p.get("part_id") or "")
-            sm = (om.get("parts") or {}).get(spid) or {}
-            ext = sm.get("extruder") if sm.get("extruder") is not None else om.get("extruder")
-            if ext is not None and 1 <= int(ext) <= len(fil_cols):
-                idx = int(ext) - 1
-                p["extruder"] = int(ext)
-                p["color_hex"] = filaments.normalize_hex(fil_cols[idx], p.get("color_hex") or "#DCDCDC")
-                if idx < len(fil_types):
-                    p["material"] = str(fil_types[idx] or "PLA")
-                if idx < len(fil_ids):
-                    p["filament"] = str(fil_ids[idx] or "")
-                p["finish"] = filaments.infer_finish(p.get("filament") or "", p.get("material") or "", "")
-
-        cached_asm["has_bambu_assemble"] = bool(asm_inst_map)
-        new_ck = (sess.working_path, getattr(sess, "session_uid", ""), int(sess.geometry_rev), int(sess.layout_rev), "")
-        self._project_assembly_cache = (new_ck, cached_asm)
-        return True
+        return assembly_service.sync_project_assembly_from_xml_locked(self, sess)
 
     def _resolve_project_source_locked(self, project_id=None):
         """Return `(path, xml_overrides, matching_plates, project_name, target_pid)` for a project_id (or active project)."""
@@ -3786,72 +2831,7 @@ class WorkspaceHub:
         }
 
     def assembly_edit(self, op, body):
-        """Mutate Bambu Studio `<assemble>` poses, groups, or hidden sub-regions in the active project's working .3mf."""
-        if op not in ("transform", "hidden_subregions", "groups"):
-            raise ValueError("unknown assembly op: %s" % op)
-        body = body if isinstance(body, dict) else {}
-        if op == "hidden_subregions":
-            items = body.get("items") or []
-            with self.lock:
-                sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-                pn = int(body.get("plate_num") or pl["plate_num"])
-                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, None)
-                rev_before = sess.revision
-                res = sess.set_hidden_subregions(items, defer_disk=True)
-                if sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                self._sync_project_assembly_from_xml_locked(sess)
-                self._sync_active_world_fields()
-                self._bump_state_rev_locked()
-                st = self.snapshot_state()
-            res["state"] = st
-            self.broadcast("state", st)
-            self._schedule_save_session()
-            return res
-        if op == "groups":
-            groups = body.get("groups") or []
-            with self.lock:
-                sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-                pn = int(body.get("plate_num") or pl["plate_num"])
-                prev_snap = self._build_assembly_prev_snap_locked(pl, pn, None)
-                rev_before = sess.revision
-                res = sess.set_assembly_groups(groups, defer_disk=True)
-                if sess.revision != rev_before:
-                    sess.attach_top_undo_meta(prev_snap)
-                self._sync_project_assembly_from_xml_locked(sess)
-                self._sync_active_world_fields()
-                self._bump_state_rev_locked()
-                st = self.snapshot_state()
-            res["state"] = st
-            self.broadcast("state", st)
-            self._schedule_save_session()
-            return res
-        transforms = body.get("transforms") or []
-        reset_all = bool(body.get("reset_all"))
-        asm_cur = self._ensure_project_assembly()
-        known_parts = list((asm_cur or {}).get("parts") or [])
-        with self.lock:
-            import copy as _copy
-            pins_before = _copy.deepcopy(self.state.get("pins") or [])
-            sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            pn = int(body.get("plate_num") or pl["plate_num"])
-            prev_snap = self._build_assembly_prev_snap_locked(pl, pn, pins_before)
-            rev_before = sess.revision
-            res = sess.transform_assemble(
-                transforms, known_parts=known_parts, defer_disk=True, reset_all=reset_all,
-            )
-            if sess.revision != rev_before:
-                sess.attach_top_undo_meta(prev_snap)
-            if not self._sync_project_assembly_from_xml_locked(sess):
-                self._project_assembly_cache = None
-            self._sync_active_world_fields()
-            self._bump_state_rev_locked()
-            st = self.snapshot_state()
-        res["state"] = st
-        res["assembly_meta"] = self.assembly_meta()
-        self.broadcast("state", st)
-        self._schedule_save_session()
-        return res
+        return assembly_service.assembly_edit(self, op, body)
 
     def set_parts_color(self, body):
         """Change filament color/material on selected part(s) across Print Model & Assembly views.
@@ -4161,53 +3141,22 @@ class WorkspaceHub:
         show_pins=True,
         show_grid=True,
     ):
-        """Render a headless 3D shaded PNG of the active Assembly or Print Plate from any angle."""
-        width = max(64, min(2048, int(width)))
-        height = max(64, min(2048, int(height)))
-        with self.lock:
-            st = self.snapshot_state()
-            target_world = world or st.get("world") or "assembly"
-            pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
-            bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM) if target_world == "print" else None
-            pins = list(st.get("pins") or ()) if show_pins else []
-        if target_world == "print":
-            asm_data = self._get_print_mesh_data(plate_id=plate_id)
-            active_pid = plate_id or st.get("active_plate_id")
-            pins = [p for p in pins if p.get("plate_id") == active_pid]
-        else:
-            asm_data = self._ensure_project_assembly()
-            pins = [p for p in pins if p.get("mode") == "assembly"]
-        if not asm_data:
-            return None
-        with self._thumb_render_sem:
-            if str(view or "").lower() == "contact_sheet":
-                return plate_thumbs.render_contact_sheet_png(
-                    asm_data,
-                    width=width,
-                    height=height,
-                    part_ids=part_ids,
-                    explode=explode,
-                    bed_mm=bed_mm,
-                    show_grid=show_grid,
-                    pins=pins,
-                )
-            lbl = f"{target_world.upper()} · {str(view or 'custom').upper()}"
-            return plate_thumbs.render_3d_view_png(
-                asm_data,
-                view=view,
-                azim_deg=azim_deg,
-                elev_deg=elev_deg,
-                camera_pos=camera_pos,
-                camera_target=camera_target,
-                width=width,
-                height=height,
-                part_ids=part_ids,
-                explode=explode,
-                bed_mm=bed_mm,
-                show_grid=show_grid,
-                pins=pins,
-                label=lbl,
-            )
+        return assembly_service.render_3d_view(
+            self,
+            world=world,
+            plate_id=plate_id,
+            view=view,
+            azim_deg=azim_deg,
+            elev_deg=elev_deg,
+            camera_pos=camera_pos,
+            camera_target=camera_target,
+            width=width,
+            height=height,
+            part_ids=part_ids,
+            explode=explode,
+            show_pins=show_pins,
+            show_grid=show_grid,
+        )
 
     def request_live_capture(self, timeout_s=4.0):
         """Ask the connected browser to capture its exact current <canvas> PNG; fallback to headless PNG."""
