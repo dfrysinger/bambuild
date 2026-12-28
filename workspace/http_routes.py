@@ -397,31 +397,67 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy_camera_stream(self, pr, cam=None):
         hub = self._hub()
         url = hub.printer_mgr.camera_stream_url(pr, cam=cam)
-        if not url:
+        if url:
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    ctype = resp.headers.get("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(16384)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try:
+                    self._send_json(502, {"ok": False, "error": str(e)[:160]})
+                except Exception:
+                    pass
+            self.close_connection = True
+            return
+
+        src = hub.printer_mgr.resolve_camera_source(pr, cam=cam)
+        if not src:
             self._send_json(404, {"ok": False, "error": "camera stream unavailable"})
             return
+        from cloud import camera as cloud_camera
+        headers_sent = False
         try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                ctype = resp.headers.get("Content-Type") or "multipart/x-mixed-replace; boundary=frame"
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Accel-Buffering", "no")
-                self.end_headers()
-                while True:
-                    chunk = resp.read(16384)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+            for jpg in hub.printer_mgr.iter_camera_mjpeg_frames(pr, cam=cam):
+                if not headers_sent:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    headers_sent = True
+                part_hdr = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + ("Content-Length: %d\r\n\r\n" % len(jpg)).encode("ascii")
+                )
+                self.wfile.write(part_hdr)
+                self.wfile.write(jpg)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            if not headers_sent:
+                self._send_json(502, {"ok": False, "error": "camera stream produced no frames"})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
-            try:
-                self._send_json(502, {"ok": False, "error": str(e)[:160]})
-            except Exception:
-                pass
+            if not headers_sent:
+                try:
+                    msg = cloud_camera.redact_credentials(str(e), secret=src.get("code"))
+                    self._send_json(502, {"ok": False, "error": msg[:160]})
+                except Exception:
+                    pass
         self.close_connection = True
 
     def _serve_static(self, rel_path):

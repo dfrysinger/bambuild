@@ -1378,36 +1378,41 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
         centers_h2d = mw._pack_rectangles([("wide", 280, 120)], reserve_tower=True, printer_model="H2D")
         self.assertIn("wide", centers_h2d)
 
-    def test_p1_camera_rtsps_322_protocol_urls_and_secret_redaction(self):
+    def test_camera_rtsps_322_protocol_urls_and_secret_redaction(self):
         import io
         from unittest import mock
-        from cloud import p1_camera
+        from cloud import camera
 
-        # Protocol selection from single SSOT (workspace/printers.py)
+        # Protocol selection from single SSOT (bambu_core/printer_specs.py)
         for m in ("P3C", "P2S", "X1C", "X1E", "X2D", "H2S", "H2D", "H2D Pro", "H2C", "H3C"):
-            self.assertEqual(p1_camera.camera_protocol_for_model(m), "rtsps", f"expected rtsps for {m}")
+            self.assertEqual(camera.camera_protocol_for_model(m), "rtsps", f"expected rtsps for {m}")
         for m in ("P1S", "P1P", "A1", "A1 mini"):
-            self.assertEqual(p1_camera.camera_protocol_for_model(m), "tls_jpeg", f"expected tls_jpeg for {m}")
+            self.assertEqual(camera.camera_protocol_for_model(m), "tls_jpeg", f"expected tls_jpeg for {m}")
 
         # URL builder + multi-camera paths
         secret = "AbC9!xyz"
-        u_live = p1_camera.build_rtsps_url("192.0.2.10", secret, cam="liveview")
+        u_live = camera.build_rtsps_url("192.0.2.10", secret, cam="liveview")
         self.assertEqual(u_live, "rtsps://bblp:AbC9%21xyz@192.0.2.10:322/streaming/live/1")
-        self.assertTrue(p1_camera.build_rtsps_url("192.0.2.10", secret, cam="nozzle").endswith(":322/streaming/live/2"))
-        self.assertTrue(p1_camera.build_rtsps_url("192.0.2.10", secret, cam="birdseye").endswith(":322/streaming/live/3"))
+        self.assertTrue(camera.build_rtsps_url("192.0.2.10", secret, cam="nozzle").endswith(":322/streaming/live/2"))
+        self.assertTrue(camera.build_rtsps_url("192.0.2.10", secret, cam="birdseye").endswith(":322/streaming/live/3"))
 
         # Credential redaction strips both URL password and raw/encoded secret
-        redacted = p1_camera.redact_credentials(
+        redacted = camera.redact_credentials(
             f"Connection failed to {u_live} (code={secret})", secret=secret
         )
         self.assertNotIn(secret, redacted)
         self.assertNotIn("AbC9%21xyz", redacted)
         self.assertIn("rtsps://bblp:<REDACTED>@192.0.2.10:322/streaming/live/1", redacted)
 
+        # URL scheme validation fails closed on file:// / ftp://
+        for bad_url in ("file:///etc/passwd", "ftp://192.0.2.10/cam", "pipe:0", ""):
+            with self.assertRaises(ValueError):
+                camera.validate_camera_url(bad_url)
+
         # Graceful error when ffmpeg is unavailable
-        with mock.patch.object(p1_camera.shutil, "which", return_value=None):
+        with mock.patch.object(camera.shutil, "which", return_value=None):
             with self.assertRaises(RuntimeError) as ctx:
-                list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret))
+                list(camera.rtsps_frames(ip="192.0.2.10", code=secret))
             self.assertNotIn(secret, str(ctx.exception))
             self.assertIn("ffmpeg", str(ctx.exception).lower())
 
@@ -1431,8 +1436,8 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
             def terminate(self):
                 pass
 
-        with mock.patch.object(p1_camera.subprocess, "Popen", side_effect=_FakeProcOk):
-            got = list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
+        with mock.patch.object(camera.subprocess, "Popen", side_effect=_FakeProcOk):
+            got = list(camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
         self.assertEqual(got, [fake_jpg1, fake_jpg2])
         self.assertIn("-rtsp_transport", seen_cmd)
         self.assertEqual(seen_cmd[seen_cmd.index("-rtsp_transport") + 1], "tcp")
@@ -1454,12 +1459,57 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
             def terminate(self):
                 pass
 
-        with mock.patch.object(p1_camera.subprocess, "Popen", side_effect=_FakeProcErr):
-            with self.assertRaises(p1_camera.AuthDropped) as ctx_err:
-                list(p1_camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
+        with mock.patch.object(camera.subprocess, "Popen", side_effect=_FakeProcErr):
+            with self.assertRaises(camera.AuthDropped) as ctx_err:
+                list(camera.rtsps_frames(ip="192.0.2.10", code=secret, ffmpeg_bin="/usr/bin/ffmpeg"))
             self.assertNotIn(secret, str(ctx_err.exception))
             self.assertNotIn("AbC9%21xyz", str(ctx_err.exception))
             self.assertIn("<REDACTED>", str(ctx_err.exception))
+
+        # Unified multi-source resolution: gateway, direct Bambu LAN (:6000 & :322), external RTSP & HTTP
+        pr_lan_h2d = {
+            "id": "lan-h2d",
+            "name": "Direct H2D",
+            "model": "H2D",
+            "ip": "192.0.2.20",
+            "access_code": "87654321",
+            "cameras": {
+                "overhead": {"type": "rtsp", "url": "rtsp://camuser:campass@192.0.2.50/stream1", "label": "Overhead Cam"},
+                "desk": "http://192.0.2.51/snapshot.jpg",
+            },
+        }
+        src_live = camera.resolve_camera_source(pr_lan_h2d, "liveview")
+        self.assertEqual(src_live["type"], "bambu_rtsps")
+        self.assertEqual(src_live["port"], 322)
+        src_noz = camera.resolve_camera_source(pr_lan_h2d, "nozzle")
+        self.assertEqual(src_noz["type"], "bambu_rtsps")
+        self.assertEqual(src_noz["cam"], "nozzle")
+        src_over = camera.resolve_camera_source(pr_lan_h2d, "overhead")
+        self.assertEqual(src_over["type"], "rtsp")
+        src_desk = camera.resolve_camera_source(pr_lan_h2d, "desk")
+        self.assertEqual(src_desk["type"], "http_snapshot")
+
+        pr_lan_p1s = {"id": "lan-p1s", "name": "Direct P1S", "model": "P1S", "ip": "192.0.2.21"}
+        self.assertEqual(camera.resolve_camera_source(pr_lan_p1s, "liveview")["type"], "bambu_tls_jpeg")
+
+        # Custom cameras appear in printer_cameras() & list_public() WITHOUT exposing credentials or URLs
+        pm = printers.PrinterManager(printers=[pr_lan_h2d])
+        pub = pm.list_public()[0]
+        self.assertIn("overhead", pub["cameras"])
+        self.assertIn("desk", pub["cameras"])
+        self.assertEqual(pub["camera_labels"]["overhead"], "Overhead Cam")
+        pub_json = json.dumps(pub)
+        self.assertNotIn("campass", pub_json)
+        self.assertNotIn("87654321", pub_json)
+        self.assertNotIn("rtsp://", pub_json)
+
+        # PrinterManager.fetch_camera_snapshot caches non-gateway frames briefly (single-client safe)
+        with mock.patch.object(camera, "fetch_camera_snapshot", return_value=(fake_jpg1, "2026-01-01T00:00:00Z")) as m_snap:
+            j1, _ = pm.fetch_camera_snapshot(pr_lan_h2d, cam="overhead")
+            j2, _ = pm.fetch_camera_snapshot(pr_lan_h2d, cam="overhead")
+            self.assertEqual(j1, fake_jpg1)
+            self.assertEqual(j2, fake_jpg1)
+            self.assertEqual(m_snap.call_count, 1)
 
     def test_bsgui_printer_name_mismatch_fail_closed_and_forwarding(self):
         from unittest import mock

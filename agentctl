@@ -4,7 +4,7 @@
 Every action drives the app's own window (Device tab, dialogs) and is verified against both the app's screen
 and Bambu's cloud report (cloud/bambu_cloud.py). Reads (status, print-job, hms, dry-status, ams-get, camera)
 never touch the app: they come from the cloud report (directly from cloud-status.json or via PRINTER_GATEWAY)
-and the printer's own LAN live view (cloud/p1_camera.py). Output is one JSON object; the exit code says what
+and the printer's own LAN live view (cloud/camera.py). Output is one JSON object; the exit code says what
 happened.
 
   agentctl status                                  state, job, layer, progress, temps, speed, light, AMS
@@ -502,7 +502,7 @@ def capture_fixture(out_dir, redact=True, image_path=None):
 
 
 def camera(path, wait_s=30):
-    """One frame from the printer's camera (LAN live view, via gateway if configured else cloud/p1_camera.py)."""
+    """One frame from the printer's camera (LAN live view, via gateway if configured else cloud/camera.py)."""
     if GATEWAY:
         deadline = time.time() + wait_s
         while True:
@@ -516,8 +516,8 @@ def camera(path, wait_s=30):
                         "exit_code": 4 if code == 404 else 6}
             time.sleep(2)
     try:
-        from cloud import p1_camera
-        for jpg in p1_camera.frames(timeout=min(wait_s, 15)):
+        from cloud import camera
+        for jpg in camera.frames(timeout=min(wait_s, 15)):
             with open(path, "wb") as f:
                 f.write(jpg)
             return {"ok": True, "frame": path, "bytes": len(jpg), "source": "printer-lan-liveview", "exit_code": 0}

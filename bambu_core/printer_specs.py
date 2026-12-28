@@ -388,7 +388,7 @@ def sanitize_camera_id(cam):
 
 
 def printer_cameras(printer, status=None):
-    """Return canonical list of available camera angle IDs for a printer."""
+    """Return canonical list of available camera angle IDs for a printer (including custom configured cameras)."""
     raw = (status or {}).get("cameras") if isinstance(status, dict) else None
     if not raw:
         raw = ((printer or {}).get("capabilities") or {}).get("cameras")
@@ -399,7 +399,24 @@ def printer_cameras(printer, status=None):
         cid = sanitize_camera_id(c)
         if cid and cid not in out:
             out.append(cid)
+    cfg_cams = (printer or {}).get("cameras")
+    if isinstance(cfg_cams, dict):
+        for k in cfg_cams.keys():
+            cid = sanitize_camera_id(k)
+            if cid and cid not in out:
+                out.append(cid)
     return out or ["liveview"]
+
+
+def camera_labels_for_printer(printer, status=None):
+    """Return safe `{cam_id: display_label}` map for a printer's cameras (no URLs or secrets)."""
+    cfg_cams = (printer or {}).get("cameras") if isinstance((printer or {}).get("cameras"), dict) else {}
+    labels = {}
+    for cid in printer_cameras(printer, status=status):
+        entry = cfg_cams.get(cid)
+        custom_lbl = str(entry.get("label") or "").strip() if isinstance(entry, dict) else ""
+        labels[cid] = custom_lbl or CAMERA_LABELS.get(cid) or cid.replace("_", " ").replace("-", " ").title()
+    return labels
 
 
 def parse_ams_type(unit):

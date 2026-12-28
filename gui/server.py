@@ -5,7 +5,7 @@ Why a server: GUI scripting needs macOS Accessibility + Screen Recording permiss
 app launched the process (a launchd job has neither until you grant them to this Python).
 It also serialises every action behind one lock — two scripts clicking the same window at once would corrupt
 both. It only acts: printer status comes from Bambu's cloud report and the camera from the printer itself
-(cloud/bambu_cloud.py, cloud/p1_camera.py).
+(cloud/bambu_cloud.py, cloud/camera.py).
 
   GET  /health                      {"ok": true, "pid": ..., "app_pid": ...}
   POST /action {"cmd": ..., "args": {...}, "dry_run": bool}

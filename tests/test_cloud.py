@@ -12,7 +12,7 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from cloud import bambu_cloud as bc  # noqa: E402
-from cloud import p1_camera  # noqa: E402
+from cloud import camera  # noqa: E402
 from cloud import status_store  # noqa: E402
 from gui import cloud as gui_cloud  # noqa: E402
 from gui import server as gui_server  # noqa: E402
@@ -79,19 +79,20 @@ def test_bambu_cloud_status_env_honored_consistently(tmp_path, monkeypatch):
     assert not trig.exists()
 
 
-def test_bambu_cloud_token_env_honored_by_p1_camera(tmp_path, monkeypatch):
+def test_bambu_cloud_token_env_honored_by_camera(tmp_path, monkeypatch):
     tok_path = tmp_path / "custom-token.json"
     tok_path.write_text(json.dumps({"access_token": "tok_test", "dev_id": "DEV123"}))
     monkeypatch.setenv("BAMBU_CLOUD_TOKEN", str(tok_path))
-    monkeypatch.setattr(p1_camera, "_code", None)
+    monkeypatch.setattr(camera, "_code", None)
+    monkeypatch.setattr(camera, "_codes_by_dev", {})
     seen = []
 
     def fake_api(method, path, body=None, token=None, base=bc.API):
         seen.append((method, path, token))
         return 200, {"devices": [{"dev_id": "DEV123", "dev_access_code": "12345678"}]}, {}
 
-    monkeypatch.setattr(p1_camera.bambu_cloud, "api", fake_api)
-    assert p1_camera.access_code(refresh=True) == "12345678"
+    monkeypatch.setattr(camera.bambu_cloud, "api", fake_api)
+    assert camera.access_code(refresh=True) == "12345678"
     assert seen == [("GET", "/v1/iot-service/api/user/bind", "tok_test")]
 
 

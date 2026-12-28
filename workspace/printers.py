@@ -29,6 +29,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     _SLOT_LABEL_RE,
     _ams_topology,
     _opt_temp_float,
+    camera_labels_for_printer,
     camera_protocol_for_model,
     filament_preset_tag_for_model,
     format_ams_slot,
@@ -48,6 +49,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     slot_to_gateway_index,
 )
 from workspace import filaments
+from cloud import camera as cloud_camera
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
@@ -391,6 +393,9 @@ class PrinterManager:
         self._last_status = {}       # printer_id -> (unix ts, status_dict) for instant non-blocking Print Drawer open
         self._refresh_lock = threading.Lock()
         self._refreshing = set()     # printer_ids with an in-flight background status refresh
+        self._cam_cache = {}         # (printer_id, cam) -> (unix_ts, jpeg_bytes, stamp)
+        self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
+        self._cam_locks_guard = threading.Lock()
 
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
@@ -412,6 +417,8 @@ class PrinterManager:
                 ),
                 "exclude_mm": list(resolve_exclude_mm(p.get("exclude_mm"))),
                 "has_smart_plug": p.get("smart_plug_id") is not None,
+                "cameras": printer_cameras(p),
+                "camera_labels": camera_labels_for_printer(p),
                 "capabilities": caps,
             })
         return out
@@ -959,34 +966,70 @@ class PrinterManager:
             raise AdapterError("set_speed(%s) failed (%s): %s" % (name, code, data))
         return {"ok": True, "level": lvl, "name": name, "response": data}
 
+    def _camera_lock(self, printer_id, cam_id):
+        key = (str(printer_id or ""), str(cam_id or "liveview"))
+        with self._cam_locks_guard:
+            lk = self._cam_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._cam_locks[key] = lk
+            return lk
+
+    def resolve_camera_source(self, printer, cam=None):
+        """Resolve unified camera source descriptor (gateway, Bambu LAN :6000/:322, external RTSP/HTTP)."""
+        cid = sanitize_camera_id(cam) or "liveview"
+        return cloud_camera.resolve_camera_source(printer, cam=cid)
+
     def camera_stream_url(self, printer, cam=None):
-        if not printer.get("gateway_url"):
+        """Return direct HTTP(S) proxyable MJPEG stream URL when available (gateway or unauthenticated HTTP MJPEG)."""
+        src = self.resolve_camera_source(printer, cam=cam)
+        if not src:
             return None
-        pnum = int(printer.get("printer_num") or 1)
-        url = "%s/api/v1/printers/%d/camera/stream" % (printer["gateway_url"], pnum)
-        cid = sanitize_camera_id(cam)
-        if cid and cid != "liveview":
-            url += "?cam=" + urllib.parse.quote(cid, safe="")
-        return url
+        if src["type"] == "gateway":
+            return src["stream_url"]
+        if src["type"] == "http_mjpeg" and not src.get("headers"):
+            return src["url"]
+        return None
+
+    def iter_camera_mjpeg_frames(self, printer, cam=None, timeout=15.0):
+        """Yield JPEG frames for any camera source (Bambu LAN :6000/:322, RTSP, HTTP MJPEG/snapshot, gateway)."""
+        cid = sanitize_camera_id(cam) or "liveview"
+        src = self.resolve_camera_source(printer, cam=cid)
+        if not src:
+            return
+        cache_key = (str((printer or {}).get("id") or ""), cid)
+        for jpg in cloud_camera.open_camera_frames(src, timeout=timeout):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+            yield jpg
 
     def fetch_camera_snapshot(self, printer, timeout=5.0, cam=None):
-        """Return (jpeg_bytes, timestamp_str) from gateway's memory-cached snapshot (single-client safe)."""
-        if not printer.get("gateway_url"):
+        """Return (jpeg_bytes, timestamp_str) across gateway, direct Bambu LAN, or external RTSP/HTTP cameras."""
+        cid = sanitize_camera_id(cam) or "liveview"
+        src = self.resolve_camera_source(printer, cam=cid)
+        if not src:
             return None, None
-        pnum = int(printer.get("printer_num") or 1)
-        url = "%s/api/v1/printers/%d/camera/snapshot" % (printer["gateway_url"], pnum)
-        cid = sanitize_camera_id(cam)
-        if cid and cid != "liveview":
-            url += "?cam=" + urllib.parse.quote(cid, safe="")
-        req = urllib.request.Request(url, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.getcode() == 200:
-                    jpg = resp.read()
-                    stamp = resp.headers.get("X-Bambuddy-Frame-Timestamp") or resp.headers.get("X-Camera-Timestamp")
+        if src["type"] == "gateway":
+            try:
+                return cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
+            except Exception:
+                return None, None
+        cache_key = (str((printer or {}).get("id") or ""), cid)
+        now = time.time()
+        cached = self._cam_cache.get(cache_key)
+        if cached and (now - cached[0]) < 1.5 and cached[1]:
+            return cached[1], cached[2]
+        with self._camera_lock(cache_key[0], cid):
+            cached = self._cam_cache.get(cache_key)
+            if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
+                return cached[1], cached[2]
+            try:
+                jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
+                if jpg:
+                    self._cam_cache[cache_key] = (time.time(), jpg, stamp)
                     return jpg, stamp
-        except Exception:
-            pass
+            except Exception:
+                pass
         return None, None
 
     def fetch_archive_source(self, printer, archive_id, cache_dir):

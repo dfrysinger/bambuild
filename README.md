@@ -9,7 +9,7 @@ the outcome against both what Studio shows on screen and Bambu's cloud report be
 
 **Reads never use the screen.** `cloud/bambu_cloud.py` is a separate **read-only status listener** that signs in
 with *your own* Bambu account and subscribes to your printer's report on Bambu's cloud MQTT (it never sends the
-printer a command). `cloud/p1_camera.py` reads the printer's own LAN live view on port 6000 on demand. There is
+printer a command). `cloud/camera.py` reads Bambu LAN live views (`:6000` TLS JPEG and `:322` RTSPS) or external RTSP/HTTP cameras on demand. There is
 no screen-reading fallback: when the cloud report is missing or stale the printer is reported `connected: false`.
 
 > Not affiliated with or endorsed by Bambu Lab. Use at your own risk: these commands move a real printer.
@@ -172,7 +172,7 @@ The same four steps are available over MCP as `makerworld_info`, `makerworld_dow
 python3 cloud/bambu_cloud.py login    # you type email, password and the emailed code; saves only a token (0600)
 python3 cloud/bambu_cloud.py watch    # subscribe, merge the report deltas, write cloud-status.json
 python3 cloud/bambu_cloud.py check
-python3 cloud/p1_camera.py snap out.jpg   # LAN live view (port 6000, "LAN Only Liveview" on in printer settings)
+python3 cloud/camera.py snap out.jpg   # LAN live view (:6000 TLS JPEG, :322 RTSPS, or --url rtsp://...)
 ```
 
 Standard library only (a minimal MQTT 3.1.1 client over TLS). It publishes one message: the documented
@@ -205,7 +205,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `gui/server.py` — bsgui.
 - `cloud/bambu_cloud.py` — read-only cloud status listener.
 - `cloud/makerworld.py` — MakerWorld design lookup, authenticated Bambu Cloud `.3mf` download, part inspector, and collision-free plate remixer.
-- `cloud/p1_camera.py` — on-demand LAN live view camera client (port 6000).
+- `cloud/camera.py` — unified on-demand camera engine (Bambu LAN `:6000` TLS JPEG & `:322` RTSPS multi-angle, gateway HTTP/MJPEG, and external RTSP/HTTP webcams).
 - `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
 - `bambu_core/` — zero-dependency leaf SSOT for 3MF XML/ZIP primitives (`threemf.py`), printer/AMS capabilities (`printer_specs.py`), and Bambu Studio profile discovery (`bambu_profiles.py`).
 - `workspace/` — localhost HTTP+SSE BamBuild shared workspace bridge (`server.py`, `http_routes.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), 4-tier slicer settings (`slicer_settings_ops.py`, `slicer_catalog.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
