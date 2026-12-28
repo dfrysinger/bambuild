@@ -24,11 +24,11 @@ import {
 import {
   amsUnitLabel,
   amsUnitsForGroup,
-  batchSlotEligibility,
   dashboardTempPresets,
   formatTempRibbonParts,
   formatTempTileSummary,
   groupAmsTraysByUnit,
+  partitionSelectedBatchSlots,
   printerAssetForModel,
 } from './shared/printer_ui_helpers.js';
 
@@ -90,8 +90,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let jogStepMm = 1;
   let openDryUnitId = null; // number | null
   let dryDraft = { temp_c: 55, duration_h: 8, rotate_tray: true };
-  let amsBatchMode = null; // null | 'batch_load' | 'batch_unload'
-  let amsBatchUnitKey = null;
+  let amsSelectUnitKey = null; // null | unit group key (checkbox multi-select for Load / Unload)
   let amsBatchSelected = new Set();
   let manualPullSlots = null; // string[] | null (AMS 3P manual-assist cut-complete banner)
   let openDashOpt = null; // null | 'video' | 'auto_power'
@@ -646,8 +645,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     openTempOpt = null;
     animateTempOpt = null;
     openDryUnitId = null;
-    amsBatchMode = null;
-    amsBatchUnitKey = null;
+    amsSelectUnitKey = null;
     amsBatchSelected = new Set();
     manualPullSlots = null;
     camSwitching = false;
@@ -970,7 +968,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const camIds = camAngles.map((c) => c.id).join(',');
     const amsDryKey = `${amsUnitsList.map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
     const amsStructureKey = `${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}:${t.in_hotend === true ? 1 : (t.in_hotend === false ? 0 : 'x')}`).join(',')}`;
-    const batchSelKey = `${amsBatchMode || ''}:${amsBatchUnitKey || ''}:${[...amsBatchSelected].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
+    const batchSelKey = `${amsSelectUnitKey || ''}:${[...amsBatchSelected].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
     const dryUiKey = `${openDryUnitId ?? ''}:${dryDraft.temp_c}:${dryDraft.duration_h}:${dryDraft.rotate_tray ? 1 : 0}`;
     const errSig = hasErr ? `${Number(st?.print_error || 0)}:${hms.map((e) => `${e.code || e.attr || ''}|${e.msg || e.error || ''}`).join(';')}` : '';
     const bedMetaKey = `${dash?.active_3d?.bed_label || ''}|${dash?.active_3d?.bed_temp_mismatch ? `${dash.active_3d.gcode_bed_temp_c}:${Math.round(dash.active_3d.live_bed_target_c || 0)}` : '0'}`;
@@ -1202,24 +1200,25 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (preserve3d) existing3dHost.remove();
     if (camCanvasEl && camCanvasEl.parentNode) camCanvasEl.remove();
 
-    const renderTrayBtnHtml = (tr, { batchMode = null, isRack = false } = {}) => {
+    const renderTrayBtnHtml = (tr, { selecting = false, isRack = false } = {}) => {
       const { isAct, spoolTitle, subText } = formatTrayMeta(tr);
       const isInHotend = tr.in_hotend === true;
-      if (batchMode) {
-        const elig = batchSlotEligibility(tr, batchMode, { activeSlot: st?.active_slot });
-        const checked = elig.canSelect && amsBatchSelected.has(String(tr.slot));
+      if (selecting) {
+        const hasSpool = Boolean(tr.material || tr.color_hex || tr.name);
+        const canSelect = hasSpool && String(tr.slot || '').toUpperCase() !== 'EXT';
+        const checked = canSelect && amsBatchSelected.has(String(tr.slot));
         return `
-          <button type="button" class="db-tray db-tray-btn db-tray-batch ${checked ? 'batch-selected' : ''} ${elig.canSelect ? '' : 'not-allowed'}"
-                  data-batch-toggle="${esc(tr.slot)}" ${elig.canSelect ? '' : 'disabled'}
-                  title="${esc(elig.canSelect ? `Select ${tr.slot}` : elig.reason)}">
+          <button type="button" class="db-tray db-tray-btn db-tray-batch ${checked ? 'batch-selected' : ''} ${canSelect ? '' : 'not-allowed'}"
+                  data-batch-toggle="${esc(tr.slot)}" ${canSelect ? '' : 'disabled'}
+                  title="${esc(canSelect ? `Select ${tr.slot}` : 'Empty slot')}">
             <div class="db-tray-top">
               <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
               <span class="db-tray-slot">${esc(tr.slot)}</span>
-              ${isRack ? `<span class="db-tray-rack-dot ${isInHotend ? 'loaded' : 'standby'}" title="${isInHotend ? 'Loaded in hotend' : 'Standby'}"></span>` : ''}
+              ${isRack ? `<span class="db-tray-rack-badge ${isInHotend ? 'loaded' : 'standby'}">${isInHotend ? 'In Hotend' : 'Standby'}</span>` : ''}
               <span class="db-batch-chk ${checked ? 'on' : ''}">${checked ? '✓' : ''}</span>
             </div>
             <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
-            <div class="db-tray-sub" data-db-live="tray-sub">${elig.canSelect ? esc(subText) : esc(elig.reason)}</div>
+            <div class="db-tray-sub" data-db-live="tray-sub">${canSelect ? esc(subText) : 'Empty slot'}</div>
           </button>
         `;
       }
@@ -1326,13 +1325,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const primaryUnit = matchedUnits[0] || null;
           const isRackGrp = Boolean(grp.key === 'RACK' || primaryUnit?.is_rack);
           const isManualAssist = Boolean(primaryUnit?.is_manual_assist);
-          const inThisBatch = Boolean(amsBatchMode && amsBatchUnitKey === grp.key);
-          const eligibleInGrp = inThisBatch
-            ? grp.trays.filter((t) => batchSlotEligibility(t, amsBatchMode, { activeSlot: st?.active_slot }).canSelect)
+          const inThisBatch = Boolean(amsSelectUnitKey && amsSelectUnitKey === grp.key);
+          const selectableInGrp = inThisBatch
+            ? grp.trays.filter((t) => Boolean(t.material || t.color_hex || t.name) && String(t.slot || '').toUpperCase() !== 'EXT')
             : [];
-          const selInGrp = eligibleInGrp.filter((t) => amsBatchSelected.has(String(t.slot)));
-          const allSel = eligibleInGrp.length > 0 && selInGrp.length === eligibleInGrp.length;
-          const someSel = selInGrp.length > 0 && selInGrp.length < eligibleInGrp.length;
+          const selInGrp = selectableInGrp.filter((t) => amsBatchSelected.has(String(t.slot)));
+          const { loadable: loadableSel, unloadable: unloadableSel } = inThisBatch
+            ? partitionSelectedBatchSlots(selectableInGrp, amsBatchSelected, { activeSlot: st?.active_slot })
+            : { loadable: [], unloadable: [] };
+          const allSel = selectableInGrp.length > 0 && selInGrp.length === selectableInGrp.length;
+          const someSel = selInGrp.length > 0 && selInGrp.length < selectableInGrp.length;
           const metaBits = [];
           if (primaryUnit?.temp != null) metaBits.push(`${Math.round(primaryUnit.temp)}°C`);
           if (primaryUnit?.humidity_pct != null) metaBits.push(`${Math.round(primaryUnit.humidity_pct)}% RH`);
@@ -1354,30 +1356,31 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                       : (isDrying ? `Drying · ${fmtMinutes(du.dry_time)}` : 'Dry');
                     return `<button type="button" class="db-chip-act ${isDrying ? 'drying' : ''} ${isOpenDry ? 'open' : ''}" data-dry-toggle="${du.id}">${esc(lbl)}</button>`;
                   }).join('') : ''}
-                  ${st?.connected && !active && isRackGrp && !inThisBatch ? `
-                    <button type="button" class="db-chip-act" data-batch-enter="batch_load:${esc(grp.key)}">Batch Load</button>
-                    <button type="button" class="db-chip-act" data-batch-enter="batch_unload:${esc(grp.key)}">Batch Unload</button>
+                  ${st?.connected && !active && isRackGrp ? `
+                    <button type="button" class="db-chip-act ${inThisBatch ? 'open' : ''}" data-batch-select="${esc(grp.key)}">${inThisBatch ? 'Done' : 'Select'}</button>
                   ` : ''}
                 </div>
               </div>
               ${openDryUnit ? renderDryerPanelHtml(openDryUnit) : ''}
-              ${inThisBatch && isManualAssist && amsBatchMode === 'batch_load' ? `
+              ${inThisBatch && isManualAssist && loadableSel.length > 0 ? `
                 <div class="db-batch-tip">
-                  <strong>AMS 3P Manual-Assist:</strong> Pre-feed filament tips into the funnels just above each PrintTool inlet. Selected tools heat &amp; grip sequentially.
+                  <strong>AMS 3P Manual-Assist:</strong> Pre-feed selected filament tips just above each PrintTool inlet before tapping Load; tools heat &amp; grip sequentially.
                 </div>
               ` : ''}
-              <div class="db-ams-grid">${grp.trays.map((tr) => renderTrayBtnHtml(tr, { batchMode: inThisBatch ? amsBatchMode : null, isRack: isRackGrp })).join('')}</div>
+              <div class="db-ams-grid">${grp.trays.map((tr) => renderTrayBtnHtml(tr, { selecting: inThisBatch, isRack: isRackGrp })).join('')}</div>
               ${inThisBatch ? `
                 <div class="db-batch-footer">
-                  <button type="button" class="db-batch-selall ${allSel ? 'checked' : (someSel ? 'mixed' : '')}" data-batch-selall="${esc(grp.key)}" ${eligibleInGrp.length ? '' : 'disabled'}>
+                  <button type="button" class="db-batch-selall ${allSel ? 'checked' : (someSel ? 'mixed' : '')}" data-batch-selall="${esc(grp.key)}" ${selectableInGrp.length ? '' : 'disabled'}>
                     <span class="db-batch-chk ${allSel || someSel ? 'on' : ''}">${allSel ? '✓' : (someSel ? '−' : '')}</span>
                     <span>Select All</span>
                   </button>
                   <span class="db-batch-cnt">${selInGrp.length} selected</span>
                   <div class="db-batch-footer-btns">
-                    <button type="button" class="db-pill-btn" data-batch-cancel="1">Cancel</button>
-                    <button type="button" class="db-pill-btn ${amsBatchMode === 'batch_unload' ? 'warn' : 'go'}" data-batch-run="${esc(grp.key)}" ${selInGrp.length && !busyAction ? '' : 'disabled'}>
-                      ${amsBatchMode === 'batch_unload' ? `Unload (${selInGrp.length})` : `Load (${selInGrp.length})`}
+                    <button type="button" class="db-pill-btn go" data-batch-run="load:${esc(grp.key)}" ${loadableSel.length && !busyAction ? '' : 'disabled'}>
+                      Load${loadableSel.length ? ` (${loadableSel.length})` : ''}
+                    </button>
+                    <button type="button" class="db-pill-btn warn" data-batch-run="unload:${esc(grp.key)}" ${unloadableSel.length && !busyAction ? '' : 'disabled'}>
+                      Unload${unloadableSel.length ? ` (${unloadableSel.length})` : ''}
                     </button>
                   </div>
                 </div>
@@ -1567,7 +1570,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 <span class="db-sec-title">AMS &amp; Filaments${amsUnitsList.length > 1 ? ` (${amsUnitsList.length} units)` : ''}</span>
                 <div class="db-ams-meta">
                   ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
-                  ${trays.length && !amsBatchMode ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
+                  ${trays.length && !amsSelectUnitKey ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
                 </div>
               </div>
               ${st?.ams_scanning ? `
@@ -2055,14 +2058,18 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       });
     });
 
-    // Multi-select Batch Load / Batch Unload (P3C AMS 3P / H3C AMS 3H)
-    el.querySelectorAll('[data-batch-enter]').forEach((btn) => {
+    // Multi-select Load / Unload (P3C AMS 3P / H3C AMS 3H)
+    el.querySelectorAll('[data-batch-select]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const [mode, unitKey] = String(btn.dataset.batchEnter || '').split(':');
-        amsBatchMode = mode || null;
-        amsBatchUnitKey = unitKey || null;
-        amsBatchSelected = new Set();
-        openDryUnitId = null;
+        const unitKey = String(btn.dataset.batchSelect || '');
+        if (amsSelectUnitKey === unitKey) {
+          amsSelectUnitKey = null;
+          amsBatchSelected = new Set();
+        } else {
+          amsSelectUnitKey = unitKey || null;
+          amsBatchSelected = new Set();
+          openDryUnitId = null;
+        }
         render();
       });
     });
@@ -2083,46 +2090,37 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         const st = dash?.status || {};
         const grp = groupAmsTraysByUnit(st.trays || []).find((g) => g.key === unitKey);
         if (!grp) return;
-        const eligible = grp.trays
-          .filter((t) => batchSlotEligibility(t, amsBatchMode, { activeSlot: st.active_slot }).canSelect)
+        const selectable = grp.trays
+          .filter((t) => Boolean(t.material || t.color_hex || t.name) && String(t.slot || '').toUpperCase() !== 'EXT')
           .map((t) => String(t.slot));
-        const allSelected = eligible.length > 0 && eligible.every((s) => amsBatchSelected.has(s));
-        amsBatchSelected = new Set(allSelected ? [] : eligible);
-        render();
-      });
-    });
-
-    el.querySelectorAll('[data-batch-cancel]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        amsBatchMode = null;
-        amsBatchUnitKey = null;
-        amsBatchSelected = new Set();
+        const allSelected = selectable.length > 0 && selectable.every((s) => amsBatchSelected.has(s));
+        amsBatchSelected = new Set(allSelected ? [] : selectable);
         render();
       });
     });
 
     el.querySelectorAll('[data-batch-run]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const unitKey = btn.dataset.batchRun;
-        const slots = [...amsBatchSelected];
-        if (!slots.length) return;
-        const mode = amsBatchMode;
+        const [op, unitKey] = String(btn.dataset.batchRun || '').split(':');
         const st = dash?.status || {};
         const grp = groupAmsTraysByUnit(st.trays || []).find((g) => g.key === unitKey);
+        if (!grp) return;
+        const { loadable, unloadable } = partitionSelectedBatchSlots(grp.trays, amsBatchSelected, { activeSlot: st.active_slot });
+        const slots = op === 'unload' ? unloadable : loadable;
+        if (!slots.length) return;
         const unit = amsUnitsForGroup(grp, st.ams_units || [])[0] || null;
         const isManualAssist = Boolean(unit?.is_manual_assist);
-        amsBatchMode = null;
-        amsBatchUnitKey = null;
+        amsSelectUnitKey = null;
         amsBatchSelected = new Set();
-        if (mode === 'batch_unload' && isManualAssist) {
+        if (op === 'unload' && isManualAssist) {
           manualPullSlots = slots;
         } else {
           manualPullSlots = null;
         }
-        const act = mode === 'batch_unload' ? 'ams_batch_unload' : 'ams_batch_load';
-        const lbl = mode === 'batch_unload'
-          ? `Batch unloading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`
-          : `Batch loading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`;
+        const act = op === 'unload' ? 'ams_batch_unload' : 'ams_batch_load';
+        const lbl = op === 'unload'
+          ? `Unloading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`
+          : `Loading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`;
         await runControl(act, { slots }, lbl);
       });
     });

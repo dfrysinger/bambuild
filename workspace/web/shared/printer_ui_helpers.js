@@ -229,6 +229,23 @@ export function batchSlotEligibility(tray, mode, { activeSlot = null } = {}) {
   return { canSelect: false, reason: '' };
 }
 
+/**
+ * Partition selected AMS slots into standby slots eligible to Load vs loaded slots eligible to Unload.
+ */
+export function partitionSelectedBatchSlots(trays, selectedSet, { activeSlot = null } = {}) {
+  const list = Array.isArray(trays) ? trays : [];
+  const sel = selectedSet instanceof Set ? selectedSet : new Set(selectedSet || []);
+  const loadable = [];
+  const unloadable = [];
+  for (const tr of list) {
+    const slot = String(tr?.slot || '');
+    if (!slot || !sel.has(slot)) continue;
+    if (batchSlotEligibility(tr, 'batch_load', { activeSlot }).canSelect) loadable.push(slot);
+    if (batchSlotEligibility(tr, 'batch_unload', { activeSlot }).canSelect) unloadable.push(slot);
+  }
+  return { loadable, unloadable };
+}
+
 export function formatTempTileSummary(nowC, targetC, { offLabel = 'Off' } = {}) {
   const nowStr = nowC != null && Number.isFinite(Number(nowC)) ? `${Math.round(Number(nowC))}°` : '—';
   const tgt = Number(targetC || 0);

@@ -245,7 +245,7 @@ PRINTER_MODEL_CAPABILITIES = {
             "auto_flow_calibration": True, "nozzle_offset_calibration": True, "multi_diameter_calibration": True,
             "first_layer_inspect": False, "high_tempbed_calibration": False, "build_plate_marker_detect": True,
             "motor_noise_cali": False, "ai_monitoring": True, "timelapse_slow_down": False,
-            "print_without_sd": True, "cameras": ["liveview", "nozzle"]},
+            "print_without_sd": True, "cameras": ["liveview", "birdseye"]},
     "H3C": {"bed_mm": [330.0, 320.0], "max_z_mm": 325.0, "exclude_mm": [0.0, 0.0, 0.0, 0.0], "max_nozzle_temp_c": 350,
             "slicer_machine_name": "Bambu Lab H3C", "plate_family": "h_series",
             "default_wipe_tower_pos": "1x0",

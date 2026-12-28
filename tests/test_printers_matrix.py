@@ -129,7 +129,7 @@ def test_studio_capability_matrix_and_multicam_urls():
     assert h2d["nozzle_offset_calibration"] is True and h2d["high_tempbed_calibration"] is True
     assert h2d["cameras"] == ["liveview", "nozzle", "birdseye"]
     assert p3c["bed_leveling_mode"] == 2 and p3c["nozzle_offset_calibration"] is True
-    assert p3c["chamber_heater"] is False and p3c["cameras"] == ["liveview", "nozzle"]
+    assert p3c["chamber_heater"] is False and p3c["cameras"] == ["liveview", "birdseye"]
     assert h3c["bed_leveling_mode"] == 2 and h3c["multi_diameter_calibration"] is True
     assert h3c["chamber_heater"] is True and h3c["chamber_temp_max_c"] == 65
     assert h3c["cameras"] == ["liveview", "nozzle", "birdseye"]

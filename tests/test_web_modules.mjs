@@ -65,6 +65,7 @@ import {
   batchSlotEligibility,
   formatTempRibbonParts,
   formatTempTileSummary,
+  partitionSelectedBatchSlots,
   printerAssetForModel,
   checkScaleZLimit,
 } from '../workspace/web/shared/printer_ui_helpers.js';
@@ -1419,8 +1420,9 @@ import {
   assert.ok(dashSrc.includes("liveKey: 'temp-opt-nozzle'"), 'dashboard_ui.js must wire options_grid temp tiles');
   assert.ok(dashSrc.includes("gridId: 'temps'"), 'dashboard_ui.js must reuse options_grid for Temperatures');
   assert.ok(dashSrc.includes("gridId: 'presets'"), 'dashboard_ui.js must scope presets options_grid');
-  assert.ok(dashSrc.includes('data-batch-enter="batch_load:'), 'dashboard_ui.js must expose Batch Load for rack AMS');
-  assert.ok(dashSrc.includes('data-batch-enter="batch_unload:'), 'dashboard_ui.js must expose Batch Unload for rack AMS');
+  assert.ok(dashSrc.includes('data-batch-select="'), 'dashboard_ui.js must expose single Select toggle for rack AMS');
+  assert.ok(dashSrc.includes('data-batch-run="load:'), 'dashboard_ui.js must expose Load button in multi-select footer');
+  assert.ok(dashSrc.includes('data-batch-run="unload:'), 'dashboard_ui.js must expose Unload button in multi-select footer');
   assert.match(dashSrc, /\bprinterAssetForModel\(pr\.model\)/);
 
   // 18d. 3-tier dashboard & P3C/H3C batch load/unload helpers
@@ -1437,6 +1439,10 @@ import {
   assert.equal(batchSlotEligibility(rackLoaded, 'batch_load').canSelect, false);
   assert.equal(batchSlotEligibility(rackStandby, 'batch_load').canSelect, true);
   assert.equal(batchSlotEligibility(extSpool, 'batch_load').canSelect, false);
+  assert.deepEqual(
+    partitionSelectedBatchSlots([rackLoaded, rackStandby, extSpool], new Set(['A1', 'A2', 'EXT'])),
+    { loadable: ['A2'], unloadable: ['A1'] },
+  );
 
   assert.equal(formatTempTileSummary(24.4, 0), '24° · Off');
   assert.equal(formatTempTileSummary(215.2, 220), '215° → 220°C');
