@@ -2,8 +2,12 @@
 NSColorPanel, window list) are reachable and far more reliable than clicks."""
 import time
 
-from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
-                                 AXUIElementPerformAction, AXUIElementSetAttributeValue)
+try:
+    from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
+                                     AXUIElementPerformAction, AXUIElementSetAttributeValue)
+except ImportError:
+    AXUIElementCreateApplication = AXUIElementCopyAttributeValue = None
+    AXUIElementPerformAction = AXUIElementSetAttributeValue = None
 
 
 def attr(e, name):

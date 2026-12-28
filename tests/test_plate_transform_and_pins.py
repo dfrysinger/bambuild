@@ -1563,8 +1563,9 @@ class PlateTransformAndPinTests(unittest.TestCase):
             self.assertEqual(hcfg.get("filament_map_mode"), "Auto For Flush")
             self.assertEqual(hcfg.get("sparse_infill_density"), "25%")
             self.assertEqual(hcfg.get("curr_bed_type"), "Textured PEI Plate")
-            self.assertEqual(hcfg.get("nozzle_diameter"), ["0.4", "0.4"])
-            self.assertEqual(str(hcfg.get("master_extruder_id")), "2")
+            if gui_slicer._bambu_system_profile_dir():
+                self.assertEqual(hcfg.get("nozzle_diameter"), ["0.4", "0.4"])
+                self.assertEqual(str(hcfg.get("master_extruder_id")), "2")
 
             # Reverse cross-architecture swap (H3C -> A1_MINI): source-only machine keys
             # absent in A1_MINI (aux_fan_independent_control, bed_heat_soak_area,
@@ -1595,8 +1596,9 @@ class PlateTransformAndPinTests(unittest.TestCase):
             )
             with zipfile.ZipFile(out_a1m, "r") as z:
                 acfg = json.loads(z.read("Metadata/project_settings.config").decode("utf-8"))
-            for src_only_k in ("aux_fan_independent_control", "bed_heat_soak_area", "unprintable_filament_types"):
-                self.assertNotIn(src_only_k, acfg)
+            if gui_slicer._bambu_system_profile_dir():
+                for src_only_k in ("aux_fan_independent_control", "bed_heat_soak_area", "unprintable_filament_types"):
+                    self.assertNotIn(src_only_k, acfg)
             self.assertEqual(acfg.get("printable_area"), ["0x0", "180x0", "180x180", "0x180"])
             self.assertEqual(acfg.get("sparse_infill_density"), "18%")
 

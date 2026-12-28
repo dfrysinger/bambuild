@@ -324,22 +324,24 @@ class SlicerCatalogTest(unittest.TestCase):
                 self.assertFalse(st_after["sliced"])
 
                 # Same-printer custom filament mapping preserves in-3MF user filament edits
-                proj_cfg = {
-                    "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
-                    "nozzle_temperature": ["235"],
-                    "textured_plate_temp": ["62"],
-                    "different_settings_to_system": ["", "nozzle_temperature;textured_plate_temp", ""],
-                }
-                profs = hub._resolve_profile_paths_for_mapping(
-                    [{"slot": "A1", "expected_material": "PLA", "requires_reslice": True}],
-                    "p1s-r1",
-                    project_cfg=proj_cfg,
-                )
-                if profs:
-                    with open(profs[0], "r", encoding="utf-8") as ff:
-                        fdoc = json.load(ff)
-                    self.assertEqual(fdoc["nozzle_temperature"][0], "235")
-                    self.assertEqual(fdoc["textured_plate_temp"][0], "62")
+                from gui import slicer as _gui_slicer
+                if _gui_slicer._bambu_system_profile_dir():
+                    proj_cfg = {
+                        "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
+                        "nozzle_temperature": ["235"],
+                        "textured_plate_temp": ["62"],
+                        "different_settings_to_system": ["", "nozzle_temperature;textured_plate_temp", ""],
+                    }
+                    profs = hub._resolve_profile_paths_for_mapping(
+                        [{"slot": "A1", "expected_material": "PLA", "requires_reslice": True}],
+                        "p1s-r1",
+                        project_cfg=proj_cfg,
+                    )
+                    if profs:
+                        with open(profs[0], "r", encoding="utf-8") as ff:
+                            fdoc = json.load(ff)
+                        self.assertEqual(fdoc["nozzle_temperature"][0], "235")
+                        self.assertEqual(fdoc["textured_plate_temp"][0], "62")
                 for sess in hub.plate_sessions.values():
                     sess.flush_to_disk(wait=True)
             finally:
@@ -757,7 +759,8 @@ class SlicerCatalogTest(unittest.TestCase):
             src_3mf = os.path.join(td, "x1e_source.3mf")
             _make_sample_3mf(src_3mf)
             sys_dir = gui_slicer._bambu_system_profile_dir()
-            self.assertTrue(sys_dir and os.path.isdir(sys_dir), "BambuStudio system profile dir required")
+            if not (sys_dir and os.path.isdir(sys_dir)):
+                self.skipTest("BambuStudio system profile dir not installed")
 
             # Resolve real X1E/X1C ABS preset default so we have an unmodified thermal key above A1 mini's 80C bed cap
             src_fil_name, _ = gui_slicer.resolve_filament_preset_for_model("X1E", material="ABS", sys_dir=sys_dir)

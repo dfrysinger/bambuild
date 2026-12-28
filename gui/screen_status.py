@@ -1,8 +1,12 @@
 """macOS Vision OCR helpers for reading text from Bambu Studio window captures."""
 import io
 
-import Vision
-from Foundation import NSData
+try:
+    import Vision
+    from Foundation import NSData
+except ImportError:
+    Vision = None
+    NSData = None
 
 
 # Vision sometimes returns Cyrillic/Greek look-alikes for short Latin tokens ("A3" -> "АЗ").

@@ -4,6 +4,7 @@ Public-repo clean: all printer endpoints, plug IDs, capabilities, and optional
 external video-mode file paths come from BAM_PRINTERS_CONFIG (or localhost
 defaults). Never hardcodes personal hostnames, entity IDs, paths, or secrets.
 """
+import ipaddress
 import json
 import math
 import os
@@ -108,8 +109,55 @@ class PrinterConfigError(ValueError):
     """Raised when a printer configuration violates local-host filesystem rules."""
 
 
+class PrinterBusyError(RuntimeError):
+    """Raised when a destructive printer operation is blocked by an active print or busy state."""
+
+
 class AdapterError(RuntimeError):
     """Raised when a gateway or bsgui HTTP call fails."""
+
+
+_SAFE_PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+_SAFE_SERIAL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def list_supported_models():
+    """Return sorted metadata for all 16 Bambu Lab models in PRINTER_SPECS."""
+    out = []
+    for key, spec in PRINTER_SPECS.items():
+        raw_name = str(spec.get("slicer_machine_name") or key)
+        label = re.sub(r"^Bambu\s+Labs?\s+", "", raw_name).strip() or key
+        out.append({
+            "id": key,
+            "label": label,
+            "bed_mm": [float(spec["bed_mm"][0]), float(spec["bed_mm"][1])],
+            "max_z_mm": float(spec["max_z_mm"]),
+            "nozzle_count": int(spec.get("nozzle_count") or 1),
+            "camera_protocol": spec.get("camera_protocol") or "tls_jpeg",
+            "plate_family": spec.get("plate_family") or "p_series",
+            "default_ams_slots": int(spec.get("default_ams_slots") or 4),
+        })
+    out.sort(key=lambda m: (m["label"].lower(), m["id"]))
+    return out
+
+
+def _validate_host_or_ip(raw_ip):
+    ip = str(raw_ip or "").strip()
+    if not ip:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in ip):
+        raise ValueError("invalid printer IP/host: whitespace or control characters are not allowed")
+    if "/" in ip or "@" in ip:
+        raise ValueError("invalid printer IP/host: %r" % ip)
+    try:
+        ipaddress.ip_address(ip)
+        return ip
+    except ValueError:
+        pass
+    if not _SAFE_HOSTNAME_RE.fullmatch(ip):
+        raise ValueError("invalid printer IP/host: %r" % ip)
+    return ip
 
 
 def _is_loopback(url):
@@ -382,7 +430,11 @@ class PrinterManager:
     """Stateless-plus-AMS-cache adapter to printer_gateway (:8010) and bsgui (:8011)."""
 
     def __init__(self, printers=None, config_path=None, ams_cache_path=None, http_client=None):
-        self.printers = list(printers) if printers is not None else load_printers(config_path)
+        self.config_path = os.path.expanduser(
+            config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_CONFIG_PATH
+        )
+        self._config_lock = threading.Lock()
+        self.printers = list(printers) if printers is not None else load_printers(self.config_path)
         self.by_id = {p["id"]: p for p in self.printers}
         self.ams_cache_path = os.path.expanduser(
             ams_cache_path or os.environ.get("BAM_AMS_CACHE") or DEFAULT_AMS_CACHE_PATH
@@ -397,38 +449,179 @@ class PrinterManager:
         self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
         self._cam_locks_guard = threading.Lock()
 
+    @staticmethod
+    def _public_printer(p):
+        """Return a sanitized UI-facing printer dict (NEVER includes access_code or camera credentials)."""
+        caps = dict(p.get("capabilities") or {})
+        caps["host_video_capture"] = bool(p.get("video_mode_file"))
+        plug_backend = str(p.get("plug_backend") or "").strip().lower()
+        return {
+            "id": p["id"],
+            "name": p["name"],
+            "model": p.get("model") or "P1S",
+            "plate_family": plate_family_for_model(p.get("model")),
+            "asset": p.get("asset") or "printer-p1s.png",
+            "bed_mm": [float(x) for x in (p.get("bed_mm") or [256.0, 256.0])],
+            "max_z_mm": float(
+                p.get("max_z_mm")
+                or printer_capabilities_for_model(p.get("model")).get("max_z_mm")
+                or 250.0
+            ),
+            "exclude_mm": list(resolve_exclude_mm(p.get("exclude_mm"))),
+            "camera_protocol": p.get("camera_protocol") or camera_protocol_for_model(p.get("model")),
+            "has_smart_plug": (
+                p.get("smart_plug_id") is not None
+                or plug_backend in ("shelly_gen2", "shelly_gen1")
+            ),
+            "has_access_code": bool(str(p.get("access_code") or "").strip()),
+            "cameras": printer_cameras(p),
+            "camera_labels": camera_labels_for_printer(p),
+            "capabilities": caps,
+        }
+
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
-        out = []
-        for p in self.printers:
-            caps = dict(p.get("capabilities") or {})
-            caps["host_video_capture"] = bool(p.get("video_mode_file"))
-            out.append({
-                "id": p["id"],
-                "name": p["name"],
-                "model": p.get("model") or "P1S",
-                "plate_family": plate_family_for_model(p.get("model")),
-                "asset": p.get("asset") or "printer-p1s.png",
-                "bed_mm": p.get("bed_mm") or [256.0, 256.0],
-                "max_z_mm": float(
-                    p.get("max_z_mm")
-                    or printer_capabilities_for_model(p.get("model")).get("max_z_mm")
-                    or 250.0
-                ),
-                "exclude_mm": list(resolve_exclude_mm(p.get("exclude_mm"))),
-                "has_smart_plug": p.get("smart_plug_id") is not None,
-                "cameras": printer_cameras(p),
-                "camera_labels": camera_labels_for_printer(p),
-                "capabilities": caps,
-            })
-        return out
+        return [self._public_printer(p) for p in self.printers]
+
+    def get_public(self, printer_id=None):
+        """Return a single sanitized UI-facing printer descriptor (NEVER exposes access_code)."""
+        return self._public_printer(self.get(printer_id))
 
     def get(self, printer_id=None):
         if printer_id:
             if printer_id not in self.by_id:
                 raise KeyError("unknown printer_id: %r" % printer_id)
             return self.by_id[printer_id]
-        return self.printers[0]
+        if self.printers:
+            return self.printers[0]
+        return default_printer_config()
+
+    def _save_printers_locked(self):
+        """Atomically persist printers config with 0o600 permissions so LAN access codes stay private."""
+        cfg_path = os.path.abspath(os.path.expanduser(self.config_path))
+        parent = os.path.dirname(cfg_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (cfg_path, os.getpid(), threading.get_ident())
+        payload = json.dumps({"printers": self.printers}, indent=2) + "\n"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, cfg_path)
+            os.chmod(cfg_path, 0o600)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _derive_unique_id_locked(self, name, model_key):
+        base = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+        if not base:
+            base = re.sub(r"[^a-z0-9]+", "-", str(model_key or "printer").lower()).strip("-") or "printer"
+        base = base[:56].rstrip("-") or "printer"
+        cand = base
+        idx = 2
+        while cand in self.by_id:
+            cand = "%s-%d" % (base, idx)
+            idx += 1
+        return cand
+
+    def add_printer(self, payload):
+        """Validate, add, and atomically persist (0o600) a printer derived from PRINTER_SPECS SSOT."""
+        if not isinstance(payload, dict):
+            raise ValueError("printer payload must be an object")
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            raise ValueError("printer name is required")
+        if len(name) > 80 or any(ord(ch) < 32 for ch in name):
+            raise ValueError("printer name contains invalid characters or exceeds 80 chars")
+
+        raw_model = str(payload.get("model") or "").strip()
+        norm_model = normalize_printer_model(raw_model)
+        if not norm_model or norm_model not in PRINTER_SPECS:
+            raise ValueError("unsupported printer model: %r" % raw_model)
+
+        ip = _validate_host_or_ip(payload.get("ip"))
+        serial = str(payload.get("serial") or "").strip()
+        if serial and not _SAFE_SERIAL_RE.fullmatch(serial):
+            raise ValueError("invalid printer serial")
+        access_code = str(payload.get("access_code") or "").strip()
+        if access_code and (len(access_code) > 64 or any(ord(ch) < 32 for ch in access_code)):
+            raise ValueError("invalid printer access code")
+
+        raw_gw = str(payload.get("gateway_url") or "").strip().rstrip("/")
+        if raw_gw:
+            parsed_gw = urllib.parse.urlparse(raw_gw)
+            if parsed_gw.scheme not in ("http", "https") or not parsed_gw.hostname:
+                raise ValueError("invalid gateway_url: %r" % raw_gw)
+
+        spec = printer_capabilities_for_model(norm_model)
+        caps = {k: v for k, v in spec.items() if k not in ("bed_mm", "max_z_mm", "exclude_mm")}
+        caps["ams"] = bool(spec.get("default_ams_slots", 4) > 0)
+        caps["preheat_soak"] = True
+
+        with self._config_lock:
+            raw_id = str(payload.get("id") or "").strip().lower()
+            if raw_id:
+                if not _SAFE_PRINTER_ID_RE.fullmatch(raw_id):
+                    raise ValueError("invalid printer id: %r" % raw_id)
+                if raw_id in self.by_id:
+                    raise ValueError("printer id already exists: %r" % raw_id)
+                pid = raw_id
+            else:
+                pid = self._derive_unique_id_locked(name, norm_model)
+
+            next_num = max((int(p.get("printer_num") or 0) for p in self.printers), default=0) + 1
+            bsgui_url = str(payload.get("bsgui_url") or os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011").strip().rstrip("/")
+            entry = {
+                "id": pid,
+                "name": name,
+                "model": norm_model,
+                "plate_family": plate_family_for_model(norm_model),
+                "camera_protocol": camera_protocol_for_model(norm_model),
+                "asset": "printer-%s.svg" % norm_model.lower().replace("_", "-"),
+                "printer_num": next_num,
+                "bed_mm": [float(spec["bed_mm"][0]), float(spec["bed_mm"][1])],
+                "max_z_mm": float(spec["max_z_mm"]),
+                "exclude_mm": list(resolve_exclude_mm(spec.get("exclude_mm"))),
+                "gateway_url": raw_gw,
+                "bsgui_url": bsgui_url,
+                "smart_plug_id": payload.get("smart_plug_id"),
+                "shared_fs": bool(payload.get("shared_fs", False)),
+                "capabilities": caps,
+            }
+            if ip:
+                entry["ip"] = ip
+            if serial:
+                entry["serial"] = serial
+            if access_code:
+                entry["access_code"] = access_code
+
+            validate_printer_config(entry)
+            self.printers.append(entry)
+            self.by_id[pid] = entry
+            self._save_printers_locked()
+            return self._public_printer(entry)
+
+    def remove_printer(self, printer_id):
+        """Remove a printer by ID and atomically persist (0o600)."""
+        pid = str(printer_id or "").strip()
+        with self._config_lock:
+            if not pid or pid not in self.by_id:
+                raise KeyError("unknown printer_id: %r" % printer_id)
+            removed = self.by_id.pop(pid)
+            self.printers = [p for p in self.printers if p["id"] != pid]
+            self._last_status.pop(pid, None)
+            self._plug_on_since.pop(pid, None)
+            self._last_plug_state.pop(pid, None)
+            self._save_printers_locked()
+            return self._public_printer(removed)
 
     def _load_ams_cache(self):
         try:

@@ -776,6 +776,67 @@ class WorkspaceHub:
             res["state"] = snap
         return res
 
+    def add_printer(self, payload):
+        """Add and persist a new printer, selecting it if none is currently selected, and broadcast state."""
+        created = self.printer_mgr.add_printer(payload)
+        orch_changed = False
+        with self.orchestrator.lock:
+            cur_sel = self.orchestrator.selected_printer_id
+            if not cur_sel or cur_sel not in self.printer_mgr.by_id:
+                self.orchestrator.selected_printer_id = created["id"]
+                orch_changed = True
+        if orch_changed:
+            self.orchestrator._persist()
+        with self.lock:
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+        snap = self.snapshot_state()
+        self.broadcast("state", snap)
+        return {
+            "ok": True,
+            "printer": created,
+            "printers": self.printer_mgr.list_public(),
+            "selected_printer_id": self.orchestrator.selected_printer_id,
+            "state": snap,
+        }
+
+    def remove_printer(self, printer_id):
+        """Remove an idle printer (refusing with PrinterBusyError if busy/printing or locked by orchestrator)."""
+        pr = self.printer_mgr.get(printer_id)
+        pid = pr["id"]
+        busy_job_states = print_pipeline.NON_TERMINAL_STATES | {"printing"}
+        job = self.orchestrator.get_job(pid)
+        if job and job.get("state") in busy_job_states:
+            raise printers.PrinterBusyError("cannot remove printer %r while a print job is active" % pid)
+        st = self.printer_mgr.get_status(pr, include_plug=False)
+        if st.get("busy") or str(st.get("state") or "").upper() in printers.BUSY_STATES:
+            raise printers.PrinterBusyError("cannot remove printer %r while it is busy or printing" % pid)
+
+        removed = self.printer_mgr.remove_printer(pid)
+        with self.orchestrator.lock:
+            self.orchestrator.owned_wake_printers.discard(pid)
+            self.orchestrator.wake_started_at.pop(pid, None)
+            existing_job = self.orchestrator.jobs.get(pid)
+            if existing_job and existing_job.get("state") not in busy_job_states:
+                self.orchestrator.jobs.pop(pid, None)
+            if self.orchestrator.selected_printer_id == pid:
+                self.orchestrator.selected_printer_id = (
+                    self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
+                )
+        self.orchestrator._persist()
+        with self.lock:
+            self._sync_active_world_fields()
+            self._bump_state_rev_locked()
+        snap = self.snapshot_state()
+        self.broadcast("state", snap)
+        return {
+            "ok": True,
+            "removed": removed,
+            "printers": self.printer_mgr.list_public(),
+            "selected_printer_id": self.orchestrator.selected_printer_id,
+            "state": snap,
+        }
+
     def _get_slice_blocking_errors_locked(self, pl, printer_model=None):
         """Return post-slice blocking errors (e.g. OUTSIDE_BUILD_PLATE) when a matching completed slice exists."""
         if not pl or not pl.get("has_gcode"):

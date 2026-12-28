@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# BamBuild one-command installer (idempotent, cross-platform, macOS LaunchAgents aware).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+DRY_RUN=0
+SKIP_LAUNCHAGENTS=0
+FORCE=0
+VENV_DIR="${HOME}/.bambuild/venv"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/install.sh [options]
+
+Options:
+  --dry-run             Print planned actions without modifying the filesystem
+  --venv <dir>          Path to Python virtual environment (default: ~/.bambuild/venv)
+  --skip-launchagents   Skip rendering macOS launchd/*.plist.in templates
+  --force               Overwrite existing ~/Library/LaunchAgents/com.bambuild.*.plist files
+  -h, --help            Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --venv)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --venv requires a directory argument" >&2
+        exit 2
+      fi
+      VENV_DIR="$2"
+      shift 2
+      ;;
+    --venv=*)
+      VENV_DIR="${1#*=}"
+      shift
+      ;;
+    --skip-launchagents)
+      SKIP_LAUNCHAGENTS=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Expand leading tilde if passed unexpanded
+if [[ "${VENV_DIR}" == "~"* ]]; then
+  VENV_DIR="${HOME}${VENV_DIR#\~}"
+fi
+
+log() {
+  printf '%s\n' "$*"
+}
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+# 1. Validate python3 >= 3.10
+PYTHON_BIN="$(command -v python3 || true)"
+if [[ -z "${PYTHON_BIN}" ]]; then
+  echo "Error: python3 not found in PATH. Please install Python 3.10+ first." >&2
+  exit 1
+fi
+
+if ! "${PYTHON_BIN}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+  PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+  echo "Error: Python 3.10+ is required (found ${PY_VER} at ${PYTHON_BIN})." >&2
+  exit 1
+fi
+
+PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+OS_NAME="$(uname -s)"
+
+log "BamBuild Installer"
+log "  Repo:   ${REPO_ROOT}"
+log "  OS:     ${OS_NAME}"
+log "  Python: ${PYTHON_BIN} (${PY_VER})"
+log "  Venv:   ${VENV_DIR}"
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  log "  Mode:   DRY RUN (no files will be modified)"
+fi
+
+# 2. Create state and config directories with secure permissions
+STATE_DIR="${HOME}/.bambuild"
+CONFIG_DIR="${HOME}/.config/bambuild"
+run_cmd mkdir -p "${STATE_DIR}" "${CONFIG_DIR}"
+run_cmd chmod 700 "${CONFIG_DIR}"
+
+# 3. Create or update virtual environment and install dependencies
+VENV_PYTHON="${VENV_DIR}/bin/python"
+VENV_PIP="${VENV_DIR}/bin/pip"
+
+if [[ ! -x "${VENV_PYTHON}" ]]; then
+  log "Creating Python virtual environment at ${VENV_DIR}..."
+  run_cmd "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+else
+  log "Using existing virtual environment at ${VENV_DIR}"
+fi
+
+REQ_FILE="${REPO_ROOT}/requirements.txt"
+if [[ -f "${REQ_FILE}" ]]; then
+  log "Installing Python dependencies from requirements.txt..."
+  run_cmd "${VENV_PIP}" install --upgrade pip
+  run_cmd "${VENV_PIP}" install -r "${REQ_FILE}"
+else
+  echo "Warning: requirements.txt not found at ${REQ_FILE}; skipping pip install" >&2
+fi
+
+# 4. macOS LaunchAgents template rendering
+if [[ "${OS_NAME}" == "Darwin" && "${SKIP_LAUNCHAGENTS}" -eq 0 ]]; then
+  LAUNCH_SRC_DIR="${REPO_ROOT}/launchd"
+  LAUNCH_DST_DIR="${HOME}/Library/LaunchAgents"
+  LOGS_DIR="${HOME}/Library/Logs"
+
+  if [[ -d "${LAUNCH_SRC_DIR}" ]]; then
+    run_cmd mkdir -p "${LAUNCH_DST_DIR}" "${LOGS_DIR}"
+
+    if [[ -x "${VENV_PYTHON}" ]]; then
+      PROBE_PY="${VENV_PYTHON}"
+    else
+      PROBE_PY="${PYTHON_BIN}"
+    fi
+
+    VENV_SITE_PACKAGES="$("${PROBE_PY}" -c '
+import os, sys, sysconfig
+venv = sys.argv[1]
+ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+cand = os.path.join(venv, "lib", ver, "site-packages")
+print(sysconfig.get_paths().get("purelib") if os.path.abspath(sys.prefix) == os.path.abspath(venv) else cand)
+' "${VENV_DIR}")"
+
+    PYTHON_APP_EXECUTABLE="$("${PROBE_PY}" -c '
+import os, sys
+base = os.path.realpath(sys.base_prefix)
+cands = [
+    os.path.join(base, "Resources", "Python.app", "Contents", "MacOS", "Python"),
+    os.path.join(os.path.dirname(base), "Resources", "Python.app", "Contents", "MacOS", "Python"),
+]
+for c in cands:
+    if os.path.isfile(c) and os.access(c, os.X_OK):
+        print(c)
+        sys.exit(0)
+print(sys.argv[1])
+' "${VENV_PYTHON}")"
+
+    log "Rendering macOS LaunchAgents into ${LAUNCH_DST_DIR}..."
+    for tpl in "${LAUNCH_SRC_DIR}"/*.plist.in; do
+      [[ -f "${tpl}" ]] || continue
+      base="$(basename "${tpl}" .plist.in)"
+      dest="${LAUNCH_DST_DIR}/com.bambuild.${base}.plist"
+
+      if [[ -e "${dest}" && "${FORCE}" -eq 0 ]]; then
+        log "  [keep]   ${dest} (already exists; pass --force to overwrite)"
+        continue
+      fi
+
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log "  [dry-run] render ${tpl} -> ${dest}"
+      else
+        "${PYTHON_BIN}" - "${tpl}" "${dest}" "${VENV_PYTHON}" "${REPO_ROOT}" "${HOME}" "${VENV_SITE_PACKAGES}" "${PYTHON_APP_EXECUTABLE}" <<'PYEOF'
+import os, re, sys
+
+src, dst, venv_py, repo, home, site_pkgs, py_app = sys.argv[1:8]
+with open(src, "r", encoding="utf-8") as fh:
+    text = fh.read()
+
+replacements = {
+    "@@PYTHON@@": venv_py,
+    "@@VENV_PYTHON@@": venv_py,
+    "@@REPO@@": repo,
+    "@@HOME@@": home,
+    "@@VENV_SITE_PACKAGES@@": site_pkgs,
+    "@@PYTHON_APP_EXECUTABLE@@": py_app,
+}
+for k, v in replacements.items():
+    text = text.replace(k, v)
+
+leftover = re.findall(r"@@[A-Z0-9_]+@@", text)
+if leftover:
+    raise SystemExit(f"Unrendered template placeholders in {src}: {sorted(set(leftover))}")
+
+tmp = f"{dst}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(text)
+os.replace(tmp, dst)
+PYEOF
+        log "  [write]  ${dest}"
+      fi
+    done
+  fi
+fi
+
+# 5. Post-install summary
+log ""
+log "BamBuild installation complete!"
+log "  Workspace URL:  http://127.0.0.1:8012"
+log "  First-run setup: Open http://127.0.0.1:8012 -> Printers -> '+ Add Printer'"
+log "  Start manually: ${VENV_PYTHON} ${REPO_ROOT}/workspace/server.py --port 8012"
+if [[ "${OS_NAME}" == "Darwin" && "${SKIP_LAUNCHAGENTS}" -eq 0 ]]; then
+  log ""
+  log "macOS LaunchAgents:"
+  log "  Start Workspace service:"
+  log "    launchctl bootstrap gui/\$UID ~/Library/LaunchAgents/com.bambuild.workspace.plist"
+  log "  Optional Bambu Studio GUI fallback (com.bambuild.bsgui):"
+  log "    If you use Bambu Studio GUI automation, grant Accessibility & Screen Recording"
+  log "    (TCC) permission to Python.app in System Settings -> Privacy & Security."
+fi

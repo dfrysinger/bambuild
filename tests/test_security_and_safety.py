@@ -385,6 +385,140 @@ class SecurityAndSafetyTest(unittest.TestCase):
         )
         self.assertTrue(ok_t["ok"])
 
+    # ---------- 6. Slice F4: Printer Setup API, Secret Hygiene, Busy Delete Guard & Installer ----------
+
+    def test_printers_models_endpoint_returns_all_16_bambu_models(self):
+        code, raw = self._req("GET", "/api/printers/models")
+        self.assertEqual(code, 200)
+        data = json.loads(raw)
+        self.assertTrue(data["ok"])
+        models = data["models"]
+        self.assertEqual(len(models), 16)
+        by_id = {m["id"]: m for m in models}
+        for req_id in ("P3C", "A1_MINI", "H2D", "H3C", "P1S", "X1C"):
+            self.assertIn(req_id, by_id)
+        self.assertEqual(by_id["P3C"]["bed_mm"], [256.0, 256.0])
+        self.assertEqual(by_id["P3C"]["max_z_mm"], 260.0)
+        self.assertEqual(by_id["P3C"]["nozzle_count"], 7)
+        self.assertEqual(by_id["P3C"]["camera_protocol"], "rtsps")
+        self.assertEqual(by_id["A1_MINI"]["bed_mm"], [180.0, 180.0])
+
+    def test_post_printer_persists_0600_derives_specs_and_never_leaks_access_code(self):
+        # Cross-origin POST /api/printers must be rejected by CSRF Origin guard
+        csrf_code, _ = self._req(
+            "POST",
+            "/api/printers",
+            body={"name": "Evil P3C", "model": "P3C"},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(csrf_code, 403)
+
+        secret_code = "12345678"
+        code, raw = self._req(
+            "POST",
+            "/api/printers",
+            body={
+                "name": "Workshop P3C",
+                "model": "P3C",
+                "ip": "192.168.1.50",
+                "serial": "03919A000000001",
+                "access_code": secret_code,
+            },
+        )
+        self.assertEqual(code, 201, raw.decode("utf-8", "replace"))
+        self.assertNotIn(secret_code.encode("ascii"), raw)
+        data = json.loads(raw)
+        self.assertTrue(data["ok"])
+        pr = data["printer"]
+        self.assertEqual(pr["id"], "workshop-p3c")
+        self.assertEqual(pr["model"], "P3C")
+        self.assertEqual(pr["bed_mm"], [256.0, 256.0])
+        self.assertEqual(pr["max_z_mm"], 260.0)
+        self.assertEqual(pr["camera_protocol"], "rtsps")
+        self.assertTrue(pr["has_access_code"])
+        self.assertNotIn("access_code", pr)
+
+        # Persisted printers.json must be chmod 0o600
+        cfg_path = self.hub.printer_mgr.config_path
+        mode = os.stat(cfg_path).st_mode & 0o777
+        self.assertEqual(mode, 0o600, f"expected 0o600 permissions on {cfg_path}, got {oct(mode)}")
+
+        # Secret must NEVER appear in GET /api/printers, /api/printers/overview, or /api/state
+        for ep in ("/api/printers", "/api/printers/overview", "/api/state"):
+            ec, eraw = self._req("GET", ep)
+            self.assertEqual(ec, 200)
+            self.assertNotIn(secret_code.encode("ascii"), eraw, f"access_code leaked in {ep}")
+            self.assertNotIn(b"access_code\"", eraw.replace(b"has_access_code\"", b""), f"access_code key leaked in {ep}")
+
+        # Invalid model / bad IP rejected with 400
+        bad_m_code, _ = self._req("POST", "/api/printers", body={"name": "Bad", "model": "NONEXISTENT_MODEL"})
+        self.assertEqual(bad_m_code, 400)
+        bad_ip_code, _ = self._req("POST", "/api/printers", body={"name": "BadIP", "model": "P1S", "ip": "192.168.1.1 bad"})
+        self.assertEqual(bad_ip_code, 400)
+
+    def test_delete_printer_removes_idle_and_returns_409_when_busy_or_printing(self):
+        # Add an idle printer and verify DELETE removes it cleanly
+        c_add, raw_add = self._req("POST", "/api/printers", body={"name": "Spare A1 mini", "model": "A1_MINI"})
+        self.assertEqual(c_add, 201)
+        pid = json.loads(raw_add)["printer"]["id"]
+
+        # Simulate printer actively printing via orchestrator active job -> MUST return 409!
+        with self.hub.orchestrator.lock:
+            self.hub.orchestrator.jobs[pid] = {"id": "job-1", "printer_id": pid, "state": "printing"}
+        try:
+            c_busy_job, raw_busy_job = self._req("DELETE", f"/api/printers/{pid}")
+            self.assertEqual(c_busy_job, 409, raw_busy_job.decode("utf-8", "replace"))
+            self.assertIn(pid, self.hub.printer_mgr.by_id)
+        finally:
+            with self.hub.orchestrator.lock:
+                self.hub.orchestrator.jobs.pop(pid, None)
+
+        # Simulate printer actively printing via live printer status -> MUST also return 409!
+        with mock.patch.object(
+            self.hub.printer_mgr,
+            "get_status",
+            return_value={"connected": True, "state": "RUNNING", "busy": True},
+        ):
+            c_busy_st, raw_busy_st = self._req("DELETE", f"/api/printers/{pid}")
+            self.assertEqual(c_busy_st, 409, raw_busy_st.decode("utf-8", "replace"))
+            self.assertIn(pid, self.hub.printer_mgr.by_id)
+
+        # Idle printer deletes cleanly (200) and disappears from config
+        with mock.patch.object(
+            self.hub.printer_mgr,
+            "get_status",
+            return_value={"connected": False, "state": "OFFLINE", "busy": False},
+        ):
+            c_del, raw_del = self._req("DELETE", f"/api/printers/{pid}")
+            self.assertEqual(c_del, 200, raw_del.decode("utf-8", "replace"))
+            self.assertTrue(json.loads(raw_del)["ok"])
+            self.assertNotIn(pid, self.hub.printer_mgr.by_id)
+
+        # Deleting unknown printer returns 404
+        c_404, _ = self._req("DELETE", f"/api/printers/{pid}")
+        self.assertEqual(c_404, 404)
+
+    def test_install_script_syntax_and_dry_run(self):
+        import shutil
+        import subprocess
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("bash not available")
+        script = os.path.join(REPO_ROOT, "scripts", "install.sh")
+        self.assertTrue(os.path.isfile(script))
+        r_chk = subprocess.run([bash_bin, "-n", script], capture_output=True, text=True)
+        self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+
+        r_dry = subprocess.run(
+            [bash_bin, script, "--dry-run", "--venv", os.path.join(self.td, "venv")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn("http://127.0.0.1:8012", r_dry.stdout)
+        self.assertIn("+ Add Printer", r_dry.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from workspace import assembly, filaments, slicer_catalog, threemf
+from workspace import assembly, filaments, printers, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 
@@ -875,6 +875,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
             return
+        if p == "/api/printers/models":
+            self._send_json(200, {"ok": True, "models": printers.list_supported_models()})
+            return
         if p == "/api/printers":
             self._send_json(200, {
                 "ok": True,
@@ -986,13 +989,25 @@ class Handler(BaseHTTPRequestHandler):
             pr_list = []
             for pr in hub.printer_mgr.printers:
                 st = hub.printer_mgr.get_status(pr, include_plug=True)
+                plug_backend = str(pr.get("plug_backend") or "").strip().lower()
                 pr_list.append({
                     "id": pr["id"],
                     "name": pr["name"],
                     "model": pr.get("model") or "P1S",
                     "asset": pr.get("asset") or "printer-p1s.png",
                     "bed_mm": [float(x) for x in (pr.get("bed_mm") or [256.0, 256.0])],
-                    "has_smart_plug": bool(pr.get("smart_plug")),
+                    "max_z_mm": float(
+                        pr.get("max_z_mm")
+                        or printers.printer_capabilities_for_model(pr.get("model")).get("max_z_mm")
+                        or 250.0
+                    ),
+                    "camera_protocol": pr.get("camera_protocol") or printers.camera_protocol_for_model(pr.get("model")),
+                    "has_smart_plug": bool(
+                        pr.get("smart_plug_id") is not None
+                        or pr.get("smart_plug")
+                        or plug_backend in ("shelly_gen2", "shelly_gen1")
+                    ),
+                    "has_access_code": bool(str(pr.get("access_code") or "").strip()),
                     "connected": bool(st.get("connected")),
                     "state": st.get("state") or "UNKNOWN",
                     "stage_label": st.get("stage_label") or "",
@@ -1302,6 +1317,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, ctx)
                 return
+            if p == "/api/printers":
+                res = hub.add_printer(self._read_json())
+                self._send_json(201, res)
+                return
             if p.startswith("/api/printers/") and p.endswith("/wake"):
                 self._read_json()
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/wake")])
@@ -1530,6 +1549,18 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/project/aux":
                 body = self._read_json()
                 self._send_json(200, hub.delete_project_aux(body.get("path"), project_id=body.get("project_id")))
+                return
+            if u.path.startswith("/api/printers/"):
+                pr_id = urllib.parse.unquote(u.path[len("/api/printers/"):])
+                if not pr_id or "/" in pr_id:
+                    self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+                    return
+                try:
+                    self._send_json(200, hub.remove_printer(pr_id))
+                except printers.PrinterBusyError as e:
+                    self._send_json(409, {"ok": False, "error": str(e)})
+                except KeyError as e:
+                    self._send_json(404, {"ok": False, "error": str(e)})
                 return
             if u.path.startswith("/api/pins/"):
                 pid = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])

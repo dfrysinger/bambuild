@@ -12,11 +12,18 @@ import os
 import subprocess
 import time
 
-import Quartz
-from AppKit import NSWorkspace, NSRunningApplication, NSApplicationActivateIgnoringOtherApps
-from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
-                                 AXUIElementSetAttributeValue, AXUIElementPerformAction, AXValueCreate, kAXValueCGPointType,
-                                 kAXValueCGSizeType)
+try:
+    import Quartz
+    from AppKit import NSWorkspace, NSRunningApplication, NSApplicationActivateIgnoringOtherApps
+    from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
+                                     AXUIElementSetAttributeValue, AXUIElementPerformAction, AXValueCreate, kAXValueCGPointType,
+                                     kAXValueCGSizeType)
+except ImportError:
+    Quartz = None
+    NSWorkspace = NSRunningApplication = NSApplicationActivateIgnoringOtherApps = None
+    AXUIElementCreateApplication = AXUIElementCopyAttributeValue = None
+    AXUIElementSetAttributeValue = AXUIElementPerformAction = AXValueCreate = None
+    kAXValueCGPointType = kAXValueCGSizeType = None
 from PIL import Image
 
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"   # override to test another copy

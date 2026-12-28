@@ -3706,6 +3706,7 @@ const historyUI = createHistoryUI({
   $,
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
+  onPrintersChanged: () => { refreshSidebarPrinters(); },
 });
 window.__bamHistory = historyUI;
 
@@ -3767,7 +3768,11 @@ function renderSidebarPrinters() {
       };
       return;
     }
-    listEl.innerHTML = '<div class="muted" style="padding:6px 4px;font-size:12px">No printers configured</div>';
+    listEl.innerHTML = '<button type="button" class="sb-add-pr-btn" id="btn-sb-add-printer">+ Add Printer</button>';
+    listEl.querySelector('#btn-sb-add-printer').onclick = () => {
+      setMobDrawer(null);
+      printUI?.openPrintersList?.({ mode: 'select', openAddForm: true });
+    };
     return;
   }
 
@@ -3837,6 +3842,7 @@ printUI = createPrintUI({
   isPlateLoading: () => Boolean(plateSwitchPending || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
+  onPrintersChanged: () => { refreshSidebarPrinters(); },
   onStateUpdated: async (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;
