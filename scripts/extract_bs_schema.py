@@ -17,6 +17,10 @@ import re
 import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+from bambu_core.bambu_profiles import _SKIP_EXTRA_KEYS  # noqa: E402
+
 DEFAULT_OUT = os.path.join(REPO_ROOT, "workspace", "slicer_schema.json")
 DEFAULT_APP = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
 
@@ -530,22 +534,7 @@ _GROUP_RULES = [
     ("temp", "filament", "Temperature"),
 ]
 
-_SKIP_META_KEYS = frozenset({
-    "type", "name", "from", "instantiation", "inherits", "include", "setting_id",
-    "filament_id", "compatible_printers", "compatible_printers_condition",
-    "compatible_prints", "compatible_prints_condition", "description", "version",
-    "renamed_from", "different_settings_to_system", "print_settings_id",
-    "printer_settings_id", "filament_settings_id", "filament_ids", "filament_colour",
-    "filament_type", "filament_vendor", "filament_map", "filament_multi_colour",
-    "is_custom_defined", "thumbnails", "extruder_colour",
-    "machine_load_filament_time", "machine_unload_filament_time",
-    # Protected hardware-identity keys (never user-editable in slicer schema)
-    "printer_model", "model_id", "bed_model", "printer_structure",
-    "printable_area", "printable_height", "bed_exclude_area",
-    "bottom_texture_rect", "default_wipe_tower_pos", "best_object_pos",
-    "ams_nozzle_idx", "extruder_offset", "extruder_printable_area",
-    "extruder_variant_list", "default_filament_profile",
-})
+_SKIP_META_KEYS = _SKIP_EXTRA_KEYS
 
 _OBJECT_SCOPED_PREFIXES = (
     "wall_", "top_shell_", "bottom_shell_", "top_surface_", "bottom_surface_",
@@ -744,7 +733,9 @@ def scan_app_profiles(app_path):
                         data = json.load(fh)
                 except Exception:
                     continue
-                if not isinstance(data, dict):
+                if not isinstance(data, dict) or not data.get("name"):
+                    continue
+                if data.get("type") not in (None, "process", "machine", "filament"):
                     continue
                 for k, v in data.items():
                     if k in _SKIP_META_KEYS:
@@ -756,6 +747,94 @@ def scan_app_profiles(app_path):
                     if len(rec["values"]) < 64:
                         rec["values"].append(v)
     return version, observed
+
+
+# Concise, helpful descriptions for settings (especially all 39 settings with Bambu Studio diagrams).
+_CURATED_TOOLTIPS = {
+    "top_shell_layers": "Number of solid top layers covering the infill. Increase if infill shows through (pillowing).",
+    "top_shell_thickness": "Minimum total thickness of solid top shells in mm, automatically adding layers if needed.",
+    "bottom_shell_layers": "Number of solid bottom layers printed on the build plate.",
+    "bottom_shell_thickness": "Minimum total thickness of solid bottom shells in mm.",
+    "top_surface_pattern": "Toolpath pattern used on visible flat top surfaces (Monotonic gives the most uniform sheen).",
+    "bottom_surface_pattern": "Toolpath pattern printed on the first layer touching the build plate.",
+    "internal_solid_infill_pattern": "Pattern for internal solid layers beneath top shells and above overhangs.",
+    "alternate_extra_wall": "Adds an extra inner perimeter on every second layer so infill anchors tightly into walls.",
+    "embedding_wall_into_infill": "Interlocks perimeter walls into the sparse infill for stronger shear bonding.",
+    "top_one_wall_type": "Uses a single outer wall on the topmost surface to avoid tiny narrow gaps on small details.",
+    "fill_multiline": "Prints multiple parallel lines when filling narrow gaps between perimeters.",
+    "top_color_penetration_layers": "Number of layers a painted top-surface color penetrates downward to prevent color bleed-through.",
+    "bottom_color_penetration_layers": "Number of layers a painted bottom-surface color penetrates upward for crisp opacity.",
+    "enable_mixed_color_sublayer": "Allows sub-layer color blending on supported multi-material extruders.",
+    "detect_thin_wall": "Allows single-extrusion walls when a feature is narrower than two perimeter lines.",
+    "wall_sequence": "Inner/Outer handles overhangs better; Outer/Inner prioritizes external dimensional accuracy.",
+    "infill_wall_overlap": "Percentage by which sparse infill overlaps into the innermost wall for strong bonding.",
+    "infill_combination": "Combines infill across multiple layers to speed up prints while keeping fine outer walls.",
+    "initial_layer_speed": "Slower speed on layer 1 maximizes build-plate adhesion.",
+    "inner_wall_speed": "Print speed for hidden interior perimeter loops.",
+    "sparse_infill_speed": "Print speed for internal sparse infill structures.",
+    "top_surface_speed": "Slower top-surface speed yields a smoother, more uniform finish.",
+    "bridge_speed": "Speed when extruding across unsupported gaps; moderate speed reduces sagging.",
+    "travel_speed": "Non-extruding rapid move speed between print islands.",
+    "slow_down_for_curled_perimeters": "Automatically reduces speed on steep overhangs so filament cools before curling.",
+    "support_type": "Normal builds vertical columns; Tree grows organic branches that contact less surface area.",
+    "support_style": "Variant of support geometry (Snug minimizes footprint; Tree Hybrid adds strong trunks).",
+    "support_threshold_angle": "Overhangs shallower than this angle from horizontal receive support structures.",
+    "support_on_build_plate_only": "Restricts supports to start only from the build plate, never on top of the model itself.",
+    "support_critical_regions_only": "Supports only sharp corners, bridges, and isolated overhangs rather than whole slopes.",
+    "support_remove_small_overhang": "Skips tiny overhanging spots that print cleanly without supports.",
+    "support_top_z_distance": "Vertical air gap between support top and model underside — larger is easier to remove, smaller is cleaner.",
+    "support_bottom_z_distance": "Vertical gap between the model surface and supports resting on top of it.",
+    "support_interface_top_layers": "Dense roof layers on top of supports for a smoother supported underside.",
+    "support_interface_spacing": "Gap between support interface lines; 0 mm creates a solid raft-like interface (ideal with dedicated support filament).",
+    "support_object_xy_distance": "Horizontal clearance between supports and vertical model walls.",
+    "tree_support_branch_angle": "Maximum lean angle of tree support branches; higher angles reach farther over the model.",
+    "tree_support_branch_diameter": "Minimum diameter of tree support trunks and branches.",
+    "raft_layers": "Prints sacrificial base layers beneath the part to improve adhesion on warped or tiny footprints.",
+    "curr_bed_type": "Physical build plate installed on the printer — sets bed temperatures and Z-offset compensation.",
+    "brim_type": "Flat single-layer flange around the model base to prevent corners from warping or lifting.",
+    "brim_width": "Width of the adhesion brim extending outward from the part's first layer.",
+    "brim_object_gap": "Tiny gap between the brim and the part; larger gaps peel off cleaner with slightly less hold.",
+    "skirt_loops": "Non-touching perimeter loops around the plate to prime nozzle pressure before layer 1.",
+    "skirt_height": "Number of layers tall the skirt is printed.",
+    "enable_prime_tower": "Sacrificial tower that stabilizes nozzle pressure and purges residual color after every filament swap.",
+    "prime_tower_width": "Width of the prime tower footprint on the build plate.",
+    "prime_tower_rib_wall": "Adds reinforcing ribs to tall prime towers so they stay rigid and don't tip over.",
+    "prime_volume": "Volume of filament extruded onto the prime tower per toolchange.",
+    "flush_into_infill": "Hides color-change purge inside sparse infill to reduce filament waste.",
+    "flush_into_support": "Uses support structures to absorb color-change purge waste.",
+    "flush_into_objects": "Uses this entire object as a sacrificial purge sink (final color varies by layer).",
+    "flush_multiplier": "Global multiplier applied to all values in the flushing volumes matrix.",
+    "print_sequence": "By layer prints all parts together; By object finishes one part completely before starting the next.",
+    "spiral_mode": "Continuous single-wall spiral with no Z-seam for hollow vases and lampshades (1 part, 0% infill, 0 top layers).",
+    "timelapse_type": "Traditional captures each layer in-place; Smooth parks the toolhead out of frame per layer (needs prime tower).",
+    "fuzzy_skin": "Adds controlled micro-jitter to outer walls for a textured, matte finish that hides layer lines.",
+    "fuzzy_skin_mode": "Displacement style used to perturb walls when fuzzy skin is active.",
+    "fuzzy_skin_noise_type": "Noise function (Classic, Perlin, Billow, etc.) controlling the texture pattern.",
+    "fuzzy_skin_thickness": "Maximum inward/outward amplitude of the fuzzy skin surface texture.",
+    "fuzzy_skin_point_distance": "Spacing between jitter points along the wall — smaller creates finer grain.",
+    "fuzzy_skin_first_layer": "Applies fuzzy skin texture to the first layer as well (off keeps bed adhesion clean).",
+    "reduce_crossing_wall": "Routes travel moves inside the model footprint to reduce stringing and nozzle scars.",
+    "draft_shield": "Prints a thin wall around the model to trap heat and block drafts when printing ABS/ASA.",
+    "nozzle_temperature": "Target hotend temperature during normal printing for each filament slot.",
+    "nozzle_temperature_initial_layer": "Hotend temperature on layer 1 (often 5°C warmer for stronger bed adhesion).",
+    "textured_plate_temp": "Heated bed temperature when printing on a Textured PEI Plate.",
+    "hot_plate_temp": "Heated bed temperature when printing on a Smooth PEI / High Temp Plate.",
+    "cool_plate_temp": "Heated bed temperature when printing on a Cool or SuperTack Plate.",
+    "chamber_temperature": "Active chamber heater target temperature for warp-prone engineering filaments.",
+    "filament_flow_ratio": "Extrusion multiplier calibrating exact filament flow (1.00 = 100%).",
+    "filament_max_volumetric_speed": "Maximum melt flow rate in mm³/s — caps print speed so the hotend never under-extrudes.",
+    "fan_min_speed": "Baseline part-cooling fan speed percentage on normal layers.",
+    "fan_max_speed": "Maximum part-cooling fan speed on short layers and steep overhangs.",
+    "additional_cooling_fan_speed": "Auxiliary side blower fan speed percentage (useful for fast PLA printing).",
+    "nozzle_diameter": "Installed nozzle orifice diameter in mm.",
+    "retraction_length": "Length of filament pulled back before travel moves to prevent stringing.",
+    "z_hop": "Vertical lift of the nozzle during travel moves to avoid dragging across printed surfaces.",
+    "retraction_speed": "Speed at which filament retracts before travel moves.",
+    "nozzle_type": "Nozzle material (Hardened Steel is required for carbon-fiber, glass-fiber, and glow filaments).",
+    "bed_temperature_formula": "How multi-filament prints choose bed temperature (Highest temp vs First filament).",
+    "machine_start_gcode": "Custom G-code sequence executed once at the start of every print (homing, priming, leveling).",
+    "machine_end_gcode": "Custom G-code sequence executed once when a print finishes (retract, cool down, present bed).",
+}
 
 
 def build_schema(app_path=None, source_dir=None):
@@ -803,6 +882,9 @@ def build_schema(app_path=None, source_dir=None):
             by_key[k] = inferred
 
     # Preserve curated order first, then sorted inferred keys
+    for k, tip in _CURATED_TOOLTIPS.items():
+        if k in by_key and not by_key[k].get("tooltip"):
+            by_key[k]["tooltip"] = tip
     curated_order = [f["key"] for f in CURATED_FIELDS]
     extra_keys = sorted(k for k in by_key if k not in set(curated_order))
     ordered_fields = [by_key[k] for k in curated_order] + [by_key[k] for k in extra_keys]

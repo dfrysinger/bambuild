@@ -8,13 +8,16 @@ diff maintenance, and process preset switching) live in one cohesive, acyclic mo
 import math
 
 from bambu_core import threemf
-from bambu_core.bambu_profiles import BED_TYPES, PROTECTED_HARDWARE_KEYS
+from bambu_core.bambu_profiles import BED_TYPES, PROTECTED_HARDWARE_KEYS, _SKIP_EXTRA_KEYS
 
 STRUCTURAL_XML_META_KEYS = frozenset({
     "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
     "top_file", "pick_file", "pattern_bbox_file", "name", "extruder", "source_file",
     "source_object_id", "source_volume_id", "source_offset_x", "source_offset_y", "source_offset_z",
     "matrix", "mesh_stat", "bam_origin", "bam_parked", "bam_hidden",
+    # Internal Bambu Studio plate-state serialization fields (not user-editable slicer settings)
+    "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+    "filament_map_mode", "filament_maps", "filament_volume_maps", "gcode_file",
 })
 
 PROTECTED_MACHINE_KEYS = PROTECTED_HARDWARE_KEYS
@@ -112,19 +115,37 @@ def extract_xml_settings(el):
     return out
 
 
+def _scalars_equal(a, b):
+    """Compare two scalar setting strings semantically ('1' == '1.0', '100%' == '100', '0%' == '0.0')."""
+    sa = "" if a is None else str(a).strip()
+    sb = "" if b is None else str(b).strip()
+    if sa == sb:
+        return True
+    na = sa[:-1].strip() if sa.endswith("%") else sa
+    nb = sb[:-1].strip() if sb.endswith("%") else sb
+    if na and nb:
+        try:
+            fa, fb = float(na), float(nb)
+            if math.isfinite(fa) and math.isfinite(fb):
+                return math.isclose(fa, fb, rel_tol=1e-9, abs_tol=1e-9)
+        except ValueError:
+            pass
+    return False
+
+
 def norm_setting_values_equal(a, b):
-    """Compare two slicer setting values, treating scalar vs uniform list (Bambu 2.9+) as equal."""
+    """Compare two slicer setting values, treating scalar vs uniform list and '1' vs '1.0' / '100%' vs '100' as equal."""
     if a == b:
         return True
     if isinstance(a, list) and isinstance(b, list):
-        return [str(x) for x in a] == [str(x) for x in b]
+        if len(a) != len(b):
+            return False
+        return all(_scalars_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, list) and not isinstance(b, list):
-        sa = [str(x) for x in a]
-        return bool(sa) and all(x == str(b) for x in sa)
+        return bool(a) and all(_scalars_equal(x, b) for x in a)
     if isinstance(b, list) and not isinstance(a, list):
-        sb = [str(x) for x in b]
-        return bool(sb) and all(x == str(a) for x in sb)
-    return str(a) == str(b)
+        return bool(b) and all(_scalars_equal(x, a) for x in b)
+    return _scalars_equal(a, b)
 
 
 def filament_slot_slice(raw_val, slot_idx, n_fils, k_var=1):
@@ -139,20 +160,20 @@ def filament_slot_slice(raw_val, slot_idx, n_fils, k_var=1):
 
 
 def filament_slot_values_equal(slot_slice, preset_val):
-    """Compare a filament slot's variant slice against a preset default (variant-aware)."""
+    """Compare a filament slot's variant slice against a preset default (variant- and numeric-aware)."""
     if isinstance(preset_val, list):
         pv = [str(x) for x in preset_val]
         if len(slot_slice) == len(pv):
-            return slot_slice == pv
+            return all(_scalars_equal(x, y) for x, y in zip(slot_slice, pv))
         if len(slot_slice) == 1:
-            return bool(pv) and slot_slice[0] == pv[0]
+            return bool(pv) and _scalars_equal(slot_slice[0], pv[0])
         if len(pv) == 1:
-            return bool(slot_slice) and all(x == pv[0] for x in slot_slice)
+            return bool(slot_slice) and all(_scalars_equal(x, pv[0]) for x in slot_slice)
         if len(pv) >= len(slot_slice):
-            return slot_slice == pv[:len(slot_slice)]
+            return all(_scalars_equal(x, y) for x, y in zip(slot_slice, pv[:len(slot_slice)]))
         return False
     ps = "" if preset_val is None else str(preset_val)
-    return bool(slot_slice) and all(x == ps for x in slot_slice)
+    return bool(slot_slice) and all(_scalars_equal(x, ps) for x in slot_slice)
 
 
 def filament_slot_value(raw_val, slot_idx, n_fils, k_var=1):
@@ -283,6 +304,7 @@ def get_effective_slicer_state(
                 ss = filament_slot_slice(cfg[k], idx, max(len(fdefs), len(fids), 1), k_var=k_var)
                 if not filament_slot_values_equal(ss, dv):
                     diff_set.add(k)
+    diff_set.difference_update(_SKIP_EXTRA_KEYS)
 
     plate_ov = {}
     obj_ov = {}

@@ -158,6 +158,62 @@ def _infer_unknown_field(key, sample_val, category="process"):
     return out
 
 
+_SAFE_HELP_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,96}$")
+_HELP_MEDIA_EXTS = (
+    ("_dark.gif", "image/gif"),
+    (".gif", "image/gif"),
+    ("_dark.webp", "image/webp"),
+    (".webp", "image/webp"),
+    ("_dark.png", "image/png"),
+    (".png", "image/png"),
+)
+
+
+def _tooltip_images_dir(app_path=None):
+    ap = app_path if app_path is not None else (os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH)
+    if not ap:
+        return None
+    d = os.path.join(ap, "Contents", "Resources", "tooltip", "images")
+    return d if os.path.isdir(d) else None
+
+
+def resolve_help_media_path(key, app_path=None):
+    """Resolve an installed Bambu Studio tooltip illustration/animation for a setting key -> (path, mime) or (None, None)."""
+    k = str(key or "").strip()
+    if not _SAFE_HELP_KEY_RE.fullmatch(k):
+        return None, None
+    img_dir = _tooltip_images_dir(app_path=app_path)
+    if not img_dir:
+        return None, None
+    real_root = os.path.realpath(img_dir)
+    for suffix, mime in _HELP_MEDIA_EXTS:
+        cand = os.path.realpath(os.path.join(real_root, k + suffix))
+        if os.path.commonpath([real_root, cand]) != real_root:
+            continue
+        if os.path.isfile(cand):
+            return cand, mime
+    return None, None
+
+
+def _list_help_media_keys(app_path=None):
+    img_dir = _tooltip_images_dir(app_path=app_path)
+    if not img_dir:
+        return set()
+    keys = set()
+    try:
+        for fn in os.listdir(img_dir):
+            low = fn.lower()
+            for suffix, _ in _HELP_MEDIA_EXTS:
+                if low.endswith(suffix):
+                    stem = fn[:-len(suffix)]
+                    if _SAFE_HELP_KEY_RE.fullmatch(stem):
+                        keys.add(stem)
+                    break
+    except OSError:
+        pass
+    return keys
+
+
 def scan_installed_studio(app_path=None):
     """Inspect installed BambuStudio profiles & version using the shared SSOT profile loader."""
     ap = app_path if app_path is not None else (os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH)
@@ -174,6 +230,7 @@ def scan_installed_studio(app_path=None):
             "process_profiles": {},
             "machine_profiles": {},
             "filament_profiles": {},
+            "help_media_keys": set(),
         }
 
     version = None
@@ -227,6 +284,7 @@ def scan_installed_studio(app_path=None):
         "process_profiles": profs_by_cat["process"],
         "machine_profiles": profs_by_cat["machine"],
         "filament_profiles": profs_by_cat["filament"],
+        "help_media_keys": _list_help_media_keys(app_path=ap),
     }
     with _LOCK:
         _BUNDLE_CACHE.clear()
@@ -330,6 +388,7 @@ def reconcile_schema(
     max_ch_c = int(caps.get("chamber_temp_max_c") or 0)
 
     bed_opts = [{"value": bt, "label": bt} for bt in BED_TYPES]
+    help_media_keys = bundle.get("help_media_keys") or set()
     seen_keys = set()
     fields_out = []
 
@@ -348,6 +407,8 @@ def reconcile_schema(
             continue
 
         f = _apply_thermal_and_bed_bounds(dict(raw_f), bed_opts, max_noz_c, max_bed_c, max_ch_c)
+        if k in help_media_keys:
+            f["help_media"] = "/api/slicer/help-media/%s" % k
         seen_keys.add(k)
         fields_out.append(f)
 
@@ -368,6 +429,8 @@ def reconcile_schema(
             seen_keys.add(k)
             f = _infer_unknown_field(k, sample, category=cat)
             _apply_thermal_and_bed_bounds(f, bed_opts, max_noz_c, max_bed_c, max_ch_c)
+            if k in help_media_keys:
+                f["help_media"] = "/api/slicer/help-media/%s" % k
             fields_out.append(f)
 
     return {

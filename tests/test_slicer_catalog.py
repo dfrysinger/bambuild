@@ -1027,6 +1027,72 @@ class SlicerCatalogTest(unittest.TestCase):
             self.assertRegex(gcode, r"(?m)^;\s*nozzle_temperature\s*=\s*230\b")
             self.assertRegex(gcode, r"(?m)^M10[49]\b[^\n]*\bS230\b")
 
+    def test_hidden_bs_metadata_excluded_and_semantic_diff_and_include_order(self):
+        """Internal BS metadata keys stay hidden; numeric/percent format diffs and include-over-inherits work."""
+        from bambu_core import bambu_profiles
+        from workspace import slicer_settings_ops
+
+        # 1. Hidden internal keys must never surface in schema or reconciled output
+        schema = slicer_catalog.reconcile_schema(printer_model="P1S")
+        keys = {f["key"] for f in schema["fields"]}
+        for forbidden in (
+            "upward_compatible_machine", "bed_texture", "right_icon_offset_bed",
+            "filament_map_mode", "filament_maps", "first_layer_print_sequence",
+            "other_layers_print_sequence", "gcode_file", "GM003", "param_sets",
+            "Bambu Lab H2C 0.6 nozzle",
+        ):
+            self.assertNotIn(forbidden, keys, f"hidden/internal key leaked into schema: {forbidden}")
+        # Legitimate user-facing printer setting remains available
+        self.assertIn("bed_temperature_formula", keys)
+        self.assertIn("retraction_length", keys)
+
+        # 2. Numeric & percent-equivalent values must NOT report false diffs
+        self.assertTrue(slicer_settings_ops.norm_setting_values_equal("1", "1.0"))
+        self.assertTrue(slicer_settings_ops.norm_setting_values_equal("0", "0.0"))
+        self.assertTrue(slicer_settings_ops.norm_setting_values_equal("100%", "100"))
+        self.assertTrue(slicer_settings_ops.norm_setting_values_equal("0%", "0.0"))
+        self.assertFalse(slicer_settings_ops.norm_setting_values_equal("100%", "95"))
+        self.assertTrue(slicer_settings_ops.filament_slot_values_equal(["70", "90"], ["70", "90.0"]))
+
+        # 3. Internal plate XML metadata keys must be filtered out by extract_xml_settings
+        import xml.etree.ElementTree as ET
+        pl = ET.fromstring(
+            '<plate>'
+            '<metadata key="plater_id" value="1"/>'
+            '<metadata key="filament_map_mode" value="Auto For Flush"/>'
+            '<metadata key="first_layer_print_sequence" value="0"/>'
+            '<metadata key="gcode_file" value="Metadata/plate_1.gcode"/>'
+            '<metadata key="curr_bed_type" value="Supertack Plate"/>'
+            '</plate>'
+        )
+        extracted = slicer_settings_ops.extract_xml_settings(pl)
+        self.assertEqual(extracted, {"curr_bed_type": "Supertack Plate"})
+
+        # 4. Preset inheritance: `include` template overrides `inherits` base parent (matches Bambu Studio)
+        with tempfile.TemporaryDirectory() as td:
+            mdir = os.path.join(td, "machine")
+            os.makedirs(mdir)
+            with open(os.path.join(mdir, "base.json"), "w", encoding="utf-8") as fh:
+                json.dump({"type": "machine", "name": "base", "machine_start_gcode": "BASE_GCODE"}, fh)
+            with open(os.path.join(mdir, "tpl.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "tpl", "machine_start_gcode": "P1S_TEMPLATE_GCODE"}, fh)
+            with open(os.path.join(mdir, "p1s.json"), "w", encoding="utf-8") as fh:
+                json.dump({"type": "machine", "name": "p1s", "inherits": "base", "include": ["tpl"]}, fh)
+            resolved = bambu_profiles.resolve_bambu_preset_raw(td, "machine", "p1s")
+            self.assertEqual(resolved.get("machine_start_gcode"), "P1S_TEMPLATE_GCODE")
+
+        # 5. Help media resolver rejects traversal & serves dark illustration from mock studio bundle
+        self.assertEqual(slicer_catalog.resolve_help_media_path("../etc/passwd"), (None, None))
+        with tempfile.TemporaryDirectory() as td:
+            img_dir = os.path.join(td, "MockBS.app", "Contents", "Resources", "tooltip", "images")
+            os.makedirs(img_dir)
+            dark_png = os.path.join(img_dir, "wall_loops_dark.png")
+            with open(dark_png, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\nFAKE")
+            p, mime = slicer_catalog.resolve_help_media_path("wall_loops", app_path=os.path.join(td, "MockBS.app"))
+            self.assertEqual(os.path.realpath(p), os.path.realpath(dark_png))
+            self.assertEqual(mime, "image/png")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,53 @@ _SKIP_EXTRA_KEYS = frozenset({
     "filament_type", "filament_vendor", "filament_map", "filament_multi_colour",
     "is_custom_defined", "thumbnails", "extruder_colour",
     "machine_load_filament_time", "machine_unload_filament_time",
+    # Internal machine identity, compatibility, UI-asset, and hardware-capability metadata (never shown in BS UI)
+    "upward_compatible_machine", "family", "machine_tech", "printer_technology", "printer_variant",
+    "printer_extruder_id", "printer_extruder_variant", "master_extruder_id", "physical_extruder_map",
+    "extruder_max_nozzle_count", "extruder_printable_height", "extruder_type", "extruder_height_gap",
+    "default_ams_type", "default_bed_type", "default_materials", "default_nozzle_volume_type",
+    "default_print_profile", "not_support_bed_type", "unprintable_filament_types",
+    "nozzle_flush_dataset", "nozzle_height", "nozzle_volume",
+    "print_extruder_id", "print_extruder_variant",
+    "bed_texture", "bottom_texture_end_name", "bottom_texture_rect_longer",
+    "bottom_texture_rect_longer_ignore_list", "middle_texture_rect", "image_bed_type",
+    "right_icon_offset_bed", "use_double_extruder_default_texture", "use_rect_grid",
+    "resource_bind_name", "url",
+    "support_air_filtration", "support_chamber_temp_control", "support_cooling_filter",
+    "support_fast_purge_mode", "support_object_skip_flush", "support_side_panel_fan",
+    "aux_fan_independent_control", "aux_fan_standard_side", "cooling_filter_enabled",
+    "fan_direction", "grab_length", "group_algo_with_time", "handle_hotend_as_extruder",
+    "head_wrap_detect_zone", "wrapping_exclude_area",
+    "hotend_cooling_rate", "hotend_cooling_rate_on_rack", "hotend_heating_rate",
+    "machine_bed_mass_Y", "machine_max_force_Y", "machine_max_printed_mass",
+    "machine_prepare_compensation_time", "machine_hotend_change_time", "machine_switch_extruder_time",
+    "ams_filament_load_time_ams", "ams_filament_load_time_ams_lite", "ams_filament_load_time_n3f_s",
+    "ams_filament_unload_time_ams", "ams_filament_unload_time_ams_lite", "ams_filament_unload_time_n3f_s",
+    "bed_heat_soak_area", "print_in_clockwise", "farthest_point_timelapse",
+    "sync_auxiliary_fan_to_second_fan", "gcode_flavor", "single_extruder_multi_material",
+    "enable_pre_heating",
+    # Internal filament lookup/calibration/safety constants (never shown in BS Filament UI)
+    "filament_adhesiveness_category", "filament_contact_safe", "filament_emission_safe",
+    "filament_ingredients_safe", "filament_metal_stickiness", "filament_extruder_compatibility",
+    "filament_extruder_id", "filament_extruder_variant", "filament_printable",
+    "filament_support_printable", "filament_self_index", "filament_is_support",
+    "filament_dev_ams_drying_ams_limitations", "filament_dev_ams_drying_heat_distortion_temperature",
+    "filament_dev_drying_cooling_temperature", "filament_dev_drying_softening_temperature",
+    "fins_extrude_safe_temp", "filament_prime_tower_speed_factor_curve",
+    "counter_coef_1", "counter_coef_2", "counter_coef_3", "counter_limit_max", "counter_limit_min",
+    "hole_coef_1", "hole_coef_2", "hole_coef_3", "hole_limit_max", "hole_limit_min",
+    "volumetric_speed_coefficients", "impact_strength_z", "diameter_limit", "chamber_temperatures",
+    # Internal plate-state XML serialization keys (not slicer settings)
+    "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+    "filament_map_mode", "filament_maps", "filament_volume_maps", "gcode_file",
+    # Internal .3mf project-level extruder/bed/filament-map serialization fields (not UI settings)
+    "bed_custom_model", "bed_custom_texture", "default_filament_colour",
+    "extruder_ams_count", "extruder_nozzle_count", "extruder_nozzle_diameter",
+    "extruder_nozzle_slot", "extruder_nozzle_stats", "extruder_nozzle_volume_type",
+    "filament_diameter_map", "filament_map_2", "filament_is_mixed",
+    "filament_mixed_components", "filament_mixed_gradient",
+    "filament_mixed_gradient_curve", "filament_mixed_gradient_per_part",
+    "enable_filament_dynamic_map",
 }) | PROTECTED_HARDWARE_KEYS
 
 _LOCK = threading.Lock()
@@ -133,12 +180,12 @@ def resolve_bambu_preset_raw(sys_dir, kind, preset_name):
         seen.add(name)
         _, doc = by_name[name]
         merged = {}
-        for inc in doc.get("include") or ():
-            if isinstance(inc, str) and inc in by_name:
-                merged.update(_rec(inc))
         parent = doc.get("inherits")
         if isinstance(parent, str) and parent:
             merged.update(_rec(parent))
+        for inc in doc.get("include") or ():
+            if isinstance(inc, str) and inc in by_name:
+                merged.update(_rec(inc))
         merged.update(doc)
         return merged
 

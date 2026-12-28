@@ -703,7 +703,8 @@
           "value": "outer wall/inner wall",
           "label": "Outer / Inner"
         }
-      ]
+      ],
+      "tooltip": "Inner/Outer handles overhangs better; Outer/Inner prioritizes external dimensional accuracy."
     },
     {
       "key": "bridge_flow",
@@ -777,7 +778,8 @@
         "project",
         "object",
         "part"
-      ]
+      ],
+      "tooltip": "Allows single-extrusion walls when a feature is narrower than two perimeter lines."
     },
     {
       "key": "top_shell_layers",
@@ -796,7 +798,8 @@
       ],
       "aliases": [
         "top layers"
-      ]
+      ],
+      "tooltip": "Number of solid top layers covering the infill. Increase if infill shows through (pillowing)."
     },
     {
       "key": "top_shell_thickness",
@@ -813,7 +816,8 @@
         "project",
         "object",
         "part"
-      ]
+      ],
+      "tooltip": "Minimum total thickness of solid top shells in mm, automatically adding layers if needed."
     },
     {
       "key": "bottom_shell_layers",
@@ -832,7 +836,8 @@
       ],
       "aliases": [
         "bottom layers"
-      ]
+      ],
+      "tooltip": "Number of solid bottom layers printed on the build plate."
     },
     {
       "key": "bottom_shell_thickness",
@@ -849,7 +854,8 @@
         "project",
         "object",
         "part"
-      ]
+      ],
+      "tooltip": "Minimum total thickness of solid bottom shells in mm."
     },
     {
       "key": "top_surface_pattern",
@@ -896,7 +902,8 @@
           "value": "octagramspiral",
           "label": "Octagram spiral"
         }
-      ]
+      ],
+      "tooltip": "Toolpath pattern used on visible flat top surfaces (Monotonic gives the most uniform sheen)."
     },
     {
       "key": "bottom_surface_pattern",
@@ -939,7 +946,8 @@
           "value": "octagramspiral",
           "label": "Octagram spiral"
         }
-      ]
+      ],
+      "tooltip": "Toolpath pattern printed on the first layer touching the build plate."
     },
     {
       "key": "sparse_infill_density",
@@ -1055,7 +1063,8 @@
         "project",
         "object",
         "part"
-      ]
+      ],
+      "tooltip": "Percentage by which sparse infill overlaps into the innermost wall for strong bonding."
     },
     {
       "key": "infill_direction",
@@ -1085,7 +1094,8 @@
         "project",
         "object",
         "part"
-      ]
+      ],
+      "tooltip": "Combines infill across multiple layers to speed up prints while keeping fine outer walls."
     },
     {
       "key": "initial_layer_speed",
@@ -1101,7 +1111,8 @@
       "scopes": [
         "project"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Slower speed on layer 1 maximizes build-plate adhesion."
     },
     {
       "key": "initial_layer_infill_speed",
@@ -1154,7 +1165,8 @@
         "object",
         "part"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Print speed for hidden interior perimeter loops."
     },
     {
       "key": "sparse_infill_speed",
@@ -1172,7 +1184,8 @@
         "object",
         "part"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Print speed for internal sparse infill structures."
     },
     {
       "key": "internal_solid_infill_speed",
@@ -1208,7 +1221,8 @@
         "object",
         "part"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Slower top-surface speed yields a smoother, more uniform finish."
     },
     {
       "key": "bridge_speed",
@@ -1225,7 +1239,8 @@
         "project",
         "object"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Speed when extruding across unsupported gaps; moderate speed reduces sagging."
     },
     {
       "key": "gap_infill_speed",
@@ -1275,7 +1290,8 @@
       "scopes": [
         "project"
       ],
-      "is_list": true
+      "is_list": true,
+      "tooltip": "Non-extruding rapid move speed between print islands."
     },
     {
       "key": "slow_down_for_curled_perimeters",
@@ -1287,7 +1303,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Automatically reduces speed on steep overhangs so filament cools before curling."
     },
     {
       "key": "overhang_1_4_speed",
@@ -1459,7 +1476,8 @@
           "value": "tree(manual)",
           "label": "Tree (manual)"
         }
-      ]
+      ],
+      "tooltip": "Normal builds vertical columns; Tree grows organic branches that contact less surface area."
     },
     {
       "key": "support_style",
@@ -1504,7 +1522,8 @@
           "value": "organic",
           "label": "Organic"
         }
-      ]
+      ],
+      "tooltip": "Variant of support geometry (Snug minimizes footprint; Tree Hybrid adds strong trunks)."
     },
     {
       "key": "support_threshold_angle",
@@ -1523,7 +1542,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Overhangs shallower than this angle from horizontal receive support structures."
     },
     {
       "key": "support_on_build_plate_only",
@@ -1538,7 +1558,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Restricts supports to start only from the build plate, never on top of the model itself."
     },
     {
       "key": "support_critical_regions_only",
@@ -1553,7 +1574,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Supports only sharp corners, bridges, and isolated overhangs rather than whole slopes."
     },
     {
       "key": "support_remove_small_overhang",
@@ -1568,7 +1590,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Skips tiny overhanging spots that print cleanly without supports."
     },
     {
       "key": "support_filament",
@@ -1625,7 +1648,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Vertical air gap between support top and model underside \u2014 larger is easier to remove, smaller is cleaner."
     },
     {
       "key": "support_bottom_z_distance",
@@ -1644,7 +1668,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Vertical gap between the model surface and supports resting on top of it."
     },
     {
       "key": "support_interface_top_layers",
@@ -1662,7 +1687,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Dense roof layers on top of supports for a smoother supported underside."
     },
     {
       "key": "support_interface_spacing",
@@ -1681,7 +1707,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Gap between support interface lines; 0 mm creates a solid raft-like interface (ideal with dedicated support filament)."
     },
     {
       "key": "support_object_xy_distance",
@@ -1700,7 +1727,8 @@
       ],
       "depends_on": {
         "enable_support": "1"
-      }
+      },
+      "tooltip": "Horizontal clearance between supports and vertical model walls."
     },
     {
       "key": "tree_support_branch_angle",
@@ -1722,7 +1750,8 @@
         "support_type": {
           "contains": "tree"
         }
-      }
+      },
+      "tooltip": "Maximum lean angle of tree support branches; higher angles reach farther over the model."
     },
     {
       "key": "tree_support_branch_diameter",
@@ -1744,7 +1773,8 @@
         "support_type": {
           "contains": "tree"
         }
-      }
+      },
+      "tooltip": "Minimum diameter of tree support trunks and branches."
     },
     {
       "key": "tree_support_wall_count",
@@ -1783,7 +1813,8 @@
       ],
       "aliases": [
         "raft"
-      ]
+      ],
+      "tooltip": "Prints sacrificial base layers beneath the part to improve adhesion on warped or tiny footprints."
     },
     {
       "key": "curr_bed_type",
@@ -1823,7 +1854,8 @@
           "value": "Engineering Plate",
           "label": "Engineering Plate"
         }
-      ]
+      ],
+      "tooltip": "Physical build plate installed on the printer \u2014 sets bed temperatures and Z-offset compensation."
     },
     {
       "key": "brim_type",
@@ -1866,7 +1898,8 @@
           "value": "painted",
           "label": "Painted"
         }
-      ]
+      ],
+      "tooltip": "Flat single-layer flange around the model base to prevent corners from warping or lifting."
     },
     {
       "key": "brim_width",
@@ -1887,7 +1920,8 @@
         "brim_type": {
           "ne": "no_brim"
         }
-      }
+      },
+      "tooltip": "Width of the adhesion brim extending outward from the part's first layer."
     },
     {
       "key": "brim_object_gap",
@@ -1908,7 +1942,8 @@
         "brim_type": {
           "ne": "no_brim"
         }
-      }
+      },
+      "tooltip": "Tiny gap between the brim and the part; larger gaps peel off cleaner with slightly less hold."
     },
     {
       "key": "skirt_loops",
@@ -1922,7 +1957,8 @@
       "step": 1,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Non-touching perimeter loops around the plate to prime nozzle pressure before layer 1."
     },
     {
       "key": "enable_prime_tower",
@@ -1937,7 +1973,8 @@
       "aliases": [
         "wipe tower",
         "purge tower"
-      ]
+      ],
+      "tooltip": "Sacrificial tower that stabilizes nozzle pressure and purges residual color after every filament swap."
     },
     {
       "key": "prime_tower_width",
@@ -1955,7 +1992,8 @@
       ],
       "depends_on": {
         "enable_prime_tower": "1"
-      }
+      },
+      "tooltip": "Width of the prime tower footprint on the build plate."
     },
     {
       "key": "prime_volume",
@@ -1973,7 +2011,8 @@
       ],
       "depends_on": {
         "enable_prime_tower": "1"
-      }
+      },
+      "tooltip": "Volume of filament extruded onto the prime tower per toolchange."
     },
     {
       "key": "prime_tower_brim_width",
@@ -2006,7 +2045,8 @@
       ],
       "aliases": [
         "purge into infill"
-      ]
+      ],
+      "tooltip": "Hides color-change purge inside sparse infill to reduce filament waste."
     },
     {
       "key": "flush_into_support",
@@ -2018,7 +2058,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Uses support structures to absorb color-change purge waste."
     },
     {
       "key": "flush_into_objects",
@@ -2029,7 +2070,8 @@
       "type": "bool",
       "scopes": [
         "object"
-      ]
+      ],
+      "tooltip": "Uses this entire object as a sacrificial purge sink (final color varies by layer)."
     },
     {
       "key": "flush_multiplier",
@@ -2043,7 +2085,8 @@
       "step": 0.1,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Global multiplier applied to all values in the flushing volumes matrix."
     },
     {
       "key": "flush_volumes_matrix",
@@ -2089,7 +2132,8 @@
           "value": "by object",
           "label": "By object"
         }
-      ]
+      ],
+      "tooltip": "By layer prints all parts together; By object finishes one part completely before starting the next."
     },
     {
       "key": "spiral_mode",
@@ -2104,7 +2148,8 @@
       ],
       "aliases": [
         "vase mode"
-      ]
+      ],
+      "tooltip": "Continuous single-wall spiral with no Z-seam for hollow vases and lampshades (1 part, 0% infill, 0 top layers)."
     },
     {
       "key": "timelapse_type",
@@ -2126,7 +2171,8 @@
           "value": "1",
           "label": "Smooth"
         }
-      ]
+      ],
+      "tooltip": "Traditional captures each layer in-place; Smooth parks the toolhead out of frame per layer (needs prime tower)."
     },
     {
       "key": "fuzzy_skin",
@@ -2161,7 +2207,8 @@
           "value": "all",
           "label": "All walls"
         }
-      ]
+      ],
+      "tooltip": "Adds controlled micro-jitter to outer walls for a textured, matte finish that hides layer lines."
     },
     {
       "key": "fuzzy_skin_thickness",
@@ -2183,7 +2230,8 @@
         "fuzzy_skin": {
           "ne": "none"
         }
-      }
+      },
+      "tooltip": "Maximum inward/outward amplitude of the fuzzy skin surface texture."
     },
     {
       "key": "fuzzy_skin_point_distance",
@@ -2205,7 +2253,8 @@
         "fuzzy_skin": {
           "ne": "none"
         }
-      }
+      },
+      "tooltip": "Spacing between jitter points along the wall \u2014 smaller creates finer grain."
     },
     {
       "key": "reduce_crossing_wall",
@@ -2217,7 +2266,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Routes travel moves inside the model footprint to reduce stringing and nozzle scars."
     },
     {
       "key": "reduce_infill_retraction",
@@ -2253,7 +2303,8 @@
           "value": "limited",
           "label": "Limited"
         }
-      ]
+      ],
+      "tooltip": "Prints a thin wall around the model to trap heat and block drafts when printing ABS/ASA."
     },
     {
       "key": "nozzle_temperature",
@@ -2273,7 +2324,8 @@
       "aliases": [
         "hotend temp",
         "print temp"
-      ]
+      ],
+      "tooltip": "Target hotend temperature during normal printing for each filament slot."
     },
     {
       "key": "nozzle_temperature_initial_layer",
@@ -2289,7 +2341,8 @@
       "step": 5,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Hotend temperature on layer 1 (often 5\u00b0C warmer for stronger bed adhesion)."
     },
     {
       "key": "textured_plate_temp",
@@ -2308,7 +2361,8 @@
       ],
       "aliases": [
         "bed temp"
-      ]
+      ],
+      "tooltip": "Heated bed temperature when printing on a Textured PEI Plate."
     },
     {
       "key": "textured_plate_temp_initial_layer",
@@ -2340,7 +2394,8 @@
       "step": 5,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Heated bed temperature when printing on a Smooth PEI / High Temp Plate."
     },
     {
       "key": "cool_plate_temp",
@@ -2356,7 +2411,8 @@
       "step": 5,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Heated bed temperature when printing on a Cool or SuperTack Plate."
     },
     {
       "key": "chamber_temperature",
@@ -2375,7 +2431,8 @@
       ],
       "printer_requires": {
         "chamber_heater": true
-      }
+      },
+      "tooltip": "Active chamber heater target temperature for warp-prone engineering filaments."
     },
     {
       "key": "filament_flow_ratio",
@@ -2394,7 +2451,8 @@
       "aliases": [
         "extrusion multiplier",
         "flow"
-      ]
+      ],
+      "tooltip": "Extrusion multiplier calibrating exact filament flow (1.00 = 100%)."
     },
     {
       "key": "filament_max_volumetric_speed",
@@ -2410,7 +2468,8 @@
       "step": 1,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Maximum melt flow rate in mm\u00b3/s \u2014 caps print speed so the hotend never under-extrudes."
     },
     {
       "key": "fan_min_speed",
@@ -2426,7 +2485,8 @@
       "step": 10,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Baseline part-cooling fan speed percentage on normal layers."
     },
     {
       "key": "fan_max_speed",
@@ -2442,7 +2502,8 @@
       "step": 10,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Maximum part-cooling fan speed on short layers and steep overhangs."
     },
     {
       "key": "additional_cooling_fan_speed",
@@ -2458,7 +2519,8 @@
       "step": 10,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Auxiliary side blower fan speed percentage (useful for fast PLA printing)."
     },
     {
       "key": "close_fan_the_first_x_layers",
@@ -2505,7 +2567,8 @@
       "step": 0.2,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Installed nozzle orifice diameter in mm."
     },
     {
       "key": "retraction_length",
@@ -2521,7 +2584,8 @@
       "step": 0.1,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Length of filament pulled back before travel moves to prevent stringing."
     },
     {
       "key": "z_hop",
@@ -2537,7 +2601,8 @@
       "step": 0.1,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Vertical lift of the nozzle during travel moves to avoid dragging across printed surfaces."
     },
     {
       "key": "retraction_speed",
@@ -2553,7 +2618,8 @@
       "step": 5,
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Speed at which filament retracts before travel moves."
     },
     {
       "key": "nozzle_type",
@@ -2578,7 +2644,8 @@
           "value": "brass",
           "label": "Brass"
         }
-      ]
+      ],
+      "tooltip": "Nozzle material (Hardened Steel is required for carbon-fiber, glass-fiber, and glow filaments)."
     },
     {
       "key": "machine_start_gcode",
@@ -2592,7 +2659,8 @@
       ],
       "aliases": [
         "start gcode"
-      ]
+      ],
+      "tooltip": "Custom G-code sequence executed once at the start of every print (homing, priming, leveling)."
     },
     {
       "key": "machine_end_gcode",
@@ -2606,7 +2674,8 @@
       ],
       "aliases": [
         "end gcode"
-      ]
+      ],
+      "tooltip": "Custom G-code sequence executed once when a print finishes (retract, cool down, present bed)."
     },
     {
       "key": "layer_change_gcode",
@@ -2642,501 +2711,6 @@
       ]
     },
     {
-      "key": "Bambu Lab H2C 0.6 nozzle",
-      "label": "Bambu Lab H2C 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2C 0.8 nozzle",
-      "label": "Bambu Lab H2C 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2D 0.4 nozzle",
-      "label": "Bambu Lab H2D 0.4 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2D 0.6 nozzle",
-      "label": "Bambu Lab H2D 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2D 0.8 nozzle",
-      "label": "Bambu Lab H2D 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2D Pro 0.6 nozzle",
-      "label": "Bambu Lab H2D Pro 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2D Pro 0.8 nozzle",
-      "label": "Bambu Lab H2D Pro 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2S 0.6 nozzle",
-      "label": "Bambu Lab H2S 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab H2S 0.8 nozzle",
-      "label": "Bambu Lab H2S 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P1P 0.4 nozzle",
-      "label": "Bambu Lab P1P 0.4 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P1P 0.6 nozzle",
-      "label": "Bambu Lab P1P 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P1P 0.8 nozzle",
-      "label": "Bambu Lab P1P 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P1S 0.4 nozzle",
-      "label": "Bambu Lab P1S 0.4 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P1S 0.6 nozzle",
-      "label": "Bambu Lab P1S 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P2S 0.6 nozzle",
-      "label": "Bambu Lab P2S 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab P2S 0.8 nozzle",
-      "label": "Bambu Lab P2S 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X1 0.4 nozzle",
-      "label": "Bambu Lab X1 0.4 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X1 0.6 nozzle",
-      "label": "Bambu Lab X1 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X1 0.8 nozzle",
-      "label": "Bambu Lab X1 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X1 Carbon 0.6 nozzle",
-      "label": "Bambu Lab X1 Carbon 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X1 Carbon 0.8 nozzle",
-      "label": "Bambu Lab X1 Carbon 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X2D 0.6 nozzle",
-      "label": "Bambu Lab X2D 0.6 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "Bambu Lab X2D 0.8 nozzle",
-      "label": "Bambu Lab X2D 0.8 nozzle",
-      "tab": "filament",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM003",
-      "label": "GM003",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM004",
-      "label": "GM004",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM005",
-      "label": "GM005",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM006",
-      "label": "GM006",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM007",
-      "label": "GM007",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM009",
-      "label": "GM009",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM011",
-      "label": "GM011",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM012",
-      "label": "GM012",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM013",
-      "label": "GM013",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM014",
-      "label": "GM014",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM016",
-      "label": "GM016",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM018",
-      "label": "GM018",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM033",
-      "label": "GM033",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM035",
-      "label": "GM035",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM036",
-      "label": "GM036",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM039",
-      "label": "GM039",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM040",
-      "label": "GM040",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM043",
-      "label": "GM043",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM044",
-      "label": "GM044",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM048",
-      "label": "GM048",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM053",
-      "label": "GM053",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "GM054",
-      "label": "GM054",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "activate_air_filtration",
       "label": "Activate air filtration",
       "tab": "filament",
@@ -3162,94 +2736,6 @@
       "unit": "mm/s"
     },
     {
-      "key": "ams_filament_load_time_ams",
-      "label": "AMS filament load time ams",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "ams_filament_load_time_ams_lite",
-      "label": "AMS filament load time ams lite",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "ams_filament_load_time_n3f_s",
-      "label": "AMS filament load time n3f s",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "ams_filament_unload_time_ams",
-      "label": "AMS filament unload time ams",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "ams_filament_unload_time_ams_lite",
-      "label": "AMS filament unload time ams lite",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "ams_filament_unload_time_n3f_s",
-      "label": "AMS filament unload time n3f s",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "aux_fan_independent_control",
-      "label": "Aux fan independent control",
-      "tab": "printer",
-      "group": "Cooling",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "aux_fan_standard_side",
-      "label": "Aux fan standard side",
-      "tab": "printer",
-      "group": "Cooling",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "auxiliary_fan",
       "label": "Auxiliary fan",
       "tab": "printer",
@@ -3272,18 +2758,6 @@
       ]
     },
     {
-      "key": "bed_heat_soak_area",
-      "label": "Bed heat soak area",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
       "key": "bed_temperature_formula",
       "label": "Bed temperature formula",
       "tab": "printer",
@@ -3302,18 +2776,8 @@
           "value": "by_highest_temp",
           "label": "By highest temp"
         }
-      ]
-    },
-    {
-      "key": "bed_texture",
-      "label": "Bed texture",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
+      ],
+      "tooltip": "How multi-filament prints choose bed temperature (Highest temp vs First filament)."
     },
     {
       "key": "bottom_color_penetration_layers",
@@ -3324,7 +2788,8 @@
       "type": "int",
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Number of layers a painted bottom-surface color penetrates upward for crisp opacity."
     },
     {
       "key": "bottom_surface_density",
@@ -3339,53 +2804,6 @@
       ]
     },
     {
-      "key": "bottom_texture_end_name",
-      "label": "Bottom texture end name",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "bottom_texture_rect_longer",
-      "label": "Bottom texture rect longer",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "enum",
-      "scopes": [
-        "project"
-      ],
-      "enum_options": [
-        {
-          "value": "1.5,-10,327,7.7",
-          "label": "1.5,-10,327,7.7"
-        },
-        {
-          "value": "40,-14.5,260,8",
-          "label": "40,-14.5,260,8"
-        },
-        {
-          "value": "45, -14.5, 240, 8",
-          "label": "45, -14.5, 240, 8"
-        }
-      ]
-    },
-    {
-      "key": "bottom_texture_rect_longer_ignore_list",
-      "label": "Bottom texture rect longer ignore list",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "bridge_no_support",
       "label": "Bridge no support",
       "tab": "support",
@@ -3396,19 +2814,6 @@
         "project",
         "object"
       ]
-    },
-    {
-      "key": "chamber_temperatures",
-      "label": "Chamber temperatures",
-      "tab": "filament",
-      "group": "Temperature",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int",
-      "unit": "\u00b0C"
     },
     {
       "key": "circle_compensation_manual_offset",
@@ -3460,18 +2865,6 @@
       "elem_type": "int"
     },
     {
-      "key": "combinations",
-      "label": "Combinations",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
       "key": "complete_print_exhaust_fan_speed",
       "label": "Complete print exhaust fan speed",
       "tab": "filament",
@@ -3498,17 +2891,6 @@
       "unit": "\u00b0C"
     },
     {
-      "key": "cooling_filter_enabled",
-      "label": "Cooling filter enabled",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "cooling_perimeter_transition_distance",
       "label": "Cooling perimeter transition distance",
       "tab": "filament",
@@ -3532,134 +2914,6 @@
         "project"
       ],
       "elem_type": "string"
-    },
-    {
-      "key": "counter_coef_1",
-      "label": "Counter coef 1",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "counter_coef_2",
-      "label": "Counter coef 2",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "counter_coef_3",
-      "label": "Counter coef 3",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "counter_limit_max",
-      "label": "Counter limit max",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "counter_limit_min",
-      "label": "Counter limit min",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "data",
-      "label": "Data",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "default_ams_type",
-      "label": "Default ams type",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "default_bed_type",
-      "label": "Default bed type",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "default_materials",
-      "label": "Default materials",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "default_nozzle_volume_type",
-      "label": "Default nozzle volume type",
-      "tab": "printer",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "default_print_profile",
-      "label": "Default print profile",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "deretract_speed_extruder_change",
@@ -3698,18 +2952,6 @@
         "project",
         "object"
       ]
-    },
-    {
-      "key": "diameter_limit",
-      "label": "Diameter limit",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
     },
     {
       "key": "during_print_exhaust_fan_speed",
@@ -3759,7 +3001,8 @@
       "type": "bool",
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Interlocks perimeter walls into the sparse infill for stronger shear bonding."
     },
     {
       "key": "enable_circle_compensation",
@@ -3806,7 +3049,8 @@
       "type": "bool",
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Allows sub-layer color blending on supported multi-material extruders."
     },
     {
       "key": "enable_overhang_speed",
@@ -3820,17 +3064,6 @@
       ],
       "unit": "mm/s",
       "is_list": true
-    },
-    {
-      "key": "enable_pre_heating",
-      "label": "Enable pre heating",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "enable_support_ironing",
@@ -3952,66 +3185,6 @@
       "unit": "mm"
     },
     {
-      "key": "extruder_height_gap",
-      "label": "Extruder height gap",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "float",
-      "scopes": [
-        "project"
-      ],
-      "unit": "mm"
-    },
-    {
-      "key": "extruder_max_nozzle_count",
-      "label": "Extruder max nozzle count",
-      "tab": "printer",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "extruder_printable_height",
-      "label": "Extruder printable height",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int",
-      "unit": "mm"
-    },
-    {
-      "key": "extruder_type",
-      "label": "Extruder type",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "family",
-      "label": "Family",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "fan_cooling_layer_time",
       "label": "Fan cooling layer time",
       "tab": "filament",
@@ -4022,46 +3195,6 @@
         "project"
       ],
       "elem_type": "int"
-    },
-    {
-      "key": "fan_direction",
-      "label": "Fan direction",
-      "tab": "printer",
-      "group": "Cooling",
-      "tier": "advanced",
-      "type": "enum",
-      "scopes": [
-        "project"
-      ],
-      "enum_options": [
-        {
-          "value": "both",
-          "label": "Both"
-        },
-        {
-          "value": "left",
-          "label": "Left"
-        },
-        {
-          "value": "right",
-          "label": "Right"
-        },
-        {
-          "value": "undefine",
-          "label": "Undefine"
-        }
-      ]
-    },
-    {
-      "key": "farthest_point_timelapse",
-      "label": "Farthest point timelapse",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "filament_adaptive_volumetric_speed",
@@ -4075,18 +3208,6 @@
       ],
       "elem_type": "int",
       "unit": "mm/s"
-    },
-    {
-      "key": "filament_adhesiveness_category",
-      "label": "Filament adhesiveness category",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
     },
     {
       "key": "filament_bridge_speed",
@@ -4126,17 +3247,6 @@
       ],
       "elem_type": "int",
       "unit": "mm"
-    },
-    {
-      "key": "filament_contact_safe",
-      "label": "Filament contact safe",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "filament_cooling_before_tower",
@@ -4186,31 +3296,6 @@
       ],
       "elem_type": "string",
       "unit": "mm/s"
-    },
-    {
-      "key": "filament_dev_ams_drying_ams_limitations",
-      "label": "Filament dev ams drying ams limitations",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "filament_dev_ams_drying_heat_distortion_temperature",
-      "label": "Filament dev ams drying heat distortion temperature",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float",
-      "unit": "\u00b0C"
     },
     {
       "key": "filament_dev_ams_drying_temperature",
@@ -4263,32 +3348,6 @@
       "elem_type": "float"
     },
     {
-      "key": "filament_dev_drying_cooling_temperature",
-      "label": "Filament dev drying cooling temperature",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float",
-      "unit": "\u00b0C"
-    },
-    {
-      "key": "filament_dev_drying_softening_temperature",
-      "label": "Filament dev drying softening temperature",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float",
-      "unit": "\u00b0C"
-    },
-    {
       "key": "filament_diameter",
       "label": "Filament diameter",
       "tab": "filament",
@@ -4299,17 +3358,6 @@
         "project"
       ],
       "elem_type": "float"
-    },
-    {
-      "key": "filament_emission_safe",
-      "label": "Filament emission safe",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "filament_enable_overhang_speed",
@@ -4335,42 +3383,6 @@
         "project"
       ],
       "is_list": true
-    },
-    {
-      "key": "filament_extruder_compatibility",
-      "label": "Filament extruder compatibility",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "filament_extruder_id",
-      "label": "Filament extruder id",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "filament_extruder_variant",
-      "label": "Filament extruder variant",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
     },
     {
       "key": "filament_flush_temp",
@@ -4423,29 +3435,6 @@
       ]
     },
     {
-      "key": "filament_ingredients_safe",
-      "label": "Filament ingredients safe",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "filament_is_support",
-      "label": "Filament is support",
-      "tab": "filament",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
       "key": "filament_long_retractions_when_cut",
       "label": "Filament long retractions when cut",
       "tab": "filament",
@@ -4462,18 +3451,6 @@
       "label": "Filament long retractions when ec",
       "tab": "filament",
       "group": "Extruder",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "filament_metal_stickiness",
-      "label": "Filament metal stickiness",
-      "tab": "filament",
-      "group": "Filament",
       "tier": "advanced",
       "type": "per_filament_array",
       "scopes": [
@@ -4610,19 +3587,6 @@
       "unit": "\u00b0C"
     },
     {
-      "key": "filament_prime_tower_speed_factor_curve",
-      "label": "Filament prime tower speed factor curve",
-      "tab": "filament",
-      "group": "Prime tower",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string",
-      "unit": "mm/s"
-    },
-    {
       "key": "filament_prime_volume",
       "label": "Filament prime volume",
       "tab": "filament",
@@ -4637,18 +3601,6 @@
     {
       "key": "filament_prime_volume_nc",
       "label": "Filament prime volume nc",
-      "tab": "filament",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "filament_printable",
-      "label": "Filament printable",
       "tab": "filament",
       "group": "Filament",
       "tier": "advanced",
@@ -4934,18 +3886,6 @@
       "is_list": true
     },
     {
-      "key": "filament_support_printable",
-      "label": "Filament support printable",
-      "tab": "filament",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
       "key": "filament_tower_interface_pre_extrusion_dist",
       "label": "Filament tower interface pre extrusion dist",
       "tab": "filament",
@@ -5079,20 +4019,8 @@
       "type": "bool",
       "scopes": [
         "project"
-      ]
-    },
-    {
-      "key": "fins_extrude_safe_temp",
-      "label": "Fins extrude safe temp",
-      "tab": "filament",
-      "group": "Temperature",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
       ],
-      "elem_type": "int",
-      "unit": "\u00b0C"
+      "tooltip": "Prints multiple parallel lines when filling narrow gaps between perimeters."
     },
     {
       "key": "first_x_layer_fan_speed",
@@ -5143,7 +4071,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Applies fuzzy skin texture to the first layer as well (off keeps bed adhesion clean)."
     },
     {
       "key": "fuzzy_skin_mode",
@@ -5155,7 +4084,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Displacement style used to perturb walls when fuzzy skin is active."
     },
     {
       "key": "fuzzy_skin_noise_type",
@@ -5167,7 +4097,8 @@
       "scopes": [
         "project",
         "object"
-      ]
+      ],
+      "tooltip": "Noise function (Classic, Perlin, Billow, etc.) controlling the texture pattern."
     },
     {
       "key": "fuzzy_skin_octaves",
@@ -5206,124 +4137,6 @@
       ]
     },
     {
-      "key": "gcode_flavor",
-      "label": "G-code flavor",
-      "tab": "printer",
-      "group": "Machine G-code",
-      "tier": "advanced",
-      "type": "code",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "grab_length",
-      "label": "Grab length",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float",
-      "unit": "mm"
-    },
-    {
-      "key": "group_algo_with_time",
-      "label": "Group algo with time",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "handle_hotend_as_extruder",
-      "label": "Handle hotend as extruder",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "head_wrap_detect_zone",
-      "label": "Head wrap detect zone",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "hole_coef_1",
-      "label": "Hole coef 1",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "hole_coef_2",
-      "label": "Hole coef 2",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "hole_coef_3",
-      "label": "Hole coef 3",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "hole_limit_max",
-      "label": "Hole limit max",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "hole_limit_min",
-      "label": "Hole limit min",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
       "key": "hot_plate_temp_initial_layer",
       "label": "Hot plate temp initial layer",
       "tab": "filament",
@@ -5335,65 +4148,6 @@
       ],
       "elem_type": "int",
       "unit": "\u00b0C"
-    },
-    {
-      "key": "hotend_cooling_rate",
-      "label": "Hotend cooling rate",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "hotend_cooling_rate_on_rack",
-      "label": "Hotend cooling rate on rack",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "hotend_heating_rate",
-      "label": "Hotend heating rate",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
-    },
-    {
-      "key": "image_bed_type",
-      "label": "Image bed type",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "impact_strength_z",
-      "label": "Impact strength z",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
     },
     {
       "key": "infill_instead_top_bottom_surfaces",
@@ -5586,28 +4340,6 @@
       "elem_type": "int"
     },
     {
-      "key": "machine_bed_mass_Y",
-      "label": "Machine bed mass Y",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "machine_hotend_change_time",
-      "label": "Machine hotend change time",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "machine_max_acceleration_e",
       "label": "Machine max acceleration e",
       "tab": "printer",
@@ -5699,17 +4431,6 @@
       "unit": "mm/s\u00b2"
     },
     {
-      "key": "machine_max_force_Y",
-      "label": "Machine max force Y",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "machine_max_jerk_e",
       "label": "Machine max jerk e",
       "tab": "printer",
@@ -5756,17 +4477,6 @@
         "project"
       ],
       "elem_type": "int"
-    },
-    {
-      "key": "machine_max_printed_mass",
-      "label": "Machine max printed mass",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "machine_max_speed_e",
@@ -5856,50 +4566,6 @@
       ]
     },
     {
-      "key": "machine_prepare_compensation_time",
-      "label": "Machine prepare compensation time",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "machine_switch_extruder_time",
-      "label": "Machine switch extruder time",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "float",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "machine_tech",
-      "label": "Machine tech",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "master_extruder_id",
-      "label": "Master extruder id",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "max_bridge_length",
       "label": "Max bridge length",
       "tab": "quality",
@@ -5935,17 +4601,6 @@
         "project"
       ],
       "unit": "mm"
-    },
-    {
-      "key": "middle_texture_rect",
-      "label": "Middle texture rect",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "min_layer_height",
@@ -6008,41 +4663,6 @@
       "elem_type": "int"
     },
     {
-      "key": "not_support_bed_type",
-      "label": "Not support bed type",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "nozzle_flush_dataset",
-      "label": "Nozzle flush dataset",
-      "tab": "printer",
-      "group": "Flush options",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "nozzle_height",
-      "label": "Nozzle height",
-      "tab": "printer",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "float",
-      "scopes": [
-        "project"
-      ],
-      "unit": "mm"
-    },
-    {
       "key": "nozzle_temperature_range_high",
       "label": "Nozzle temperature range high",
       "tab": "filament",
@@ -6067,18 +4687,6 @@
       ],
       "elem_type": "int",
       "unit": "\u00b0C"
-    },
-    {
-      "key": "nozzle_volume",
-      "label": "Nozzle volume",
-      "tab": "printer",
-      "group": "Extruder",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "float"
     },
     {
       "key": "only_one_wall_top",
@@ -6179,29 +4787,6 @@
       ],
       "elem_type": "int",
       "unit": "mm/s"
-    },
-    {
-      "key": "param_sets",
-      "label": "Param sets",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "physical_extruder_map",
-      "label": "Physical extruder map",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
     },
     {
       "key": "pre_start_fan_time",
@@ -6484,121 +5069,6 @@
       "unit": "mm/s"
     },
     {
-      "key": "print_extruder_id",
-      "label": "Print extruder id",
-      "tab": "others",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ],
-      "is_list": true
-    },
-    {
-      "key": "print_extruder_variant",
-      "label": "Print extruder variant",
-      "tab": "others",
-      "group": "General",
-      "tier": "advanced",
-      "type": "enum",
-      "scopes": [
-        "project"
-      ],
-      "enum_options": [
-        {
-          "value": "Bowden E3D High Flow",
-          "label": "Bowden E3D High Flow"
-        },
-        {
-          "value": "Bowden High Flow",
-          "label": "Bowden High Flow"
-        },
-        {
-          "value": "Bowden Standard",
-          "label": "Bowden Standard"
-        },
-        {
-          "value": "Direct Drive E3D High Flow",
-          "label": "Direct Drive E3D High Flow"
-        },
-        {
-          "value": "Direct Drive High Flow",
-          "label": "Direct Drive High Flow"
-        },
-        {
-          "value": "Direct Drive Standard",
-          "label": "Direct Drive Standard"
-        },
-        {
-          "value": "Direct Drive TPU High Flow",
-          "label": "Direct Drive TPU High Flow"
-        },
-        {
-          "value": "Direct Drive TPU285",
-          "label": "Direct Drive TPU285"
-        }
-      ],
-      "is_list": true
-    },
-    {
-      "key": "print_in_clockwise",
-      "label": "Print in clockwise",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "printer_extruder_id",
-      "label": "Printer extruder id",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "int"
-    },
-    {
-      "key": "printer_extruder_variant",
-      "label": "Printer extruder variant",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "printer_technology",
-      "label": "Printer technology",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "printer_variant",
-      "label": "Printer variant",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "float",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "reduce_fan_stop_start_freq",
       "label": "Reduce fan stop start freq",
       "tab": "filament",
@@ -6632,17 +5102,6 @@
         "project"
       ],
       "elem_type": "int"
-    },
-    {
-      "key": "resource_bind_name",
-      "label": "Resource bind name",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
     },
     {
       "key": "retract_before_wipe",
@@ -6768,18 +5227,6 @@
       "elem_type": "int"
     },
     {
-      "key": "right_icon_offset_bed",
-      "label": "Right icon offset bed",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ],
-      "unit": "mm"
-    },
-    {
       "key": "scan_first_layer",
       "label": "Scan first layer",
       "tab": "printer",
@@ -6842,17 +5289,6 @@
     {
       "key": "silent_mode",
       "label": "Silent mode",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "single_extruder_multi_material",
-      "label": "Single extruder multi material",
       "tab": "printer",
       "group": "General",
       "tier": "advanced",
@@ -6942,7 +5378,8 @@
       "scopes": [
         "project"
       ],
-      "unit": "mm"
+      "unit": "mm",
+      "tooltip": "Number of layers tall the skirt is printed."
     },
     {
       "key": "skirt_per_object",
@@ -7194,17 +5631,6 @@
       "unit": "\u00b0C"
     },
     {
-      "key": "support_air_filtration",
-      "label": "Support air filtration",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "support_base_pattern",
       "label": "Support base pattern",
       "tab": "support",
@@ -7229,29 +5655,6 @@
       ]
     },
     {
-      "key": "support_chamber_temp_control",
-      "label": "Support chamber temp control",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
-      ],
-      "unit": "\u00b0C"
-    },
-    {
-      "key": "support_cooling_filter",
-      "label": "Support cooling filter",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "support_expansion",
       "label": "Support expansion",
       "tab": "support",
@@ -7261,17 +5664,6 @@
       "scopes": [
         "project",
         "object"
-      ]
-    },
-    {
-      "key": "support_fast_purge_mode",
-      "label": "Support fast purge mode",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
       ]
     },
     {
@@ -7399,43 +5791,10 @@
       "unit": "mm/s"
     },
     {
-      "key": "support_object_skip_flush",
-      "label": "Support object skip flush",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "support_side_panel_fan",
-      "label": "Support side panel fan",
-      "tab": "printer",
-      "group": "Support",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "symmetric_infill_y_axis",
       "label": "Symmetric infill y axis",
       "tab": "strength",
       "group": "Sparse infill",
-      "tier": "advanced",
-      "type": "bool",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "sync_auxiliary_fan_to_second_fan",
-      "label": "Sync auxiliary fan to second fan",
-      "tab": "printer",
-      "group": "Cooling",
       "tier": "advanced",
       "type": "bool",
       "scopes": [
@@ -7475,7 +5834,8 @@
       "type": "int",
       "scopes": [
         "project"
-      ]
+      ],
+      "tooltip": "Number of layers a painted top-surface color penetrates downward to prevent color bleed-through."
     },
     {
       "key": "top_solid_infill_flow_ratio",
@@ -7513,17 +5873,6 @@
       "scopes": [
         "project",
         "object"
-      ]
-    },
-    {
-      "key": "total",
-      "label": "Total",
-      "tab": "filament",
-      "group": "General",
-      "tier": "advanced",
-      "type": "int",
-      "scopes": [
-        "project"
       ]
     },
     {
@@ -7566,63 +5915,6 @@
       "is_list": true
     },
     {
-      "key": "unprintable_filament_types",
-      "label": "Unprintable filament types",
-      "tab": "printer",
-      "group": "Filament",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "upward_compatible_machine",
-      "label": "Upward compatible machine",
-      "tab": "printer",
-      "group": "Machine limits",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
-    },
-    {
-      "key": "url",
-      "label": "Url",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "use_double_extruder_default_texture",
-      "label": "Use double extruder default texture",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
-      "key": "use_rect_grid",
-      "label": "Use rect grid",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "string",
-      "scopes": [
-        "project"
-      ]
-    },
-    {
       "key": "vertical_shell_speed",
       "label": "Vertical shell speed",
       "tab": "speed",
@@ -7634,19 +5926,6 @@
       ],
       "unit": "%",
       "is_list": true
-    },
-    {
-      "key": "volumetric_speed_coefficients",
-      "label": "Volumetric speed coefficients",
-      "tab": "filament",
-      "group": "Other layers",
-      "tier": "advanced",
-      "type": "per_filament_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string",
-      "unit": "mm/s"
     },
     {
       "key": "wall_filament",
@@ -7718,18 +5997,6 @@
       "scopes": [
         "project"
       ]
-    },
-    {
-      "key": "wrapping_exclude_area",
-      "label": "Wrapping exclude area",
-      "tab": "printer",
-      "group": "General",
-      "tier": "advanced",
-      "type": "per_extruder_array",
-      "scopes": [
-        "project"
-      ],
-      "elem_type": "string"
     },
     {
       "key": "z_direction_outwall_speed_continuous",

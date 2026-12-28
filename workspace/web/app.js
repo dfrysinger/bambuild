@@ -3483,6 +3483,16 @@ settingsUI = createSettingsUI({
       view.frameSelection(true);
     }
   },
+  onSelectPlate: async (plateNum) => {
+    const targetPl = (state?.plates || []).find((pl) => Number(pl.plate_num) === Number(plateNum));
+    if (!targetPl || targetPl.id === state?.active_plate_id) return;
+    try {
+      const res = await apiPost('/api/plates/select', { plate_id: targetPl.id });
+      if (res?.state) applyRemoteState(res.state);
+    } catch (err) {
+      toast(`Failed to switch plate: ${err.message}`, 2000);
+    }
+  },
 });
 settingsUI.bindEvents();
 $('file-label')?.addEventListener('click', () => {

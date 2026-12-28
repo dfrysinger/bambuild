@@ -73,7 +73,8 @@ function renderNumberWidget(field, val) {
   const minAttr = field.min != null ? ` min="${escHtml(field.min)}"` : '';
   const maxAttr = field.max != null ? ` max="${escHtml(field.max)}"` : '';
   const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}</span>` : '';
-  const display = normalizeScalar(val);
+  const rawDisp = normalizeScalar(val).trim();
+  const display = rawDisp.endsWith('%') ? rawDisp.slice(0, -1).trim() : rawDisp;
   return (
     `<div class="ss-num-wrap">`
     + `<button type="button" class="ss-step-btn" data-step-dir="-1" data-key="${escHtml(field.key)}" data-step="${escHtml(step)}" data-int="${isInt ? '1' : '0'}" aria-label="Decrease">−</button>`
@@ -101,7 +102,8 @@ function renderPercentWidget(field, val) {
 }
 
 function renderFloatOrPercentWidget(field, val) {
-  const display = normalizeScalar(val);
+  const rawDisp = normalizeScalar(val).trim();
+  const display = rawDisp.endsWith('%') ? rawDisp.slice(0, -1).trim() : rawDisp;
   const unit = field.unit ? `<span class="ss-unit">${escHtml(field.unit)}/%</span>` : '';
   return (
     `<div class="ss-fop-wrap">`

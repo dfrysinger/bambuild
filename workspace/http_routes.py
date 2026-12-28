@@ -863,6 +863,26 @@ class Handler(BaseHTTPRequestHandler):
             sc_q = (qs.get("scope", [""])[0] or "").strip() or None
             self._send_json(200, hub.get_slicer_schema(plate_id=pl_id, printer_id=pr_id, scope=sc_q))
             return
+        if p.startswith("/api/slicer/help-media/"):
+            from workspace import slicer_catalog as _sc
+            key_raw = urllib.parse.unquote(p[len("/api/slicer/help-media/"):]).strip()
+            media_path, mime = _sc.resolve_help_media_path(key_raw)
+            if not media_path or not mime:
+                self._send_json(404, {"ok": False, "error": "help media not found"})
+                return
+            try:
+                with open(media_path, "rb") as fh:
+                    blob = fh.read()
+            except OSError:
+                self._send_json(404, {"ok": False, "error": "help media unreadable"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(blob)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(blob)
+            return
         if p == "/api/slicer/state":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             oid_q = (qs.get("object_id", [""])[0] or "").strip() or None

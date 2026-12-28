@@ -149,6 +149,7 @@ export function createSettingsUI({
   onStartSlice,
   onStateUpdated,
   onFocusObject,
+  onSelectPlate,
 }) {
   let schema = null;
   let schemaKey = '';
@@ -163,6 +164,9 @@ export function createSettingsUI({
   let codeModalField = null;
   let codeModalTarget = null;
   let codeModalRowId = null;
+  const expandedHelpRows = new Set(); // rowIds with open help accordion
+  let pendingJumpRowId = null;
+  let pendingJumpKey = null;
 
   // Session-level change tracking since last slice (for Cancel / Revert)
   let sessionProjectSig = '';
@@ -1121,6 +1125,37 @@ export function createSettingsUI({
     $('slicer-code-modal')?.classList.add('hidden');
   }
 
+  function renderHelpAccordionHtml(f, target, { showJumpBtn = false } = {}) {
+    const scopeNames = (Array.isArray(f.scopes) ? f.scopes : ['project']).map((s) => (
+      s === 'object' ? 'Part' : (s === 'part' ? 'Sub-part' : `${s[0].toUpperCase()}${s.slice(1)}`)
+    ));
+    const rangeBits = [];
+    if (f.min != null && f.max != null) rangeBits.push(`${f.min}–${f.max}${f.unit ? ` ${f.unit}` : ''}`);
+    else if (f.unit) rangeBits.push(f.unit);
+    rangeBits.push(scopeNames.join(', '));
+    const tabLbl = tabLabelById.get(f.tab) || f.tab || '';
+    const desc = f.tooltip || `${f.tier === 'advanced' ? 'Advanced' : 'Standard'} slicer setting in ${tabLbl}${f.group ? ` › ${f.group}` : ''}.`;
+    const mediaHtml = f.help_media
+      ? `<div class="ss-help-media"><img class="ss-help-img" src="${escHtml(f.help_media)}" alt="${escHtml(f.label)}" loading="lazy" /></div>`
+      : '';
+    const jumpLabel = target.scope === 'plate' ? 'Plate' : (tabLbl || 'Context');
+    const jumpBtn = showJumpBtn
+      ? `<button type="button" class="ss-help-jump" data-jump-key="${escHtml(f.key)}">Open in ${escHtml(jumpLabel)} ↗</button>`
+      : '';
+    const wikiUrl = `https://wiki.bambulab.com/en/search?q=${encodeURIComponent(f.label || f.key)}`;
+    return (
+      `<div class="ss-help-body">`
+      + `<p class="ss-help-desc">${escHtml(desc)}</p>`
+      + mediaHtml
+      + `<div class="ss-help-foot">`
+      + `<code class="ss-help-key">${escHtml(f.key)}</code>`
+      + `<span class="ss-help-meta">${escHtml(rangeBits.join(' · '))}</span>`
+      + `<span class="ss-help-links">${jumpBtn}<a class="ss-help-wiki" href="${escHtml(wikiUrl)}" target="_blank" rel="noopener noreferrer">Wiki ↗</a></span>`
+      + `</div>`
+      + `</div>`
+    );
+  }
+
   function renderRowHtml(f, target, { showContextTag = false, contextTag = '', showChildBadges = true } = {}) {
     const widgetCtx = {
       filaments: slicerState.filaments || [],
@@ -1132,12 +1167,14 @@ export function createSettingsUI({
     const fullW = isFullWidthWidget(f);
     const rowId = makeRowId(target, f.key);
     const isSessionEdited = sessionEdits.has(rowId);
+    const helpOpen = expandedHelpRows.has(rowId);
+    const hasMedia = Boolean(f.help_media);
 
     const childList = (showChildBadges && target.scope !== 'object' && target.scope !== 'part' && slicerState.child_overrides?.[f.key])
       ? slicerState.child_overrides[f.key].filter((c) => (target.scope === 'project' ? true : c.scope !== 'plate'))
       : [];
     const childBadge = childList.length
-      ? `<button type="button" class="ss-child-pill" data-child-oid="${escHtml(childList[0].object_id || '')}" title="${escHtml(childList.map((c) => `${c.name}: ${c.value}`).join(', '))}">${childList.length} ${childList.length === 1 ? 'override' : 'overrides'}</button>`
+      ? `<button type="button" class="ss-child-pill" data-child-key="${escHtml(f.key)}" data-child-label="${escHtml(f.label || f.key)}" title="Show all ${childList.length} overrides in Mod view (${escHtml(childList.map((c) => `${c.name}: ${c.value}`).join(', '))})">${childList.length} ${childList.length === 1 ? 'override' : 'overrides'} ↗</button>`
       : '';
     const revRec = !mod ? revertedRows.get(rowId) : null;
     const resetOrUndoBtn = mod
@@ -1146,27 +1183,39 @@ export function createSettingsUI({
         ? `<button type="button" class="ss-undo-btn" data-undo-row-id="${escHtml(rowId)}" title="Restore previous value">Undo</button>`
         : '');
     const ctxText = contextTag || (showContextTag ? (tabLabelById.get(f.tab) || f.tab || '') : '');
-    const ctxBadge = ctxText ? `<span class="ss-ctx-tag">${escHtml(ctxText)}</span>` : '';
-    const tip = f.tooltip ? ` title="${escHtml(f.tooltip)}"` : '';
+    const ctxBadge = ctxText
+      ? (showContextTag
+        ? `<button type="button" class="ss-ctx-tag ss-ctx-jump" data-jump-key="${escHtml(f.key)}" title="Jump to ${escHtml(f.label)} in ${escHtml(ctxText)}">${escHtml(ctxText)} ↗</button>`
+        : `<span class="ss-ctx-tag">${escHtml(ctxText)}</span>`)
+      : '';
 
     const dataAttrs = (
       ` data-row-id="${escHtml(rowId)}"`
+      + ` data-row-key="${escHtml(f.key)}"`
       + ` data-row-scope="${escHtml(target.scope)}"`
       + (target.plate_num != null ? ` data-row-plate-num="${escHtml(target.plate_num)}"` : '')
       + (target.object_id != null ? ` data-row-oid="${escHtml(target.object_id)}"` : '')
       + (target.part_id != null ? ` data-row-pid="${escHtml(target.part_id)}"` : '')
+      + (showContextTag ? ' data-row-ctx="1"' : '')
     );
 
+    const helpHint = `<span class="ss-help-chev${hasMedia ? ' has-media' : ''}" aria-hidden="true">${helpOpen ? '▾' : (hasMedia ? 'ⓘ' : '▸')}</span>`;
+
     return (
-      `<div class="ss-row${mod ? ' modified' : ''}${isSessionEdited ? ' session-dirty' : ''}${fullW ? ' full-width' : ''}"${dataAttrs}>`
-      + `<div class="ss-row-head"${tip}>`
-      + `<span class="ss-lbl">${mod ? '<i class="ss-mod-dot"></i>' : ''}${escHtml(f.label)}</span>`
+      `<div class="ss-row${mod ? ' modified' : ''}${isSessionEdited ? ' session-dirty' : ''}${fullW ? ' full-width' : ''}${helpOpen ? ' help-open' : ''}"${dataAttrs}>`
+      + `<div class="ss-row-main">`
+      + `<div class="ss-row-head">`
+      + `<button type="button" class="ss-lbl-btn" data-help-row-id="${escHtml(rowId)}" aria-expanded="${helpOpen ? 'true' : 'false'}" title="Tap for help${hasMedia ? ' & diagram' : ''}">`
+      + `${mod ? '<i class="ss-mod-dot"></i>' : ''}<span>${escHtml(f.label)}</span>${helpHint}`
+      + `</button>`
       + ctxBadge
       + (inh && !showContextTag ? `<span class="ss-inh-tag">${escHtml(inh)}</span>` : '')
       + childBadge
       + resetOrUndoBtn
       + `</div>`
       + `<div class="ss-row-ctrl">${renderFieldControlHtml(f, val, widgetCtx)}</div>`
+      + `</div>`
+      + (helpOpen ? renderHelpAccordionHtml(f, target, { showJumpBtn: showContextTag }) : '')
       + `</div>`
     );
   }
@@ -1195,10 +1244,19 @@ export function createSettingsUI({
     if (modifiedOnly) {
       // Global cross-scope Modified Audit View (all tabs, all plates, all parts + reverted placeholders)
       const sections = buildGlobalModifiedSections(q, { includePlaceholders: true });
+      const totalModMatches = sections.reduce((acc, s) => acc + s.activeKeys.length, 0);
+      const searchBanner = q
+        ? (
+          `<div class="ss-search-banner mod-scope">`
+          + `<span>Filtering <strong>Mod</strong> (all scopes) · ${totalModMatches} ${totalModMatches === 1 ? 'match' : 'matches'}</span>`
+          + `<button type="button" class="ss-banner-btn" data-search-broaden="1">Search all</button>`
+          + `</div>`
+        )
+        : '';
       if (!sections.length) {
-        bodyHtml = `<div class="ss-empty muted">${q ? `No modified settings match "${escHtml(searchQuery)}".` : 'No modified settings anywhere in this project.'}</div>`;
+        bodyHtml = searchBanner + `<div class="ss-empty muted">${q ? `No modified settings match "${escHtml(searchQuery)}".` : 'No modified settings anywhere in this project.'}</div>`;
       } else {
-        bodyHtml = sections.map((sec) => {
+        bodyHtml = searchBanner + sections.map((sec) => {
           const rowsHtml = sec.items.map(({ field, reverted }) => (
             reverted
               ? renderRevertedPlaceholderHtml(field, sec.target, reverted)
@@ -1220,10 +1278,15 @@ export function createSettingsUI({
               + ` title="Reset all ${sec.activeKeys.length} override(s) in ${escHtml(sec.title)}">Reset</button>`
             )
             : '';
+          const secJumpAttrs = (
+            ` data-jump-sec-scope="${escHtml(sec.target.scope)}"`
+            + (sec.target.plate_num != null ? ` data-jump-sec-plate="${escHtml(sec.target.plate_num)}"` : '')
+            + (sec.target.object_id != null ? ` data-jump-sec-oid="${escHtml(sec.target.object_id)}"` : '')
+          );
           return (
             `<div class="ss-group ss-mod-section">`
             + `<div class="ss-group-head">`
-            + `<span class="ss-group-title">${escHtml(sec.title)} <em>(${sec.activeKeys.length})</em></span>`
+            + `<button type="button" class="ss-group-title ss-sec-jump"${secJumpAttrs} title="Open ${escHtml(sec.title)} settings">${escHtml(sec.title)} <em>(${sec.activeKeys.length})</em> <span class="ss-jump-arr" aria-hidden="true">↗</span></button>`
             + `<span class="ss-group-actions">${focusBtn}${resetSecBtn}</span>`
             + `</div>`
             + rowsHtml
@@ -1255,6 +1318,14 @@ export function createSettingsUI({
         }
       }
 
+      const totalSearchMatches = primaryFields.length + otherScopeBuckets.reduce((a, b) => a + b.fields.length, 0);
+      const searchBanner = (
+        `<div class="ss-search-banner">`
+        + `<span>Searching <strong>all tabs &amp; tiers</strong> · ${totalSearchMatches} ${totalSearchMatches === 1 ? 'match' : 'matches'}</span>`
+        + `<button type="button" class="ss-banner-btn" data-search-clear="1">Clear</button>`
+        + `</div>`
+      );
+
       const sectionsHtml = [];
       if (primaryFields.length) {
         const groups = [];
@@ -1279,9 +1350,9 @@ export function createSettingsUI({
         sectionsHtml.push(`<div class="ss-group"><div class="ss-group-title">${escHtml(b.title)}</div>${rows}</div>`);
       }
 
-      bodyHtml = sectionsHtml.length
+      bodyHtml = searchBanner + (sectionsHtml.length
         ? sectionsHtml.join('')
-        : `<div class="ss-empty muted">No settings match "${escHtml(searchQuery)}".</div>`;
+        : `<div class="ss-empty muted">No settings match "${escHtml(searchQuery)}".</div>`);
     } else {
       // Standard Tabbed Browse for Active Scope
       const getEffective = (k) => getValueForTarget(k, curTarget);
@@ -1344,7 +1415,8 @@ export function createSettingsUI({
     const curTarget = defaultTargetForScope(scope);
     const allScopeFields = scopeFields(scope);
     host.querySelector('#ss-search-clear')?.classList.toggle('hidden', !searchQuery);
-    host.querySelector('.ss-cat-tabs')?.classList.toggle('hidden', Boolean(q));
+    host.querySelector('.ss-search-wrap')?.classList.toggle('has-query', Boolean(searchQuery));
+    host.querySelector('.ss-tabs-bar')?.classList.toggle('hidden', Boolean(q));
     body.innerHTML = buildScrollBodyHtml(curTarget, allScopeFields, q);
     body.scrollTop = 0;
   }
@@ -1398,33 +1470,34 @@ export function createSettingsUI({
       }
     }
 
-    // Row 1: Universal Search (searches across all tabs, tiers, and scopes)
-    const searchHtml = (
-      `<div class="ss-search-wrap">`
-      + `<input id="ss-search-inp" type="search" class="ss-search-inp" placeholder="Search all ${schema.field_count || 500}+ settings…" value="${escHtml(searchQuery)}" />`
-      + `<button type="button" id="ss-search-clear" class="ss-search-clear${searchQuery ? '' : ' hidden'}" aria-label="Clear search">×</button>`
-      + `</div>`
-    );
-
-    // Row 2: Top-level Base Process Preset (root baseline for Project -> Plate -> Part)
-    let presetHtml = '';
+    // Row 1: Compact merged Top Bar — Base Process Preset + Universal Search on one line
+    let presetSelHtml = '';
     if (Array.isArray(schema.presets) && schema.presets.length) {
       const curPreset = slicerState.preset_id || '';
       const hasCur = schema.presets.some((p) => p.id === curPreset);
       const opts = hasCur || !curPreset
         ? schema.presets
         : [{ id: curPreset, label: curPreset.replace(/\s*@BBL.*$/, '') }, ...schema.presets];
-      presetHtml = (
-        `<div class="ss-preset-row">`
-        + `<label class="ss-preset-lbl" for="ss-preset-sel">Preset</label>`
-        + `<select id="ss-preset-sel" class="ss-select ss-preset-sel">`
+      presetSelHtml = (
+        `<select id="ss-preset-sel" class="ss-select ss-preset-sel" aria-label="Base process preset" title="Base process preset">`
         + opts.map((p) => `<option value="${escHtml(p.id)}"${p.id === curPreset ? ' selected' : ''}>${escHtml(p.label)}</option>`).join('')
         + `</select>`
-        + `</div>`
       );
     }
+    const searchPlaceholder = modifiedOnly
+      ? 'Filter modified…'
+      : `Search all ${schema.field_count || 400} settings…`;
+    const topBarHtml = (
+      `<div class="ss-top-row">`
+      + presetSelHtml
+      + `<div class="ss-search-wrap${searchQuery ? ' has-query' : ''}${modifiedOnly ? ' mod-scope' : ''}">`
+      + `<input id="ss-search-inp" type="search" class="ss-search-inp" placeholder="${escHtml(searchPlaceholder)}" value="${escHtml(searchQuery)}" />`
+      + `<button type="button" id="ss-search-clear" class="ss-search-clear${searchQuery ? '' : ' hidden'}" aria-label="Clear search">×</button>`
+      + `</div>`
+      + `</div>`
+    );
 
-    // Row 3: Primary Scope Switcher (Project / Plate / Part) + Global Mod (N) & Adv chips
+    // Row 2: Primary Scope Switcher (Project / Plate / Part) + Global Mod (N) — fixed geometry, never jumps
     const partLbl = sel?.name ? (sel.name.length > 12 ? `${sel.name.slice(0, 11)}…` : sel.name) : 'Part';
     const partDis = sel?.object_id == null ? ' disabled title="Select a part on the plate to edit Part overrides"' : '';
     const scopeRowHtml = (
@@ -1435,16 +1508,28 @@ export function createSettingsUI({
       + `<button type="button" class="ss-scope-btn${!modifiedOnly && scope === 'object' ? ' active' : ''}" data-scope="object"${partDis}>${escHtml(partLbl)}${objModCount ? ` <em>${objModCount}</em>` : ''}</button>`
       + `</div>`
       + `<button type="button" id="ss-btn-mod" class="ss-chip${modifiedOnly ? ' active' : ''}" title="Show all modified settings across Project, Plates, and Parts">Mod (${globalModCount})</button>`
-      + (!modifiedOnly && scope !== 'plate' ? `<button type="button" id="ss-btn-adv" class="ss-chip${showAdvanced ? ' active' : ''}" title="Include advanced settings">Adv</button>` : '')
       + `</div>`
     );
 
-    // Row 4: Horizontally scrollable Category Subtabs (toggled hidden during search without header teardown)
-    let tabsHtml = '';
+    // Row 3: Horizontally scrollable Category Subtabs + Pinned right-side Adv mini-switch
+    let tabsBarHtml = '';
     if (!modifiedOnly && scope !== 'plate' && availTabs.length > 1) {
-      tabsHtml = (
-        `<div class="ss-cat-tabs${q ? ' hidden' : ''}" role="tablist" aria-label="Settings categories">`
+      const advDimmed = activeTab === 'essentials';
+      const advTitle = advDimmed
+        ? 'Advanced filter applies to category tabs (Quality, Strength, Speed, etc.)'
+        : 'Show advanced slicer settings in this category';
+      tabsBarHtml = (
+        `<div class="ss-tabs-bar${q ? ' hidden' : ''}">`
+        + `<div class="ss-cat-tabs" role="tablist" aria-label="Settings categories">`
         + availTabs.map((t) => `<button type="button" class="ss-cat-tab${t.id === activeTab ? ' active' : ''}" data-tab="${escHtml(t.id)}">${escHtml(t.label)}</button>`).join('')
+        + `</div>`
+        + `<div class="ss-adv-dock">`
+        + `<label class="ss-adv-toggle${showAdvanced ? ' active' : ''}${advDimmed ? ' disabled' : ''}" title="${escHtml(advTitle)}">`
+        + `<input type="checkbox" id="ss-btn-adv" ${showAdvanced ? 'checked' : ''}${advDimmed ? ' disabled' : ''} />`
+        + `<span class="ss-adv-lbl">Adv</span>`
+        + `<span class="ss-adv-track" aria-hidden="true"></span>`
+        + `</label>`
+        + `</div>`
         + `</div>`
       );
     }
@@ -1455,10 +1540,9 @@ export function createSettingsUI({
 
     host.innerHTML = (
       `<div class="ss-sticky-top">`
-      + searchHtml
-      + presetHtml
+      + topBarHtml
       + scopeRowHtml
-      + tabsHtml
+      + tabsBarHtml
       + `</div>`
       + `<div id="ss-scroll-body" class="ss-scroll-body">${scrollBodyHtml}</div>`
       + `<div class="ss-footer">`
@@ -1468,8 +1552,125 @@ export function createSettingsUI({
     );
 
     bindInnerEvents(host);
-    if (prevSnap) {
+    if (pendingJumpKey || pendingJumpRowId) {
+      const wantId = pendingJumpRowId;
+      const wantKey = pendingJumpKey;
+      pendingJumpRowId = null;
+      pendingJumpKey = null;
+      const bodyEl = host.querySelector('#ss-scroll-body');
+      const targetRow = bodyEl && (
+        (wantId && [...bodyEl.querySelectorAll('.ss-row[data-row-id]')].find((r) => r.dataset.rowId === wantId))
+        || (wantKey && [...bodyEl.querySelectorAll('.ss-row[data-row-key]')].find((r) => r.dataset.rowKey === wantKey))
+      );
+      if (targetRow) {
+        targetRow.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        targetRow.classList.add('ss-jump-highlight');
+        setTimeout(() => targetRow.classList.remove('ss-jump-highlight'), 1800);
+      }
+      const nextTabs = host.querySelector('.ss-cat-tabs');
+      nextTabs?.querySelector('.ss-cat-tab.active')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    } else if (prevSnap) {
       restoreScrollState(host, prevSnap);
+    }
+  }
+
+  async function jumpToSectionScope(targetScope, { plateNum = null, objectId = null } = {}) {
+    modifiedOnly = false;
+    searchQuery = '';
+    revertedRows.clear();
+    expandedHelpRows.clear();
+    let needsRefresh = false;
+    if (targetScope === 'plate') {
+      scope = 'plate';
+      if (plateNum != null && Number(plateNum) !== Number(slicerState?.plate_num)) {
+        await onSelectPlate?.(Number(plateNum));
+        needsRefresh = true;
+      }
+    } else if (targetScope === 'object' || targetScope === 'part') {
+      if (objectId) {
+        onFocusObject?.(objectId);
+        needsRefresh = true;
+      }
+      scope = 'object';
+    } else {
+      scope = 'project';
+    }
+    if (needsRefresh) {
+      await refresh();
+    } else {
+      render({ resetScroll: true });
+    }
+  }
+
+  async function jumpToSettingInContext(key, target) {
+    const f = fieldByKey.get(key);
+    if (!f) return;
+    const sc = target?.scope === 'part' ? 'object' : (target?.scope || 'project');
+    modifiedOnly = false;
+    searchQuery = '';
+    revertedRows.clear();
+    let needsRefresh = false;
+
+    if (sc === 'plate') {
+      scope = 'plate';
+      if (target?.plate_num != null && Number(target.plate_num) !== Number(slicerState?.plate_num)) {
+        await onSelectPlate?.(Number(target.plate_num));
+        needsRefresh = true;
+      }
+    } else if (sc === 'object') {
+      if (target?.object_id) {
+        onFocusObject?.(target.object_id);
+        needsRefresh = true;
+      }
+      scope = 'object';
+    } else {
+      scope = 'project';
+    }
+
+    if (scope !== 'plate') {
+      activeTab = f.tab || 'essentials';
+      if (f.tier === 'advanced') {
+        showAdvanced = true;
+      }
+    }
+    pendingJumpKey = key;
+    pendingJumpRowId = makeRowId({
+      scope,
+      plate_num: scope === 'plate' ? (target?.plate_num ?? slicerState?.plate_num ?? null) : null,
+      object_id: scope === 'object' ? (target?.object_id ?? selectedObj()?.object_id ?? null) : null,
+      part_id: null,
+    }, key);
+
+    if (needsRefresh) {
+      await refresh();
+    } else {
+      render({ resetScroll: true });
+    }
+  }
+
+  function toggleRowHelpAccordion(rowEl) {
+    if (!rowEl) return;
+    const rowId = rowEl.dataset.rowId;
+    const key = rowEl.dataset.rowKey;
+    const f = key ? fieldByKey.get(key) : null;
+    if (!rowId || !f) return;
+    const { target } = readRowTarget(rowEl);
+    const lblBtn = rowEl.querySelector('.ss-lbl-btn');
+    const chev = rowEl.querySelector('.ss-help-chev');
+    const hasMedia = Boolean(f.help_media);
+    if (expandedHelpRows.has(rowId)) {
+      expandedHelpRows.delete(rowId);
+      rowEl.classList.remove('help-open');
+      rowEl.querySelector('.ss-help-body')?.remove();
+      lblBtn?.setAttribute('aria-expanded', 'false');
+      if (chev) chev.textContent = hasMedia ? 'ⓘ' : '▸';
+    } else {
+      expandedHelpRows.add(rowId);
+      rowEl.classList.add('help-open');
+      const showJumpBtn = rowEl.dataset.rowCtx === '1';
+      rowEl.insertAdjacentHTML('beforeend', renderHelpAccordionHtml(f, target, { showJumpBtn }));
+      lblBtn?.setAttribute('aria-expanded', 'true');
+      if (chev) chev.textContent = '▾';
     }
   }
 
@@ -1520,10 +1721,10 @@ export function createSettingsUI({
       };
     }
 
-    const advBtn = host.querySelector('#ss-btn-adv');
-    if (advBtn) {
-      advBtn.onclick = () => {
-        showAdvanced = !showAdvanced;
+    const advInp = host.querySelector('#ss-btn-adv');
+    if (advInp) {
+      advInp.onchange = () => {
+        showAdvanced = Boolean(advInp.checked);
         render();
       };
     }
@@ -1570,6 +1771,41 @@ export function createSettingsUI({
     const body = host.querySelector('#ss-scroll-body');
     if (body) {
       body.addEventListener('click', (e) => {
+        const lblBtn = e.target.closest('.ss-lbl-btn');
+        if (lblBtn) {
+          toggleRowHelpAccordion(lblBtn.closest('.ss-row'));
+          return;
+        }
+
+        const jumpBtn = e.target.closest('[data-jump-key]');
+        if (jumpBtn?.dataset.jumpKey) {
+          const { target } = readRowTarget(jumpBtn);
+          jumpToSettingInContext(jumpBtn.dataset.jumpKey, target);
+          return;
+        }
+
+        const secJumpBtn = e.target.closest('.ss-sec-jump');
+        if (secJumpBtn?.dataset.jumpSecScope) {
+          jumpToSectionScope(secJumpBtn.dataset.jumpSecScope, {
+            plateNum: secJumpBtn.dataset.jumpSecPlate ? Number(secJumpBtn.dataset.jumpSecPlate) : null,
+            objectId: secJumpBtn.dataset.jumpSecOid || null,
+          });
+          return;
+        }
+
+        if (e.target.closest('[data-search-broaden]')) {
+          modifiedOnly = false;
+          revertedRows.clear();
+          render({ resetScroll: true });
+          return;
+        }
+
+        if (e.target.closest('[data-search-clear]')) {
+          searchQuery = '';
+          render({ resetScroll: true });
+          return;
+        }
+
         const ubtn = e.target.closest('.ss-undo-btn');
         if (ubtn?.dataset.undoRowId) {
           undoRevertedRow(ubtn.dataset.undoRowId);
@@ -1612,12 +1848,12 @@ export function createSettingsUI({
         }
 
         const cbtn = e.target.closest('.ss-child-pill');
-        if (cbtn?.dataset.childOid) {
-          onFocusObject?.(cbtn.dataset.childOid);
-          modifiedOnly = false;
+        if (cbtn?.dataset.childKey) {
+          // Deep-link straight to Mod view prefiltered to this setting so all N overrides are visible together
+          modifiedOnly = true;
+          searchQuery = cbtn.dataset.childLabel || cbtn.dataset.childKey;
           revertedRows.clear();
-          scope = 'object';
-          refresh();
+          render({ resetScroll: true });
         }
       });
 
