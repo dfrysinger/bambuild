@@ -1223,7 +1223,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         `;
       }
       return `
-        <button type="button" class="db-tray db-tray-btn ${isAct || isInHotend ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
+        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
           <div class="db-tray-top">
             <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
             <span class="db-tray-slot">${esc(tr.slot)}</span>
@@ -1319,8 +1319,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     };
 
     const amsUnitsHtml = !trays.length
-      ? '<div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div>'
-      : `<div class="db-ams-groups">${trayGroups.map((grp) => {
+      ? '<div class="db-ams-unit"><div class="db-ams-unit-hdr-row"><span class="db-ams-unit-hdr">AMS</span></div><div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div></div>'
+      : `<div class="db-ams-groups">${trayGroups.map((grp, grpIdx) => {
           const matchedUnits = amsUnitsForGroup(grp, amsUnitsList);
           const primaryUnit = matchedUnits[0] || null;
           const isRackGrp = Boolean(grp.key === 'RACK' || primaryUnit?.is_rack);
@@ -1341,11 +1341,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const dryUnits = matchedUnits.filter((u) => u.can_dry);
           const openDryUnit = dryUnits.find((u) => Number(u.id) === Number(openDryUnitId)) || null;
           return `
-            <div class="db-ams-unit ${inThisBatch ? 'in-batch' : ''}">
+            <div class="db-ams-unit">
               <div class="db-ams-unit-hdr-row">
                 <div class="db-ams-unit-hdr-left">
                   <span class="db-ams-unit-hdr">${esc(primaryUnit ? amsUnitLabel(primaryUnit) : grp.label)}</span>
                   ${primaryUnit ? `<span class="db-ams-unit-meta" data-db-live="ams-unit-meta-${primaryUnit.id}">${esc(metaBits.join(' · '))}</span>` : ''}
+                  ${grpIdx === 0 && st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
                 </div>
                 <div class="db-ams-unit-acts">
                   ${st?.connected && !active && dryUnits.length ? dryUnits.map((du) => {
@@ -1564,15 +1565,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               </section>
             ` : ''}
 
-            <!-- Tier 1: AMS, Filaments, Drying & Batch Load/Unload -->
+            <!-- Tier 1: AMS Units, Drying & Select Load/Unload -->
             <section class="db-card">
-              <div class="db-card-head">
-                <span class="db-sec-title">AMS &amp; Filaments${amsUnitsList.length > 1 ? ` (${amsUnitsList.length} units)` : ''}</span>
-                <div class="db-ams-meta">
-                  ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
-                  ${trays.length && !amsSelectUnitKey ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
-                </div>
-              </div>
               ${st?.ams_scanning ? `
                 <div class="db-ams-busy-banner">
                   <span class="pd-mini-spin white"></span>
