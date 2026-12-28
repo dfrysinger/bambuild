@@ -1140,7 +1140,7 @@ export function createSettingsUI({
       : '';
     const jumpLabel = target.scope === 'plate' ? 'Plate' : (tabLbl || 'Context');
     const jumpBtn = showJumpBtn
-      ? `<button type="button" class="ss-help-jump" data-jump-key="${escHtml(f.key)}">Open in ${escHtml(jumpLabel)} ↗</button>`
+      ? `<button type="button" class="ss-help-jump" data-jump-key="${escHtml(f.key)}">Open in ${escHtml(jumpLabel)}</button>`
       : '';
     const wikiUrl = `https://wiki.bambulab.com/en/search?q=${encodeURIComponent(f.label || f.key)}`;
     return (
@@ -1150,7 +1150,7 @@ export function createSettingsUI({
       + `<div class="ss-help-foot">`
       + `<code class="ss-help-key">${escHtml(f.key)}</code>`
       + `<span class="ss-help-meta">${escHtml(rangeBits.join(' · '))}</span>`
-      + `<span class="ss-help-links">${jumpBtn}<a class="ss-help-wiki" href="${escHtml(wikiUrl)}" target="_blank" rel="noopener noreferrer">Wiki ↗</a></span>`
+      + `<span class="ss-help-links">${jumpBtn}<a class="ss-help-wiki" href="${escHtml(wikiUrl)}" target="_blank" rel="noopener noreferrer">Wiki</a></span>`
       + `</div>`
       + `</div>`
     );
@@ -1174,7 +1174,7 @@ export function createSettingsUI({
       ? slicerState.child_overrides[f.key].filter((c) => (target.scope === 'project' ? true : c.scope !== 'plate'))
       : [];
     const childBadge = childList.length
-      ? `<button type="button" class="ss-child-pill" data-child-key="${escHtml(f.key)}" data-child-label="${escHtml(f.label || f.key)}" title="Show all ${childList.length} overrides in Mod view (${escHtml(childList.map((c) => `${c.name}: ${c.value}`).join(', '))})">${childList.length} ${childList.length === 1 ? 'override' : 'overrides'} ↗</button>`
+      ? `<button type="button" class="ss-child-pill" data-child-key="${escHtml(f.key)}" data-child-label="${escHtml(f.label || f.key)}" title="Show all ${childList.length} overrides in Mod view (${escHtml(childList.map((c) => `${c.name}: ${c.value}`).join(', '))})">${childList.length} ${childList.length === 1 ? 'override' : 'overrides'}</button>`
       : '';
     const revRec = !mod ? revertedRows.get(rowId) : null;
     const resetOrUndoBtn = mod
@@ -1185,7 +1185,7 @@ export function createSettingsUI({
     const ctxText = contextTag || (showContextTag ? (tabLabelById.get(f.tab) || f.tab || '') : '');
     const ctxBadge = ctxText
       ? (showContextTag
-        ? `<button type="button" class="ss-ctx-tag ss-ctx-jump" data-jump-key="${escHtml(f.key)}" title="Jump to ${escHtml(f.label)} in ${escHtml(ctxText)}">${escHtml(ctxText)} ↗</button>`
+        ? `<button type="button" class="ss-ctx-tag ss-ctx-jump" data-jump-key="${escHtml(f.key)}" title="Jump to ${escHtml(f.label)} in ${escHtml(ctxText)}">${escHtml(ctxText)}</button>`
         : `<span class="ss-ctx-tag">${escHtml(ctxText)}</span>`)
       : '';
 
@@ -1199,14 +1199,12 @@ export function createSettingsUI({
       + (showContextTag ? ' data-row-ctx="1"' : '')
     );
 
-    const helpHint = `<span class="ss-help-chev${hasMedia ? ' has-media' : ''}" aria-hidden="true">${helpOpen ? '▾' : (hasMedia ? 'ⓘ' : '▸')}</span>`;
-
     return (
       `<div class="ss-row${mod ? ' modified' : ''}${isSessionEdited ? ' session-dirty' : ''}${fullW ? ' full-width' : ''}${helpOpen ? ' help-open' : ''}"${dataAttrs}>`
       + `<div class="ss-row-main">`
       + `<div class="ss-row-head">`
-      + `<button type="button" class="ss-lbl-btn" data-help-row-id="${escHtml(rowId)}" aria-expanded="${helpOpen ? 'true' : 'false'}" title="Tap for help${hasMedia ? ' & diagram' : ''}">`
-      + `${mod ? '<i class="ss-mod-dot"></i>' : ''}<span>${escHtml(f.label)}</span>${helpHint}`
+      + `<button type="button" class="ss-lbl-btn${hasMedia ? ' has-media' : ''}" data-help-row-id="${escHtml(rowId)}" aria-expanded="${helpOpen ? 'true' : 'false'}" title="Tap for help${hasMedia ? ' & diagram' : ''}">`
+      + `${mod ? '<i class="ss-mod-dot"></i>' : ''}<span>${escHtml(f.label)}</span>`
       + `</button>`
       + ctxBadge
       + (inh && !showContextTag ? `<span class="ss-inh-tag">${escHtml(inh)}</span>` : '')
@@ -1286,7 +1284,7 @@ export function createSettingsUI({
           return (
             `<div class="ss-group ss-mod-section">`
             + `<div class="ss-group-head">`
-            + `<button type="button" class="ss-group-title ss-sec-jump"${secJumpAttrs} title="Open ${escHtml(sec.title)} settings">${escHtml(sec.title)} <em>(${sec.activeKeys.length})</em> <span class="ss-jump-arr" aria-hidden="true">↗</span></button>`
+            + `<button type="button" class="ss-group-title ss-sec-jump"${secJumpAttrs} title="Open ${escHtml(sec.title)} settings">${escHtml(sec.title)} <em>(${sec.activeKeys.length})</em></button>`
             + `<span class="ss-group-actions">${focusBtn}${resetSecBtn}</span>`
             + `</div>`
             + rowsHtml
@@ -1656,21 +1654,17 @@ export function createSettingsUI({
     if (!rowId || !f) return;
     const { target } = readRowTarget(rowEl);
     const lblBtn = rowEl.querySelector('.ss-lbl-btn');
-    const chev = rowEl.querySelector('.ss-help-chev');
-    const hasMedia = Boolean(f.help_media);
     if (expandedHelpRows.has(rowId)) {
       expandedHelpRows.delete(rowId);
       rowEl.classList.remove('help-open');
       rowEl.querySelector('.ss-help-body')?.remove();
       lblBtn?.setAttribute('aria-expanded', 'false');
-      if (chev) chev.textContent = hasMedia ? 'ⓘ' : '▸';
     } else {
       expandedHelpRows.add(rowId);
       rowEl.classList.add('help-open');
       const showJumpBtn = rowEl.dataset.rowCtx === '1';
       rowEl.insertAdjacentHTML('beforeend', renderHelpAccordionHtml(f, target, { showJumpBtn }));
       lblBtn?.setAttribute('aria-expanded', 'true');
-      if (chev) chev.textContent = '▾';
     }
   }
 
