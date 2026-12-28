@@ -2414,11 +2414,11 @@ class PlateTransformAndPinTests(unittest.TestCase):
         png_stub = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
         orig_work = os.environ.get("BAM_WORK_DIR")
         try:
-            # Verify default _thumb_cache_dir aligns with plate_ops (~/.bam-agent/work)
+            # Verify default _thumb_cache_dir aligns with plate_ops (~/.bambuild/work)
             os.environ.pop("BAM_WORK_DIR", None)
             self.assertEqual(
                 plate_thumbs._thumb_cache_dir(),
-                os.path.join(os.path.abspath(os.path.expanduser("~/.bam-agent/work")), "_thumb_cache"),
+                os.path.join(os.path.abspath(os.path.expanduser("~/.bambuild/work")), "_thumb_cache"),
             )
 
             with tempfile.TemporaryDirectory() as td:

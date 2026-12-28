@@ -24,7 +24,7 @@ import urllib.request
 
 from workspace.auto_power import _load_automation_store, update_automation_store
 
-DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bam-agent/videos")
+DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bambuild/videos")
 ACTIVE_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED"})
 VALID_MODES = frozenset({"hifps", "hifps_fail", "off"})
 _FRAME_RE = re.compile(r"^f_(\d+)\.jpg$")

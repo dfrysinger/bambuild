@@ -35,7 +35,7 @@ except ImportError:
 API_BASE = "https://api.bambulab.com/v1/design-service"
 PUBLIC_DESIGN_API = "https://makerworld.com/api/v1/design-service/design/%s"
 CLOUD_UA = "bambu_network_agent/01.09.05.01"
-DEFAULT_DOWNLOAD_DIR = os.path.expanduser("~/.bam-agent/downloads")
+DEFAULT_DOWNLOAD_DIR = os.path.expanduser("~/.bambuild/downloads")
 
 NS_M = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_P = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -874,7 +874,7 @@ def main(argv=None):
     s.add_argument("--instance", help="profile instance ID (defaults to best compatible profile)")
     s.add_argument("--printer-model", help="target printer model (e.g. 'A1 mini', 'P3C', 'H2D')")
     s.add_argument("--out", help="destination .3mf file path")
-    s.add_argument("--dir", help="destination directory (default ~/.bam-agent/downloads)")
+    s.add_argument("--dir", help="destination directory (default ~/.bambuild/downloads)")
 
     s = sub.add_parser("parts", help="list plates, object IDs, names, extruders, paint colors, and filaments")
     s.add_argument("file", help="path to .3mf file")

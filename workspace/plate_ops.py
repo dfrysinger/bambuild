@@ -205,7 +205,7 @@ def has_persisted_undo_history(working_path):
 def working_copy_path_for_source(source_path, work_root=None):
     """Return deterministic `(work_dir, working_path)` for `source_path`."""
     ap = os.path.abspath(os.path.expanduser(source_path))
-    root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work"))
+    root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bambuild/work"))
     if os.path.basename(ap) == "working.3mf" and os.path.dirname(ap).startswith(root + os.sep):
         return os.path.dirname(ap), ap
     key = hashlib.sha256(ap.encode("utf-8")).hexdigest()[:12]
@@ -327,7 +327,7 @@ class PlateWorkingSession:
         self.source_path = os.path.abspath(os.path.expanduser(source_path))
         recover_pending_journal(self.source_path)
         validate_3mf_zip(self.source_path)
-        root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bam-agent/work"))
+        root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bambuild/work"))
         # Reuse existing working directory in-place when reopening a persisted working.3mf after restart
         # so undo_history.json.gz and snap_NNNN.3mf files survive server restarts (without touching original source, I1).
         reopen_existing = (

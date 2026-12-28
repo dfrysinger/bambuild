@@ -8,7 +8,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bam-agent.daily-selftest</string>
+  <string>com.bambuild.daily-selftest</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@VENV_PYTHON@@</string>
@@ -41,8 +41,8 @@
   <key>ThrottleInterval</key>
   <integer>300</integer>
   <key>StandardOutPath</key>
-  <string>@@HOME@@/Library/Logs/bam-agent-selftest.log</string>
+  <string>@@HOME@@/Library/Logs/bambuild-selftest.log</string>
   <key>StandardErrorPath</key>
-  <string>@@HOME@@/Library/Logs/bam-agent-selftest.log</string>
+  <string>@@HOME@@/Library/Logs/bambuild-selftest.log</string>
 </dict>
 </plist>

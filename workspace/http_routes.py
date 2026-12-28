@@ -87,7 +87,7 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
             # Block writes to persistence/config/shell dotfiles in $HOME outside temp dirs
             write_denied_dirs = (
                 os.path.realpath(os.path.join(home, "Library", "LaunchAgents")),
-                os.path.realpath(os.path.join(home, ".bam-agent")),
+                os.path.realpath(os.path.join(home, ".bambuild")),
                 os.path.realpath(os.path.join(home, ".config")),
             )
             for wd in write_denied_dirs:
@@ -1325,7 +1325,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not data:
                     self._send_json(400, {"ok": False, "error": "empty upload"})
                     return
-                up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bam-agent")
+                up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bambuild")
                 up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads", uuid.uuid4().hex[:12])
                 os.makedirs(up_dir, exist_ok=True)
                 dest = os.path.join(up_dir, safe_name)

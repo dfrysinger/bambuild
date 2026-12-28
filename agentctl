@@ -588,7 +588,7 @@ def build_parser():
     m.add_argument("model", help="MakerWorld URL or numeric model ID")
     m.add_argument("--instance", help="profile instance ID (defaults to best P1/X1/A1 profile)")
     m.add_argument("--out", help="destination .3mf file path")
-    m.add_argument("--dir", help="destination directory (default ~/.bam-agent/downloads)")
+    m.add_argument("--dir", help="destination directory (default ~/.bambuild/downloads)")
     m.add_argument("--open", action="store_true", help="open downloaded .3mf in BamBuild")
     m.add_argument("--port", type=int)
     m.add_argument("--no-browser", action="store_true")

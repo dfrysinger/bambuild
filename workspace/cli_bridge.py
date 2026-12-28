@@ -729,7 +729,7 @@ def register_fleet_command(sub):
 # ==================== EXECUTION HANDLERS ====================
 
 def build_parser():
-    """Build a standalone parser for `workspace ...` and `fleet ...` commands (used in-process by bam-agent-mcp)."""
+    """Build a standalone parser for `workspace ...` and `fleet ...` commands (used in-process by bambuild-mcp)."""
     p = _BridgeArgumentParser(prog="agentctl", add_help=False)
     p.add_argument("--dry-run", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)

@@ -6,7 +6,7 @@ Catalog discovery order (compatible with Open Filament Database / bambu-rfid JSO
   3. ~/code/bambu-rfid/tools/catalogs (if present)
   4. Built-in Bambu Lab starter palette (always merged as fallback so BamBuild works standalone)
 
-Personal owned spools live in ~/.config/bam-agent/my-spools.json (override with BAM_AGENT_SPOOLS).
+Personal owned spools live in ~/.config/bambuild/my-spools.json (override with BAMBUILD_SPOOLS).
 Live AMS slots A1..A4 are read from cloud-status.json without touching Bambu Studio.
 """
 import json
@@ -17,7 +17,7 @@ import time
 
 from cloud import status_store
 
-DEFAULT_SPOOLS_PATH = os.path.expanduser("~/.config/bam-agent/my-spools.json")
+DEFAULT_SPOOLS_PATH = os.path.expanduser("~/.config/bambuild/my-spools.json")
 SHARED_CATALOG_DIR = os.path.expanduser("~/.local/share/filament-catalog")
 _DEFAULT_CLOUD_STATUS_PATH = status_store.status_file()
 CLOUD_STATUS_PATH = _DEFAULT_CLOUD_STATUS_PATH
@@ -235,7 +235,7 @@ def load_catalog(extra_dirs=None):
 
 
 def spools_path():
-    return os.path.expanduser(os.environ.get("BAM_AGENT_SPOOLS") or DEFAULT_SPOOLS_PATH)
+    return os.path.expanduser(os.environ.get("BAMBUILD_SPOOLS") or DEFAULT_SPOOLS_PATH)
 
 
 def load_my_spools(path=None):
@@ -341,7 +341,7 @@ def load_ams_spools(status_path=None):
 
 # --- Phase 1: BambuStudio Filament Profile Indexer, AMS Overrides & Auto-Matcher ---
 
-DEFAULT_OVERRIDES_PATH = os.path.expanduser("~/.bam-agent/ams_overrides.json")
+DEFAULT_OVERRIDES_PATH = os.path.expanduser("~/.bambuild/ams_overrides.json")
 _PROFILE_CACHE = {"key": None, "profiles": [], "by_filament_id": {}}
 
 

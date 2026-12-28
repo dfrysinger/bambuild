@@ -59,7 +59,7 @@ from gui import slicer as gui_slicer
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
 DEFAULT_SESSION_PATH = os.path.expanduser(
-    os.environ.get("BAM_WORKSPACE_SESSION") or "~/.bam-agent/workspace_session.json"
+    os.environ.get("BAM_WORKSPACE_SESSION") or "~/.bambuild/workspace_session.json"
 )
 
 # Backwards-compatible aliases to extracted modules
@@ -1374,7 +1374,7 @@ class WorkspaceHub:
         st_dir = os.environ.get("BAM_STATE_DIR")
         if st_dir:
             return os.path.join(st_dir, "slice-cache")
-        return os.path.join(os.path.expanduser("~"), ".cache", "bam-agent", "slice-cache")
+        return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "slice-cache")
 
     @staticmethod
     def _slice_key_hash(skey):
@@ -2792,7 +2792,7 @@ class WorkspaceHub:
         """Append client crash / WebGL / perf event to local JSONL ring log."""
         if not isinstance(payload, dict):
             return {"ok": False}
-        log_dir = os.path.join(os.path.expanduser("~"), ".cache", "bam-agent")
+        log_dir = os.path.join(os.path.expanduser("~"), ".cache", "bambuild")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "client-telemetry.jsonl")
         rec = dict(payload)
@@ -2808,7 +2808,7 @@ class WorkspaceHub:
         return {"ok": True}
 
     def recent_telemetry(self, limit=50):
-        log_path = os.path.join(os.path.expanduser("~"), ".cache", "bam-agent", "client-telemetry.jsonl")
+        log_path = os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "client-telemetry.jsonl")
         if not os.path.isfile(log_path):
             return []
         try:
@@ -5416,7 +5416,7 @@ class WorkspaceHub:
         by_id = {p["id"]: p for p in all_profiles}
         by_name = {p["name"]: p for p in all_profiles}
         overrides = filaments.load_ams_overrides().get(str(printer_id)) or {}
-        out_dir = os.path.join(tempfile.gettempdir(), "bam-agent-resolved-filaments")
+        out_dir = os.path.join(tempfile.gettempdir(), "bambuild-resolved-filaments")
         os.makedirs(out_dir, exist_ok=True)
 
         cfg = project_cfg if isinstance(project_cfg, dict) else {}
@@ -5509,7 +5509,7 @@ class WorkspaceHub:
         Uses zero-copy hardlink (`os.link`) when on the same filesystem (~0.05ms vs copying 56 MB under self.lock;
         safe because working.3mf is always replaced atomically via os.replace), falling back to shutil.copy2.
         """
-        snap_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "src_snaps")
+        snap_dir = os.path.join(tempfile.gettempdir(), "bambuild-slices", "src_snaps")
         os.makedirs(snap_dir, exist_ok=True)
         digest = hashlib.sha256(("%s|%s" % (os.path.abspath(src_path), print_sig or "")).encode("utf-8")).hexdigest()[:24]
         snap_path = os.path.join(snap_dir, "snap_%s.3mf" % digest)
@@ -5541,7 +5541,7 @@ class WorkspaceHub:
                 progress_cb(75, "Loading cached slice")
         else:
             # Unique per-run directory prevents parallel CLI runs from colliding on result.json!
-            run_dir = os.path.join(tempfile.gettempdir(), "bam-agent-slices", "run_%s" % uuid.uuid4().hex[:10])
+            run_dir = os.path.join(tempfile.gettempdir(), "bambuild-slices", "run_%s" % uuid.uuid4().hex[:10])
             os.makedirs(run_dir, exist_ok=True)
             out_path = os.path.join(run_dir, "plate_%d.gcode.3mf" % plate_num)
             want_bed = slice_req.get("bed_type") or "Textured PEI Plate"
@@ -6187,7 +6187,7 @@ class WorkspaceHub:
         # 2. Gateway archive source (prints started outside BamBuild)
         aid = (status or {}).get("current_archive_id")
         if aid is not None:
-            cache_dir = os.path.expanduser("~/.bam-agent/active_print_cache")
+            cache_dir = os.path.expanduser("~/.bambuild/active_print_cache")
             arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
             if arch_path and os.path.isfile(arch_path):
                 try:

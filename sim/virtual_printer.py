@@ -1396,7 +1396,7 @@ def main():
     ap.add_argument("--bind-tls-port", type=int, default=3002)
     ap.add_argument("--ftps-port", type=int, default=990)
     ap.add_argument("--ctl-port", type=int, default=8899, help="HTTP control & fault-injection port")
-    ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
+    ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bambuild/sim-certs"))
     ap.add_argument("--no-ssdp", action="store_true", help="Disable SSDP announcements")
     ap.add_argument("--cloud-status-out", default=None, help="Optional path to mirror BamBuild cloud-status.json")
     a = ap.parse_args()

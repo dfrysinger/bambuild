@@ -6,7 +6,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bam-agent.sim-farm</string>
+  <string>com.bambuild.sim-farm</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@PYTHON@@</string>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bam-agent-mcp: Model Context Protocol (MCP) stdio server for BamBuild.
+"""bambuild-mcp: Model Context Protocol (MCP) stdio server for BamBuild.
 
 Zero external dependencies (Python 3 standard library only). Speaks JSON-RPC 2.0
 over newline-delimited stdio (MCP 2024-11-05 / 2025-03-26 / 2025-06-18).
@@ -7,7 +7,7 @@ over newline-delimited stdio (MCP 2024-11-05 / 2025-03-26 / 2025-06-18).
 Workspace and multi-printer fleet tools dispatch directly in-process via
 `workspace/cli_bridge.py` -> `workspace/client.py` (no subprocess spawn per call).
 Standalone CLI tools (slicer, G-code inspect, MakerWorld, legacy load/unload)
-invoke sibling `agentctl` (override with BAM_AGENT_CTL).
+invoke sibling `agentctl` (override with BAMBUILD_CTL).
 """
 import base64
 import json
@@ -21,7 +21,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 DEFAULT_AGENTCTL = os.path.join(HERE, "agentctl")
-AGENTCTL = os.environ.get("BAM_AGENT_CTL") or DEFAULT_AGENTCTL
+AGENTCTL = os.environ.get("BAMBUILD_CTL") or DEFAULT_AGENTCTL
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _IN_PROCESS_ROOTS = frozenset({"workspace", "fleet"})
 SLOTS = ("A1", "A2", "A3", "A4")
@@ -800,7 +800,7 @@ def build_argv(name, args):
             path = os.path.abspath(os.path.expanduser(str(out_path)))
             argv += ["--out", path]
             return argv, {"path": path, "temp": False, "mime": "image/png", "key": "image"}
-        fd, path = tempfile.mkstemp(prefix="bam-agent-view-", suffix=".png")
+        fd, path = tempfile.mkstemp(prefix="bambuild-view-", suffix=".png")
         os.close(fd)
         argv += ["--out", path]
         return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
@@ -836,7 +836,7 @@ def build_argv(name, args):
             path = os.path.abspath(os.path.expanduser(str(out_path)))
             argv += ["--out", path]
             return argv, {"path": path, "temp": False, "mime": "image/png", "key": "image"}
-        fd, path = tempfile.mkstemp(prefix="bam-agent-ws-", suffix=".png")
+        fd, path = tempfile.mkstemp(prefix="bambuild-ws-", suffix=".png")
         os.close(fd)
         argv += ["--out", path]
         return argv, {"path": path, "temp": True, "mime": "image/png", "key": "image"}
@@ -884,7 +884,7 @@ def build_argv(name, args):
             dest = os.path.abspath(os.path.expanduser(str(out_path)))
             argv += ["--out", dest]
             return argv, {"path": dest, "temp": False, "mime": "image/png", "key": "image"}
-        fd, dest = tempfile.mkstemp(prefix="bam-agent-3d-", suffix=".png")
+        fd, dest = tempfile.mkstemp(prefix="bambuild-3d-", suffix=".png")
         os.close(fd)
         argv += ["--out", dest]
         return argv, {"path": dest, "temp": True, "mime": "image/png", "key": "image"}
@@ -1018,7 +1018,7 @@ def build_argv(name, args):
                 argv += ["--out", dest]
                 return argv, {"path": dest, "temp": False, "key": "path", "only_if_image": True}
             ext = os.path.splitext(rel_p)[1] or ".bin"
-            fd, dest = tempfile.mkstemp(prefix="bam-agent-aux-", suffix=ext)
+            fd, dest = tempfile.mkstemp(prefix="bambuild-aux-", suffix=ext)
             os.close(fd)
             argv += ["--out", dest]
             return argv, {"path": dest, "temp": True, "key": "path", "only_if_image": True}
@@ -1510,7 +1510,7 @@ def build_argv(name, args):
                 dest = os.path.abspath(os.path.expanduser(str(out_path)))
                 argv += ["--out", dest]
                 return argv, {"path": dest, "temp": False, "mime": "image/jpeg", "key": "frame"}
-            fd, dest = tempfile.mkstemp(prefix="bam-agent-fcam-", suffix=".jpg")
+            fd, dest = tempfile.mkstemp(prefix="bambuild-fcam-", suffix=".jpg")
             os.close(fd)
             argv += ["--out", dest]
             return argv, {"path": dest, "temp": True, "mime": "image/jpeg", "key": "frame"}

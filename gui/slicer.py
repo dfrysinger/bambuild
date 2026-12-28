@@ -1754,7 +1754,7 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
         os.makedirs(out_dir, exist_ok=True)
         out_name = os.path.basename(out_abs)
     else:
-        temp_dir = tempfile.mkdtemp(prefix="bam-agent-slice-")
+        temp_dir = tempfile.mkdtemp(prefix="bambuild-slice-")
         out_dir = temp_dir
         stem = re.sub(r"(\.gcode)?\.(3mf|stl)$", "", os.path.basename(path), flags=re.I)
         out_name = "%s.gcode.3mf" % stem

@@ -3,11 +3,11 @@
 <!-- On-demand P1S/P1P LAN live-view camera watcher on port 6000 (cloud/p1_camera.py).
      Requires "LAN Only Liveview" enabled on the printer and cloud sign-in (cloud/bambu_cloud.py login).
      Install: fill @@...@@ placeholders, copy to ~/Library/LaunchAgents/, and run:
-       launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.bam-agent.p1-camera.plist -->
+       launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.bambuild.p1-camera.plist -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bam-agent.p1-camera</string>
+  <string>com.bambuild.p1-camera</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@PYTHON@@</string>

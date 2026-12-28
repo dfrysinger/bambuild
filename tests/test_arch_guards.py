@@ -729,7 +729,7 @@ class ArchGuardsTest(unittest.TestCase):
             loader.exec_module(mod)
             return mod
 
-        mcp = _load_script("bam_agent_mcp_guard7", "bam-agent-mcp")
+        mcp = _load_script("bambuild_mcp_guard7", "bambuild-mcp")
         agentctl = _load_script("agentctl_guard7", "agentctl")
         real_parser = agentctl.build_parser()
         bridge_parser = cli_bridge.build_parser()
@@ -739,14 +739,14 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertLessEqual(
             compact_bytes,
             24_000,
-            f"bam-agent-mcp TOOLS compact schema is {compact_bytes} bytes (budget <= 24,000)",
+            f"bambuild-mcp TOOLS compact schema is {compact_bytes} bytes (budget <= 24,000)",
         )
 
         # 7b. Canonical AMS slot SSOT alignment (including R1..R9, A5..A9, HT1..HT8, EXT)
         self.assertEqual(
             tuple(mcp.ALL_AMS_SLOTS),
             tuple(printers.CANONICAL_AMS_SLOTS),
-            "bam-agent-mcp ALL_AMS_SLOTS must match workspace.printers.CANONICAL_AMS_SLOTS",
+            "bambuild-mcp ALL_AMS_SLOTS must match workspace.printers.CANONICAL_AMS_SLOTS",
         )
         for sl in mcp.ALL_AMS_SLOTS:
             self.assertIsNotNone(printers._SLOT_LABEL_RE.fullmatch(sl), f"slot {sl!r} fails _SLOT_LABEL_RE")
@@ -978,9 +978,9 @@ class ArchGuardsTest(unittest.TestCase):
         import importlib.machinery
         import importlib.util
 
-        mcp_path = os.path.join(REPO_ROOT, "bam-agent-mcp")
-        loader = importlib.machinery.SourceFileLoader("bam_agent_mcp_guard8", mcp_path)
-        spec = importlib.util.spec_from_loader("bam_agent_mcp_guard8", loader)
+        mcp_path = os.path.join(REPO_ROOT, "bambuild-mcp")
+        loader = importlib.machinery.SourceFileLoader("bambuild_mcp_guard8", mcp_path)
+        spec = importlib.util.spec_from_loader("bambuild_mcp_guard8", loader)
         mcp = importlib.util.module_from_spec(spec)
         loader.exec_module(mcp)
 

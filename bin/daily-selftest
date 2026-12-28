@@ -30,7 +30,7 @@ HA_CREDS = os.path.expanduser(os.environ.get("PRINTER_GATEWAY_HA_CREDS") or "~/.
 GATEWAY = os.environ.get("PRINTER_GATEWAY") or ""
 BSGUI = os.environ.get("PRINTER_GATEWAY_BSGUI") or "http://127.0.0.1:8011"
 TOKEN_WARN_DAYS = 14
-NOTIF_ID = "bam_agent_selftest"
+NOTIF_ID = "bambuild_selftest"
 
 
 def log(*a):

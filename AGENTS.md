@@ -16,7 +16,7 @@ Keep this repository **simple, modular, zero-build, and SSOT-driven**. Do not in
 ## Module Map (Put Code in the Owning Module)
 
 - **BamBuild CLI / MCP / GUI core:**
-  - `agentctl` / `bam-agent-mcp`: CLI router and zero-dep stdio MCP bridge. Keep `stdout` strictly JSON; operational logs in `gui/*` go to `sys.stderr`.
+  - `agentctl` / `bambuild-mcp`: CLI router and zero-dep stdio MCP bridge. Keep `stdout` strictly JSON; operational logs in `gui/*` go to `sys.stderr`.
   - `cloud/status_store.py`: **SSOT** for `cloud-status.json`, `want-pushall`, and `cloud-token.json` paths (`BAMBU_CLOUD_STATUS`, `BAMBU_CLOUD_TOKEN`).
   - `gui/slicer.py`: headless Bambu Studio CLI gateway (`prepare_3mf_for_cli`, `verify_sliced_bed_type`, `slice_file`).
   - `gui/device.py` / `gui/printjob.py` / `gui/bsapp.py` / `gui/server.py`: macOS GUI automation (`bsgui` `:8011`). Never fall back to in-process GUI driving on socket timeout; never click destructive dialogs blindly on OCR failure; enforce bed (`0..110 °C`) and nozzle (`0..300 °C`) heater bounds.

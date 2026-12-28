@@ -25,7 +25,7 @@ OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
 TERMINAL_QUEUE = frozenset({"completed", "cancelled", "failed", "skipped"})
 USER_CANCEL_HMS = "0500400E"
 
-DEFAULT_AUTOMATION_PATH = os.path.expanduser("~/.bam-agent/automation.json")
+DEFAULT_AUTOMATION_PATH = os.path.expanduser("~/.bambuild/automation.json")
 _AUTOMATION_STORE_LOCK = threading.RLock()
 
 

@@ -328,7 +328,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
         for bad_write in (
             os.path.join(home, ".zshrc"),
             os.path.join(home, "Library", "LaunchAgents", "com.evil.plist"),
-            os.path.join(home, ".bam-agent", "printers.json"),
+            os.path.join(home, ".bambuild", "printers.json"),
             os.path.join(home, ".config", "something.json"),
         ):
             with self.assertRaises(http_routes.HostPathDeniedError, msg=f"write should be denied for {bad_write}"):

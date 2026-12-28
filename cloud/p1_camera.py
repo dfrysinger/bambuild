@@ -3,7 +3,7 @@
 
 Works in cloud mode with "LAN Only Liveview" enabled on the printer. The access code comes from the
 owner's own cloud device list (bambu_cloud.py's token), is kept in memory only and never printed; the
-printer's IP is line 2 of ~/.config/bam-agent/printer. Read-only.
+printer's IP is line 2 of ~/.config/bambuild/printer. Read-only.
 
 The camera takes ONE client, so `watch` connects only on demand: while the gateway has asked for a
 frame in the last LINGER_S (it touches <camera dir>/want-direct on every camera request), and lets go
@@ -25,7 +25,7 @@ except ImportError:
     import bambu_cloud  # noqa: E402
     import status_store  # noqa: E402
 
-CONF = os.path.expanduser("~/.config/bam-agent/printer")
+CONF = os.path.expanduser("~/.config/bambuild/printer")
 _DEFAULT_TOKEN_FILE = status_store.token_file()
 TOKEN_FILE = _DEFAULT_TOKEN_FILE
 

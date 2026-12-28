@@ -1,4 +1,4 @@
-"""Unit and real end-to-end contract tests for bam-agent-mcp (BamBuild MCP stdio server)."""
+"""Unit and real end-to-end contract tests for bambuild-mcp (BamBuild MCP stdio server)."""
 import base64
 import http.server
 import importlib.machinery
@@ -19,11 +19,11 @@ REPO_ROOT = os.path.dirname(HERE)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-MCP_PATH = os.path.join(REPO_ROOT, "bam-agent-mcp")
+MCP_PATH = os.path.join(REPO_ROOT, "bambuild-mcp")
 AGENTCTL_PATH = os.path.join(REPO_ROOT, "agentctl")
 
-_loader = importlib.machinery.SourceFileLoader("bam_agent_mcp", MCP_PATH)
-_spec = importlib.util.spec_from_loader("bam_agent_mcp", _loader)
+_loader = importlib.machinery.SourceFileLoader("bambuild_mcp", MCP_PATH)
+_spec = importlib.util.spec_from_loader("bambuild_mcp", _loader)
 mcp = importlib.util.module_from_spec(_spec)
 _loader.exec_module(mcp)
 

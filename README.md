@@ -1,6 +1,6 @@
 # BamBuild — 3D workspace & agent-friendly CLI for Bambu Lab printers, through the official app
 
-**BamBuild** (repository & CLI package `bam-agent`) provides a shared 3D Assembly Color Studio, multi-plate layout & slicer inspector web workspace, and `agentctl` / `bam-agent-mcp` automation for Bambu Lab printers.
+**BamBuild** (`bambuild`) provides a shared 3D Assembly Color Studio, multi-plate layout & slicer inspector web workspace, and `agentctl` / `bambuild-mcp` automation for Bambu Lab printers.
 
 `agentctl` controls a Bambu Lab printer (built and tested on a **P1S with AMS**) by scripting the **official,
 signed Bambu Studio** on macOS. It works with the printer in normal cloud mode and **Developer Mode off**, and it
@@ -102,7 +102,7 @@ works in-process.
 
 ## MCP server
 
-`bam-agent-mcp` exposes fleet printer/AMS/print workflows (`fleet_printer`, `fleet_filaments`, `fleet_print`), slicer inspection (`printer_lint`, `printer_slice_diff`,
+`bambuild-mcp` exposes fleet printer/AMS/print workflows (`fleet_printer`, `fleet_filaments`, `fleet_print`), slicer inspection (`printer_lint`, `printer_slice_diff`,
 `printer_layer_view`), shared interactive workspace (`workspace_open`, `workspace_see`, `workspace_render`, `workspace_point`,
 `workspace_palette`, `workspace_project`, `workspace_assembly`, `workspace_plate`, `workspace_pins`), MakerWorld lookup/download/remix (`makerworld_info`, `makerworld_download`,
 `makerworld_parts`, `makerworld_remix`), and printer diagnostics as an [MCP](https://modelcontextprotocol.io) stdio server with zero
@@ -113,14 +113,14 @@ is currently zoomed into in the browser.
 ```json
 {
   "mcpServers": {
-    "bam-agent": {
-      "command": "/path/to/bam-agent/bam-agent-mcp"
+    "bambuild": {
+      "command": "/path/to/bambuild/bambuild-mcp"
     }
   }
 }
 ```
 
-Set `BAM_AGENT_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you run a local gateway.
+Set `BAMBUILD_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you run a local gateway.
 
 ## Tests
 
@@ -148,16 +148,16 @@ parts in chosen filament colours), run the four-step workflow — no browser scr
 Bambu Cloud login token (`cloud/bambu_cloud.py login`):
 
 ```bash
-# 1. Inspect profiles & download the .3mf via Bambu Cloud API (saved to ~/.bam-agent/downloads/)
+# 1. Inspect profiles & download the .3mf via Bambu Cloud API (saved to ~/.bambuild/downloads/)
 agentctl makerworld info https://makerworld.com/models/3709942
 agentctl makerworld download https://makerworld.com/models/3709942
 
 # 2. List every plate, object ID, name, extruder, MMU paint_color, and filament slot
-agentctl makerworld parts ~/.bam-agent/downloads/mw_3709942_*.3mf
+agentctl makerworld parts ~/.bambuild/downloads/mw_3709942_*.3mf
 
 # 3. Cherry-pick objects across plates (ID[:EXTRUDER[@ROT_DEG]]; repeat an ID to clone),
 #    auto-pack onto Plate 1, preserve MMU paint faces, slice with meshes, and open in BamBuild
-agentctl makerworld remix ~/.bam-agent/downloads/mw_3709942_*.3mf \
+agentctl makerworld remix ~/.bambuild/downloads/mw_3709942_*.3mf \
   --out ./custom_plate.3mf \
   --pick 8:1 --pick 20:1 --pick 34:1@90 --pick 57:7 \
   --plate-name "Replacement parts" --bed smooth --slice --open
@@ -190,7 +190,7 @@ The token lasts about three months. No keys are taken from any Bambu app.
 ## Layout
 
 - `agentctl` — CLI entrypoint.
-- `bam-agent-mcp` — stdio MCP server wrapping `agentctl` (zero extra dependencies).
+- `bambuild-mcp` — stdio MCP server wrapping `agentctl` (zero extra dependencies).
 - `bin/daily-selftest` — daily validation, Bambu Studio version watcher, token-expiry check, and repair brief generator.
 - `gui/bsapp.py` — window pinning, capture, activation, the click guard, quitting.
 - `gui/cloud.py` — read-only `cloud-status.json` reader and `want-pushall` trigger for action verification.
@@ -209,8 +209,6 @@ The token lasts about three months. No keys are taken from any Bambu app.
 - `gcode_inspect/` — headless `.gcode.3mf`/`.gcode` parser, deterministic preflight linter, slice differ, and Bambu-parity PNG layer renderer.
 - `bambu_core/` — zero-dependency leaf SSOT for 3MF XML/ZIP primitives (`threemf.py`), printer/AMS capabilities (`printer_specs.py`), and Bambu Studio profile discovery (`bambu_profiles.py`).
 - `workspace/` — localhost HTTP+SSE BamBuild shared workspace bridge (`server.py`, `http_routes.py`), universal `.3mf`/`.stl`/`.obj`/`.glb` assembly loader (`assembly.py`), 4-tier slicer settings (`slicer_settings_ops.py`, `slicer_catalog.py`), shared filament catalog & live AMS reader (`filaments.py`), and zero-build Three.js + Canvas frontend (`web/`).
-
-> **Runtime compatibility note:** Executable names (`agentctl`, `bam-agent-mcp`), LaunchAgent labels (`com.bam-agent.*` / `com.bambu-printer.*`), and local state directories (`~/.bam-agent/`, `~/.config/bam-agent/`, `~/.config/bambu-printer/`) intentionally retain their original paths so existing services, macOS permissions, and MCP registrations continue working seamlessly.
 
 ## License
 

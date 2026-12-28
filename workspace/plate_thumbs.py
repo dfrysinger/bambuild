@@ -9,7 +9,7 @@ from workspace import assembly, layout
 
 
 def _thumb_cache_dir():
-    base = os.environ.get("BAM_WORK_DIR") or os.path.expanduser("~/.bam-agent/work")
+    base = os.environ.get("BAM_WORK_DIR") or os.path.expanduser("~/.bambuild/work")
     return os.path.join(os.path.abspath(os.path.expanduser(base)), "_thumb_cache")
 
 

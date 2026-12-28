@@ -7,7 +7,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bam-agent.workspace</string>
+  <string>com.bambuild.workspace</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@PYTHON@@</string>

@@ -24,8 +24,8 @@ from sim.virtual_printer import MODEL_SPECS, ensure_sim_certs  # noqa: E402
 STUDIO_APP = Path(os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app")
 PRINTER_CER = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer"
 PRINTER_CER_BACKUP = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
-DEFAULT_CERT_DIR = Path(os.path.expanduser("~/.bam-agent/sim-certs"))
-DEFAULT_DATADIR = Path(os.path.expanduser("~/.bam-agent/sim-studio-datadir"))
+DEFAULT_CERT_DIR = Path(os.path.expanduser("~/.bambuild/sim-certs"))
+DEFAULT_DATADIR = Path(os.path.expanduser("~/.bambuild/sim-studio-datadir"))
 
 
 def install_cert(ca_crt: Path, cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):

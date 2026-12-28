@@ -7,8 +7,8 @@ Edit AMS / Multi-Camera / Smart-Plug emulation.
 
 Usage:
   bin/sim-farm                       # run the 5 simulated printers on ports 8910..8914
-  bin/sim-farm --enable-in-bambuild  # add the 5 [Sim] printers to ~/.bam-agent/printers.json (keeps real printers)
-  bin/sim-farm --disable-in-bambuild # remove [Sim] printers from ~/.bam-agent/printers.json
+  bin/sim-farm --enable-in-bambuild  # add the 5 [Sim] printers to ~/.bambuild/printers.json (keeps real printers)
+  bin/sim-farm --disable-in-bambuild # remove [Sim] printers from ~/.bambuild/printers.json
 """
 import argparse
 import asyncio
@@ -38,7 +38,7 @@ DEFAULT_FARM = [
     ("sim-x1c", "[Sim] X1C (4x AMS)", "X1C", "ams_4"),
     ("sim-a1m", "[Sim] A1 mini", "A1_MINI", "ams_lite"),
 ]
-DEFAULT_LIVE_CONFIG = Path(os.path.expanduser("~/.bam-agent/printers.json"))
+DEFAULT_LIVE_CONFIG = Path(os.path.expanduser("~/.bambuild/printers.json"))
 
 
 def build_farm_entries(base_port=8910):
@@ -121,14 +121,14 @@ def disable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base-port", type=int, default=8910, help="Starting loopback HTTP gateway/bsgui port")
-    ap.add_argument("--config-out", default=os.path.expanduser("~/.bam-agent/sim-farm-printers.json"))
+    ap.add_argument("--config-out", default=os.path.expanduser("~/.bambuild/sim-farm-printers.json"))
     ap.add_argument("--live-config", default=str(DEFAULT_LIVE_CONFIG))
-    ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bam-agent/sim-certs"))
+    ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bambuild/sim-certs"))
     ap.add_argument("--auto-print", action="store_true", help="Start an accelerated simulated print on H3C and H2D")
     ap.add_argument("--enable-in-bambuild", action="store_true",
-                    help="Add simulated printers to live ~/.bam-agent/printers.json and exit")
+                    help="Add simulated printers to live ~/.bambuild/printers.json and exit")
     ap.add_argument("--disable-in-bambuild", action="store_true",
-                    help="Remove simulated printers from live ~/.bam-agent/printers.json and exit")
+                    help="Remove simulated printers from live ~/.bambuild/printers.json and exit")
     a = ap.parse_args()
 
     if a.enable_in_bambuild:

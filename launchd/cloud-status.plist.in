@@ -3,11 +3,11 @@
 <!-- Read-only printer status listener from Bambu Cloud MQTT (cloud/bambu_cloud.py).
      Sign in once first: python3 cloud/bambu_cloud.py login
      Install: fill @@...@@ placeholders, copy to ~/Library/LaunchAgents/, and run:
-       launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.bam-agent.cloud-status.plist -->
+       launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.bambuild.cloud-status.plist -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.bam-agent.cloud-status</string>
+  <string>com.bambuild.cloud-status</string>
   <key>ProgramArguments</key>
   <array>
     <string>@@PYTHON@@</string>

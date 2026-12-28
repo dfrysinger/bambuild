@@ -49,8 +49,8 @@ from bambu_core.printer_specs import (  # noqa: F401
 )
 from workspace import filaments
 
-DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bam-agent/printers.json")
-DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bam-agent/ams_cache.json")
+DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
+DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 _SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
