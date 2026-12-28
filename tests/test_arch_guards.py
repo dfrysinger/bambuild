@@ -1231,6 +1231,90 @@ class ArchGuardsTest(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"{bad_k} must be rejected at {scope_name} scope"):
                     plate_ops.PlateWorkingSession._validate_slicer_setting_write(bad_k, "1", scope_name)
 
+    # ==================== GUARD 12: ZERO SIM SPECIAL-CASING IN PRODUCTION CODE ====================
+
+    def test_guard12_zero_sim_detection_in_production_code(self):
+        """Production BamBuild code must treat virtual printers identically to real hardware."""
+        from bambu_core import printer_specs
+        from sim import virtual_printer as vp
+
+        # 12a. sim/virtual_printer.MODEL_SPECS stays in lockstep with bambu_core.printer_specs.PRINTER_SPECS (SSOT)
+        self.assertEqual(
+            set(vp.MODEL_SPECS.keys()),
+            set(printer_specs.PRINTER_SPECS.keys()),
+            "sim/virtual_printer.MODEL_SPECS must cover every model in bambu_core.printer_specs.PRINTER_SPECS",
+        )
+        for mkey, core in printer_specs.PRINTER_SPECS.items():
+            sim_spec = vp.MODEL_SPECS[mkey]
+            self.assertEqual(sim_spec["bed_mm"], [int(core["bed_mm"][0]), int(core["bed_mm"][1])], mkey)
+            self.assertEqual(sim_spec["max_nozzle_c"], int(core["max_nozzle_temp_c"]), mkey)
+            self.assertEqual(sim_spec["max_bed_c"], int(core["max_bed_temp_c"]), mkey)
+            self.assertEqual(sim_spec["nozzle_count"], int(core["nozzle_count"]), mkey)
+            self.assertEqual(sim_spec["chamber_heater"], bool(core["chamber_heater"]), mkey)
+            self.assertEqual(sim_spec["camera_protocol"], core["camera_protocol"], mkey)
+            self.assertEqual(sim_spec["cameras"], list(core["cameras"]), mkey)
+
+        # 12b. Production Python packages and CLI/MCP scripts must NEVER import sim or branch on sim flags
+        sim_pattern = re.compile(
+            r"""(?:"""
+            r"""\bis_sim\b|\bsim_mode\b|"""
+            r"""\.get\(\s*['"]sim['"]|\[['"]sim['"]\]|"""
+            r"""startswith\(\s*['"]sim-['"]|"""
+            r"""\[Sim\]|\bfake_camera\b|\bvirtual_printer\b"""
+            r""")"""
+        )
+        prod_py_files = []
+        for root_name in ("bambu_core", "cloud", "gui", "workspace"):
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
+                for fn in sorted(filenames):
+                    if fn.endswith(".py"):
+                        prod_py_files.append(os.path.join(dirpath, fn))
+        for script_name in ("agentctl", "bambuild-mcp"):
+            sp = os.path.join(REPO_ROOT, script_name)
+            if os.path.isfile(sp):
+                prod_py_files.append(sp)
+
+        violations = []
+        for fpath in prod_py_files:
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            tree = ast.parse(src, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "sim" or alias.name.startswith("sim."):
+                            violations.append(f"{rel}:{node.lineno}: imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "sim" or mod.startswith("sim."):
+                        violations.append(f"{rel}:{node.lineno}: imports from {mod}")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                m = sim_pattern.search(line)
+                if m:
+                    violations.append(f"{rel}:{lineno}: sim-detection token {m.group(0)!r}")
+
+        # 12c. Frontend JS must also have ZERO sim-detection branches
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            for lineno, line in enumerate(clean.splitlines(), 1):
+                m = sim_pattern.search(line)
+                if m:
+                    violations.append(f"{rel}:{lineno}: sim-detection token {m.group(0)!r}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Production BamBuild code must have ZERO simulator imports or sim-detection branches:\n"
+            + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

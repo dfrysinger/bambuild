@@ -51,6 +51,7 @@ from bambu_core.printer_specs import (  # noqa: F401
 )
 from workspace import filaments
 from cloud import camera as cloud_camera
+from cloud import lan_printer as cloud_lan
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
@@ -225,8 +226,13 @@ def load_printers(config_path=None):
 
     out = []
     for idx, item in enumerate(raw_list, 1):
+        item_dict = item or {}
         base = default_printer_config()
-        model_caps = printer_capabilities_for_model((item or {}).get("model") or base["model"])
+        if (item_dict.get("ip") or item_dict.get("lan_ip")) and not item_dict.get("gateway_url"):
+            base["gateway_url"] = ""
+            base["bsgui_url"] = ""
+            base["smart_plug_id"] = None
+        model_caps = printer_capabilities_for_model(item_dict.get("model") or base["model"])
         base["bed_mm"] = list(model_caps["bed_mm"])
         base["max_z_mm"] = float(model_caps["max_z_mm"])
         base["exclude_mm"] = list(model_caps["exclude_mm"])
@@ -234,10 +240,10 @@ def load_printers(config_path=None):
             k: v for k, v in model_caps.items() if k not in ("bed_mm", "max_z_mm", "exclude_mm")
         })
         merged = dict(base)
-        merged.update(item or {})
+        merged.update(item_dict)
         merged["exclude_mm"] = list(resolve_exclude_mm(merged.get("exclude_mm"), default=model_caps["exclude_mm"]))
         caps = dict(base["capabilities"])
-        caps.update((item or {}).get("capabilities") or {})
+        caps.update(item_dict.get("capabilities") or {})
         merged["capabilities"] = caps
         if not merged.get("id"):
             merged["id"] = "printer-%d" % idx
@@ -448,6 +454,54 @@ class PrinterManager:
         self._cam_cache = {}         # (printer_id, cam) -> (unix_ts, jpeg_bytes, stamp)
         self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
         self._cam_locks_guard = threading.Lock()
+        self._lan_clients = {}       # printer_id -> (conn_key, BambuLanClient)
+        self._lan_clients_guard = threading.Lock()
+
+    @staticmethod
+    def _is_direct_lan(printer):
+        if not isinstance(printer, dict) or printer.get("gateway_url"):
+            return False
+        host = str(printer.get("ip") or printer.get("lan_ip") or "").strip()
+        serial = str(printer.get("serial") or "").strip()
+        code = str(printer.get("access_code") or "").strip()
+        return bool(host and serial and code)
+
+    def _get_lan_client(self, printer):
+        pid = str(printer.get("id") or "")
+        host = str(printer.get("ip") or printer.get("lan_ip") or "").strip()
+        serial = str(printer.get("serial") or "").strip()
+        code = str(printer.get("access_code") or "").strip()
+        model = str(printer.get("model") or "P1S")
+        mqtt_port = int(printer.get("mqtt_port") or cloud_lan.DEFAULT_MQTT_PORT)
+        ftps_port = int(printer.get("ftps_port") or cloud_lan.DEFAULT_FTPS_PORT)
+        conn_key = (host, serial, code, model, mqtt_port, ftps_port)
+        with self._lan_clients_guard:
+            existing = self._lan_clients.get(pid)
+            if existing is not None:
+                old_key, old_client = existing
+                if old_key == conn_key:
+                    return old_client
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            client = cloud_lan.BambuLanClient(
+                host=host, serial=serial, access_code=code, model=model,
+                mqtt_port=mqtt_port, ftps_port=ftps_port,
+            )
+            client.start()
+            self._lan_clients[pid] = (conn_key, client)
+            return client
+
+    def close(self):
+        with self._lan_clients_guard:
+            items = list(self._lan_clients.values())
+            self._lan_clients.clear()
+        for _, client in items:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _public_printer(p):
@@ -578,7 +632,14 @@ class PrinterManager:
                 pid = self._derive_unique_id_locked(name, norm_model)
 
             next_num = max((int(p.get("printer_num") or 0) for p in self.printers), default=0) + 1
-            bsgui_url = str(payload.get("bsgui_url") or os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011").strip().rstrip("/")
+            is_lan = bool(ip and serial and access_code and not raw_gw)
+            raw_bsgui = str(payload.get("bsgui_url") or "").strip().rstrip("/")
+            if raw_bsgui:
+                bsgui_url = raw_bsgui
+            elif is_lan:
+                bsgui_url = ""
+            else:
+                bsgui_url = str(os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011").strip().rstrip("/")
             entry = {
                 "id": pid,
                 "name": name,
@@ -602,6 +663,12 @@ class PrinterManager:
                 entry["serial"] = serial
             if access_code:
                 entry["access_code"] = access_code
+            for port_key in ("mqtt_port", "ftps_port", "camera_port"):
+                if payload.get(port_key) is not None:
+                    pval = int(payload[port_key])
+                    if not (1 <= pval <= 65535):
+                        raise ValueError("invalid %s: %r" % (port_key, payload[port_key]))
+                    entry[port_key] = pval
 
             validate_printer_config(entry)
             self.printers.append(entry)
@@ -620,6 +687,13 @@ class PrinterManager:
             self._last_status.pop(pid, None)
             self._plug_on_since.pop(pid, None)
             self._last_plug_state.pop(pid, None)
+            with self._lan_clients_guard:
+                old = self._lan_clients.pop(pid, None)
+            if old is not None:
+                try:
+                    old[1].close()
+                except Exception:
+                    pass
             self._save_printers_locked()
             return self._public_printer(removed)
 
@@ -790,6 +864,13 @@ class PrinterManager:
                 else:
                     gateway_error = "HTTP %s" % code
             except AdapterError as e:
+                gateway_error = str(e)
+        elif self._is_direct_lan(printer):
+            try:
+                live = self._get_lan_client(printer).get_status()
+                if not live.get("connected") and live.get("lan_error"):
+                    gateway_error = live.get("lan_error")
+            except Exception as e:
                 gateway_error = str(e)
 
         connected = bool(live and live.get("connected"))
@@ -1055,6 +1136,12 @@ class PrinterManager:
         act = str(action or "").strip().lower()
         if act not in ("pause", "resume", "stop"):
             raise ValueError("invalid print action: %r" % action)
+        if self._is_direct_lan(printer):
+            try:
+                res = self._get_lan_client(printer).control_print(act)
+                return {"ok": True, "action": act, "response": res}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("print %s failed: %s" % (act, e))
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST", "%s/api/v1/printers/%d/print/%s" % (printer["gateway_url"], pnum, act), body={}, timeout=30.0
@@ -1064,6 +1151,12 @@ class PrinterManager:
         return {"ok": True, "action": act, "response": data}
 
     def set_light(self, printer, on):
+        if self._is_direct_lan(printer):
+            try:
+                res = self._get_lan_client(printer).set_light(bool(on))
+                return {"ok": True, "on": bool(on), "response": res}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_light failed: %s" % e)
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST", "%s/api/v1/printers/%d/light" % (printer["gateway_url"], pnum), body={"on": bool(on)}, timeout=20.0
@@ -1102,6 +1195,15 @@ class PrinterManager:
             else:
                 raise ValueError("invalid nozzle selector: %r" % (nozzle,))
         t = self._validate_target_temp(target_c, 40, max_c)
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).set_nozzle_temp(t, nozzle=noz_key)
+                res = {"ok": True, "target": t, "response": data}
+                if noz_key is not None:
+                    res["nozzle"] = noz_key
+                return res
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_nozzle_temp(%d) failed: %s" % (t, e))
         pnum = int(printer.get("printer_num") or 1)
         body = {"target": t}
         if noz_key is not None:
@@ -1126,6 +1228,12 @@ class PrinterManager:
         if not caps.get("chamber_heater") or max_c <= 0:
             raise ValueError("printer does not have an active chamber heater")
         t = self._validate_target_temp(target_c, 30, max_c)
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).set_chamber_temp(t)
+                return {"ok": True, "target": t, "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_chamber_temp(%d) failed: %s" % (t, e))
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",
@@ -1141,9 +1249,15 @@ class PrinterManager:
         lvl = int(level)
         if lvl not in (1, 2, 3, 4):
             raise ValueError("invalid speed level %r (expected 1..4)" % level)
+        name = SPEED_LEVEL_LABELS[lvl][0].lower()
+        if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+            try:
+                data = self._get_lan_client(printer).set_speed(lvl)
+                return {"ok": True, "level": lvl, "name": name, "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_speed(%s) failed: %s" % (name, e))
         if not printer.get("bsgui_url"):
             raise AdapterError("bsgui_url not configured for speed control")
-        name = SPEED_LEVEL_LABELS[lvl][0].lower()
         bs_args = {"level": name}
         if printer.get("name"):
             bs_args["printer_name"] = printer["name"]
@@ -1274,6 +1388,12 @@ class PrinterManager:
             or 100
         )
         t = self._validate_target_temp(target_c, 40, max_c)
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).set_bed_temp(t)
+                return {"ok": True, "target": t, "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_bed_temp(%d) failed: %s" % (t, e))
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",
@@ -1287,6 +1407,8 @@ class PrinterManager:
 
     def create_preheat_hold(self, printer, file_path, mapping_slots, plate_num=1):
         """Create a manual_start=True queue item on printer_gateway to disarm idle_power_off."""
+        if not printer.get("gateway_url"):
+            return None
         ams_idxs = [slot_to_gateway_index(s) for s in (mapping_slots or ["A1"])]
         code, data = self.http.request_json(
             "POST",
@@ -1306,7 +1428,7 @@ class PrinterManager:
         return data["id"]
 
     def delete_preheat_hold(self, printer, hold_id):
-        if hold_id is None:
+        if hold_id is None or not printer.get("gateway_url"):
             return {"ok": True}
         code, data = self.http.request_json(
             "DELETE",
@@ -1340,6 +1462,24 @@ class PrinterManager:
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
                    timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
+        if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+            lan = self._get_lan_client(printer)
+            live = lan.get_status()
+            ams_units = (live or {}).get("ams") or []
+            ams_idxs = [slot_to_gateway_index(s, ams_units=ams_units) for s in (norm_slots or ["A1"])]
+            use_ams = any(idx != 254 for idx in ams_idxs)
+            try:
+                return lan.send_print(
+                    file_path,
+                    plate_num=int(plate_num or 1),
+                    ams_mapping=ams_idxs,
+                    bed_leveling=bool(bed_leveling),
+                    timelapse=bool(timelapse),
+                    use_ams=use_ams,
+                    dry_run=bool(dry_run),
+                )
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("LAN print failed: %s" % e)
         args = {
             "file": os.path.abspath(file_path),
             "plate": int(plate_num) if plate_num is not None else None,
@@ -1364,11 +1504,27 @@ class PrinterManager:
         return data
 
     def ams_set_best_effort(self, printer, slot, color_hex=None, vendor=None, preset=None):
-        """Best-effort sync of non-RFID tray color/preset to printer via bsgui."""
+        """Best-effort sync of non-RFID tray color/preset to printer via direct LAN MQTT or bsgui."""
         try:
             norm = normalize_bsgui_slot(slot)
             if norm == "Ext":
                 return {"ok": False, "skipped": "external"}
+            if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+                lan = self._get_lan_client(printer)
+                live = lan.get_status()
+                uid, tid = parse_ams_slot(norm, ams_units=(live or {}).get("ams") or [])
+                mat = None
+                if preset:
+                    parts = str(preset).strip().split()
+                    for tok in parts:
+                        if tok.upper() in ("PLA", "PETG", "ABS", "ASA", "TPU", "PA", "PC", "PVA", "HIPS", "PET", "PPS"):
+                            mat = tok.upper()
+                            break
+                    if not mat:
+                        mat = str(preset).strip().upper()[:12]
+                return lan.set_ams_filament(
+                    uid, tid, color_hex=color_hex, tray_type=mat, tray_sub_brands=preset,
+                )
             bs_args = {"slot": norm, "colour": color_hex, "vendor": vendor, "preset": preset}
             if printer.get("name"):
                 bs_args["printer_name"] = printer["name"]

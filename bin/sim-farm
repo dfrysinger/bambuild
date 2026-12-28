@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Launch a multi-printer simulated Bambu farm with full fake Gateway + bsgui + multi-camera feeds for BamBuild.
+"""Launch a multi-printer simulated Bambu farm speaking pure Bambu LAN wire protocols.
 
 Spins up 5 virtual printers (H3C 9-slot, P3C 7-slot, H2D dual-nozzle + AMS-HT, X1C 4x AMS, A1 mini)
-on sequential loopback ports with full end-to-end Print / Pause / Resume / Stop / Light / Temp / Speed /
-Edit AMS / Multi-Camera / Smart-Plug emulation.
+on deterministic loopback ports with authentic TLS MQTT, implicit FTPS + firmware-strict .gcode.3mf
+validation, and real LAN cameras (:6000 TLS JPEG for A1 mini, :322 RTSPS multi-cam for X1C/H2D/P3C/H3C).
+
+BamBuild connects to them using the exact same direct LAN protocol stack as real Bambu Lab printers —
+zero gateway/bsgui shortcuts and zero simulator flags in printers.json. Out-of-band HTTP fault-injection
+control endpoints run separately on `--base-port .. +4` for testing/chaos injection only.
 
 Usage:
-  bin/sim-farm                       # run the 5 simulated printers on ports 8910..8914
-  bin/sim-farm --enable-in-bambuild  # add the 5 [Sim] printers to ~/.bambuild/printers.json (keeps real printers)
-  bin/sim-farm --disable-in-bambuild # remove [Sim] printers from ~/.bambuild/printers.json
+  bin/sim-farm                       # run the 5 virtual printers (MQTT 9010.., FTPS 9110.., Cam 9210..)
+  bin/sim-farm --enable-in-bambuild  # add the 5 LAN printers to ~/.bambuild/printers.json (keeps real printers)
+  bin/sim-farm --disable-in-bambuild # remove the farm printers from ~/.bambuild/printers.json
 """
 import argparse
 import asyncio
@@ -38,24 +42,40 @@ DEFAULT_FARM = [
     ("sim-x1c", "[Sim] X1C (4x AMS)", "X1C", "ams_4"),
     ("sim-a1m", "[Sim] A1 mini", "A1_MINI", "ams_lite"),
 ]
+DEFAULT_FARM_IDS = frozenset(row[0] for row in DEFAULT_FARM)
+DEFAULT_ACCESS_CODE = "12345678"
 DEFAULT_LIVE_CONFIG = Path(os.path.expanduser("~/.bambuild/printers.json"))
 
 
-def build_farm_entries(base_port=8910):
+def farm_ports_for_index(idx, base_port=8910):
+    return {
+        "ctl_port": base_port + idx,
+        "mqtt_port": base_port + 100 + idx,
+        "ftps_port": base_port + 200 + idx,
+        "camera_port": base_port + 300 + idx,
+    }
+
+
+def farm_serial_for_index(model, idx):
+    spec = MODEL_SPECS[model]
+    return f"{spec['serial_prefix']}00F{idx + 1:09d}"
+
+
+def build_farm_entries(base_port=8910, access_code=DEFAULT_ACCESS_CODE):
+    """Build pure direct-LAN printers.json entries (indistinguishable from real LAN Bambu printers)."""
     out = []
-    for idx, (pid, pname, model, ams) in enumerate(DEFAULT_FARM):
-        url = f"http://127.0.0.1:{base_port + idx}"
+    for idx, (pid, pname, model, _ams) in enumerate(DEFAULT_FARM):
+        ports = farm_ports_for_index(idx, base_port=base_port)
         out.append({
             "id": pid,
             "name": pname,
             "model": model,
-            "asset": "printer-p1s.png",
-            "printer_num": 1,
-            "gateway_url": url,
-            "bsgui_url": url,
-            "smart_plug_id": 1,
-            "shared_fs": False,
-            "sim": True,
+            "ip": "127.0.0.1",
+            "serial": farm_serial_for_index(model, idx),
+            "access_code": str(access_code),
+            "mqtt_port": ports["mqtt_port"],
+            "ftps_port": ports["ftps_port"],
+            "camera_port": ports["camera_port"],
         })
     return out
 
@@ -68,19 +88,35 @@ def build_farm_config(entries):
             "id": e["id"],
             "name": e["name"],
             "model": e["model"],
-            "asset": "printer-p1s.png",
-            "printer_num": 1,
-            "gateway_url": e["ctl_url"],
-            "bsgui_url": e["ctl_url"],
-            "smart_plug_id": 1,
-            "shared_fs": False,
-            "sim": True,
+            "ip": "127.0.0.1",
+            "serial": e["serial"],
+            "access_code": e["access_code"],
+            "mqtt_port": e["mqtt_port"],
+            "ftps_port": e["ftps_port"],
+            "camera_port": e["camera_port"],
         })
     return {"printers": out}
 
 
-def enable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
-    """Idempotently append the simulated farm printers after any real printers in printers.json."""
+def _is_farm_entry(entry):
+    pid = str((entry or {}).get("id") or "")
+    return pid in DEFAULT_FARM_IDS or pid.startswith("sim-") or bool((entry or {}).get("sim"))
+
+
+def _write_json_0600(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2) + "\n")
+    os.chmod(str(tmp), 0o600)
+    os.replace(str(tmp), str(path))
+    os.chmod(str(path), 0o600)
+
+
+def enable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG, base_port=8910, access_code=DEFAULT_ACCESS_CODE):
+    """Idempotently append the virtual LAN farm printers after any real printers in printers.json."""
     config_path = Path(config_path)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     backup_path = config_path.with_suffix(".json.real-only")
@@ -88,51 +124,49 @@ def enable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG, base_port=8910):
     if config_path.is_file():
         data = json.loads(config_path.read_text(encoding="utf-8"))
         existing = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        real_only = [p for p in existing if not (str(p.get("id", "")).startswith("sim-") or p.get("sim"))]
+        real_only = [p for p in existing if not _is_farm_entry(p)]
         if not backup_path.is_file():
             shutil.copy2(config_path, backup_path)
     else:
         real_only = []
-    sim_entries = build_farm_entries(base_port=base_port)
+    sim_entries = build_farm_entries(base_port=base_port, access_code=access_code)
     merged = {"printers": real_only + sim_entries}
-    tmp = config_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, config_path)
+    _write_json_0600(config_path, merged)
     return {"ok": True, "config_path": str(config_path), "backup": str(backup_path),
             "printers": [p["id"] for p in merged["printers"]]}
 
 
 def disable_in_bambuild(config_path=DEFAULT_LIVE_CONFIG):
-    """Remove simulated printers from printers.json, preserving all real printers."""
+    """Remove farm printers from printers.json, preserving all real printers."""
     config_path = Path(config_path)
     if not config_path.is_file():
         return {"ok": True, "config_path": str(config_path), "removed": 0}
     data = json.loads(config_path.read_text(encoding="utf-8"))
     existing = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    real_only = [p for p in existing if not (str(p.get("id", "")).startswith("sim-") or p.get("sim"))]
+    real_only = [p for p in existing if not _is_farm_entry(p)]
     removed = len(existing) - len(real_only)
-    tmp = config_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"printers": real_only}, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, config_path)
+    _write_json_0600(config_path, {"printers": real_only})
     return {"ok": True, "config_path": str(config_path), "removed": removed,
             "printers": [p["id"] for p in real_only]}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base-port", type=int, default=8910, help="Starting loopback HTTP gateway/bsgui port")
+    ap.add_argument("--base-port", type=int, default=8910,
+                    help="Base port (ctl: +0..4, mqtt: +100..104, ftps: +200..204, camera: +300..304)")
+    ap.add_argument("--access-code", default=DEFAULT_ACCESS_CODE, help="LAN access code for virtual printers")
     ap.add_argument("--config-out", default=os.path.expanduser("~/.bambuild/sim-farm-printers.json"))
     ap.add_argument("--live-config", default=str(DEFAULT_LIVE_CONFIG))
     ap.add_argument("--cert-dir", default=os.path.expanduser("~/.bambuild/sim-certs"))
     ap.add_argument("--auto-print", action="store_true", help="Start an accelerated simulated print on H3C and H2D")
     ap.add_argument("--enable-in-bambuild", action="store_true",
-                    help="Add simulated printers to live ~/.bambuild/printers.json and exit")
+                    help="Add farm printers to live ~/.bambuild/printers.json and exit")
     ap.add_argument("--disable-in-bambuild", action="store_true",
-                    help="Remove simulated printers from live ~/.bambuild/printers.json and exit")
+                    help="Remove farm printers from live ~/.bambuild/printers.json and exit")
     a = ap.parse_args()
 
     if a.enable_in_bambuild:
-        print(json.dumps(enable_in_bambuild(a.live_config, base_port=a.base_port), indent=2))
+        print(json.dumps(enable_in_bambuild(a.live_config, base_port=a.base_port, access_code=a.access_code), indent=2))
         return
     if a.disable_in_bambuild:
         print(json.dumps(disable_in_bambuild(a.live_config), indent=2))
@@ -144,34 +178,50 @@ def main():
         servers = []
         for idx, (pid, pname, model, ams) in enumerate(DEFAULT_FARM):
             spec = MODEL_SPECS[model]
-            serial = f"{spec['serial_prefix']}00F{idx + 1:09d}"
-            state = VirtualPrinterState(model=model, ams_preset=ams, serial=serial, name=pname)
+            serial = farm_serial_for_index(model, idx)
+            ports = farm_ports_for_index(idx, base_port=a.base_port)
+            state = VirtualPrinterState(
+                model=model, ams_preset=ams, serial=serial, name=pname,
+                access_code=a.access_code, strict_ftps=True,
+            )
             _, pr_crt, pr_key = ensure_sim_certs(a.cert_dir, serial)
+            cam_proto = spec.get("camera_protocol", "tls_jpeg")
             vp = VirtualBambuPrinter(
                 state, pr_crt, pr_key, bind_ip="127.0.0.1",
-                mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None,
+                mqtt_port=ports["mqtt_port"],
+                bind_plain_port=None,
+                bind_tls_port=None,
+                ftps_port=ports["ftps_port"],
+                camera_tls_port=ports["camera_port"] if cam_proto == "tls_jpeg" else None,
+                camera_rtsps_port=ports["camera_port"] if cam_proto == "rtsps" else None,
                 enable_ssdp=False,
             )
             await vp.start()
-            ctl_port = a.base_port + idx
-            ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=ctl_port)
+            ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=ports["ctl_port"])
             if a.auto_print and model in ("H3C", "H2D"):
-                state.start_print_simulation(duration_s=60.0, steps=25, subtask=f"demo_{model.lower()}.gcode.3mf")
+                state.start_print_simulation(
+                    duration_s=60.0, steps=25, subtask=f"demo_{model.lower()}.gcode.3mf",
+                    on_step=state._on_state_change,
+                )
             running.append({
                 "id": pid, "name": pname, "model": model, "ams": ams,
-                "ctl_url": f"http://127.0.0.1:{ctl_port}",
+                "serial": serial, "access_code": a.access_code,
                 "mqtt_port": vp.actual_ports.get("mqtt"),
+                "ftps_port": vp.actual_ports.get("ftps"),
+                "camera_port": vp.actual_ports.get("camera_rtsps") or vp.actual_ports.get("camera_tls"),
+                "camera_protocol": cam_proto,
                 "cameras": spec.get("cameras", ["liveview"]),
+                "fault_ctl_url": f"http://127.0.0.1:{ports['ctl_port']}",
             })
             servers.append((vp, ctl, state))
 
         cfg_path = Path(a.config_out)
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(build_farm_config(running), indent=2) + "\n", encoding="utf-8")
+        _write_json_0600(cfg_path, build_farm_config(running))
+        public_running = [{k: v for k, v in r.items() if k != "access_code"} for r in running]
         print(json.dumps({
             "ok": True,
             "config_path": str(cfg_path),
-            "printers": running,
+            "printers": public_running,
         }, indent=2), flush=True)
         try:
             await asyncio.Event().wait()

@@ -5426,7 +5426,7 @@ class WorkspaceHub:
             "camera": {
                 "snapshot_url": f"/api/printers/{enc_pid_cam}/camera/snapshot",
                 "stream_url": f"/api/printers/{enc_pid_cam}/camera/stream",
-                "available": bool(pr.get("gateway_url")),
+                "available": bool(self.printer_mgr.resolve_camera_source(pr)),
                 "cameras": cam_list,
             },
             "auto_power": self.auto_power.get_state(pid),

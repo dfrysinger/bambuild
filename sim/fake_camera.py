@@ -171,5 +171,5 @@ def render_camera_frame(status_dict, cam="liveview", width=640, height=360, tick
         draw.text((28, height - 28), err_txt, fill=(255, 255, 255))
 
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=82)
+    im.save(buf, format="JPEG", quality=82, subsampling=2, optimize=False, progressive=False)
     return buf.getvalue()

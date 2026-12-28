@@ -138,7 +138,7 @@ def _iter_mjpeg_frames(stream, chunk_size=65536, max_frame_bytes=5_000_000):
                 yield jpg
 
 
-def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None):
+def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=True):
     """Yield JPEG frames from any RTSP/RTSPS URL via ffmpeg (`-rtsp_transport tcp`)."""
     clean_url = validate_camera_url(url)
     scheme = urllib.parse.urlsplit(clean_url).scheme.lower()
@@ -151,13 +151,17 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None):
         ffmpeg,
         "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp",
-        "-rw_timeout", str(int(max(1, float(timeout)) * 1_000_000)),
+        "-timeout", str(int(max(1, float(timeout)) * 1_000_000)),
+    ]
+    if scheme == "rtsps" and not verify_tls:
+        cmd.extend(["-tls_verify", "0"])
+    cmd.extend([
         "-i", clean_url,
         "-f", "image2pipe",
         "-vcodec", "mjpeg",
         "-q:v", "5",
         "pipe:1",
-    ]
+    ])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     yielded = 0
     try:
@@ -196,7 +200,8 @@ def rtsps_frames(ip=None, code=None, cam="liveview", port=RTSPS_PORT, timeout=15
     host = ip or printer_ip()
     secret = code if code is not None else access_code(refresh_code, dev_id=dev_id)
     url = build_rtsps_url(host, secret, port=port, cam=cam)
-    yield from rtsp_url_frames(url, timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=secret)
+    # Bambu LAN printers serve :322 with a self-signed/private-CA cert (matching tls_jpeg_frames)
+    yield from rtsp_url_frames(url, timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=secret, verify_tls=False)
 
 
 def http_snapshot(url, headers=None, timeout=5.0):
