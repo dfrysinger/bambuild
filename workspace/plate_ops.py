@@ -190,6 +190,7 @@ _read_3mf_parts_for_layout = assembly.read_3mf_parts_for_layout
 
 JOURNAL_FILENAME = "pending_journal.json"
 HISTORY_FILENAME = "undo_history.json.gz"
+ASSEMBLY_META_ENTRY = "Metadata/bambuild_assembly.json"
 
 
 def has_persisted_undo_history(working_path):
@@ -355,7 +356,7 @@ class PlateWorkingSession:
         else:
             recover_pending_journal(self.working_path)
         self._io_lock = threading.RLock()
-        self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes)
+        self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes, asm_bytes)
         self._dirty_overrides = {}  # filename -> bytes pending write-behind flush
         self._dirty_drops = set()   # filenames to strip on flush
         self._flush_timer = None
@@ -446,8 +447,9 @@ class PlateWorkingSession:
             mb = entry.get("model_bytes") or b""
             msb = entry.get("ms_bytes") or b""
             cfgb = entry.get("cfg_bytes") or b""
+            asmb = entry.get("asm_bytes") or b"{}"
             # Guard against unusually huge inline-mesh 3dmodel.model files (>4 MB)
-            if len(mb) + len(msb) + len(cfgb) > 4 * 1024 * 1024:
+            if len(mb) + len(msb) + len(cfgb) + len(asmb) > 4 * 1024 * 1024:
                 return None
             return {
                 "kind": "xml",
@@ -455,6 +457,7 @@ class PlateWorkingSession:
                 "model_b64": base64.b64encode(mb).decode("ascii"),
                 "ms_b64": base64.b64encode(msb).decode("ascii"),
                 "cfg_b64": base64.b64encode(cfgb).decode("ascii"),
+                "asm_b64": base64.b64encode(asmb).decode("ascii"),
                 "drops": sorted(str(d) for d in (entry.get("drops") or ())),
                 "geometry_rev": int(entry.get("geometry_rev") or 1),
                 "meta": entry.get("meta"),
@@ -477,12 +480,14 @@ class PlateWorkingSession:
         kind = raw.get("kind")
         if kind == "xml":
             try:
+                asm_b64 = raw.get("asm_b64")
                 return {
                     "kind": "xml",
                     "label": str(raw.get("label") or ""),
                     "model_bytes": base64.b64decode(str(raw.get("model_b64") or "").encode("ascii")),
                     "ms_bytes": base64.b64decode(str(raw.get("ms_b64") or "").encode("ascii")),
                     "cfg_bytes": base64.b64decode(str(raw.get("cfg_b64") or "").encode("ascii")),
+                    "asm_bytes": base64.b64decode(str(asm_b64).encode("ascii")) if asm_b64 else b"{}",
                     "drops": set(raw.get("drops") or ()),
                     "geometry_rev": int(raw.get("geometry_rev") or 1),
                     "meta": raw.get("meta"),
@@ -580,7 +585,8 @@ class PlateWorkingSession:
             else:
                 ms_bytes = ms_raw
             cfg_bytes = z.read("Metadata/project_settings.config") if "Metadata/project_settings.config" in names else b"{}"
-        self._xml_cache = (model_bytes, ms_bytes, cfg_bytes)
+            asm_bytes = z.read(ASSEMBLY_META_ENTRY) if ASSEMBLY_META_ENTRY in names else b"{}"
+        self._xml_cache = (model_bytes, ms_bytes, cfg_bytes, asm_bytes)
         return self._xml_cache
 
     def _schedule_flush_locked(self, delay_s=None):
@@ -728,13 +734,14 @@ class PlateWorkingSession:
 
     def _push_undo_xml(self, label, meta=None):
         with self._io_lock:
-            mb, msb, cfgb = self._ensure_xml_cache_locked()
+            mb, msb, cfgb, asmb = self._ensure_xml_cache_locked()
             self.undo_stack.append({
                 "kind": "xml",
                 "label": label,
                 "model_bytes": mb,
                 "ms_bytes": msb,
                 "cfg_bytes": cfgb,
+                "asm_bytes": asmb,
                 "drops": set(self._dirty_drops),
                 "geometry_rev": self.geometry_rev,
                 "meta": meta,
@@ -812,13 +819,20 @@ class PlateWorkingSession:
                 label = entry.get("label", "") if isinstance(entry, dict) else entry[1]
 
                 if kind == "xml":
-                    cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+                    cur_mb, cur_msb, cur_cfgb, cur_asmb = self._ensure_xml_cache_locked()
                     mb, msb, cfgb = entry["model_bytes"], entry["ms_bytes"], entry["cfg_bytes"]
+                    asmb = entry.get("asm_bytes") or b"{}"
                     next_overrides = dict(self._dirty_overrides)
                     next_overrides["3D/3dmodel.model"] = mb
                     next_overrides["Metadata/model_settings.config"] = msb
                     next_overrides["Metadata/project_settings.config"] = cfgb
                     next_drops = self._dirty_drops | set(entry.get("drops") or ())
+                    if asmb != b"{}":
+                        next_overrides[ASSEMBLY_META_ENTRY] = asmb
+                        next_drops.discard(ASSEMBLY_META_ENTRY)
+                    elif cur_asmb != b"{}" or ASSEMBLY_META_ENTRY in next_overrides:
+                        next_overrides.pop(ASSEMBLY_META_ENTRY, None)
+                        next_drops.add(ASSEMBLY_META_ENTRY)
                     if defer_disk:
                         # Fsync 5 KB write-ahead journal BEFORE popping/mutating RAM state so disk-full fails loudly!
                         self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
@@ -829,11 +843,12 @@ class PlateWorkingSession:
                         "model_bytes": cur_mb,
                         "ms_bytes": cur_msb,
                         "cfg_bytes": cur_cfgb,
+                        "asm_bytes": cur_asmb,
                         "drops": set(self._dirty_drops),
                         "geometry_rev": self.geometry_rev,
                         "meta": current_meta,
                     })
-                    self._xml_cache = (mb, msb, cfgb)
+                    self._xml_cache = (mb, msb, cfgb, asmb)
                     self._dirty_overrides = next_overrides
                     self._dirty_drops = next_drops
                     self.revision += 1
@@ -917,7 +932,7 @@ class PlateWorkingSession:
 
     def _read_xml_state(self):
         with self._io_lock:
-            mb, msb, cfgb = self._ensure_xml_cache_locked()
+            mb, msb, cfgb, _ = self._ensure_xml_cache_locked()
         model_root = ET.fromstring(mb)
         build_el = None
         res_el = None
@@ -936,15 +951,28 @@ class PlateWorkingSession:
             pass
         return model_root, res_el, build_el, ms_root, cfg
 
+    def _read_asm_meta(self):
+        with self._io_lock:
+            _, _, _, asmb = self._ensure_xml_cache_locked()
+        try:
+            data = json.loads(asmb)
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
     def _commit_xml(self, label, model_root=None, ms_root=None, cfg=None, invalidate_plates=None,
                     extra_files=None, push_undo=True, refresh_thumbs=None, pre_rendered_thumbs=None,
-                    defer_disk=False, structural=True):
+                    defer_disk=False, structural=True, asm_meta=None):
         with self._io_lock:
             is_xml_only = (not structural) and (not extra_files) and (not pre_rendered_thumbs)
-            cur_mb, cur_msb, cur_cfgb = self._ensure_xml_cache_locked()
+            cur_mb, cur_msb, cur_cfgb, cur_asmb = self._ensure_xml_cache_locked()
             new_mb = ET.tostring(model_root, encoding="utf-8", xml_declaration=True) if model_root is not None else cur_mb
             new_msb = ET.tostring(ms_root, encoding="utf-8", xml_declaration=True) if ms_root is not None else cur_msb
             new_cfgb = json.dumps(cfg, indent=4).encode("utf-8") if cfg is not None else cur_cfgb
+            if asm_meta is not None:
+                new_asmb = json.dumps(asm_meta, separators=(",", ":")).encode("utf-8") if asm_meta else b"{}"
+            else:
+                new_asmb = cur_asmb
 
             drop = set()
             if invalidate_plates:
@@ -952,18 +980,25 @@ class PlateWorkingSession:
 
             if defer_disk and is_xml_only:
                 next_overrides = dict(self._dirty_overrides)
+                next_drops = self._dirty_drops | drop
                 if model_root is not None:
                     next_overrides["3D/3dmodel.model"] = new_mb
                 if ms_root is not None:
                     next_overrides["Metadata/model_settings.config"] = new_msb
                 if cfg is not None:
                     next_overrides["Metadata/project_settings.config"] = new_cfgb
-                next_drops = self._dirty_drops | drop
+                if asm_meta is not None:
+                    if new_asmb != b"{}":
+                        next_overrides[ASSEMBLY_META_ENTRY] = new_asmb
+                        next_drops.discard(ASSEMBLY_META_ENTRY)
+                    else:
+                        next_overrides.pop(ASSEMBLY_META_ENTRY, None)
+                        next_drops.add(ASSEMBLY_META_ENTRY)
                 # Fsync 5 KB write-ahead journal BEFORE mutating RAM state so disk-full fails loudly!
                 self._write_journal_locked(next_overrides, next_drops, self.revision + 1)
                 if push_undo:
                     self._push_undo_xml(label)
-                self._xml_cache = (new_mb, new_msb, new_cfgb)
+                self._xml_cache = (new_mb, new_msb, new_cfgb, new_asmb)
                 self._dirty_overrides = next_overrides
                 self._dirty_drops = next_drops
                 self.revision += 1
@@ -980,22 +1015,29 @@ class PlateWorkingSession:
                 else:
                     self._push_undo(label)
 
-            self._xml_cache = (new_mb, new_msb, new_cfgb)
+            self._xml_cache = (new_mb, new_msb, new_cfgb, new_asmb)
 
             # Immediate disk commit (also merges any earlier pending deferred overrides)
             overrides = dict(self._dirty_overrides)
             overrides.update(dict(extra_files or {}))
+            drop |= set(self._dirty_drops)
             if model_root is not None:
                 overrides["3D/3dmodel.model"] = new_mb
             if ms_root is not None:
                 overrides["Metadata/model_settings.config"] = new_msb
             if cfg is not None:
                 overrides["Metadata/project_settings.config"] = new_cfgb
+            if asm_meta is not None:
+                if new_asmb != b"{}":
+                    overrides[ASSEMBLY_META_ENTRY] = new_asmb
+                    drop.discard(ASSEMBLY_META_ENTRY)
+                else:
+                    overrides.pop(ASSEMBLY_META_ENTRY, None)
+                    drop.add(ASSEMBLY_META_ENTRY)
             pre_thumbs = dict(pre_rendered_thumbs or {})
             for pn, png in pre_thumbs.items():
                 if png:
                     overrides["Metadata/plate_%d_small.png" % int(pn)] = png
-            drop |= set(self._dirty_drops)
             if self._flush_timer is not None:
                 try:
                     self._flush_timer.cancel()
@@ -2317,24 +2359,46 @@ class PlateWorkingSession:
         )
         return {"ok": True, "updated": updated, "revision": rev}
 
-    def get_hidden_subregions(self):
-        """Read Assembly-only hidden sub-regions stored in `Metadata/model_settings.config`.
+    def _load_asm_meta_with_legacy(self, ms_root=None):
+        """Read `Metadata/bambuild_assembly.json`, falling back to legacy `<config><metadata>`."""
+        meta = dict(self._read_asm_meta())
+        had_legacy = False
+        if ms_root is not None:
+            for legacy_key, field in (
+                ("bam_hidden_subregions", "hidden_subregions"),
+                ("bam_assembly_groups", "assembly_groups"),
+            ):
+                raw = _get_meta(ms_root, legacy_key)
+                if raw is not None:
+                    had_legacy = True
+                    if field not in meta:
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, list):
+                                meta[field] = parsed
+                        except Exception:
+                            pass
+        return meta, had_legacy
 
-        Non-destructive metadata ignored by Bambu Studio slicing; travels with the .3mf file.
+    def get_hidden_subregions(self):
+        """Read Assembly-only hidden sub-regions stored in `Metadata/bambuild_assembly.json`.
+
+        Non-destructive sidecar ZIP entry ignored by Bambu Studio slicing; travels with the .3mf file.
+        Falls back to legacy `<config><metadata key="bam_hidden_subregions">` if present.
         """
-        try:
-            _, _, _, ms_root, _ = self._read_xml_state()
-        except Exception:
-            return []
-        if ms_root is None:
-            return []
-        raw = _get_meta(ms_root, "bam_hidden_subregions")
-        if not raw:
-            return []
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return []
+        data = self._read_asm_meta().get("hidden_subregions")
+        if data is None:
+            try:
+                _, _, _, ms_root, _ = self._read_xml_state()
+            except Exception:
+                return []
+            raw = _get_meta(ms_root, "bam_hidden_subregions") if ms_root is not None else None
+            if not raw:
+                return []
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return []
         if not isinstance(data, list):
             return []
         out = []
@@ -2354,8 +2418,13 @@ class PlateWorkingSession:
         return out
 
     def set_hidden_subregions(self, items, defer_disk=True):
-        """Persist Assembly-only hidden sub-regions to `Metadata/model_settings.config`."""
+        """Persist Assembly-only hidden sub-regions to `Metadata/bambuild_assembly.json`.
+
+        Never writes direct `<metadata>` children under `<config>` in `Metadata/model_settings.config`
+        (Bambu Studio's bbs_3mf.cpp rejects root-level `<metadata>` with id -1).
+        """
         _, _, _, ms_root, _ = self._read_xml_state()
+        meta, had_legacy = self._load_asm_meta_with_legacy(ms_root)
         clean = []
         seen = set()
         for it in (items or ()):
@@ -2379,12 +2448,18 @@ class PlateWorkingSession:
                 "part_id": str(it.get("part_id") or ""),
             })
         if clean:
-            _set_meta(ms_root, "bam_hidden_subregions", json.dumps(clean, separators=(",", ":")))
+            meta["hidden_subregions"] = clean
         else:
+            meta.pop("hidden_subregions", None)
+        cleaned_ms = None
+        if had_legacy:
             _del_meta(ms_root, "bam_hidden_subregions")
+            _del_meta(ms_root, "bam_assembly_groups")
+            cleaned_ms = ms_root
         rev = self._commit_xml(
             "Update hidden sub-parts",
-            ms_root=ms_root,
+            ms_root=cleaned_ms,
+            asm_meta=meta,
             invalidate_plates=None,
             defer_disk=defer_disk,
             structural=False,
@@ -2392,23 +2467,24 @@ class PlateWorkingSession:
         return {"ok": True, "items": clean, "revision": rev}
 
     def get_assembly_groups(self):
-        """Read Assembly-only rigid sub-assembly groups stored in `Metadata/model_settings.config`.
+        """Read Assembly-only rigid sub-assembly groups stored in `Metadata/bambuild_assembly.json`.
 
-        Non-destructive metadata ignored by Bambu Studio slicing; travels with the .3mf file.
+        Non-destructive sidecar ZIP entry ignored by Bambu Studio slicing; travels with the .3mf file.
+        Falls back to legacy `<config><metadata key="bam_assembly_groups">` if present.
         """
-        try:
-            _, _, _, ms_root, _ = self._read_xml_state()
-        except Exception:
-            return []
-        if ms_root is None:
-            return []
-        raw = _get_meta(ms_root, "bam_assembly_groups")
-        if not raw:
-            return []
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return []
+        data = self._read_asm_meta().get("assembly_groups")
+        if data is None:
+            try:
+                _, _, _, ms_root, _ = self._read_xml_state()
+            except Exception:
+                return []
+            raw = _get_meta(ms_root, "bam_assembly_groups") if ms_root is not None else None
+            if not raw:
+                return []
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return []
         if not isinstance(data, list):
             return []
         out = []
@@ -2436,8 +2512,13 @@ class PlateWorkingSession:
         return out
 
     def set_assembly_groups(self, groups, defer_disk=True):
-        """Persist Assembly-only rigid sub-assembly groups to `Metadata/model_settings.config`."""
+        """Persist Assembly-only rigid sub-assembly groups to `Metadata/bambuild_assembly.json`.
+
+        Never writes direct `<metadata>` children under `<config>` in `Metadata/model_settings.config`
+        (Bambu Studio's bbs_3mf.cpp rejects root-level `<metadata>` with id -1).
+        """
         _, _, _, ms_root, _ = self._read_xml_state()
+        meta, had_legacy = self._load_asm_meta_with_legacy(ms_root)
         clean = []
         seen_ids = set()
         seen_members = set()
@@ -2465,12 +2546,18 @@ class PlateWorkingSession:
                 seen_ids.add(gid)
                 clean.append({"id": gid, "name": name, "members": members})
         if clean:
-            _set_meta(ms_root, "bam_assembly_groups", json.dumps(clean, separators=(",", ":")))
+            meta["assembly_groups"] = clean
         else:
+            meta.pop("assembly_groups", None)
+        cleaned_ms = None
+        if had_legacy:
+            _del_meta(ms_root, "bam_hidden_subregions")
             _del_meta(ms_root, "bam_assembly_groups")
+            cleaned_ms = ms_root
         rev = self._commit_xml(
             "Update assembly groups",
-            ms_root=ms_root,
+            ms_root=cleaned_ms,
+            asm_meta=meta,
             invalidate_plates=None,
             defer_disk=defer_disk,
             structural=False,

@@ -2123,18 +2123,66 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 self.assertTrue(res_sub["ok"])
                 self.assertEqual(res_sub["state"]["hidden_subregions"], sub_payload)
 
-                # Flush to working.3mf and verify disk XML roundtrip via fresh session read
+                # Flush to working.3mf and verify disk sidecar roundtrip + zero root <metadata> in model_settings.config
                 sess = hub._session_for_file_locked(pl["file"])
                 self.assertIsNotNone(sess)
                 sess.flush_to_disk(wait=True)
                 with zipfile.ZipFile(sess.working_path, "r") as zf:
-                    ms_txt = zf.read("Metadata/model_settings.config").decode("utf-8")
-                self.assertIn("bam_assembly_groups", ms_txt)
-                self.assertIn("bam_hidden_subregions", ms_txt)
+                    ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                    self.assertEqual(
+                        ms_root.findall("metadata"),
+                        [],
+                        "Bambu Studio rejects direct <metadata> children under <config> (id -1)",
+                    )
+                    asm_meta = json.loads(zf.read(plate_ops.ASSEMBLY_META_ENTRY).decode("utf-8"))
+                self.assertEqual(asm_meta.get("assembly_groups"), groups_payload)
+                self.assertEqual(asm_meta.get("hidden_subregions"), sub_payload)
 
                 reopened = plate_ops.PlateWorkingSession(sess.working_path, work_root=os.environ["BAM_WORK_DIR"])
                 self.assertEqual(reopened.get_assembly_groups(), groups_payload)
                 self.assertEqual(reopened.get_hidden_subregions(), sub_payload)
+
+                # Legacy <config><metadata> files remain readable, migrate cleanly on write, and are stripped by CLI sanitizer
+                import shutil
+                from gui import slicer as gui_slicer
+                legacy_path = os.path.join(td, "legacy_root_meta.3mf")
+                shutil.copy2(src, legacy_path)
+                with zipfile.ZipFile(legacy_path, "r") as zin:
+                    legacy_ms = ET.fromstring(zin.read("Metadata/model_settings.config"))
+                    ET.SubElement(legacy_ms, "metadata", {
+                        "key": "bam_assembly_groups",
+                        "value": json.dumps(groups_payload, separators=(",", ":")),
+                    })
+                    ET.SubElement(legacy_ms, "metadata", {
+                        "key": "bam_hidden_subregions",
+                        "value": json.dumps(sub_payload, separators=(",", ":")),
+                    })
+                    new_ms = ET.tostring(legacy_ms, encoding="utf-8", xml_declaration=True)
+                    entries = {i.filename: zin.read(i.filename) for i in zin.infolist()}
+                entries["Metadata/model_settings.config"] = new_ms
+                with zipfile.ZipFile(legacy_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                    for fn, data in entries.items():
+                        zout.writestr(fn, data)
+
+                san_path, san_plate, is_tmp = gui_slicer._sanitize_3mf_for_cli(legacy_path, 2, td)
+                self.assertTrue(is_tmp)
+                self.assertEqual(san_plate, 2)
+                with zipfile.ZipFile(san_path, "r") as zf:
+                    san_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                    self.assertEqual(san_root.findall("metadata"), [])
+
+                leg_sess = plate_ops.PlateWorkingSession(legacy_path, work_root=os.path.join(td, "work_leg"))
+                self.assertEqual(leg_sess.get_assembly_groups(), groups_payload)
+                self.assertEqual(leg_sess.get_hidden_subregions(), sub_payload)
+                leg_sess.set_hidden_subregions([], defer_disk=False)
+                self.assertEqual(leg_sess.get_hidden_subregions(), [])
+                self.assertEqual(leg_sess.get_assembly_groups(), groups_payload)
+                with zipfile.ZipFile(leg_sess.working_path, "r") as zf:
+                    migrated_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                    self.assertEqual(migrated_root.findall("metadata"), [])
+                    migrated_asm = json.loads(zf.read(plate_ops.ASSEMBLY_META_ENTRY).decode("utf-8"))
+                    self.assertEqual(migrated_asm.get("assembly_groups"), groups_payload)
+                    self.assertNotIn("hidden_subregions", migrated_asm)
 
                 # 3. Undo both hidden_subregions and groups via fast XML prev_snap path:
                 #    zero blocking flush_to_disk, zero cancel_slice, and slice state preserved!

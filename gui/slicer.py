@@ -128,11 +128,13 @@ def info(path, timeout=60):
 
 
 def _sanitize_3mf_for_cli(src_path, target_plate, out_dir):
-    """Strip empty other plates and ensure contiguous 1..K plater_ids for BambuStudio CLI.
+    """Sanitize `Metadata/model_settings.config` for BambuStudio CLI.
 
-    BambuStudio CLI's bbs_3mf.cpp rejects .3mf archives whose <plate> plater_ids have gaps
-    (e.g. 1,2,3,7..13 after deleting middle plates) with 'invalid plate index', and rejects
-    archives with empty plates. Returns (cli_input_path, cli_plate_num, is_temp_copy).
+    BambuStudio CLI's bbs_3mf.cpp rejects:
+      1. Direct `<metadata>` children under `<config>` (aborts with 'Cannot find object for metadata, id -1').
+      2. `<plate>` plater_ids with gaps (e.g. 1,2,3,7..13 after deleting middle plates) with 'invalid plate index'.
+      3. Archives with empty plates.
+    Returns (cli_input_path, cli_plate_num, is_temp_copy).
     """
     if not str(src_path).lower().endswith(".3mf"):
         return src_path, int(target_plate), False
@@ -142,8 +144,9 @@ def _sanitize_3mf_for_cli(src_path, target_plate, out_dir):
                 return src_path, int(target_plate), False
             ms_raw = zin.read("Metadata/model_settings.config")
             root = ET.fromstring(ms_raw)
+            root_metas = list(root.findall("metadata"))
             plates = root.findall("plate")
-            if not plates:
+            if not plates and not root_metas:
                 return src_path, int(target_plate), False
 
             parsed = []
@@ -157,26 +160,28 @@ def _sanitize_3mf_for_cli(src_path, target_plate, out_dir):
                 parsed.append((pnum, has_items, pl, pid_el))
 
             orig_nums = [p[0] for p in parsed]
-            has_gaps = orig_nums != list(range(1, len(parsed) + 1))
+            has_gaps = bool(parsed) and orig_nums != list(range(1, len(parsed) + 1))
             has_other_empty = any((not p[1]) and p[0] != int(target_plate) for p in parsed)
-            if not has_gaps and not has_other_empty:
+            if not has_gaps and not has_other_empty and not root_metas:
                 return src_path, int(target_plate), False
 
-            kept = [p for p in parsed if p[1] or p[0] == int(target_plate)]
-            if not kept:
-                return src_path, int(target_plate), False
+            for m in root_metas:
+                root.remove(m)
 
-            for pl in list(plates):
-                root.remove(pl)
             cli_plate = int(target_plate)
-            for new_idx, (old_num, _, pl, pid_el) in enumerate(kept, 1):
-                if pid_el is None:
-                    pid_el = ET.SubElement(pl, "metadata", {"key": "plater_id", "value": str(new_idx)})
-                else:
-                    pid_el.set("value", str(new_idx))
-                if old_num == int(target_plate):
-                    cli_plate = new_idx
-                root.append(pl)
+            if parsed and (has_gaps or has_other_empty):
+                kept = [p for p in parsed if p[1] or p[0] == int(target_plate)]
+                if kept:
+                    for pl in list(plates):
+                        root.remove(pl)
+                    for new_idx, (old_num, _, pl, pid_el) in enumerate(kept, 1):
+                        if pid_el is None:
+                            pid_el = ET.SubElement(pl, "metadata", {"key": "plater_id", "value": str(new_idx)})
+                        else:
+                            pid_el.set("value", str(new_idx))
+                        if old_num == int(target_plate):
+                            cli_plate = new_idx
+                        root.append(pl)
 
             new_ms = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             tmp_in = os.path.join(out_dir, "_cli_sanitized_input.3mf")
