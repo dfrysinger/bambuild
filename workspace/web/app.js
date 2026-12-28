@@ -409,6 +409,19 @@ async function pushState(patch) {
 let optimisticPlateCanUndo = false;
 
 let saveRetryInFlight = false;
+let lastShownRecoveryWarning = null;
+
+function maybeShowRecoveryWarning(st) {
+  const warn = st?.recovery_warning ? String(st.recovery_warning).trim() : '';
+  if (!warn) {
+    lastShownRecoveryWarning = null;
+    return;
+  }
+  if (warn !== lastShownRecoveryWarning) {
+    lastShownRecoveryWarning = warn;
+    toast(warn, 6000);
+  }
+}
 
 function renderSaveStatusBar() {
   const bar = $('save-error-bar');
@@ -2791,6 +2804,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     renderPlateList();
     updateUndoRedoBtns();
     renderSaveStatusBar();
+    maybeShowRecoveryWarning(st);
     settingsUI?.onWorkspaceStateChanged?.(printerChanged);
     if (inFlightPrintLoad?.promise) {
       try { await inFlightPrintLoad.promise; } catch (_) {}
@@ -2844,6 +2858,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false } = {}) {
     optimisticPlateCanUndo = false;
     updateUndoRedoBtns();
     renderSaveStatusBar();
+    maybeShowRecoveryWarning(st);
     closePinPopover({ skipRender: true });
     // Refresh Left Panel IMMEDIATELY on state arrival so panel UI never lags behind heavy 3D canvas loading!
     renderPlateList();
@@ -3191,6 +3206,7 @@ async function applyRemoteState(st) {
     }
     updateUndoRedoBtns();
     renderSaveStatusBar();
+    maybeShowRecoveryWarning(st);
     renderPlateList();
     if (st.world !== prevWorld) {
       await switchWorld(st.world, false);

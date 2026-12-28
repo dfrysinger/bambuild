@@ -125,6 +125,7 @@ class WorkspaceHub:
             "pins": [],
             "palette": {},
             "note": "",
+            "recovery_warning": None,
         }
         self.parsed_slice = None
         self.lint_report = None
@@ -278,6 +279,7 @@ class WorkspaceHub:
         defer_asm_file = None
         try:
             with self.lock:
+                self.state["recovery_warning"] = None
                 if isinstance(data.get("project_names"), dict):
                     self.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
                 if isinstance(data.get("project_printers"), dict):
@@ -1842,6 +1844,7 @@ class WorkspaceHub:
             raise FileNotFoundError("file not found: %s" % raw_ap)
         canonical_src = os.path.abspath(os.path.expanduser(source_file)) if source_file else raw_ap
         ap = raw_ap
+        recovery_warning = None
 
         # If reopening a source .3mf that already has a persisted working.3mf on disk, seamlessly resume edits
         if (
@@ -1856,16 +1859,29 @@ class WorkspaceHub:
                     plate_ops.recover_pending_journal(det_wp)
                     threemf.validate_3mf_zip(det_wp)
                     ap = det_wp
+                except OSError as exc:
+                    recovery_warning = (
+                        "Could not finalize crash recovery (disk full or I/O error: %s). "
+                        "Opened original file; unsaved edits remain preserved in the recovery journal."
+                    ) % exc
+                    sys.stderr.write("[server] journal recovery OSError for %s: %s\n" % (det_wp, exc))
+                    ap = raw_ap
                 except Exception:
                     ap = raw_ap
 
         if ap.lower().endswith(".3mf"):
             try:
                 plate_ops.recover_pending_journal(ap)
+            except OSError as exc:
+                recovery_warning = (
+                    "Could not finalize crash recovery (disk full or I/O error: %s). "
+                    "Opened original file; unsaved edits remain preserved in the recovery journal."
+                ) % exc
+                sys.stderr.write("[server] journal recovery OSError for %s: %s\n" % (ap, exc))
             except Exception as exc:
                 sys.stderr.write("[server] journal recovery warning for %s: %s\n" % (ap, exc))
             threemf.validate_3mf_zip(ap)
-            if plate_ops.has_persisted_undo_history(ap):
+            if not recovery_warning and plate_ops.has_persisted_undo_history(ap):
                 with self.lock:
                     src_k = canonical_src if canonical_src != ap else self.plate_source_map.get(ap, ap)
                     if src_k not in self.plate_sessions:
@@ -1915,6 +1931,8 @@ class WorkspaceHub:
                     }
                     for p in asm["parts"]
                 }
+                if not self._restoring or recovery_warning:
+                    self.state["recovery_warning"] = recovery_warning
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
                 st = self.snapshot_state()
@@ -2019,6 +2037,8 @@ class WorkspaceHub:
                 target_pl = next((x for x in self.plates if x["id"] == target_id), None)
                 pref_view = "3d_sliced" if (target_pl and target_pl["has_gcode"]) else "3d_model"
 
+            if not self._restoring or recovery_warning:
+                self.state["recovery_warning"] = recovery_warning
             if not activate:
                 return None
 

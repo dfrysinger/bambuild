@@ -2725,6 +2725,65 @@ class PlateTransformAndPinTests(unittest.TestCase):
             sess_after = plate_ops.PlateWorkingSession(sess.working_path, work_root=work_root)
             self.assertNotEqual(sess_after.session_uid, uid_before)
 
+    def test_disk_full_crash_recovery_preserves_journal_and_surfaces_warning(self):
+        """F1: ENOSPC during recover_pending_journal in open_file preserves journal & surfaces recovery_warning."""
+        import errno
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "diskfull_src.3mf")
+            clean_src = os.path.join(td, "clean_other.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            _make_multi_subpart_3mf(clean_src, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            work_root = os.path.join(td, "work")
+            os.environ["BAM_WORK_DIR"] = work_root
+            try:
+                sess = plate_ops.PlateWorkingSession(src, work_root=work_root)
+                sess.transform_assemble([{"object_id": "5", "instance_id": 0, "dz_mm": 6.0}], defer_disk=True)
+                if sess._flush_timer is not None:
+                    sess._flush_timer.cancel()
+                    sess._flush_timer = None
+                self.assertTrue(os.path.isfile(sess.journal_path))
+
+                orig_replace = os.replace
+
+                def _enospc_on_history(src_p, dst_p):
+                    if dst_p == sess.history_path:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return orig_replace(src_p, dst_p)
+
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                with mock.patch("workspace.plate_ops.os.replace", side_effect=_enospc_on_history):
+                    st = hub.open_file(src, world="print")
+
+                # Journal remains preserved on disk (never silently discarded)
+                self.assertTrue(os.path.isfile(sess.journal_path))
+                # Actionable recovery_warning surfaced in both open_file return payload & hub state
+                warn = st.get("recovery_warning")
+                self.assertTrue(warn)
+                self.assertIn("No space left on device", warn)
+                self.assertIn("recovery journal", warn)
+                self.assertEqual(hub.state.get("recovery_warning"), warn)
+                self.assertEqual(hub.snapshot_state().get("recovery_warning"), warn)
+
+                # Next clean project open without recovery failure clears recovery_warning to None
+                st_clean = hub.open_file(clean_src, world="print")
+                self.assertIsNone(st_clean.get("recovery_warning"))
+                self.assertIsNone(hub.state.get("recovery_warning"))
+
+                # Once disk space returns, reopening src replays & clears pending_journal.json cleanly
+                st_recovered = hub.open_file(src, world="print")
+                self.assertIsNone(st_recovered.get("recovery_warning"))
+                self.assertFalse(os.path.isfile(sess.journal_path))
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
 
 if __name__ == "__main__":
     unittest.main()

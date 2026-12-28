@@ -934,6 +934,96 @@ class SlicerCatalogTest(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    @unittest.skipUnless(
+        os.path.exists("/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"),
+        "requires local BambuStudio.app",
+    )
+    def test_live_cli_cross_printer_retarget_emits_user_overrides_in_gcode(self):
+        """F1: Live BambuStudio CLI slicing a P1S cube retargeted to A1_MINI honors user overrides in G-code."""
+        import re
+        from gui import slicer as gui_slicer
+        from workspace import assembly
+
+        with tempfile.TemporaryDirectory(prefix="bam_f1_live_cli_") as td:
+            src = os.path.join(td, "p1s_cube.3mf")
+            # 20x20x10 mm manifold cube centered at (90, 90) so it fits both P1S (256x256) and A1 mini (180x180)
+            verts = [
+                (80, 80, 0), (100, 80, 0), (100, 100, 0), (80, 100, 0),
+                (80, 80, 10), (100, 80, 10), (100, 100, 10), (80, 100, 10),
+            ]
+            tris = [
+                (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+            ]
+            assembly.write_assembly_3mf(
+                [{"name": "Cube", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                src, title="P1SCube",
+            )
+            with zipfile.ZipFile(src, "r") as zin:
+                entries = {info.filename: zin.read(info.filename) for info in zin.infolist()}
+            ms = entries["Metadata/model_settings.config"].decode("utf-8").replace(
+                "</config>",
+                '<plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Plate 1"/>'
+                '<model_instance><metadata key="object_id" value="1001"/><metadata key="instance_id" value="0"/>'
+                '</model_instance></plate></config>',
+            )
+            cfg = {
+                "printer_model": "Bambu Lab P1S",
+                "printer_settings_id": "Bambu Lab P1S 0.4 nozzle",
+                "print_settings_id": "0.20mm Standard @BBL X1C",
+                "nozzle_diameter": ["0.4"],
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "curr_bed_type": "Textured PEI Plate",
+                "layer_height": "0.2",
+                "wall_loops": "2",
+                "sparse_infill_density": "15%",
+                "filament_settings_id": ["Bambu PLA Basic @BBL X1C"],
+                "filament_colour": ["#3DA5FF"],
+                "filament_type": ["PLA"],
+                "nozzle_temperature": ["220"],
+                "different_settings_to_system": ["", "", ""],
+            }
+            entries["Metadata/model_settings.config"] = ms.encode("utf-8")
+            entries["Metadata/project_settings.config"] = json.dumps(cfg).encode("utf-8")
+            with zipfile.ZipFile(src, "w", zipfile.ZIP_DEFLATED) as zout:
+                for fn, data in entries.items():
+                    zout.writestr(fn, data)
+
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            sess.update_slicer_settings(
+                {
+                    "wall_loops": "4",
+                    "sparse_infill_density": "35%",
+                    "nozzle_temperature": ["230"],
+                },
+                scope="project",
+                preset_defaults={"wall_loops": "2", "sparse_infill_density": "15%"},
+                filament_defaults=[{"nozzle_temperature": ["220"]}],
+                defer_disk=True,
+            )
+            sess.flush_to_disk(wait=True)
+
+            out_3mf = os.path.join(td, "p1s_cube_a1mini.gcode.3mf")
+            res = gui_slicer.slice_file(
+                sess.working_path,
+                plate=1,
+                out_path=out_3mf,
+                printer_model="A1_MINI",
+                bed_mm=(180.0, 180.0),
+            )
+            self.assertTrue(os.path.isfile(res["file"]))
+
+            with zipfile.ZipFile(res["file"], "r") as z:
+                self.assertIn("Metadata/plate_1.gcode", z.namelist())
+                gcode = z.read("Metadata/plate_1.gcode").decode("utf-8", errors="replace")
+
+            self.assertRegex(gcode, r"(?m)^;\s*printer_model\s*=\s*Bambu Lab A1 mini\b")
+            self.assertRegex(gcode, r"(?m)^;\s*wall_loops\s*=\s*4\b")
+            self.assertRegex(gcode, r"(?m)^;\s*sparse_infill_density\s*=\s*35%")
+            self.assertRegex(gcode, r"(?m)^;\s*nozzle_temperature\s*=\s*230\b")
+            self.assertRegex(gcode, r"(?m)^M10[49]\b[^\n]*\bS230\b")
+
 
 if __name__ == "__main__":
     unittest.main()
