@@ -93,6 +93,7 @@ export function renderAmsSlotEditorHtml(editState, profiles, {
   backLabel = null,
   showClose = true,
   loading = false,
+  slotActions = null,
 } = {}) {
   const list = Array.isArray(profiles) ? profiles : [];
   const q = (editState.search || '').trim().toLowerCase();
@@ -106,6 +107,17 @@ export function renderAmsSlotEditorHtml(editState, profiles, {
       <button class="pd-back-title" id="ed-back" type="button">${esc(heading)}</button>
       ${showClose ? '<button class="pd-x" id="ed-close" type="button">×</button>' : ''}
     </div>
+    ${slotActions && (slotActions.canLoad || slotActions.canUnload) ? `
+      <div class="ams-slot-act-bar">
+        <span class="ams-slot-act-state">
+          ${slotActions.isLoaded ? '<span class="ams-dot loaded"></span>Loaded in hotend' : '<span class="ams-dot standby"></span>Standby'}
+        </span>
+        <div class="ams-slot-act-btns">
+          ${slotActions.canLoad ? `<button class="db-pill-btn go" id="ed-slot-load" type="button" ${slotActions.disabled ? 'disabled' : ''}>Load ${esc(editState.slot)}</button>` : ''}
+          ${slotActions.canUnload ? `<button class="db-pill-btn warn" id="ed-slot-unload" type="button" ${slotActions.disabled ? 'disabled' : ''}>Unload</button>` : ''}
+        </div>
+      </div>
+    ` : ''}
     <div class="pg-chips" id="ed-mat-chips">
       ${MATERIAL_FILTERS.map((m) => `<button class="pg-chip ${editState.material === m ? 'on' : ''}" data-mat="${m}" type="button">${m === 'ALL' ? 'All' : m}</button>`).join('')}
     </div>
@@ -148,9 +160,13 @@ export function bindAmsSlotEditorEvents(el, {
   onBack,
   onClose,
   onSaved,
+  onLoadSlot,
+  onUnloadSlot,
   toast,
 }) {
   const list = Array.isArray(profiles) ? profiles : [];
+  el.querySelector('#ed-slot-load')?.addEventListener('click', () => onLoadSlot?.(editState.slot));
+  el.querySelector('#ed-slot-unload')?.addEventListener('click', () => onUnloadSlot?.(editState.slot));
   const bindProfileRowClicks = (container) => {
     container.querySelectorAll('[data-prof-id]').forEach((b) => {
       b.onclick = () => {

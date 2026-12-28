@@ -317,6 +317,11 @@ class VirtualPrinterState:
             self.offline = False
             self.tray_now = "255"
             self.active_slot = None
+            self.ams_status = 0
+            self.pos_mm = [0.0, 0.0, 0.0]
+            self.homed = False
+            self._batch_stop = threading.Event()
+            self._batch_thread = None
             self._sim_stop = threading.Event()
             self._sim_thread = None
             self._sim_step = 0
@@ -473,6 +478,101 @@ class VirtualPrinterState:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=1.5)
         self._sim_thread = None
+
+    def _set_rack_slot_loaded(self, unit_id, tray_id, loaded):
+        """Update rack tray state (AMS 3H: tray.state 27 vs 11; AMS 3P: nozzle_rack snow)."""
+        uid = int(unit_id)
+        tid = int(tray_id)
+        for u in self.ams_units:
+            u_raw = u.get("id")
+            if u_raw is None or int(u_raw) != uid:
+                continue
+            atype = printer_specs.parse_ams_type(u)
+            for tr in u.get("tray") or []:
+                t_raw = tr.get("id")
+                if t_raw is not None and int(t_raw) == tid:
+                    if atype in (6, 7):
+                        tr["state"] = 27 if loaded else 11
+            if atype in (6, 7) and self.nozzle_rack:
+                want_snow = ((uid << 8) | tid) if loaded else 0
+                for nr in self.nozzle_rack:
+                    n_raw = nr.get("id")
+                    if n_raw is not None and int(n_raw) == tid:
+                        nr["snow"] = want_snow
+                        break
+
+    def _set_rack_slot_loaded_by_target(self, target_idx, loaded):
+        if target_idx in (254, 255) or target_idx < 0:
+            return
+        if target_idx >= 256:
+            self._set_rack_slot_loaded(target_idx >> 8, target_idx & 0xFF, loaded)
+            return
+        for u in self.ams_units:
+            if printer_specs.ams_unit_is_rack(u):
+                self._set_rack_slot_loaded(int(u["id"]), target_idx, loaded)
+
+    def _stop_batch_filament_change(self):
+        self._batch_stop.set()
+        t = self._batch_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        self._batch_thread = None
+
+    def _start_batch_filament_change(self, req_arr, is_load=True):
+        """Simulate realistic multi-slot batch load/unload over Bambu LAN MQTT."""
+        self._stop_batch_filament_change()
+        pairs = []
+        for item in (req_arr or ()):
+            if not isinstance(item, dict):
+                continue
+            try:
+                uid = int(item.get("ams_id"))
+                tid = int(item.get("slot_id", item.get("tray_id", 0)))
+                pairs.append((uid, tid))
+            except (TypeError, ValueError):
+                continue
+        if not pairs:
+            return
+        self._batch_stop.clear()
+        self.ams_status = 0x0100 if is_load else 0x0200
+        self.stg_cur = 24 if is_load else 22
+
+        # Apply first slot promptly if single-slot, or step sequentially in background for multi-slot realism
+        def _runner():
+            try:
+                for uid, tid in pairs:
+                    if self._batch_stop.is_set():
+                        return
+                    with self._lock:
+                        self.active_nozzle = tid if self.nozzle_rack else self.active_nozzle
+                        if is_load:
+                            self.tray_now = str((uid << 8) | tid) if uid in (32, 33) else str(uid * 4 + tid)
+                    if self._batch_stop.wait(0.35):
+                        return
+                    with self._lock:
+                        self._set_rack_slot_loaded(uid, tid, is_load)
+                        if not is_load and not self.nozzle_rack:
+                            self.tray_now = "255"
+                    cb = self._on_state_change
+                    if cb is not None:
+                        try:
+                            cb(self.build_cloud_status())
+                        except Exception:
+                            pass
+            finally:
+                with self._lock:
+                    self.ams_status = 0
+                    if self.gcode_state == "IDLE":
+                        self.stg_cur = 255
+                cb = self._on_state_change
+                if cb is not None:
+                    try:
+                        cb(self.build_cloud_status())
+                    except Exception:
+                        pass
+
+        self._batch_thread = threading.Thread(target=_runner, daemon=True)
+        self._batch_thread.start()
 
     def inject_fault(self, patch):
         """Mutate simulated state for error/edge-case testing (HMS, print_error, drying, progress, offline)."""
@@ -751,6 +851,31 @@ class VirtualPrinterState:
                         self.chamber_target_temper = t
                         if t > 0:
                             self.chamber_temper = round(max(self.chamber_temper, min(t, self.chamber_temper + 15.0)), 1)
+                    # Fan PWM: M106 P1 (part), P2 (aux), P3 (chamber) S0..255
+                    for m_fan in re.finditer(r"M106\s+P([123])\s+S(\d+(?:\.\d+)?)", param):
+                        ch = {"1": "part", "2": "aux", "3": "chamber"}[m_fan.group(1)]
+                        pwm = max(0.0, min(255.0, float(m_fan.group(2))))
+                        self.fans[ch] = round((pwm / 255.0) * 100.0, 1)
+                    if re.search(r"\bG28\b", param):
+                        self.homed = True
+                        if "Z" in param and "X" not in param and "Y" not in param:
+                            self.pos_mm[2] = 0.0
+                        elif "X" in param or "Y" in param:
+                            self.pos_mm[0] = 0.0
+                            self.pos_mm[1] = 0.0
+                        else:
+                            self.pos_mm = [0.0, 0.0, 0.0]
+                    is_rel = bool(re.search(r"\bG91\b", param))
+                    bw, bd = float(self.spec["bed_mm"][0]), float(self.spec["bed_mm"][1])
+                    mz_max = float(self.spec.get("max_z_mm") or 250.0)
+                    for m_mv in re.finditer(r"\bG0\s+([^\n;]+)", param):
+                        seg = m_mv.group(1)
+                        for idx_ax, ax_ch, lim in ((0, "X", bw), (1, "Y", bd), (2, "Z", mz_max)):
+                            ma = re.search(r"\b" + ax_ch + r"(-?\d+(?:\.\d+)?)", seg)
+                            if ma:
+                                v = float(ma.group(1))
+                                nxt = (self.pos_mm[idx_ax] + v) if is_rel else v
+                                self.pos_mm[idx_ax] = round(max(0.0, min(lim, nxt)), 2)
                 elif cmd == "ams_filament_setting":
                     u_id = str(p.get("ams_id", "0"))
                     t_id = str(p.get("tray_id", "0"))
@@ -766,10 +891,39 @@ class VirtualPrinterState:
                                         tr["tray_info_idx"] = str(p["tray_info_idx"])
                                     if p.get("tray_sub_brands"):
                                         tr["tray_sub_brands"] = str(p["tray_sub_brands"])
+                elif cmd == "ams_filament_drying":
+                    u_id = str(p.get("ams_id", "0"))
+                    mode = int(p.get("mode", 0))
+                    temp_c = float(p.get("temp") or 0)
+                    dur_h = int(p.get("duration") or 0)
+                    for u in self.ams_units:
+                        if str(u.get("id")) == u_id:
+                            max_t = printer_specs.ams_unit_max_dry_temp_c(u)
+                            if mode == 1 and max_t > 0:
+                                clamped_t = max(45.0, min(float(max_t), temp_c or 55.0))
+                                u["dry_time"] = max(1, dur_h) * 60
+                                u["temp"] = "%.1f" % clamped_t
+                            else:
+                                u["dry_time"] = 0
+                                u["temp"] = "25.0"
+                            break
                 elif cmd == "ams_change_filament":
-                    self.tray_now = str(p.get("target", "255"))
+                    tgt = int(p.get("target", 255))
+                    self.tray_now = str(tgt)
+                    self._set_rack_slot_loaded_by_target(tgt, True)
                 elif cmd == "unload_filament":
                     self.tray_now = "255"
+                elif cmd == "multi_slot_ams_change_filament":
+                    is_load = bool(p.get("is_load", True))
+                    req_arr = p.get("request_array") if isinstance(p.get("request_array"), list) else []
+                    self._start_batch_filament_change(req_arr, is_load=is_load)
+                elif cmd == "ams_control":
+                    act_p = str(p.get("param") or "").strip().lower()
+                    if act_p in ("reset", "done", "resume"):
+                        self._stop_batch_filament_change()
+                        self.ams_status = 0
+                        if self.gcode_state == "IDLE":
+                            self.stg_cur = 255
                 elif cmd == "project_file":
                     seq = str(p.get("sequence_id") or "0")
                     gcode_param = str(p.get("param") or "Metadata/plate_1.gcode")
@@ -882,7 +1036,7 @@ class VirtualPrinterState:
                 "home_flag": 256,
                 "sdcard": True,
                 "storage": {"free": 1_000_000_000, "total": 32_000_000_000},
-                "ams_status": 0,
+                "ams_status": int(getattr(self, "ams_status", 0) or 0),
                 "ams": {
                     "ams": copy.deepcopy(self.ams_units),
                     "ams_exist_bits": "%x" % exist_bits,

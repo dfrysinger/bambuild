@@ -63,6 +63,19 @@ AMS3H_UNIT_ID = 32
 AMS3P_UNIT_ID = 33
 AMS_HT_UNIT_IDS = range(128, 136)
 RACK_SLOT_COUNTS = {6: 9, 7: 7}
+AMS_DRYING_MAX_TEMP_C = {
+    3: 65,  # AMS 2 Pro
+    4: 85,  # AMS-HT
+    6: 65,  # AMS 3H (H3C heated rack)
+}
+AMS_DRYING_ROTATES_TRAY = frozenset({3, 6})
+AMS_DRYING_PRESETS = (
+    {"id": "pla", "label": "PLA", "temp_c": 50, "duration_h": 8},
+    {"id": "tpu", "label": "TPU", "temp_c": 55, "duration_h": 8},
+    {"id": "petg", "label": "PETG", "temp_c": 65, "duration_h": 8},
+    {"id": "abs", "label": "ABS / ASA", "temp_c": 75, "duration_h": 8},
+    {"id": "pa", "label": "PA / PC", "temp_c": 80, "duration_h": 12},
+)
 _SLOT_LABEL_RE = re.compile(r"^(?:EXT|HT[1-8]|R[1-9]|A[1-9]|[B-D][1-4])$")
 CANONICAL_AMS_SLOTS = (
     "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9",
@@ -444,6 +457,27 @@ def parse_ams_type(unit):
     if uid in AMS_HT_UNIT_IDS:
         return 4
     return 1
+
+
+def ams_unit_max_dry_temp_c(unit):
+    """Return max active drying temperature in C for an AMS unit (0 if unit has no active dryer)."""
+    atype = parse_ams_type(unit)
+    return int(AMS_DRYING_MAX_TEMP_C.get(atype, 0))
+
+
+def ams_unit_supports_drying(unit):
+    """Return True if an AMS unit has built-in active filament drying (AMS 2 Pro, AMS-HT, AMS 3H)."""
+    return ams_unit_max_dry_temp_c(unit) > 0
+
+
+def ams_unit_is_rack(unit):
+    """Return True if an AMS unit is a multi-hotend rack AMS (H3C AMS 3H or P3C AMS 3P)."""
+    return parse_ams_type(unit) in (6, 7)
+
+
+def ams_unit_is_manual_assist(unit):
+    """Return True if an AMS unit uses manual feed/retract assist (P3C AMS 3P)."""
+    return parse_ams_type(unit) == 7
 
 
 def _ams_topology(ams_units=None):

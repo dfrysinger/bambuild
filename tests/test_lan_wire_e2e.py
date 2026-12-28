@@ -439,3 +439,113 @@ def test_sim_farm_generates_pure_lan_printers_json(tmp_path):
     # disable_in_bambuild cleanly removes only farm entries and preserves real printer
     rem = sim_farm.disable_in_bambuild(cfg_path)
     assert rem["removed"] == 5 and rem["printers"] == ["p1s-real"]
+
+
+def test_lan_device_controls_drying_motion_fans_and_rack_batch_load_unload(tmp_path):
+    """Real TLS MQTT E2E: fans, homing/jog, cold-extrusion guard, AMS drying, and P3C/H3C batch load/unload."""
+    st_h3c = vp.VirtualPrinterState(model="H3C", ams_preset="ams_3h", access_code="h3ccode1")
+    st_p3c = vp.VirtualPrinterState(model="P3C", ams_preset="ams_3p", access_code="p3ccode1")
+    _, crt_h, key_h = vp.ensure_sim_certs(tmp_path / "certs", st_h3c.serial)
+    _, crt_p, key_p = vp.ensure_sim_certs(tmp_path / "certs", st_p3c.serial)
+
+    async def _exercise():
+        pr_h3c = vp.VirtualBambuPrinter(
+            st_h3c, crt_h, key_h, bind_ip="127.0.0.1",
+            mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None, enable_ssdp=False,
+        )
+        pr_p3c = vp.VirtualBambuPrinter(
+            st_p3c, crt_p, key_p, bind_ip="127.0.0.1",
+            mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None, enable_ssdp=False,
+        )
+        await pr_h3c.start()
+        await pr_p3c.start()
+        cfg_h3c = {
+            "id": "lab-h3c", "name": "Lab H3C", "model": "H3C",
+            "ip": "127.0.0.1", "serial": st_h3c.serial, "access_code": "h3ccode1",
+            "mqtt_port": pr_h3c.actual_ports["mqtt"], "gateway_url": "", "bsgui_url": "",
+        }
+        cfg_p3c = {
+            "id": "lab-p3c", "name": "Lab P3C", "model": "P3C",
+            "ip": "127.0.0.1", "serial": st_p3c.serial, "access_code": "p3ccode1",
+            "mqtt_port": pr_p3c.actual_ports["mqtt"], "gateway_url": "", "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[cfg_h3c, cfg_p3c], ams_cache_path=str(tmp_path / "ams.json"))
+        try:
+            # 1. Fans over real LAN MQTT (M106 P1/P2/P3)
+            await asyncio.to_thread(pm.set_fan, cfg_h3c, "part", 80)
+            await asyncio.to_thread(pm.set_fan, cfg_h3c, "aux", 40)
+            await asyncio.to_thread(pm.set_fan, cfg_h3c, "chamber", 60)
+            s_h = await asyncio.to_thread(pm.get_status, cfg_h3c, False, {})
+            assert abs(s_h["fans"]["part"] - 80.0) <= 7.0
+            assert abs(s_h["fans"]["aux"] - 40.0) <= 7.0
+            assert abs(s_h["fans"]["chamber"] - 60.0) <= 7.0
+
+            # 2. Homing, Jog, and fail-closed Cold-Extrusion guard (< 170C blocked, >= 170C succeeds)
+            await asyncio.to_thread(pm.home_axes, cfg_h3c, "XYZ")
+            assert st_h3c.homed is True and st_h3c.pos_mm == [0.0, 0.0, 0.0]
+            await asyncio.to_thread(pm.jog_axis, cfg_h3c, "X", 10.0)
+            await asyncio.to_thread(pm.jog_axis, cfg_h3c, "Z", 5.0)
+            assert st_h3c.pos_mm[0] == 10.0 and st_h3c.pos_mm[2] == 5.0
+
+            cold_err = None
+            try:
+                await asyncio.to_thread(pm.extrude_filament, cfg_h3c, 10.0)
+            except ValueError as e:
+                cold_err = str(e)
+            assert cold_err and "170" in cold_err
+
+            # Heat nozzle >= 170C and extrude succeeds
+            st_h3c.nozzle_temper = 215.0
+            await pr_h3c.broadcast_status()
+            await asyncio.sleep(0.15)
+            ext_res = await asyncio.to_thread(pm.extrude_filament, cfg_h3c, 10.0)
+            assert ext_res["ok"] is True
+
+            # 3. AMS Drying on H3C (AMS 3H unit 32 -> drying supported, max 65C) vs P3C (AMS 3P -> rejected)
+            assert s_h["ams_units"][0]["can_dry"] is True and s_h["ams_units"][0]["max_dry_temp_c"] == 65
+            await asyncio.to_thread(pm.ams_dry, cfg_h3c, 32, True, 60, 8, True)
+            s_dry = await asyncio.to_thread(pm.get_status, cfg_h3c, False, {})
+            assert s_dry["drying"] is True and s_dry["ams_units"][0]["dry_time"] == 480
+            await asyncio.to_thread(pm.ams_dry, cfg_h3c, 32, False)
+            s_nodry = await asyncio.to_thread(pm.get_status, cfg_h3c, False, {})
+            assert s_nodry["drying"] is False and s_nodry["ams_units"][0]["dry_time"] == 0
+
+            p3c_dry_err = None
+            try:
+                await asyncio.to_thread(pm.ams_dry, cfg_p3c, 33, True, 55, 8)
+            except ValueError as e:
+                p3c_dry_err = str(e)
+            assert p3c_dry_err and "does not support active drying" in p3c_dry_err
+
+            # 4. P3C (AMS 3P) multi-slot Batch Unload & Batch Load via multi_slot_ams_change_filament
+            s_p0 = await asyncio.to_thread(pm.get_status, cfg_p3c, False, {})
+            assert s_p0["ams_units"][0]["is_rack"] is True and s_p0["ams_units"][0]["is_manual_assist"] is True
+            assert all(t["in_hotend"] is True for t in s_p0["trays"] if t["slot"] != "EXT")
+
+            await asyncio.to_thread(pm.ams_load_slots, cfg_p3c, ["A1", "A3", "A5"], False)
+            for _ in range(30):
+                await asyncio.sleep(0.15)
+                s_p1 = await asyncio.to_thread(pm.get_status, cfg_p3c, False, {})
+                by_slot = {t["slot"]: t.get("in_hotend") for t in s_p1["trays"] if t["slot"] != "EXT"}
+                if not s_p1["ams_scanning"] and by_slot.get("A1") is False and by_slot.get("A3") is False and by_slot.get("A5") is False:
+                    break
+            by_slot = {t["slot"]: t.get("in_hotend") for t in s_p1["trays"] if t["slot"] != "EXT"}
+            assert by_slot["A1"] is False and by_slot["A3"] is False and by_slot["A5"] is False
+            assert by_slot["A2"] is True and by_slot["A4"] is True and by_slot["A7"] is True
+
+            # Batch load back A1 and A5 (leaving A3 unloaded)
+            await asyncio.to_thread(pm.ams_load_slots, cfg_p3c, ["A1", "A5"], True)
+            for _ in range(30):
+                await asyncio.sleep(0.15)
+                s_p2 = await asyncio.to_thread(pm.get_status, cfg_p3c, False, {})
+                by_slot2 = {t["slot"]: t.get("in_hotend") for t in s_p2["trays"] if t["slot"] != "EXT"}
+                if not s_p2["ams_scanning"] and by_slot2.get("A1") is True and by_slot2.get("A5") is True:
+                    break
+            by_slot2 = {t["slot"]: t.get("in_hotend") for t in s_p2["trays"] if t["slot"] != "EXT"}
+            assert by_slot2["A1"] is True and by_slot2["A5"] is True and by_slot2["A3"] is False
+        finally:
+            pm.close()
+            await pr_h3c.stop()
+            await pr_p3c.stop()
+
+    asyncio.run(_exercise())

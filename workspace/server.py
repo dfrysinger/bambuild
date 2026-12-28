@@ -5436,6 +5436,7 @@ class WorkspaceHub:
             "speed_levels": [
                 {"level": k, "label": v[0], "pct": v[1]} for k, v in sorted(printers.SPEED_LEVEL_LABELS.items())
             ],
+            "drying_presets": list(printers.AMS_DRYING_PRESETS),
         }
 
     def control_printer(self, printer_id, body):
@@ -5471,6 +5472,31 @@ class WorkspaceHub:
                 raise ValueError("unsupported temperature target: %r" % which)
         elif action == "plug":
             res = self.printer_mgr.set_plug(pr, bool(body.get("on")))
+        elif action == "fan":
+            res = self.printer_mgr.set_fan(pr, body.get("which"), float(body.get("pct", 0)))
+        elif action == "home":
+            res = self.printer_mgr.home_axes(pr, body.get("axes") or "XYZ")
+        elif action == "jog":
+            res = self.printer_mgr.jog_axis(pr, body.get("axis"), float(body.get("delta_mm", 0)))
+        elif action == "extrude":
+            res = self.printer_mgr.extrude_filament(pr, float(body.get("delta_mm", 0)))
+        elif action in ("ams_load", "ams_batch_load"):
+            slots = body.get("slots") if body.get("slots") is not None else body.get("slot")
+            res = self.printer_mgr.ams_load_slots(pr, slots, is_load=True)
+        elif action in ("ams_unload", "ams_batch_unload"):
+            slots = body.get("slots") if body.get("slots") is not None else body.get("slot")
+            res = self.printer_mgr.ams_load_slots(pr, slots, is_load=False)
+        elif action == "ams_control":
+            res = self.printer_mgr.ams_control(pr, body.get("param"))
+        elif action == "ams_dry":
+            res = self.printer_mgr.ams_dry(
+                pr,
+                int(body.get("ams_id", 0)),
+                start=bool(body.get("start", True)),
+                temp_c=body.get("temp_c", 55),
+                duration_h=body.get("duration_h", 8),
+                rotate_tray=bool(body.get("rotate_tray", False)),
+            )
         else:
             raise ValueError("unsupported control action: %r" % action)
         return {"ok": True, "action": action, "result": res, "status": self.printer_mgr.get_status(pr, include_plug=True)}

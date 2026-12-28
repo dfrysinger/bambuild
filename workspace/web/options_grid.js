@@ -124,23 +124,33 @@ export function renderAutoPowerOptionPanel({
  * Render a 2-column options grid where tapping any tile expands its detail panel
  * directly in a full-width row immediately below that tile's row.
  */
-export function renderOptionsGridHtml({ items = [], openKey = null, animateKey = null, cols = 2 } = {}) {
+export function renderOptionsGridHtml({ items = [], openKey = null, animateKey = null, cols = 2, gridId = '' } = {}) {
   const rows = [];
   for (let i = 0; i < items.length; i += cols) {
     rows.push(items.slice(i, i + cols));
   }
+  const gridAttr = gridId ? ` data-og-grid="${esc(gridId)}"` : '';
   return `
-    <div class="og-grid" style="--og-cols:${cols}">
+    <div class="og-grid"${gridAttr} style="--og-cols:${cols}">
       ${rows.map((row) => {
-        const openItem = row.find((it) => it.key === openKey) || null;
+        const openItem = row.find((it) => !it.static && it.key === openKey) || null;
         const shouldAnimate = Boolean(openItem && animateKey === openItem.key);
         return `
           ${row.map((it) => {
-            const isOpen = it.key === openKey;
+            const isOpen = !it.static && it.key === openKey;
+            const liveAttr = it.liveKey ? ` data-db-live="${esc(it.liveKey)}"` : '';
+            if (it.static) {
+              return `
+                <div class="og-tile static ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}>
+                  <strong><span>${esc(it.title)}</span></strong>
+                  <span${liveAttr}>${esc(it.summary)}</span>
+                </div>
+              `;
+            }
             return `
-              <button class="og-tile ${it.accentClass || ''} ${isOpen ? 'open' : ''}" id="${it.id ? esc(it.id) : ''}" data-og-key="${esc(it.key)}">
+              <button type="button" class="og-tile ${it.accentClass || ''} ${isOpen ? 'open' : ''}"${it.id ? ` id="${esc(it.id)}"` : ''} data-og-key="${esc(it.key)}"${it.disabled ? ' disabled' : ''}>
                 <strong><span>${esc(it.title)}</span> ${chevronHtml(isOpen)}</strong>
-                <span>${esc(it.summary)}</span>
+                <span${liveAttr}>${esc(it.summary)}</span>
               </button>
             `;
           }).join('')}
@@ -159,6 +169,7 @@ export function renderOptionsGridHtml({ items = [], openKey = null, animateKey =
  * Wire tile expand/collapse (with smooth animated collapse!) and shared Video/Auto-Off controls.
  */
 export function bindOptionsGridEvents(container, {
+  gridId = '',
   openKey = null,
   onSetOpenKey,
   onVideoMode,
@@ -167,13 +178,15 @@ export function bindOptionsGridEvents(container, {
   onToggleApRules,
 } = {}) {
   if (!container) return;
-  animateAccordionsIn(container);
+  const scope = gridId ? container.querySelector(`[data-og-grid="${CSS.escape(gridId)}"]`) : container;
+  if (!scope) return;
+  animateAccordionsIn(scope);
 
-  container.querySelectorAll('[data-og-key]').forEach((btn) => {
+  scope.querySelectorAll('[data-og-key]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const k = btn.dataset.ogKey;
       if (openKey === k) {
-        const panel = container.querySelector(`[data-og-panel="${CSS.escape(k)}"]`);
+        const panel = scope.querySelector(`[data-og-panel="${CSS.escape(k)}"]`);
         btn.classList.remove('open');
         btn.querySelector('.ui-chev')?.classList.remove('open');
         if (panel) {
@@ -187,27 +200,27 @@ export function bindOptionsGridEvents(container, {
     });
   });
 
-  container.querySelectorAll('[data-og-vmode]').forEach((btn) => {
+  scope.querySelectorAll('[data-og-vmode]').forEach((btn) => {
     btn.addEventListener('click', () => onVideoMode?.(btn.dataset.ogVmode));
   });
 
-  container.querySelectorAll('[data-og-timelapse]').forEach((row) => {
+  scope.querySelectorAll('[data-og-timelapse]').forEach((row) => {
     row.addEventListener('click', () => onTimelapse?.());
   });
 
-  container.querySelectorAll('[data-og-ap-tog]').forEach((btn) => {
+  scope.querySelectorAll('[data-og-ap-tog]').forEach((btn) => {
     btn.addEventListener('click', () => onAutoPowerPatch?.({ toggle: true }));
   });
 
-  container.querySelectorAll('[data-og-ap-delay]').forEach((btn) => {
+  scope.querySelectorAll('[data-og-ap-delay]').forEach((btn) => {
     btn.addEventListener('click', () => onAutoPowerPatch?.({ enabled: true, delay_min: Number(btn.dataset.ogApDelay) }));
   });
 
-  container.querySelectorAll('[data-og-ap-rules]').forEach((btn) => {
+  scope.querySelectorAll('[data-og-ap-rules]').forEach((btn) => {
     btn.addEventListener('click', () => onToggleApRules?.());
   });
 
-  container.querySelectorAll('[data-og-ap-flag]').forEach((inp) => {
+  scope.querySelectorAll('[data-og-ap-flag]').forEach((inp) => {
     inp.addEventListener('change', () => onAutoPowerPatch?.({ [inp.dataset.ogApFlag]: Boolean(inp.checked) }));
   });
 }

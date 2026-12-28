@@ -150,6 +150,10 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
     cmd = [
         ffmpeg,
         "-hide_banner", "-loglevel", "error",
+        "-fflags", "nobuffer",
+        "-flags", "low_delay",
+        "-probesize", "65536",
+        "-analyzeduration", "200000",
         "-rtsp_transport", "tcp",
         "-timeout", str(int(max(1, float(timeout)) * 1_000_000)),
     ]

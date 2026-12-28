@@ -3,7 +3,7 @@
 // auto power-off (zero Home Assistant dependency).
 
 import { AssemblyView } from './assembly_view.js';
-import { openSheet, closeSheet } from './ui_motion.js';
+import { openSheet, closeSheet, chevronHtml } from './ui_motion.js';
 import { escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime, safeCssColor } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 import {
@@ -22,10 +22,14 @@ import {
   bindAmsSlotEditorEvents,
 } from './ams_editor.js';
 import {
+  amsUnitLabel,
+  amsUnitsForGroup,
+  batchSlotEligibility,
   dashboardTempPresets,
+  formatTempRibbonParts,
+  formatTempTileSummary,
   groupAmsTraysByUnit,
   printerAssetForModel,
-  shouldGroupAmsTrays,
 } from './shared/printer_ui_helpers.js';
 
 function fmtMinutes(mins) {
@@ -62,6 +66,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let camFullscreen = false;
   let camFsChromeHidden = false;
   let camLoaded = false;
+  let camSwitching = false;
   let camAbort = null;
   let camStreamUrlActive = null;
   let camCanvasEl = null;
@@ -79,7 +84,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let loading3d = false;
   let busyAction = null;
   let confirmAction = null; // { action, title, body, danger, payload }
-  let tempEditor = null; // 'nozzle' | 'bed' | null
+  let maintOpen = false;
+  let openTempOpt = null; // null | 'nozzle' | 'nozzle_right' | 'bed' | 'chamber'
+  let animateTempOpt = null;
+  let jogStepMm = 1;
+  let openDryUnitId = null; // number | null
+  let dryDraft = { temp_c: 55, duration_h: 8, rotate_tray: true };
+  let amsBatchMode = null; // null | 'batch_load' | 'batch_unload'
+  let amsBatchUnitKey = null;
+  let amsBatchSelected = new Set();
+  let manualPullSlots = null; // string[] | null (AMS 3P manual-assist cut-complete banner)
   let openDashOpt = null; // null | 'video' | 'auto_power'
   let animateDashOpt = null;
   let autoPowerExpanded = false;
@@ -429,6 +443,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         camLoaded = true;
         canvas.classList.add('loaded');
       }
+      if (camSwitching) {
+        camSwitching = false;
+        $('db-cam-switching')?.classList.add('hidden');
+      }
       $('db-cam-loading')?.classList.add('hidden');
       $('db-cam-fallback')?.classList.add('hidden');
     }
@@ -624,7 +642,15 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (prId) printerId = prId;
     isOpen = true;
     confirmAction = null;
-    tempEditor = null;
+    maintOpen = false;
+    openTempOpt = null;
+    animateTempOpt = null;
+    openDryUnitId = null;
+    amsBatchMode = null;
+    amsBatchUnitKey = null;
+    amsBatchSelected = new Set();
+    manualPullSlots = null;
+    camSwitching = false;
     activeClipUrl = null;
     activeClipTitle = null;
     amsEditState = null;
@@ -790,12 +816,14 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const a3 = dash?.active_3d || {};
     const cam = dash?.camera || {};
     const vid = dash?.video || {};
+    const temps = st?.temperatures || {};
     const active = isPrintingState(st);
     const has3DSliced = Boolean(active && a3.available && a3.has_gcode);
     const has3DModel = Boolean(active && a3.available && a3.has_mesh);
     if (!active && heroMode !== 'camera') heroMode = 'camera';
     const printerOff = !st.connected && st.plug_state === 'OFF';
     const camConnecting = Boolean(cam.available && !camLoaded && !printerOff);
+    const ribbonParts = formatTempRibbonParts(temps);
 
     return `
       <div class="db-hero">
@@ -824,6 +852,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                   <span class="pd-mini-spin white"></span>
                   <span>Connecting to camera…</span>
                 </div>
+              </div>
+              <div id="db-cam-switching" class="db-cam-switching ${camSwitching && camLoaded ? '' : 'hidden'}">
+                <span class="pd-mini-spin white"></span>
+                <span>Switching to ${esc(selectedCameraEntry().label || activeCamId)}…</span>
               </div>
             ` : ''}
             <div id="db-cam-fallback" class="db-cam-empty hidden">Waiting for camera frame…</div>
@@ -864,6 +896,15 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             </div>
           </div>
         </div>
+
+        ${st.connected ? `
+          <button type="button" class="db-temp-ribbon" data-act="open-temps" title="Open temperature controls">
+            <span class="db-temp-ribbon-items" data-db-live="temp-ribbon">
+              ${ribbonParts.map((p) => `<span class="db-tr-item ${p.heating ? 'heating' : ''}"><span class="db-tr-lbl">${esc(p.label)}</span> <strong>${esc(p.value)}</strong></span>`).join('<span class="db-tr-sep">·</span>')}
+            </span>
+            <span class="db-tr-cta">Temps ▾</span>
+          </button>
+        ` : ''}
       </div>
     `;
   }
@@ -883,12 +924,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const remStr = (active && st?.remaining_min != null) ? fmtMinutes(st.remaining_min) : '—';
     const etaStr = (active && st?.remaining_min != null) ? fmtEtaClock(st.remaining_min) : '—';
     const temps = st?.temperatures || {};
+    const fans = st?.fans || {};
     const hms = st?.hms_errors || [];
     const hasErr = hms.length > 0 || Number(st?.print_error || 0) !== 0;
     const ap = dash?.auto_power || {};
     const vid = dash?.video || {};
     const clips = dash?.clips || [];
-    const ams0 = (st?.ams_units && st.ams_units[0]) || null;
+    const amsUnitsList = st?.ams_units || [];
     const rawTrays = st?.trays || [];
     const extTray = st?.ext_tray || null;
     // Deduplicate EXT slot: prefer live printer vt_tray when connected
@@ -901,21 +943,21 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       { level: 3, label: 'Sport', pct: 124 },
       { level: 4, label: 'Ludicrous', pct: 166 },
     ];
+    const dryPresets = dash?.drying_presets || [
+      { id: 'pla', label: 'PLA', temp_c: 50, duration_h: 8 },
+      { id: 'tpu', label: 'TPU', temp_c: 55, duration_h: 8 },
+      { id: 'petg', label: 'PETG', temp_c: 65, duration_h: 8 },
+      { id: 'abs', label: 'ABS / ASA', temp_c: 75, duration_h: 8 },
+      { id: 'pa', label: 'PA / PC', temp_c: 80, duration_h: 12 },
+    ];
     const multiPrinter = (dash?.printers || []).length > 1;
     const hasNozzleR = temps.nozzle_right != null;
-    const tempTileCount = hasNozzleR ? 4 : 3;
     const chamberControllable = Boolean(
       pr.capabilities?.chamber_heater && Number(pr.capabilities?.chamber_temp_max_c || pr.capabilities?.max_chamber_temp_c || 0) > 0
     );
-    const tempEditorLabel = {
-      nozzle: hasNozzleR ? 'Nozzle L target' : 'Nozzle target',
-      nozzle_right: 'Nozzle R target',
-      bed: 'Bed target',
-      chamber: 'Chamber target',
-    }[tempEditor] || 'Target';
-    const tempEditorPresets = tempEditor ? dashboardTempPresets(tempEditor, pr.capabilities) : [];
     const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
-    const groupedAms = shouldGroupAmsTrays(trays);
+    const trayGroups = groupAmsTraysByUnit(trays);
+    const hasRackUnit = amsUnitsList.some((u) => u.is_rack) || trayGroups.some((g) => g.key === 'RACK');
     const hasActivePrint = Boolean(active || st?.state === 'FINISH' || st?.state === 'FAILED');
     const plugAvailable = Boolean(pr.has_smart_plug || st?.plug_state);
     const plugBtnMode = powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off');
@@ -926,8 +968,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         ? (st.plug_state === 'OFF' ? 'off' : 'offline')
         : (active ? (paused ? 'paused' : 'printing') : (st.state === 'FINISH' ? 'finish' : (st.state === 'FAILED' ? 'failed' : 'idle'))));
     const camIds = camAngles.map((c) => c.id).join(',');
-    const amsDryKey = `${(st?.ams_units || []).filter((u) => u.dry_time > 0).map((u) => `${u.id}:${fmtMinutes(u.dry_time)}`).join(',')}|${st?.drying ? 1 : 0}|${st?.ams_cached ? 1 : 0}`;
-    const amsStructureKey = `${groupedAms ? 1 : 0}|${st?.ams_units?.length || 0}|${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}`).join(',')}`;
+    const amsDryKey = `${amsUnitsList.map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
+    const amsStructureKey = `${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}:${t.in_hotend === true ? 1 : (t.in_hotend === false ? 0 : 'x')}`).join(',')}`;
+    const batchSelKey = `${amsBatchMode || ''}:${amsBatchUnitKey || ''}:${[...amsBatchSelected].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
+    const dryUiKey = `${openDryUnitId ?? ''}:${dryDraft.temp_c}:${dryDraft.duration_h}:${dryDraft.rotate_tray ? 1 : 0}`;
     const errSig = hasErr ? `${Number(st?.print_error || 0)}:${hms.map((e) => `${e.code || e.attr || ''}|${e.msg || e.error || ''}`).join(';')}` : '';
     const bedMetaKey = `${dash?.active_3d?.bed_label || ''}|${dash?.active_3d?.bed_temp_mismatch ? `${dash.active_3d.gcode_bed_temp_c}:${Math.round(dash.active_3d.live_bed_target_c || 0)}` : '0'}`;
     const clipsSig = clips.slice(0, 6).map((c) => c.clip_id).join(',');
@@ -941,6 +985,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       hasActivePrint ? '1' : '0',
       heroMode,
       camFullscreen ? '1' : '0',
+      camSwitching ? '1' : '0',
       dash?.camera?.available ? '1' : '0',
       printerOff ? '1' : '0',
       camIds,
@@ -952,11 +997,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       vid.rendering ? '1' : '0',
       vid.mode || '',
       vid.ffmpeg_available !== false ? '1' : '0',
-      tempTileCount,
+      hasNozzleR ? '1' : '0',
       chamberControllable ? '1' : '0',
-      tempEditor || '',
+      maintOpen ? '1' : '0',
+      openTempOpt || '',
+      animateTempOpt || '',
+      jogStepMm,
       busyAction || '',
       amsStructureKey,
+      batchSelKey,
+      dryUiKey,
       openDashOpt || '',
       animateDashOpt || '',
       autoPowerExpanded ? '1' : '0',
@@ -1064,31 +1114,42 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       const lightBtn = el.querySelector('[data-db-live="light-btn"]');
       if (lightBtn) {
         lightBtn.classList.toggle('on', Boolean(st?.chamber_light));
-        const lbl = active ? (st?.chamber_light ? '💡 On' : '💡 Off') : (st?.chamber_light ? '💡 Light On' : '💡 Light Off');
-        if (lightBtn.textContent !== lbl) lightBtn.textContent = lbl;
+        lightBtn.setAttribute('aria-pressed', String(Boolean(st?.chamber_light)));
+        lightBtn.title = st?.chamber_light ? 'Chamber light on (tap to turn off)' : 'Chamber light off (tap to turn on)';
       }
       el.querySelectorAll('[data-db-live="speed-btn"]').forEach((btn) => {
         btn.classList.toggle('active', Number(st?.speed_level) === Number(btn.dataset.speed));
       });
-      setText('temp-nozzle-now', temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—');
-      setText('temp-nozzle-tgt', temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off');
+      const ribbonEl = el.querySelector('[data-db-live="temp-ribbon"]');
+      if (ribbonEl) {
+        const nextRibbonHtml = formatTempRibbonParts(temps)
+          .map((p) => `<span class="db-tr-item ${p.heating ? 'heating' : ''}"><span class="db-tr-lbl">${esc(p.label)}</span> <strong>${esc(p.value)}</strong></span>`)
+          .join('<span class="db-tr-sep">·</span>');
+        if (ribbonEl.innerHTML !== nextRibbonHtml) ribbonEl.innerHTML = nextRibbonHtml;
+      }
+      setText('temp-opt-nozzle', formatTempTileSummary(temps.nozzle, temps.nozzle_target));
       if (hasNozzleR) {
-        setText('temp-nozzle_right-now', `${Math.round(temps.nozzle_right)}°`);
-        setText('temp-nozzle_right-tgt', temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off');
+        setText('temp-opt-nozzle_right', formatTempTileSummary(temps.nozzle_right, temps.nozzle_right_target));
       }
-      setText('temp-bed-now', temps.bed != null ? `${Math.round(temps.bed)}°` : '—');
-      setText('temp-bed-tgt', temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off');
-      setText('temp-chamber-now', temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—');
-      setText('temp-chamber-tgt', temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : (chamberControllable ? 'Heater Off' : 'Ambient'));
-      const amsTempEl = el.querySelector('[data-db-live="ams-temp"]');
-      if (amsTempEl) {
-        amsTempEl.classList.toggle('hidden', ams0?.temp == null);
-        if (ams0?.temp != null) amsTempEl.textContent = `${Math.round(ams0.temp)}°C`;
+      setText('temp-opt-bed', formatTempTileSummary(temps.bed, temps.bed_target));
+      setText('temp-opt-chamber', formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }));
+      for (const ch of ['part', 'aux', 'chamber']) {
+        const pctVal = Math.round(Number(fans[ch] || 0));
+        setText(`fan-${ch}-pct`, `${pctVal}%`);
+        const sl = el.querySelector(`[data-fan-slider="${ch}"]`);
+        if (sl && document.activeElement !== sl && Number(sl.value) !== pctVal) {
+          sl.value = String(pctVal);
+        }
       }
-      const amsHumEl = el.querySelector('[data-db-live="ams-humidity"]');
-      if (amsHumEl) {
-        amsHumEl.classList.toggle('hidden', ams0?.humidity_pct == null);
-        if (ams0?.humidity_pct != null) amsHumEl.textContent = `${Math.round(ams0.humidity_pct)}% RH`;
+      for (const u of amsUnitsList) {
+        const uMeta = el.querySelector(`[data-db-live="ams-unit-meta-${u.id}"]`);
+        if (uMeta) {
+          const bits = [];
+          if (u.temp != null) bits.push(`${Math.round(u.temp)}°C`);
+          if (u.humidity_pct != null) bits.push(`${Math.round(u.humidity_pct)}% RH`);
+          const txt = bits.join(' · ');
+          if (uMeta.textContent !== txt) uMeta.textContent = txt;
+        }
       }
       const slotBtnBySlot = new Map();
       el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
@@ -1141,33 +1202,253 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (preserve3d) existing3dHost.remove();
     if (camCanvasEl && camCanvasEl.parentNode) camCanvasEl.remove();
 
-    const renderTrayBtnHtml = (tr) => {
+    const renderTrayBtnHtml = (tr, { batchMode = null, isRack = false } = {}) => {
       const { isAct, spoolTitle, subText } = formatTrayMeta(tr);
+      const isInHotend = tr.in_hotend === true;
+      if (batchMode) {
+        const elig = batchSlotEligibility(tr, batchMode, { activeSlot: st?.active_slot });
+        const checked = elig.canSelect && amsBatchSelected.has(String(tr.slot));
+        return `
+          <button type="button" class="db-tray db-tray-btn db-tray-batch ${checked ? 'batch-selected' : ''} ${elig.canSelect ? '' : 'not-allowed'}"
+                  data-batch-toggle="${esc(tr.slot)}" ${elig.canSelect ? '' : 'disabled'}
+                  title="${esc(elig.canSelect ? `Select ${tr.slot}` : elig.reason)}">
+            <div class="db-tray-top">
+              <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
+              <span class="db-tray-slot">${esc(tr.slot)}</span>
+              ${isRack ? `<span class="db-tray-rack-dot ${isInHotend ? 'loaded' : 'standby'}" title="${isInHotend ? 'Loaded in hotend' : 'Standby'}"></span>` : ''}
+              <span class="db-batch-chk ${checked ? 'on' : ''}">${checked ? '✓' : ''}</span>
+            </div>
+            <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
+            <div class="db-tray-sub" data-db-live="tray-sub">${elig.canSelect ? esc(subText) : esc(elig.reason)}</div>
+          </button>
+        `;
+      }
       return `
-        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
+        <button type="button" class="db-tray db-tray-btn ${isAct || isInHotend ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
           <div class="db-tray-top">
             <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
             <span class="db-tray-slot">${esc(tr.slot)}</span>
             ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
-            <span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>
+            ${isRack
+              ? `<span class="db-tray-rack-badge ${isInHotend ? 'loaded' : 'standby'}">${isInHotend ? 'In Hotend' : 'Standby'}</span>`
+              : `<span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>`}
           </div>
           <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
           <div class="db-tray-sub" data-db-live="tray-sub">${esc(subText)}</div>
         </button>
       `;
     };
+
+    const renderDryerPanelHtml = (unit) => {
+      const maxC = Number(unit.max_dry_temp_c || 65);
+      const isDryingNow = Number(unit.dry_time || 0) > 0;
+      const curTemp = Math.max(45, Math.min(maxC, Number(dryDraft.temp_c || 55)));
+      const curHrs = Math.max(1, Math.min(48, Number(dryDraft.duration_h || 8)));
+      const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
+      return `
+        <div class="db-dry-panel">
+          <div class="db-dry-head">
+            <div>
+              <strong>${esc(amsUnitLabel(unit))} Dryer</strong>
+              <small>${isDryingNow
+                ? `Active · ${fmtMinutes(unit.dry_time)} remaining · ${unit.temp != null ? `${Math.round(unit.temp)}°C` : ''}${unit.humidity_pct != null ? ` · ${Math.round(unit.humidity_pct)}% RH` : ''}`
+                : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}`}</small>
+            </div>
+            <button type="button" class="db-dry-close" data-dry-toggle="${unit.id}" aria-label="Close dryer panel">✕</button>
+          </div>
+          <div class="pg-chips db-dry-presets">
+            ${availPresets.map((p) => `
+              <button type="button" class="pg-chip ${curTemp === Number(p.temp_c) && curHrs === Number(p.duration_h) ? 'on' : ''}"
+                      data-dry-preset="${p.temp_c}:${p.duration_h}">
+                ${esc(p.label)} ${p.temp_c}°·${p.duration_h}h
+              </button>
+            `).join('')}
+          </div>
+          <div class="db-dry-inputs">
+            <label class="db-num-field">
+              <span>Temp (°C)</span>
+              <input type="number" id="db-dry-temp" min="45" max="${maxC}" step="1" value="${curTemp}" />
+            </label>
+            <label class="db-num-field">
+              <span>Duration (h)</span>
+              <input type="number" id="db-dry-hours" min="1" max="48" step="1" value="${curHrs}" />
+            </label>
+            ${unit.rotates_tray ? `
+              <label class="db-check db-dry-rot">
+                <input type="checkbox" id="db-dry-rotate" ${dryDraft.rotate_tray ? 'checked' : ''} />
+                <span>Rotate</span>
+              </label>
+            ` : ''}
+          </div>
+          <div class="db-dry-actions">
+            ${isDryingNow ? `
+              <button type="button" class="db-btn db-btn-danger" data-dry-stop="${unit.id}" ${busyAction ? 'disabled' : ''}>Stop Drying</button>
+            ` : ''}
+            <button type="button" class="db-btn db-btn-primary" data-dry-start="${unit.id}" ${busyAction || active ? 'disabled' : ''}>
+              ${isDryingNow ? 'Update Dryer' : `Start Drying (${curTemp}°C · ${curHrs}h)`}
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderTempOptionPanel = (which, maxC) => {
+      const presets = dashboardTempPresets(which, pr.capabilities);
+      const curTarget = Number({
+        nozzle: temps.nozzle_target,
+        nozzle_right: temps.nozzle_right_target,
+        bed: temps.bed_target,
+        chamber: temps.chamber_target,
+      }[which] || 0);
+      return `
+        <div class="og-panel-card">
+          <div class="db-preset-pills">
+            ${presets.map((c) => `
+              <button type="button" class="db-pill-btn ${curTarget === c && c > 0 ? 'go' : ''}" data-set-temp="${which}:${c}" ${busyAction ? 'disabled' : ''}>
+                ${c === 0 ? 'Off' : `${c}°C`}
+              </button>
+            `).join('')}
+          </div>
+          <div class="db-temp-custom-row">
+            <input type="number" class="db-temp-num-in" data-temp-custom-in="${which}" min="0" max="${maxC}" step="1"
+                   placeholder="Exact °C (0–${maxC})" value="${curTarget > 0 ? Math.round(curTarget) : ''}" />
+            <button type="button" class="db-pill-btn go" data-temp-custom-apply="${which}" ${busyAction ? 'disabled' : ''}>Set</button>
+            ${curTarget > 0 ? `<button type="button" class="db-pill-btn danger" data-set-temp="${which}:0" ${busyAction ? 'disabled' : ''}>Off</button>` : ''}
+          </div>
+        </div>
+      `;
+    };
+
     const amsUnitsHtml = !trays.length
       ? '<div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div>'
-      : (groupedAms
-        ? `<div class="db-ams-groups">${groupAmsTraysByUnit(trays).map((grp) => `
-            <div class="db-ams-unit">
-              <div class="db-ams-unit-hdr">${esc(grp.label)}</div>
-              <div class="db-ams-grid">${grp.trays.map(renderTrayBtnHtml).join('')}</div>
+      : `<div class="db-ams-groups">${trayGroups.map((grp) => {
+          const matchedUnits = amsUnitsForGroup(grp, amsUnitsList);
+          const primaryUnit = matchedUnits[0] || null;
+          const isRackGrp = Boolean(grp.key === 'RACK' || primaryUnit?.is_rack);
+          const isManualAssist = Boolean(primaryUnit?.is_manual_assist);
+          const inThisBatch = Boolean(amsBatchMode && amsBatchUnitKey === grp.key);
+          const eligibleInGrp = inThisBatch
+            ? grp.trays.filter((t) => batchSlotEligibility(t, amsBatchMode, { activeSlot: st?.active_slot }).canSelect)
+            : [];
+          const selInGrp = eligibleInGrp.filter((t) => amsBatchSelected.has(String(t.slot)));
+          const allSel = eligibleInGrp.length > 0 && selInGrp.length === eligibleInGrp.length;
+          const someSel = selInGrp.length > 0 && selInGrp.length < eligibleInGrp.length;
+          const metaBits = [];
+          if (primaryUnit?.temp != null) metaBits.push(`${Math.round(primaryUnit.temp)}°C`);
+          if (primaryUnit?.humidity_pct != null) metaBits.push(`${Math.round(primaryUnit.humidity_pct)}% RH`);
+          const dryUnits = matchedUnits.filter((u) => u.can_dry);
+          const openDryUnit = dryUnits.find((u) => Number(u.id) === Number(openDryUnitId)) || null;
+          return `
+            <div class="db-ams-unit ${inThisBatch ? 'in-batch' : ''}">
+              <div class="db-ams-unit-hdr-row">
+                <div class="db-ams-unit-hdr-left">
+                  <span class="db-ams-unit-hdr">${esc(primaryUnit ? amsUnitLabel(primaryUnit) : grp.label)}</span>
+                  ${primaryUnit ? `<span class="db-ams-unit-meta" data-db-live="ams-unit-meta-${primaryUnit.id}">${esc(metaBits.join(' · '))}</span>` : ''}
+                </div>
+                <div class="db-ams-unit-acts">
+                  ${st?.connected && !active && dryUnits.length ? dryUnits.map((du) => {
+                    const isDrying = Number(du.dry_time || 0) > 0;
+                    const isOpenDry = Number(openDryUnitId) === Number(du.id);
+                    const lbl = dryUnits.length > 1
+                      ? `${du.id >= 128 ? `HT${du.id - 127}` : `U${du.id + 1}`} ${isDrying ? fmtMinutes(du.dry_time) : 'Dry'}`
+                      : (isDrying ? `Drying · ${fmtMinutes(du.dry_time)}` : 'Dry');
+                    return `<button type="button" class="db-chip-act ${isDrying ? 'drying' : ''} ${isOpenDry ? 'open' : ''}" data-dry-toggle="${du.id}">${esc(lbl)}</button>`;
+                  }).join('') : ''}
+                  ${st?.connected && !active && isRackGrp && !inThisBatch ? `
+                    <button type="button" class="db-chip-act" data-batch-enter="batch_load:${esc(grp.key)}">Batch Load</button>
+                    <button type="button" class="db-chip-act" data-batch-enter="batch_unload:${esc(grp.key)}">Batch Unload</button>
+                  ` : ''}
+                </div>
+              </div>
+              ${openDryUnit ? renderDryerPanelHtml(openDryUnit) : ''}
+              ${inThisBatch && isManualAssist && amsBatchMode === 'batch_load' ? `
+                <div class="db-batch-tip">
+                  <strong>AMS 3P Manual-Assist:</strong> Pre-feed filament tips into the funnels just above each PrintTool inlet. Selected tools heat &amp; grip sequentially.
+                </div>
+              ` : ''}
+              <div class="db-ams-grid">${grp.trays.map((tr) => renderTrayBtnHtml(tr, { batchMode: inThisBatch ? amsBatchMode : null, isRack: isRackGrp })).join('')}</div>
+              ${inThisBatch ? `
+                <div class="db-batch-footer">
+                  <button type="button" class="db-batch-selall ${allSel ? 'checked' : (someSel ? 'mixed' : '')}" data-batch-selall="${esc(grp.key)}" ${eligibleInGrp.length ? '' : 'disabled'}>
+                    <span class="db-batch-chk ${allSel || someSel ? 'on' : ''}">${allSel ? '✓' : (someSel ? '−' : '')}</span>
+                    <span>Select All</span>
+                  </button>
+                  <span class="db-batch-cnt">${selInGrp.length} selected</span>
+                  <div class="db-batch-footer-btns">
+                    <button type="button" class="db-pill-btn" data-batch-cancel="1">Cancel</button>
+                    <button type="button" class="db-pill-btn ${amsBatchMode === 'batch_unload' ? 'warn' : 'go'}" data-batch-run="${esc(grp.key)}" ${selInGrp.length && !busyAction ? '' : 'disabled'}>
+                      ${amsBatchMode === 'batch_unload' ? `Unload (${selInGrp.length})` : `Load (${selInGrp.length})`}
+                    </button>
+                  </div>
+                </div>
+              ` : ''}
             </div>
-          `).join('')}</div>`
-        : `<div class="db-ams-grid">${trays.map(renderTrayBtnHtml).join('')}</div>`);
+          `;
+        }).join('')}</div>`;
     const prAvatarSrc = printerAssetForModel(pr.model);
     const wifiSigStr = String(st?.wifi_signal || '');
+    const maxNozC = Number(pr.capabilities?.max_nozzle_temp_c || 300);
+    const maxBedC = Number(pr.capabilities?.max_bed_temp_c || 100);
+    const maxChmC = Number(pr.capabilities?.chamber_temp_max_c || pr.capabilities?.max_chamber_temp_c || 65);
+    const nozNowNum = temps.nozzle != null ? Number(temps.nozzle) : 0;
+    const coldExtrudeLocked = nozNowNum < 170;
+
+    const tempGridItems = [
+      {
+        key: 'nozzle',
+        title: hasNozzleR ? 'Nozzle L' : 'Nozzle',
+        summary: formatTempTileSummary(temps.nozzle, temps.nozzle_target),
+        liveKey: 'temp-opt-nozzle',
+        accentClass: Number(temps.nozzle_target || 0) > 0 ? 'temp-hot' : '',
+        disabled: !st?.connected,
+        renderPanel: () => renderTempOptionPanel('nozzle', maxNozC),
+      },
+      ...(hasNozzleR ? [{
+        key: 'nozzle_right',
+        title: 'Nozzle R',
+        summary: formatTempTileSummary(temps.nozzle_right, temps.nozzle_right_target),
+        liveKey: 'temp-opt-nozzle_right',
+        accentClass: Number(temps.nozzle_right_target || 0) > 0 ? 'temp-hot' : '',
+        disabled: !st?.connected,
+        renderPanel: () => renderTempOptionPanel('nozzle_right', maxNozC),
+      }] : []),
+      {
+        key: 'bed',
+        title: 'Bed',
+        summary: formatTempTileSummary(temps.bed, temps.bed_target),
+        liveKey: 'temp-opt-bed',
+        accentClass: Number(temps.bed_target || 0) > 0 ? 'temp-hot' : '',
+        disabled: !st?.connected,
+        renderPanel: () => renderTempOptionPanel('bed', maxBedC),
+      },
+      {
+        key: 'chamber',
+        title: 'Chamber',
+        summary: formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }),
+        liveKey: 'temp-opt-chamber',
+        accentClass: Number(temps.chamber_target || 0) > 0 ? 'temp-hot' : '',
+        static: !chamberControllable,
+        disabled: !st?.connected,
+        renderPanel: () => renderTempOptionPanel('chamber', maxChmC),
+      },
+    ];
+
+    // Slot-sheet Load / Unload bar (shown when connected & idle for non-EXT slots)
+    const editTrayObj = amsEditState
+      ? ((trays || []).find((x) => String(x.slot || '').toUpperCase() === String(amsEditState.slot || '').toUpperCase()) || null)
+      : null;
+    const editIsExt = String(amsEditState?.slot || '').toUpperCase() === 'EXT';
+    const editIsLoaded = editTrayObj
+      ? (editTrayObj.in_hotend != null
+        ? Boolean(editTrayObj.in_hotend)
+        : Boolean(st?.active_slot && String(st.active_slot).toUpperCase() === String(editTrayObj.slot).toUpperCase()))
+      : false;
+    const editSlotActions = (amsEditState && st?.connected && !editIsExt) ? {
+      isLoaded: editIsLoaded,
+      canLoad: !editIsLoaded,
+      canUnload: editIsLoaded || !hasRackUnit,
+      disabled: Boolean(busyAction || active),
+    } : null;
 
     el.innerHTML = `
       <div class="db-shell">
@@ -1192,6 +1473,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             </div>
           `}
           <div class="db-head-right">
+            ${st?.connected ? `
+              <button type="button" class="db-icon-pill ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" data-db-live="light-btn"
+                      aria-label="Toggle chamber light" aria-pressed="${st.chamber_light ? 'true' : 'false'}"
+                      title="${st.chamber_light ? 'Chamber light on (tap to turn off)' : 'Chamber light off (tap to turn on)'}"
+                      ${busyAction ? 'disabled' : ''}>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/>
+                </svg>
+              </button>
+            ` : ''}
             <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
           </div>
         </header>
@@ -1216,7 +1507,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
             ${buildHeroHtml()}
 
-            <!-- Live Progress Card (shown only when a print is active or just finished/failed) -->
+            <!-- Tier 1: Active Print Card (progress + pause/stop + speed, shown ONLY when printing/paused/finished/failed) -->
             ${hasActivePrint ? `
               <section class="db-card db-prog-card">
                 <div class="db-prog-head">
@@ -1249,19 +1540,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                     <span class="db-stat-val" data-db-live="eta">${esc(etaStr)}</span>
                   </div>
                 </div>
-              </section>
-            ` : ''}
-
-            <!-- Guarded Controls -->
-            ${st?.connected ? `
-              <section class="db-card db-ctrl-card">
-                ${active ? `
-                  <div class="db-ctrl-row">
+                ${active && st?.connected ? `
+                  <div class="db-ctrl-row db-divider-top">
                     ${paused
                       ? `<button class="db-btn db-btn-go" data-confirm="resume" ${busyAction ? 'disabled' : ''}>▶ Resume</button>`
                       : `<button class="db-btn db-btn-warn" data-confirm="pause" ${busyAction ? 'disabled' : ''}>⏸ Pause</button>`}
                     <button class="db-btn db-btn-danger" data-confirm="stop" ${busyAction ? 'disabled' : ''}>■ Stop</button>
-                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" data-db-live="light-btn" ${busyAction ? 'disabled' : ''}>${st.chamber_light ? '💡 On' : '💡 Off'}</button>
                   </div>
                   <div class="db-speed-row">
                     <span class="db-row-lbl">Speed</span>
@@ -1273,88 +1557,47 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                       `).join('')}
                     </div>
                   </div>
-                ` : `
-                  <div class="db-ctrl-row">
-                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" data-db-live="light-btn" ${busyAction ? 'disabled' : ''}>${st.chamber_light ? '💡 Light On' : '💡 Light Off'}</button>
-                  </div>
-                `}
+                ` : ''}
               </section>
             ` : ''}
 
-            <!-- Temperatures -->
+            <!-- Tier 1: AMS, Filaments, Drying & Batch Load/Unload -->
             <section class="db-card">
               <div class="db-card-head">
-                <span class="db-sec-title">Temperatures${(pr.capabilities?.nozzle_count || 1) > 2 ? ` · ${pr.capabilities.nozzle_count}-Tool Rack` : ''}</span>
-                ${st?.connected && (!active || paused) ? '<span class="db-sec-hint">Tap a tile to set</span>' : ''}
+                <span class="db-sec-title">AMS &amp; Filaments${amsUnitsList.length > 1 ? ` (${amsUnitsList.length} units)` : ''}</span>
+                <div class="db-ams-meta">
+                  ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
+                  ${trays.length && !amsBatchMode ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
+                </div>
               </div>
-              <div class="db-temp-grid" data-count="${tempTileCount}">
-                <button type="button" class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
-                  <span class="db-temp-lbl">${hasNozzleR ? 'Nozzle L' : 'Nozzle'}</span>
-                  <span class="db-temp-now" data-db-live="temp-nozzle-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
-                  <span class="db-temp-tgt" data-db-live="temp-nozzle-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
-                </button>
-                ${hasNozzleR ? `
-                  <button type="button" class="db-temp-tile ${tempEditor === 'nozzle_right' ? 'active' : ''}" data-temp-edit="nozzle_right" ${st?.connected ? '' : 'disabled'}>
-                    <span class="db-temp-lbl">Nozzle R</span>
-                    <span class="db-temp-now" data-db-live="temp-nozzle_right-now">${Math.round(temps.nozzle_right)}°</span>
-                    <span class="db-temp-tgt" data-db-live="temp-nozzle_right-tgt">${temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off'}</span>
-                  </button>
-                ` : ''}
-                <button type="button" class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
-                  <span class="db-temp-lbl">Bed</span>
-                  <span class="db-temp-now" data-db-live="temp-bed-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
-                  <span class="db-temp-tgt" data-db-live="temp-bed-tgt">${temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off'}</span>
-                </button>
-                ${chamberControllable ? `
-                  <button type="button" class="db-temp-tile ${tempEditor === 'chamber' ? 'active' : ''}" data-temp-edit="chamber" ${st?.connected ? '' : 'disabled'}>
-                    <span class="db-temp-lbl">Chamber</span>
-                    <span class="db-temp-now" data-db-live="temp-chamber-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                    <span class="db-temp-tgt" data-db-live="temp-chamber-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Heater Off'}</span>
-                  </button>
-                ` : `
-                  <div class="db-temp-tile static">
-                    <span class="db-temp-lbl">Chamber</span>
-                    <span class="db-temp-now" data-db-live="temp-chamber-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                    <span class="db-temp-tgt" data-db-live="temp-chamber-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Ambient'}</span>
-                  </div>
-                `}
-              </div>
-              ${tempEditor ? `
-                <div class="db-temp-editor">
-                  <span class="db-row-lbl">${esc(tempEditorLabel)}</span>
-                  <div class="db-preset-pills">
-                    ${tempEditorPresets.map((c) => `
-                      <button type="button" class="db-pill-btn" data-set-temp="${tempEditor}:${c}">${c === 0 ? 'Off' : `${c}°C`}</button>
-                    `).join('')}
-                  </div>
+              ${st?.ams_scanning ? `
+                <div class="db-ams-busy-banner">
+                  <span class="pd-mini-spin white"></span>
+                  <span>${esc(st.stage_label || 'Filament change in progress…')}</span>
+                  <button type="button" class="db-pill-btn danger" data-ams-ctrl="reset" ${busyAction ? 'disabled' : ''}>Stop</button>
                 </div>
               ` : ''}
-            </section>
-
-            <!-- AMS & Filaments -->
-            <section class="db-card">
-              <div class="db-card-head">
-                <span class="db-sec-title">AMS &amp; Filaments${(st?.ams_units?.length || 0) > 1 ? ` (${st.ams_units.length} units)` : ''}</span>
-                <div class="db-ams-meta">
-                  ${(st?.ams_units || []).filter((u) => u.dry_time > 0).map((u) => `<span class="db-dry-pill">${u.id >= 128 ? `HT${u.id - 127}` : (u.id === 32 ? '3H' : (u.id === 33 ? '3P' : `AMS ${u.id + 1}`))} Dry · ${fmtMinutes(u.dry_time)}</span>`).join('')}
-                  ${st?.drying && !(st?.ams_units || []).some((u) => u.dry_time > 0) ? '<span class="db-dry-pill">Drying</span>' : ''}
-                  <span data-db-live="ams-temp" class="${ams0?.temp != null ? '' : 'hidden'}">${ams0?.temp != null ? `${Math.round(ams0.temp)}°C` : ''}</span>
-                  <span data-db-live="ams-humidity" class="${ams0?.humidity_pct != null ? '' : 'hidden'}">${ams0?.humidity_pct != null ? `${Math.round(ams0.humidity_pct)}% RH` : ''}</span>
-                  ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
-                  ${trays.length ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
+              ${manualPullSlots && manualPullSlots.length && !st?.ams_scanning ? `
+                <div class="db-manual-pull-banner">
+                  <div>
+                    <strong>Manual Pull Ready (${esc(manualPullSlots.join(', '))})</strong>
+                    <small>PrintTools cut &amp; docked — pull filaments back out and wind onto spools.</small>
+                  </div>
+                  <button type="button" class="db-pill-btn go" data-act="manual-pull-done">Done</button>
                 </div>
-              </div>
+              ` : ''}
               ${amsUnitsHtml}
             </section>
 
-            <!-- Shared Per-Printer Automation & Power Card (same animated options grid as Print Drawer!) -->
+            <!-- Tier 2: Rarely-Changed Print Presets (Video & Auto Power-Off) + Mains Power -->
             <section class="db-card">
               <div class="db-card-head">
-                <span class="db-sec-title">Power &amp; Recording</span>
+                <span class="db-sec-title">Print Presets &amp; Power</span>
                 <span class="db-sec-hint">Saved per printer</span>
               </div>
 
               ${renderOptionsGridHtml({
+                gridId: 'presets',
                 cols: 2,
                 openKey: openDashOpt,
                 animateKey: animateDashOpt,
@@ -1435,6 +1678,108 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 </div>
               ` : '<div class="db-muted" style="font-size:12.5px">No recordings yet — finished prints appear here.</div>'}
             </section>
+
+            <!-- Tier 3: Maintenance & Recovery (Collapsed by Default: Temps, Motion/Extruder, Fans, Unload) -->
+            <section class="db-card db-maint-card" id="db-maint-card">
+              <button type="button" class="db-maint-toggle ${maintOpen ? 'open' : ''}" data-act="toggle-maint" aria-expanded="${maintOpen ? 'true' : 'false'}">
+                <div class="db-maint-hdr-txt">
+                  <span class="db-sec-title">Maintenance &amp; Recovery</span>
+                  <span class="db-sec-hint">Temps · Motion · Extruder · Fans</span>
+                </div>
+                ${chevronHtml(maintOpen)}
+              </button>
+
+              ${maintOpen ? `
+                <div class="db-maint-body">
+                  <!-- Temperatures (reuses shared row-expanding options_grid pattern + custom typed °C input) -->
+                  <div class="db-maint-sec">
+                    <div class="db-maint-subhdr">
+                      <span>Temperatures${(pr.capabilities?.nozzle_count || 1) > 2 ? ` · ${pr.capabilities.nozzle_count}-Tool Rack` : ''}</span>
+                      ${st?.connected ? '<span class="db-sec-hint">Tap to set</span>' : ''}
+                    </div>
+                    ${renderOptionsGridHtml({
+                      gridId: 'temps',
+                      cols: hasNozzleR ? 2 : 3,
+                      openKey: openTempOpt,
+                      animateKey: animateTempOpt,
+                      items: tempGridItems,
+                    })}
+                  </div>
+
+                  <!-- Extruder & Motion -->
+                  ${st?.connected ? `
+                    <div class="db-maint-sec db-divider-top">
+                      <div class="db-maint-subhdr">
+                        <span>Motion &amp; Extruder</span>
+                        <span class="db-sec-hint">${active ? 'Locked while printing' : 'Manual jog & cold pull'}</span>
+                      </div>
+                      <div class="db-motion-top-row">
+                        <div class="db-home-btns">
+                          <button type="button" class="db-pill-btn" data-home="XYZ" ${active || busyAction ? 'disabled' : ''}>⌂ Home All</button>
+                          <button type="button" class="db-pill-btn" data-home="XY" ${active || busyAction ? 'disabled' : ''}>Home XY</button>
+                          <button type="button" class="db-pill-btn" data-home="Z" ${active || busyAction ? 'disabled' : ''}>Home Z</button>
+                        </div>
+                        <div class="pg-chips db-step-chips">
+                          ${[0.1, 1, 10].map((mm) => `<button type="button" class="pg-chip ${jogStepMm === mm ? 'on' : ''}" data-jog-step="${mm}">${mm}mm</button>`).join('')}
+                        </div>
+                      </div>
+                      <div class="db-jog-wrap">
+                        <div class="db-xy-pad">
+                          <span></span>
+                          <button type="button" class="db-jog-btn" data-jog="Y:${jogStepMm}" ${active || busyAction ? 'disabled' : ''}>Y+</button>
+                          <span></span>
+                          <button type="button" class="db-jog-btn" data-jog="X:${-jogStepMm}" ${active || busyAction ? 'disabled' : ''}>X−</button>
+                          <button type="button" class="db-jog-btn center" data-home="XY" title="Home XY" ${active || busyAction ? 'disabled' : ''}>⌂</button>
+                          <button type="button" class="db-jog-btn" data-jog="X:${jogStepMm}" ${active || busyAction ? 'disabled' : ''}>X+</button>
+                          <span></span>
+                          <button type="button" class="db-jog-btn" data-jog="Y:${-jogStepMm}" ${active || busyAction ? 'disabled' : ''}>Y−</button>
+                          <span></span>
+                        </div>
+                        <div class="db-z-pad">
+                          <button type="button" class="db-jog-btn" data-jog="Z:${-jogStepMm}" title="Move bed up" ${active || busyAction ? 'disabled' : ''}>Z− Up</button>
+                          <button type="button" class="db-jog-btn" data-home="Z" title="Home Z" ${active || busyAction ? 'disabled' : ''}>⌂ Z</button>
+                          <button type="button" class="db-jog-btn" data-jog="Z:${jogStepMm}" title="Move bed down" ${active || busyAction ? 'disabled' : ''}>Z+ Dn</button>
+                        </div>
+                      </div>
+                      <div class="db-ext-row">
+                        <button type="button" class="db-pill-btn" data-extrude="-10" ${active || busyAction || coldExtrudeLocked ? 'disabled' : ''}>← Retract 10mm</button>
+                        <button type="button" class="db-pill-btn" data-extrude="10" ${active || busyAction || coldExtrudeLocked ? 'disabled' : ''}>Extrude 10mm →</button>
+                        ${!hasRackUnit && st?.active_slot ? `
+                          <button type="button" class="db-pill-btn warn" data-act="ams-unload-active" ${active || busyAction ? 'disabled' : ''}>Unload ${esc(st.active_slot)}</button>
+                        ` : ''}
+                      </div>
+                      ${coldExtrudeLocked && !active ? `
+                        <div class="db-cold-note">
+                          <span>Nozzle ${Math.round(nozNowNum)}°C — heat to ≥170°C to extrude or retract</span>
+                          <button type="button" class="db-link-btn" data-set-temp="nozzle:220">Heat 220°C</button>
+                        </div>
+                      ` : ''}
+                    </div>
+
+                    <!-- Fans -->
+                    <div class="db-maint-sec db-divider-top">
+                      <div class="db-maint-subhdr"><span>Fans</span><span class="db-sec-hint">0–100%</span></div>
+                      <div class="db-fans-list">
+                        ${[
+                          { key: 'part', label: 'Part Cooling' },
+                          { key: 'aux', label: 'Aux Fan' },
+                          { key: 'chamber', label: 'Chamber Fan' },
+                        ].map((f) => {
+                          const val = Math.round(Number(fans[f.key] || 0));
+                          return `
+                            <div class="db-fan-row">
+                              <span class="db-fan-lbl">${esc(f.label)}</span>
+                              <input type="range" class="db-fan-slider" min="0" max="100" step="5" value="${val}" data-fan-slider="${f.key}" ${busyAction ? 'disabled' : ''} />
+                              <span class="db-fan-pct" data-db-live="fan-${f.key}-pct">${val}%</span>
+                            </div>
+                          `;
+                        }).join('')}
+                      </div>
+                    </div>
+                  ` : ''}
+                </div>
+              ` : ''}
+            </section>
           `}
         </div>
 
@@ -1445,6 +1790,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 backLabel: `‹ Edit Slot ${amsEditState.slot}`,
                 showClose: true,
                 loading: amsProfilesLoading,
+                slotActions: editSlotActions,
               })}
             </div>
           </div>
@@ -1509,6 +1855,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
     wireEvents();
     animateDashOpt = null;
+    animateTempOpt = null;
     if (heroMode !== 'camera') renderHeroOverlay();
     if (heroMode === 'camera') startCameraStream(false);
     else stopCameraStream({ clearCanvas: false });
@@ -1554,8 +1901,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         if (!nextCam || nextCam === activeCamId) return;
         activeCamId = nextCam;
         camLastStamp = null;
+        camSwitching = true;
         render();
-        startCameraStream(true);
       });
     });
 
@@ -1566,26 +1913,224 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       });
     });
 
-    el.querySelectorAll('[data-temp-edit]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const k = btn.dataset.tempEdit;
-        tempEditor = (tempEditor === k) ? null : k;
-        render();
-      });
-    });
+    const applyTempTarget = (which, c) => {
+      const meta = {
+        nozzle: { action: 'temp_nozzle', label: 'Nozzle' },
+        nozzle_right: { action: 'temp_nozzle_right', label: 'Nozzle R' },
+        bed: { action: 'temp_bed', label: 'Bed' },
+        chamber: { action: 'temp_chamber', label: 'Chamber' },
+      }[which] || { action: 'temp_bed', label: 'Bed' };
+      runControl(meta.action, { target: c }, `${meta.label} ${c === 0 ? 'turned off' : `set to ${c}°C`}`);
+    };
 
     el.querySelectorAll('[data-set-temp]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const [which, val] = btn.dataset.setTemp.split(':');
-        const c = Number(val);
-        tempEditor = null;
-        const meta = {
-          nozzle: { action: 'temp_nozzle', label: 'Nozzle' },
-          nozzle_right: { action: 'temp_nozzle_right', label: 'Nozzle R' },
-          bed: { action: 'temp_bed', label: 'Bed' },
-          chamber: { action: 'temp_chamber', label: 'Chamber' },
-        }[which] || { action: 'temp_bed', label: 'Bed' };
-        runControl(meta.action, { target: c }, `${meta.label} ${c === 0 ? 'turned off' : `set to ${c}°C`}`);
+        applyTempTarget(which, Number(val));
+      });
+    });
+
+    el.querySelectorAll('[data-temp-custom-apply]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const which = btn.dataset.tempCustomApply;
+        const inp = el.querySelector(`[data-temp-custom-in="${CSS.escape(which)}"]`);
+        const raw = inp ? String(inp.value || '').trim() : '';
+        const val = Number(raw);
+        if (raw === '' || !Number.isFinite(val) || val < 0) {
+          toast('Enter a valid temperature in °C', 2200);
+          return;
+        }
+        applyTempTarget(which, Math.round(val));
+      });
+    });
+
+    el.querySelectorAll('[data-temp-custom-in]').forEach((inp) => {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const which = inp.dataset.tempCustomIn;
+          el.querySelector(`[data-temp-custom-apply="${CSS.escape(which)}"]`)?.click();
+        }
+      });
+    });
+
+    // Motion, Homing, Extruder & Fans
+    el.querySelectorAll('[data-home]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const axes = btn.dataset.home || 'XYZ';
+        runControl('home', { axes }, `Homing ${axes}`);
+      });
+    });
+
+    el.querySelectorAll('[data-jog-step]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        jogStepMm = Number(btn.dataset.jogStep) || 1;
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-jog]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [axis, delta] = String(btn.dataset.jog || '').split(':');
+        const d = Number(delta);
+        if (!axis || !Number.isFinite(d)) return;
+        runControl('jog', { axis, delta_mm: d }, `Moved ${axis} ${d > 0 ? '+' : ''}${d}mm`);
+      });
+    });
+
+    el.querySelectorAll('[data-extrude]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = Number(btn.dataset.extrude);
+        if (!Number.isFinite(d)) return;
+        runControl('extrude', { delta_mm: d }, d > 0 ? `Extruding ${d}mm` : `Retracting ${Math.abs(d)}mm`);
+      });
+    });
+
+    el.querySelectorAll('[data-fan-slider]').forEach((sl) => {
+      sl.addEventListener('input', () => {
+        const ch = sl.dataset.fanSlider;
+        const lbl = el.querySelector(`[data-db-live="fan-${ch}-pct"]`);
+        if (lbl) lbl.textContent = `${sl.value}%`;
+      });
+      sl.addEventListener('change', () => {
+        const ch = sl.dataset.fanSlider;
+        const pctVal = Number(sl.value);
+        runControl('fan', { which: ch, pct: pctVal }, `${ch[0].toUpperCase()}${ch.slice(1)} fan ${pctVal}%`);
+      });
+    });
+
+    // AMS Dryer inline controls
+    el.querySelectorAll('[data-dry-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = Number(btn.dataset.dryToggle);
+        if (openDryUnitId === uid) {
+          openDryUnitId = null;
+        } else {
+          openDryUnitId = uid;
+          const unit = (dash?.status?.ams_units || []).find((u) => Number(u.id) === uid);
+          const maxC = Number(unit?.max_dry_temp_c || 65);
+          dryDraft = {
+            temp_c: Math.min(maxC, Number(dryDraft.temp_c || 55)),
+            duration_h: Number(dryDraft.duration_h || 8),
+            rotate_tray: Boolean(unit?.rotates_tray),
+          };
+        }
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-dry-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [t, h] = String(btn.dataset.dryPreset || '').split(':');
+        dryDraft = { ...dryDraft, temp_c: Number(t) || 55, duration_h: Number(h) || 8 };
+        render();
+      });
+    });
+
+    el.querySelector('#db-dry-temp')?.addEventListener('change', (e) => {
+      dryDraft = { ...dryDraft, temp_c: Number(e.target.value) || 55 };
+    });
+    el.querySelector('#db-dry-hours')?.addEventListener('change', (e) => {
+      dryDraft = { ...dryDraft, duration_h: Number(e.target.value) || 8 };
+    });
+    el.querySelector('#db-dry-rotate')?.addEventListener('change', (e) => {
+      dryDraft = { ...dryDraft, rotate_tray: Boolean(e.target.checked) };
+    });
+
+    el.querySelectorAll('[data-dry-start]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = Number(btn.dataset.dryStart);
+        const t = Number(el.querySelector('#db-dry-temp')?.value || dryDraft.temp_c || 55);
+        const h = Number(el.querySelector('#db-dry-hours')?.value || dryDraft.duration_h || 8);
+        const rot = Boolean(el.querySelector('#db-dry-rotate')?.checked);
+        dryDraft = { temp_c: t, duration_h: h, rotate_tray: rot };
+        runControl('ams_dry', { ams_id: uid, start: true, temp_c: t, duration_h: h, rotate_tray: rot }, `AMS drying started (${t}°C · ${h}h)`);
+      });
+    });
+
+    el.querySelectorAll('[data-dry-stop]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const uid = Number(btn.dataset.dryStop);
+        runControl('ams_dry', { ams_id: uid, start: false }, 'AMS drying stopped');
+      });
+    });
+
+    // Multi-select Batch Load / Batch Unload (P3C AMS 3P / H3C AMS 3H)
+    el.querySelectorAll('[data-batch-enter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [mode, unitKey] = String(btn.dataset.batchEnter || '').split(':');
+        amsBatchMode = mode || null;
+        amsBatchUnitKey = unitKey || null;
+        amsBatchSelected = new Set();
+        openDryUnitId = null;
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-batch-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const slot = String(btn.dataset.batchToggle || '');
+        if (!slot) return;
+        if (amsBatchSelected.has(slot)) amsBatchSelected.delete(slot);
+        else amsBatchSelected.add(slot);
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-batch-selall]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const unitKey = btn.dataset.batchSelall;
+        const st = dash?.status || {};
+        const grp = groupAmsTraysByUnit(st.trays || []).find((g) => g.key === unitKey);
+        if (!grp) return;
+        const eligible = grp.trays
+          .filter((t) => batchSlotEligibility(t, amsBatchMode, { activeSlot: st.active_slot }).canSelect)
+          .map((t) => String(t.slot));
+        const allSelected = eligible.length > 0 && eligible.every((s) => amsBatchSelected.has(s));
+        amsBatchSelected = new Set(allSelected ? [] : eligible);
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-batch-cancel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        amsBatchMode = null;
+        amsBatchUnitKey = null;
+        amsBatchSelected = new Set();
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-batch-run]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const unitKey = btn.dataset.batchRun;
+        const slots = [...amsBatchSelected];
+        if (!slots.length) return;
+        const mode = amsBatchMode;
+        const st = dash?.status || {};
+        const grp = groupAmsTraysByUnit(st.trays || []).find((g) => g.key === unitKey);
+        const unit = amsUnitsForGroup(grp, st.ams_units || [])[0] || null;
+        const isManualAssist = Boolean(unit?.is_manual_assist);
+        amsBatchMode = null;
+        amsBatchUnitKey = null;
+        amsBatchSelected = new Set();
+        if (mode === 'batch_unload' && isManualAssist) {
+          manualPullSlots = slots;
+        } else {
+          manualPullSlots = null;
+        }
+        const act = mode === 'batch_unload' ? 'ams_batch_unload' : 'ams_batch_load';
+        const lbl = mode === 'batch_unload'
+          ? `Batch unloading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`
+          : `Batch loading ${slots.length} slot${slots.length === 1 ? '' : 's'}…`;
+        await runControl(act, { slots }, lbl);
+      });
+    });
+
+    el.querySelectorAll('[data-ams-ctrl]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.amsCtrl;
+        runControl('ams_control', { param: p }, `AMS ${p} sent`);
       });
     });
 
@@ -1615,6 +2160,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     });
 
     bindOptionsGridEvents(el, {
+      gridId: 'presets',
       openKey: openDashOpt,
       onSetOpenKey: (nextKey, { animated } = {}) => {
         openDashOpt = nextKey;
@@ -1633,6 +2179,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       },
       onToggleApRules: () => {
         autoPowerExpanded = !autoPowerExpanded;
+        render();
+      },
+    });
+
+    bindOptionsGridEvents(el, {
+      gridId: 'temps',
+      openKey: openTempOpt,
+      onSetOpenKey: (nextKey, { animated } = {}) => {
+        openTempOpt = nextKey;
+        animateTempOpt = animated ? nextKey : null;
         render();
       },
     });
@@ -1690,6 +2246,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         onRender: () => render(),
         onBack: closeAmsEditor,
         onClose: closeAmsEditor,
+        onLoadSlot: async (slot) => {
+          amsEditState = null;
+          render();
+          await runControl('ams_load', { slot }, `Loading ${slot}…`);
+        },
+        onUnloadSlot: async (slot) => {
+          amsEditState = null;
+          render();
+          await runControl('ams_unload', { slot }, `Unloading ${slot}…`);
+        },
         onSaved: async () => {
           amsEditState = null;
           render();
@@ -1723,6 +2289,25 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         } else if (a === 'toggle-light') {
           const next = !dash?.status?.chamber_light;
           runControl('light', { on: next }, next ? 'Chamber light on' : 'Chamber light off');
+        } else if (a === 'toggle-maint') {
+          maintOpen = !maintOpen;
+          render();
+        } else if (a === 'open-temps') {
+          maintOpen = true;
+          if (!openTempOpt) {
+            openTempOpt = 'nozzle';
+            animateTempOpt = 'nozzle';
+          }
+          render();
+          requestAnimationFrame(() => {
+            $('db-maint-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          });
+        } else if (a === 'ams-unload-active') {
+          const activeSlot = dash?.status?.active_slot;
+          runControl('ams_unload', activeSlot ? { slot: activeSlot } : {}, activeSlot ? `Unloading ${activeSlot}…` : 'Unloading filament…');
+        } else if (a === 'manual-pull-done') {
+          manualPullSlots = null;
+          runControl('ams_control', { param: 'done' }, 'Manual pull confirmed');
         } else if (a === 'toggle-follow') {
           followLive = !followLive;
           sync3DToLiveProgress();

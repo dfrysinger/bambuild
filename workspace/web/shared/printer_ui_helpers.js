@@ -162,3 +162,96 @@ export function formatActiveToolheadLabel(sample, nozzleCount = null) {
   if (sample.n2 != null || nCount === 2) return an === 1 ? 'Right' : 'Left';
   return null;
 }
+
+export function amsUnitLabel(unit) {
+  if (!unit) return 'AMS';
+  const uid = Number(unit.id);
+  const tname = String(unit.ams_type_name || '').toLowerCase();
+  if (tname === 'ams_3h' || uid === 32) return 'AMS 3H Rack';
+  if (tname === 'ams_3p' || uid === 33) return 'AMS 3P Rack';
+  if (tname === 'ams_ht' || uid >= 128) return `AMS HT ${uid >= 128 ? uid - 127 : uid + 1}`;
+  if (tname === 'ams_2_pro') return `AMS ${String.fromCharCode(65 + Math.max(0, uid))} (2 Pro)`;
+  if (tname === 'ams_lite') return 'AMS Lite';
+  if (uid >= 0 && uid <= 3) return `AMS ${String.fromCharCode(65 + uid)}`;
+  return `AMS ${uid}`;
+}
+
+export function amsUnitsForGroup(group, amsUnits = []) {
+  const units = Array.isArray(amsUnits) ? amsUnits : [];
+  if (!group || group.key === 'EXT') return [];
+  const trayUids = new Set(
+    (group.trays || [])
+      .map((t) => (t?.unit_id != null && t.unit_id !== '' ? Number(t.unit_id) : null))
+      .filter((n) => Number.isFinite(n))
+  );
+  if (trayUids.size) {
+    const hits = units.filter((u) => trayUids.has(Number(u.id)));
+    if (hits.length) return hits;
+  }
+  if (group.key === 'RACK') {
+    return units.filter((u) => u.is_rack || Number(u.id) === 32 || Number(u.id) === 33);
+  }
+  if (group.key === 'HT') {
+    return units.filter((u) => Number(u.id) >= 128 || u.ams_type_name === 'ams_ht');
+  }
+  const m = String(group.key || '').match(/^AMS_([A-D])$/);
+  if (m) {
+    const idx = m[1].charCodeAt(0) - 65;
+    return units.filter((u) => Number(u.id) === idx);
+  }
+  return [];
+}
+
+/**
+ * Bambu-faithful per-slot eligibility for multi-slot Batch Load / Batch Unload.
+ * - batch_unload: only slots currently loaded in a hotend (or active_slot on standard AMS).
+ * - batch_load: only non-empty slots not already loaded in a hotend.
+ */
+export function batchSlotEligibility(tray, mode, { activeSlot = null } = {}) {
+  if (!tray) return { canSelect: false, reason: 'Empty slot' };
+  const slot = String(tray.slot || '').toUpperCase();
+  if (!slot || slot === 'EXT') return { canSelect: false, reason: 'External spool' };
+  const hasSpool = Boolean(tray.material || tray.color_hex || tray.name);
+  if (!hasSpool) return { canSelect: false, reason: 'Empty slot' };
+  const isLoaded = tray.in_hotend != null
+    ? Boolean(tray.in_hotend)
+    : Boolean(activeSlot && String(activeSlot).toUpperCase() === slot);
+  if (mode === 'batch_unload') {
+    return isLoaded
+      ? { canSelect: true, reason: '' }
+      : { canSelect: false, reason: 'Not loaded' };
+  }
+  if (mode === 'batch_load') {
+    return isLoaded
+      ? { canSelect: false, reason: 'Already loaded' }
+      : { canSelect: true, reason: '' };
+  }
+  return { canSelect: false, reason: '' };
+}
+
+export function formatTempTileSummary(nowC, targetC, { offLabel = 'Off' } = {}) {
+  const nowStr = nowC != null && Number.isFinite(Number(nowC)) ? `${Math.round(Number(nowC))}°` : '—';
+  const tgt = Number(targetC || 0);
+  if (tgt > 0) return `${nowStr} → ${Math.round(tgt)}°C`;
+  return `${nowStr} · ${offLabel}`;
+}
+
+export function formatTempRibbonParts(temps = {}) {
+  const parts = [];
+  const fmt = (lbl, now, tgt) => {
+    const n = now != null && Number.isFinite(Number(now)) ? `${Math.round(Number(now))}°` : '—';
+    const t = Number(tgt || 0);
+    return { label: lbl, value: t > 0 ? `${n}→${Math.round(t)}°` : n, heating: t > 0 };
+  };
+  if (temps.nozzle_right != null) {
+    parts.push(fmt('L', temps.nozzle, temps.nozzle_target));
+    parts.push(fmt('R', temps.nozzle_right, temps.nozzle_right_target));
+  } else {
+    parts.push(fmt('Nozzle', temps.nozzle, temps.nozzle_target));
+  }
+  parts.push(fmt('Bed', temps.bed, temps.bed_target));
+  if (temps.chamber != null) {
+    parts.push(fmt('Chamber', temps.chamber, temps.chamber_target));
+  }
+  return parts;
+}

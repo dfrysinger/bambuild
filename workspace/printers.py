@@ -18,6 +18,9 @@ import urllib.request
 from bambu_core.printer_specs import (  # noqa: F401
     AMS3H_UNIT_ID,
     AMS3P_UNIT_ID,
+    AMS_DRYING_MAX_TEMP_C,
+    AMS_DRYING_PRESETS,
+    AMS_DRYING_ROTATES_TRAY,
     AMS_HT_UNIT_IDS,
     AMS_TYPE_NAMES,
     CAMERA_LABELS,
@@ -30,6 +33,10 @@ from bambu_core.printer_specs import (  # noqa: F401
     _SLOT_LABEL_RE,
     _ams_topology,
     _opt_temp_float,
+    ams_unit_is_manual_assist,
+    ams_unit_is_rack,
+    ams_unit_max_dry_temp_c,
+    ams_unit_supports_drying,
     camera_labels_for_printer,
     camera_protocol_for_model,
     filament_preset_tag_for_model,
@@ -432,6 +439,98 @@ class DirectPlugAdapter:
         raise RuntimeError("no smart plug backend available for printer %r" % printer.get("id"))
 
 
+class _CameraStreamWorker:
+    """On-demand lingering frame worker for RTSPS (:322) streams.
+
+    Keeps the stream warm for `LINGER_S` after the last snapshot request so live frames and
+    multi-camera angle switches return in <5 ms, then cleanly closes `ffmpeg` when idle.
+    """
+
+    LINGER_S = 15.0
+
+    def __init__(self, src, src_sig, cache=None, cache_key=None):
+        self._src = dict(src)
+        self._src_sig = src_sig
+        self._cache = cache
+        self._cache_key = cache_key
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._stop = threading.Event()
+        self._last_used = time.monotonic()
+        self._latest = None  # (unix_ts, jpg_bytes, stamp)
+        self._failed = False
+        self._thread = None
+
+    def is_alive_for(self, src_sig):
+        with self._lock:
+            if self._src_sig != src_sig or self._stop.is_set() or self._failed:
+                return False
+            return bool(self._thread is not None and self._thread.is_alive())
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._failed = False
+            self._last_used = time.monotonic()
+            self._thread = threading.Thread(target=self._run, name="cam-stream", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        with self._cv:
+            self._cv.notify_all()
+
+    def wait_frame(self, timeout=5.0):
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        with self._cv:
+            self._last_used = time.monotonic()
+            if self._latest and (time.time() - self._latest[0]) < 8.0:
+                return self._latest[1], self._latest[2]
+            while not self._stop.is_set() and not self._failed:
+                if self._latest and (time.time() - self._latest[0]) < 8.0:
+                    return self._latest[1], self._latest[2]
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cv.wait(timeout=min(rem, 0.25))
+            if self._latest:
+                return self._latest[1], self._latest[2]
+            return None, None
+
+    def _run(self):
+        gen = None
+        try:
+            gen = cloud_camera.open_camera_frames(self._src, timeout=12.0)
+            for jpg in gen:
+                if self._stop.is_set():
+                    break
+                if (time.monotonic() - self._last_used) > self.LINGER_S:
+                    break
+                if jpg:
+                    now_ts = time.time()
+                    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+                    with self._cv:
+                        self._latest = (now_ts, jpg, stamp)
+                        if self._cache is not None and self._cache_key is not None:
+                            self._cache[self._cache_key] = self._latest
+                        self._cv.notify_all()
+        except Exception:
+            with self._cv:
+                self._failed = True
+                self._cv.notify_all()
+        finally:
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            with self._cv:
+                self._failed = True
+                self._cv.notify_all()
+
+
 class PrinterManager:
     """Stateless-plus-AMS-cache adapter to printer_gateway (:8010) and bsgui (:8011)."""
 
@@ -454,6 +553,8 @@ class PrinterManager:
         self._cam_cache = {}         # (printer_id, cam) -> (unix_ts, jpeg_bytes, stamp)
         self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
         self._cam_locks_guard = threading.Lock()
+        self._cam_workers = {}       # (printer_id, cam) -> _CameraStreamWorker (on-demand lingering RTSPS)
+        self._cam_workers_guard = threading.Lock()
         self._lan_clients = {}       # printer_id -> (conn_key, BambuLanClient)
         self._lan_clients_guard = threading.Lock()
 
@@ -494,6 +595,14 @@ class PrinterManager:
             return client
 
     def close(self):
+        with self._cam_workers_guard:
+            workers = list(self._cam_workers.values())
+            self._cam_workers.clear()
+        for w in workers:
+            try:
+                w.stop()
+            except Exception:
+                pass
         with self._lan_clients_guard:
             items = list(self._lan_clients.values())
             self._lan_clients.clear()
@@ -687,6 +796,14 @@ class PrinterManager:
             self._last_status.pop(pid, None)
             self._plug_on_since.pop(pid, None)
             self._last_plug_state.pop(pid, None)
+            with self._cam_workers_guard:
+                drop_keys = [k for k in self._cam_workers if k[0] == pid]
+                drop_workers = [self._cam_workers.pop(k) for k in drop_keys]
+            for w in drop_workers:
+                try:
+                    w.stop()
+                except Exception:
+                    pass
             with self._lan_clients_guard:
                 old = self._lan_clients.pop(pid, None)
             if old is not None:
@@ -922,8 +1039,17 @@ class PrinterManager:
         ams_units_raw = (live or {}).get("ams") or []
         ams_units = []
         for u in ams_units_raw:
+            atype = parse_ams_type(u)
+            max_dry_c = ams_unit_max_dry_temp_c(u)
             ams_units.append({
                 "id": int(u.get("id") or 0),
+                "ams_type": atype,
+                "ams_type_name": AMS_TYPE_NAMES.get(atype, "ams"),
+                "can_dry": max_dry_c > 0,
+                "max_dry_temp_c": max_dry_c,
+                "rotates_tray": atype in AMS_DRYING_ROTATES_TRAY,
+                "is_rack": atype in (6, 7),
+                "is_manual_assist": atype == 7,
                 "humidity_pct": u.get("humidity_pct"),
                 "humidity_level": u.get("humidity_level"),
                 "temp": u.get("temp"),
@@ -1273,6 +1399,153 @@ class PrinterManager:
             raise AdapterError("set_speed(%s) failed (%s): %s" % (name, code, data))
         return {"ok": True, "level": lvl, "name": name, "response": data}
 
+    def _require_not_busy(self, printer, op_name):
+        st = self.get_status(printer, include_plug=False)
+        if not st.get("connected"):
+            raise AdapterError("%s unavailable: printer is offline" % op_name)
+        if st.get("busy"):
+            raise PrinterBusyError("%s is blocked while printer is busy (%s)" % (op_name, st.get("state")))
+        return st
+
+    def set_fan(self, printer, which, pct):
+        key = str(which or "").strip().lower()
+        if key not in ("part", "aux", "chamber"):
+            raise ValueError("invalid fan channel: %r" % which)
+        val = max(0.0, min(100.0, float(pct)))
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).set_fan(key, val)
+                return {"ok": True, "fan": key, "pct": round(val, 1), "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("set_fan(%s) failed: %s" % (key, e))
+        if printer.get("gateway_url"):
+            pnum = int(printer.get("printer_num") or 1)
+            fan_map = {"part": 1, "aux": 2, "chamber": 3}
+            pwm = max(0, min(255, int(round(val / 100.0 * 255.0))))
+            code, data = self.http.request_json(
+                "POST",
+                "%s/api/v1/printers/%d/gcode" % (printer["gateway_url"], pnum),
+                body={"gcode": "M106 P%d S%d" % (fan_map[key], pwm)},
+                timeout=20.0,
+            )
+            if not (200 <= code < 300):
+                raise AdapterError("set_fan(%s) failed (%s): %s" % (key, code, data))
+            return {"ok": True, "fan": key, "pct": round(val, 1), "response": data}
+        raise AdapterError("fan control requires direct LAN or gateway connection")
+
+    def home_axes(self, printer, axes="XYZ"):
+        self._require_not_busy(printer, "home")
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).home(axes)
+                return {"ok": True, "axes": data["axes"], "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("home failed: %s" % e)
+        raise AdapterError("homing requires direct LAN printer connection")
+
+    def jog_axis(self, printer, axis, delta_mm):
+        self._require_not_busy(printer, "jog")
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).jog(axis, delta_mm)
+                return {"ok": True, "axis": data["axis"], "delta_mm": data["delta_mm"], "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("jog failed: %s" % e)
+        raise AdapterError("axis jog requires direct LAN printer connection")
+
+    def extrude_filament(self, printer, delta_mm):
+        st = self._require_not_busy(printer, "extrude")
+        noz = (st.get("temperatures") or {}).get("nozzle")
+        if noz is None or float(noz) < 170.0:
+            raise ValueError(
+                "Cold extrusion blocked: heat nozzle to at least 170°C first (currently %s°C)"
+                % (int(round(noz)) if noz is not None else "?")
+            )
+        if self._is_direct_lan(printer):
+            try:
+                data = self._get_lan_client(printer).extrude(delta_mm)
+                return {"ok": True, "delta_mm": data["delta_mm"], "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("extrude failed: %s" % e)
+        raise AdapterError("extruder control requires direct LAN printer connection")
+
+    def ams_load_slots(self, printer, slots, is_load=True):
+        """Load or unload one or multiple AMS/rack slots via native Bambu LAN MQTT."""
+        st = self._require_not_busy(printer, "filament load" if is_load else "filament unload")
+        if not self._is_direct_lan(printer):
+            raise AdapterError("filament load/unload requires direct LAN printer connection")
+        lan = self._get_lan_client(printer)
+        raw_live = lan.get_status()
+        ams_units_raw = (raw_live or {}).get("ams") or []
+        slot_list = [slots] if isinstance(slots, str) else list(slots or ())
+        if not slot_list and not is_load:
+            try:
+                data = lan.ams_unload()
+                return {"ok": True, "is_load": False, "slots": [], "response": data}
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("ams_unload failed: %s" % e)
+        if not slot_list:
+            raise ValueError("select at least one filament slot")
+
+        resolved = []
+        any_rack = False
+        for s in slot_list:
+            norm = normalize_bsgui_slot(s)
+            uid, tid = parse_ams_slot(norm, ams_units=ams_units_raw)
+            if uid in (AMS3H_UNIT_ID, AMS3P_UNIT_ID):
+                any_rack = True
+            resolved.append((uid, tid, norm))
+
+        try:
+            if len(resolved) > 1 or any_rack:
+                data = lan.ams_batch_change([(u, t) for u, t, _ in resolved], is_load=bool(is_load))
+            elif is_load:
+                u, t, _ = resolved[0]
+                noz = (st.get("temperatures") or {}).get("nozzle") or 200
+                data = lan.ams_load(u, t, target_temp=220, curr_temp=int(round(noz)), is_rack=False)
+            else:
+                u, t, _ = resolved[0]
+                data = lan.ams_unload(u, t, is_rack=False)
+            return {
+                "ok": True,
+                "is_load": bool(is_load),
+                "slots": [norm for _, _, norm in resolved],
+                "response": data,
+            }
+        except cloud_lan.LanPrinterError as e:
+            raise AdapterError("AMS %s failed: %s" % ("load" if is_load else "unload", e))
+
+    def ams_control(self, printer, param):
+        if not self._is_direct_lan(printer):
+            raise AdapterError("AMS control requires direct LAN printer connection")
+        try:
+            data = self._get_lan_client(printer).ams_control(param)
+            return {"ok": True, "param": data["param"], "response": data}
+        except cloud_lan.LanPrinterError as e:
+            raise AdapterError("ams_control(%s) failed: %s" % (param, e))
+
+    def ams_dry(self, printer, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False):
+        st = self._require_not_busy(printer, "AMS drying")
+        if not self._is_direct_lan(printer):
+            raise AdapterError("AMS drying requires direct LAN printer connection")
+        uid = int(ams_id)
+        unit = next((u for u in (st.get("ams_units") or ()) if int(u.get("id", -1)) == uid), None)
+        if unit is None:
+            raise ValueError("AMS unit %d not found on printer" % uid)
+        max_c = int(unit.get("max_dry_temp_c") or 0)
+        if max_c <= 0:
+            raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
+        eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
+        eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
+        eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
+        try:
+            data = self._get_lan_client(printer).ams_drying(
+                uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
+            )
+            return {"ok": True, "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data}
+        except cloud_lan.LanPrinterError as e:
+            raise AdapterError("AMS drying failed: %s" % e)
+
     def _camera_lock(self, printer_id, cam_id):
         key = (str(printer_id or ""), str(cam_id or "liveview"))
         with self._cam_locks_guard:
@@ -1310,6 +1583,23 @@ class PrinterManager:
             self._cam_cache[cache_key] = (time.time(), jpg, stamp)
             yield jpg
 
+    def _get_or_start_cam_worker(self, cache_key, src):
+        """Return an on-demand lingering RTSPS frame worker (auto-exits after 15s idle)."""
+        src_sig = (src.get("type"), src.get("ip"), src.get("port"), src.get("cam"), src.get("url"))
+        with self._cam_workers_guard:
+            w = self._cam_workers.get(cache_key)
+            if w is not None and w.is_alive_for(src_sig):
+                return w
+            if w is not None:
+                try:
+                    w.stop()
+                except Exception:
+                    pass
+            w = _CameraStreamWorker(src, src_sig, cache=self._cam_cache, cache_key=cache_key)
+            self._cam_workers[cache_key] = w
+            w.start()
+            return w
+
     def fetch_camera_snapshot(self, printer, timeout=5.0, cam=None):
         """Return (jpeg_bytes, timestamp_str) across gateway, direct Bambu LAN, or external RTSP/HTTP cameras."""
         cid = sanitize_camera_id(cam) or "liveview"
@@ -1322,6 +1612,13 @@ class PrinterManager:
             except Exception:
                 return None, None
         cache_key = (str((printer or {}).get("id") or ""), cid)
+        # On-demand lingering stream worker for Bambu RTSPS (:322) makes live frames & angle switches instant (<5 ms)
+        if src["type"] == "bambu_rtsps":
+            w = self._get_or_start_cam_worker(cache_key, src)
+            jpg, stamp = w.wait_frame(timeout=timeout)
+            if jpg:
+                return jpg, stamp
+            return None, None
         now = time.time()
         cached = self._cam_cache.get(cache_key)
         if cached and (now - cached[0]) < 1.5 and cached[1]:

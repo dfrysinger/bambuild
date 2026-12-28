@@ -60,6 +60,11 @@ import {
 } from '../workspace/web/three/mesh_subparts.js';
 import { sanitizeRichHtml } from '../workspace/web/project_details.js';
 import {
+  amsUnitLabel,
+  amsUnitsForGroup,
+  batchSlotEligibility,
+  formatTempRibbonParts,
+  formatTempTileSummary,
   printerAssetForModel,
   checkScaleZLimit,
 } from '../workspace/web/shared/printer_ui_helpers.js';
@@ -1407,13 +1412,47 @@ import {
   assert.match(dashSrc, /renderedTopoKey\s*=\s*renderTopoKey;/, 'dashboard_ui.js must record renderedTopoKey after full render');
   for (const liveKey of [
     'status-dot', 'head-state', 'prog-pct', 'prog-fill', 'layer', 'remaining', 'eta',
-    'temp-nozzle-now', 'temp-nozzle-tgt', 'temp-bed-now', 'temp-bed-tgt',
-    'temp-chamber-now', 'temp-chamber-tgt', 'light-btn', 'speed-btn', 'plug-sub',
-    'ams-temp', 'ams-humidity', 'tray-sub',
+    'temp-ribbon', 'light-btn', 'speed-btn', 'plug-sub', 'tray-sub',
   ]) {
     assert.ok(dashSrc.includes(`data-db-live="${liveKey}"`), `dashboard_ui.js missing data-db-live="${liveKey}" hook`);
   }
+  assert.ok(dashSrc.includes("liveKey: 'temp-opt-nozzle'"), 'dashboard_ui.js must wire options_grid temp tiles');
+  assert.ok(dashSrc.includes("gridId: 'temps'"), 'dashboard_ui.js must reuse options_grid for Temperatures');
+  assert.ok(dashSrc.includes("gridId: 'presets'"), 'dashboard_ui.js must scope presets options_grid');
+  assert.ok(dashSrc.includes('data-batch-enter="batch_load:'), 'dashboard_ui.js must expose Batch Load for rack AMS');
+  assert.ok(dashSrc.includes('data-batch-enter="batch_unload:'), 'dashboard_ui.js must expose Batch Unload for rack AMS');
   assert.match(dashSrc, /\bprinterAssetForModel\(pr\.model\)/);
+
+  // 18d. 3-tier dashboard & P3C/H3C batch load/unload helpers
+  assert.equal(amsUnitLabel({ id: 32, ams_type_name: 'ams_3h' }), 'AMS 3H Rack');
+  assert.equal(amsUnitLabel({ id: 33, ams_type_name: 'ams_3p' }), 'AMS 3P Rack');
+  assert.equal(amsUnitLabel({ id: 0, ams_type_name: 'ams_2_pro' }), 'AMS A (2 Pro)');
+  assert.equal(amsUnitLabel({ id: 128, ams_type_name: 'ams_ht' }), 'AMS HT 1');
+
+  const rackLoaded = { slot: 'A1', material: 'PLA', color_hex: '#FF0000', in_hotend: true };
+  const rackStandby = { slot: 'A2', material: 'PETG', color_hex: '#00FF00', in_hotend: false };
+  const extSpool = { slot: 'EXT', material: 'PLA', color_hex: '#888888' };
+  assert.equal(batchSlotEligibility(rackLoaded, 'batch_unload').canSelect, true);
+  assert.equal(batchSlotEligibility(rackStandby, 'batch_unload').canSelect, false);
+  assert.equal(batchSlotEligibility(rackLoaded, 'batch_load').canSelect, false);
+  assert.equal(batchSlotEligibility(rackStandby, 'batch_load').canSelect, true);
+  assert.equal(batchSlotEligibility(extSpool, 'batch_load').canSelect, false);
+
+  assert.equal(formatTempTileSummary(24.4, 0), '24° · Off');
+  assert.equal(formatTempTileSummary(215.2, 220), '215° → 220°C');
+  const rib = formatTempRibbonParts({ nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0 });
+  assert.deepEqual(rib.map((x) => [x.label, x.value, x.heating]), [
+    ['L', '24°', false],
+    ['R', '25°→210°', true],
+    ['Bed', '60°→60°', true],
+    ['Chamber', '35°', false],
+  ]);
+  const matched = amsUnitsForGroup(
+    { key: 'RACK', trays: [{ slot: 'A1', unit_id: 33 }] },
+    [{ id: 33, ams_type_name: 'ams_3p', is_rack: true }],
+  );
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].id, 33);
 
   const printSrc = fs.readFileSync(path.join(webDir, 'print_ui.js'), 'utf8');
   assert.match(printSrc, /\bprinterAssetForModel\(pr\.model\)/);

@@ -573,6 +573,145 @@ class BambuLanClient:
         self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": "M141 S%d\n" % t}})
         return {"ok": True, "target": t}
 
+    def send_gcode(self, gcode_str):
+        lines = str(gcode_str or "").strip()
+        if not lines:
+            raise ValueError("gcode_str is empty")
+        if not lines.endswith("\n"):
+            lines += "\n"
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": lines}})
+        return {"ok": True, "gcode": lines.strip()}
+
+    def set_fan(self, which, pct):
+        fan_map = {"part": 1, "aux": 2, "chamber": 3}
+        key = str(which or "").strip().lower()
+        if key not in fan_map:
+            raise ValueError("invalid fan channel: %r" % which)
+        val = max(0.0, min(100.0, float(pct)))
+        pwm = max(0, min(255, int(round(val / 100.0 * 255.0))))
+        self.send_gcode("M106 P%d S%d\n" % (fan_map[key], pwm))
+        return {"ok": True, "fan": key, "pct": round(val, 1), "pwm": pwm}
+
+    def home(self, axes="XYZ"):
+        raw = str(axes or "XYZ").strip().upper()
+        if raw in ("ALL", "XYZ", ""):
+            cmd = "G28\n"
+            norm = "XYZ"
+        elif raw == "XY":
+            cmd = "G28 X Y\n"
+            norm = "XY"
+        elif raw == "Z":
+            cmd = "G28 Z\n"
+            norm = "Z"
+        else:
+            raise ValueError("invalid home axes: %r" % axes)
+        self.send_gcode(cmd)
+        return {"ok": True, "axes": norm}
+
+    def jog(self, axis, delta_mm, feed=None):
+        ax = str(axis or "").strip().upper()
+        if ax not in ("X", "Y", "Z"):
+            raise ValueError("invalid jog axis: %r" % axis)
+        d = max(-50.0, min(50.0, float(delta_mm)))
+        if abs(d) < 1e-4:
+            raise ValueError("jog delta must be non-zero")
+        f = int(feed or (900 if ax == "Z" else 3000))
+        self.send_gcode("G91\nG0 %s%.3f F%d\nG90\n" % (ax, d, f))
+        return {"ok": True, "axis": ax, "delta_mm": round(d, 3)}
+
+    def extrude(self, delta_mm, feed=300):
+        d = max(-50.0, min(50.0, float(delta_mm)))
+        if abs(d) < 1e-4:
+            raise ValueError("extrude delta must be non-zero")
+        f = max(60, min(1200, int(feed or 300)))
+        self.send_gcode("G91\nM83\nG1 E%.3f F%d\nG90\n" % (d, f))
+        return {"ok": True, "delta_mm": round(d, 3)}
+
+    def ams_load(self, ams_id, tray_id, target_temp=220, curr_temp=200, is_rack=False):
+        uid = int(ams_id)
+        tid = int(tray_id)
+        if is_rack or uid in (printer_specs.AMS3H_UNIT_ID, printer_specs.AMS3P_UNIT_ID):
+            return self.ams_batch_change([(uid, tid)], is_load=True)
+        if uid == 254:
+            target = 254
+        elif uid in printer_specs.AMS_HT_UNIT_IDS:
+            target = uid
+        else:
+            target = uid * 4 + tid
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "ams_change_filament",
+                "target": int(target),
+                "curr_temp": int(curr_temp),
+                "tar_temp": int(target_temp),
+            }
+        })
+        return {"ok": True, "ams_id": uid, "tray_id": tid, "target": target}
+
+    def ams_unload(self, ams_id=None, tray_id=None, is_rack=False):
+        if is_rack or (ams_id is not None and int(ams_id) in (printer_specs.AMS3H_UNIT_ID, printer_specs.AMS3P_UNIT_ID)):
+            if ams_id is None or tray_id is None:
+                raise ValueError("rack unload requires ams_id and tray_id")
+            return self.ams_batch_change([(int(ams_id), int(tray_id))], is_load=False)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "unload_filament", "param": ""}})
+        return {"ok": True}
+
+    def ams_batch_change(self, slots, is_load=True):
+        req_arr = []
+        for pair in (slots or ()):
+            if isinstance(pair, dict):
+                uid = int(pair["ams_id"])
+                tid = int(pair.get("slot_id", pair.get("tray_id", 0)))
+            else:
+                uid, tid = int(pair[0]), int(pair[1])
+            req_arr.append({"ams_id": uid, "slot_id": tid})
+        if not req_arr:
+            raise ValueError("at least one slot is required for batch load/unload")
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "multi_slot_ams_change_filament",
+                "is_load": bool(is_load),
+                "request_array": req_arr,
+            }
+        })
+        return {"ok": True, "is_load": bool(is_load), "slots": req_arr}
+
+    def ams_control(self, param):
+        p = str(param or "").strip().lower()
+        if p not in ("resume", "pause", "reset", "done"):
+            raise ValueError("invalid ams_control param: %r" % param)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "ams_control", "param": p}})
+        return {"ok": True, "param": p}
+
+    def ams_drying(self, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, cooling_temp_c=45):
+        uid = int(ams_id)
+        mode = 1 if start else 0
+        t = int(round(float(temp_c))) if start else 0
+        dur = max(1, min(48, int(round(float(duration_h))))) if start else 0
+        cool = max(35, min(55, int(round(float(cooling_temp_c))))) if start else 0
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "ams_filament_drying",
+                "ams_id": uid,
+                "mode": mode,
+                "temp": t,
+                "cooling_temp": cool,
+                "duration": dur,
+                "humidity": 0,
+                "rotate_tray": bool(rotate_tray) if start else False,
+            }
+        })
+        return {"ok": True, "ams_id": uid, "drying": bool(start), "temp_c": t, "duration_h": dur}
+
     def set_speed(self, level):
         lvl = int(level)
         seq = self._next_seq()
