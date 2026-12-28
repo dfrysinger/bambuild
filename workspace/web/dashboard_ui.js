@@ -4,7 +4,7 @@
 
 import { AssemblyView } from './assembly_view.js';
 import { openSheet, closeSheet } from './ui_motion.js';
-import { escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime } from './shared/utils.js';
+import { escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime, safeCssColor } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 import {
   videoSummaryLabel,
@@ -24,6 +24,7 @@ import {
 import {
   dashboardTempPresets,
   groupAmsTraysByUnit,
+  printerAssetForModel,
   shouldGroupAmsTrays,
 } from './shared/printer_ui_helpers.js';
 
@@ -87,6 +88,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let amsEditState = null;
   let amsProfiles = [];
   let amsProfilesLoading = false;
+  let renderedTopoKey = null;
 
   function root() { return $('printer-dashboard'); }
   function scrim() { return $('printer-dashboard-scrim'); }
@@ -633,6 +635,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     openDashOpt = null;
     animateDashOpt = null;
     heroMode = 'camera';
+    renderedTopoKey = null;
     render();
     openSheet(root(), scrim());
     await refreshDashboard();
@@ -706,6 +709,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
   function close() {
     isOpen = false;
+    renderedTopoKey = null;
     camFullscreen = false;
     camFsChromeHidden = false;
     if (document.fullscreenElement) {
@@ -868,14 +872,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const el = root();
     if (!el || !isOpen) return;
 
-    // Preserve scroll position, active WebGL 3D host, AND live MJPEG camera element across 3s polls!
-    const prevScrollEl = el.querySelector('.db-scroll');
-    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
-    const existing3dHost = $('db-3d-host');
-    const preserve3d = Boolean(dashView && existing3dHost);
-    if (preserve3d) existing3dHost.remove();
-    if (camCanvasEl && camCanvasEl.parentNode) camCanvasEl.remove();
-
     const pr = dash?.printer || { id: printerId, name: 'Printer', model: 'P1S' };
     const st = dash?.status || null;
     const sm = statusMeta(st);
@@ -919,39 +915,65 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     }[tempEditor] || 'Target';
     const tempEditorPresets = tempEditor ? dashboardTempPresets(tempEditor, pr.capabilities) : [];
     const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
-    const renderTrayBtnHtml = (tr) => {
-      const isAct = st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase();
-      const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
-      const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
-      const spoolTitle = amsSpoolLabel(tr, tr.material || 'PLA');
-      const subParts = [tr.material || 'Unset'];
-      if (isExt) subParts.push('External');
-      else if (rem != null) subParts.push(`${rem}%`);
-      else if (tr.remain_g != null) subParts.push(`~${tr.remain_g}g`);
-      return `
-        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
-          <div class="db-tray-top">
-            <span class="db-swatch" style="background:${esc(tr.color_hex || '#888')}"></span>
-            <span class="db-tray-slot">${esc(tr.slot)}</span>
-            ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
-            ${isAct ? '<span class="db-tray-live">●</span>' : ''}
-          </div>
-          <div class="db-tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
-          <div class="db-tray-sub">${esc(subParts.join(' · '))}</div>
-        </button>
-      `;
-    };
     const groupedAms = shouldGroupAmsTrays(trays);
-    const amsUnitsHtml = !trays.length
-      ? '<div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div>'
-      : (groupedAms
-        ? `<div class="db-ams-groups">${groupAmsTraysByUnit(trays).map((grp) => `
-            <div class="db-ams-unit">
-              <div class="db-ams-unit-hdr">${esc(grp.label)}</div>
-              <div class="db-ams-grid">${grp.trays.map(renderTrayBtnHtml).join('')}</div>
-            </div>
-          `).join('')}</div>`
-        : `<div class="db-ams-grid">${trays.map(renderTrayBtnHtml).join('')}</div>`);
+    const hasActivePrint = Boolean(active || st?.state === 'FINISH' || st?.state === 'FAILED');
+    const plugAvailable = Boolean(pr.has_smart_plug || st?.plug_state);
+    const plugBtnMode = powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off');
+    const printerOff = Boolean(!st?.connected && st?.plug_state === 'OFF');
+    const stateBucket = !st
+      ? 'loading'
+      : (!st.connected
+        ? (st.plug_state === 'OFF' ? 'off' : 'offline')
+        : (active ? (paused ? 'paused' : 'printing') : (st.state === 'FINISH' ? 'finish' : (st.state === 'FAILED' ? 'failed' : 'idle'))));
+    const camIds = camAngles.map((c) => c.id).join(',');
+    const amsDryKey = `${(st?.ams_units || []).filter((u) => u.dry_time > 0).map((u) => `${u.id}:${fmtMinutes(u.dry_time)}`).join(',')}|${st?.drying ? 1 : 0}|${st?.ams_cached ? 1 : 0}`;
+    const amsStructureKey = `${groupedAms ? 1 : 0}|${st?.ams_units?.length || 0}|${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}`).join(',')}`;
+    const errSig = hasErr ? `${Number(st?.print_error || 0)}:${hms.map((e) => `${e.code || e.attr || ''}|${e.msg || e.error || ''}`).join(';')}` : '';
+    const bedMetaKey = `${dash?.active_3d?.bed_label || ''}|${dash?.active_3d?.bed_temp_mismatch ? `${dash.active_3d.gcode_bed_temp_c}:${Math.round(dash.active_3d.live_bed_target_c || 0)}` : '0'}`;
+    const clipsSig = clips.slice(0, 6).map((c) => c.clip_id).join(',');
+    const renderTopoKey = [
+      dash ? '1' : '0',
+      printerId,
+      pr.name || '',
+      pr.model || '',
+      multiPrinter ? '1' : '0',
+      stateBucket,
+      hasActivePrint ? '1' : '0',
+      heroMode,
+      camFullscreen ? '1' : '0',
+      dash?.camera?.available ? '1' : '0',
+      printerOff ? '1' : '0',
+      camIds,
+      selectedCameraEntry().id || '',
+      Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_gcode) ? '1' : '0',
+      Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_mesh) ? '1' : '0',
+      sliceColorMode,
+      vid.recording ? '1' : '0',
+      vid.rendering ? '1' : '0',
+      vid.mode || '',
+      vid.ffmpeg_available !== false ? '1' : '0',
+      tempTileCount,
+      chamberControllable ? '1' : '0',
+      tempEditor || '',
+      busyAction || '',
+      amsStructureKey,
+      openDashOpt || '',
+      animateDashOpt || '',
+      autoPowerExpanded ? '1' : '0',
+      ap.enabled ? '1' : '0',
+      Number(ap.delay_min || 60),
+      ap.armed ? '1' : '0',
+      ap.on_finish !== false ? '1' : '0',
+      ap.on_dry !== false ? '1' : '0',
+      ap.on_failure ? '1' : '0',
+      plugAvailable ? '1' : '0',
+      plugBtnMode,
+      clipsSig,
+      amsEditState ? '1' : '0',
+      confirmAction ? confirmAction.action : '',
+      errSig,
+      bedMetaKey,
+    ].join('||');
 
     const renderWifiMeterHtml = (wifiSignal) => {
       if (!wifiSignal) return '';
@@ -969,23 +991,203 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         `</svg></span>`;
     };
 
+    const plugSubText = `${powerTransition
+      ? (powerTransition.target === 'off'
+        ? 'Powering off…'
+        : (st?.plug_state === 'ON' && !st?.connected ? 'Plug ON · Booting printer…' : 'Powering on…'))
+      : (st?.plug_state ? `Plug ${st.plug_state}` : 'Plug status unknown')}${!powerTransition && st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}`;
+
+    const formatTrayMeta = (tr) => {
+      const isAct = Boolean(st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase());
+      const rem = (tr.remain_pct != null && tr.remain_pct >= 0) ? Math.round(tr.remain_pct) : null;
+      const isExt = String(tr.slot || '').toUpperCase() === 'EXT';
+      const spoolTitle = amsSpoolLabel(tr, tr.material || 'PLA');
+      const subParts = [tr.material || 'Unset'];
+      if (isExt) subParts.push('External');
+      else if (rem != null) subParts.push(`${rem}%`);
+      else if (tr.remain_g != null) subParts.push(`~${tr.remain_g}g`);
+      return { isAct, spoolTitle, subText: subParts.join(' · ') };
+    };
+
+    // Incremental 3s-poll fast path: when DOM skeleton topology is unchanged, patch live telemetry
+    // in place so open popovers, scroll position, live camera canvas, and 3D WebGL view are untouched.
+    if (renderedTopoKey === renderTopoKey && el.querySelector('.db-shell')) {
+      const setText = (key, txt) => {
+        const node = el.querySelector(`[data-db-live="${key}"]`);
+        if (node && node.textContent !== txt) node.textContent = txt;
+      };
+      el.querySelectorAll('[data-db-live="status-dot"]').forEach((dot) => {
+        const nextCls = `db-status-dot ${sm.cls}`;
+        if (dot.className !== nextCls) dot.className = nextCls;
+      });
+      setText('head-state', sm.label);
+      const wifiWrap = el.querySelector('[data-db-live="head-wifi"]');
+      if (wifiWrap) {
+        const nextWifiSig = String(st?.wifi_signal || '');
+        if (wifiWrap.dataset.wifiSig !== nextWifiSig) {
+          wifiWrap.dataset.wifiSig = nextWifiSig;
+          wifiWrap.classList.toggle('hidden', !nextWifiSig);
+          wifiWrap.innerHTML = nextWifiSig ? ` · ${renderWifiMeterHtml(nextWifiSig)}` : '';
+        }
+      }
+      const progNameEl = el.querySelector('[data-db-live="prog-name"]');
+      if (progNameEl) {
+        if (progNameEl.textContent !== taskName) progNameEl.textContent = taskName;
+        progNameEl.title = taskName;
+      }
+      setText('prog-stage-lbl', sm.label);
+      const slotEl = el.querySelector('[data-db-live="prog-slot"]');
+      if (slotEl) {
+        const hasSlot = Boolean(active && st?.active_slot);
+        slotEl.classList.toggle('hidden', !hasSlot);
+        const slotTxt = hasSlot ? ` · Slot ${st.active_slot}` : '';
+        if (slotEl.textContent !== slotTxt) slotEl.textContent = slotTxt;
+      }
+      const pctEl = el.querySelector('[data-db-live="prog-pct"]');
+      if (pctEl) {
+        const pctTxt = active || st?.state === 'FINISH' ? `${pct}%` : sm.label;
+        if (pctEl.textContent !== pctTxt) pctEl.textContent = pctTxt;
+        const nextPctCls = `db-prog-pct ${sm.cls}`;
+        if (pctEl.className !== nextPctCls) pctEl.className = nextPctCls;
+      }
+      const fillEl = el.querySelector('[data-db-live="prog-fill"]');
+      if (fillEl) {
+        const nextW = `${active || st?.state === 'FINISH' ? pct : 0}%`;
+        if (fillEl.style.width !== nextW) fillEl.style.width = nextW;
+        const nextFillCls = `db-prog-fill ${sm.cls}`;
+        if (fillEl.className !== nextFillCls) fillEl.className = nextFillCls;
+      }
+      setText('layer', layerStr);
+      setText('remaining', remStr);
+      setText('eta', etaStr);
+      setText('fs-meta', `${pr.name}${active ? ` · ${pct}% · L${st?.layer_num || 0}/${st?.total_layers || '?'}` : ''}`);
+      const lightBtn = el.querySelector('[data-db-live="light-btn"]');
+      if (lightBtn) {
+        lightBtn.classList.toggle('on', Boolean(st?.chamber_light));
+        const lbl = active ? (st?.chamber_light ? '💡 On' : '💡 Off') : (st?.chamber_light ? '💡 Light On' : '💡 Light Off');
+        if (lightBtn.textContent !== lbl) lightBtn.textContent = lbl;
+      }
+      el.querySelectorAll('[data-db-live="speed-btn"]').forEach((btn) => {
+        btn.classList.toggle('active', Number(st?.speed_level) === Number(btn.dataset.speed));
+      });
+      setText('temp-nozzle-now', temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—');
+      setText('temp-nozzle-tgt', temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off');
+      if (hasNozzleR) {
+        setText('temp-nozzle_right-now', `${Math.round(temps.nozzle_right)}°`);
+        setText('temp-nozzle_right-tgt', temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off');
+      }
+      setText('temp-bed-now', temps.bed != null ? `${Math.round(temps.bed)}°` : '—');
+      setText('temp-bed-tgt', temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off');
+      setText('temp-chamber-now', temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—');
+      setText('temp-chamber-tgt', temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : (chamberControllable ? 'Heater Off' : 'Ambient'));
+      const amsTempEl = el.querySelector('[data-db-live="ams-temp"]');
+      if (amsTempEl) {
+        amsTempEl.classList.toggle('hidden', ams0?.temp == null);
+        if (ams0?.temp != null) amsTempEl.textContent = `${Math.round(ams0.temp)}°C`;
+      }
+      const amsHumEl = el.querySelector('[data-db-live="ams-humidity"]');
+      if (amsHumEl) {
+        amsHumEl.classList.toggle('hidden', ams0?.humidity_pct == null);
+        if (ams0?.humidity_pct != null) amsHumEl.textContent = `${Math.round(ams0.humidity_pct)}% RH`;
+      }
+      const slotBtnBySlot = new Map();
+      el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
+        slotBtnBySlot.set(String(btn.dataset.dbEditSlot || ''), btn);
+      });
+      for (const tr of trays) {
+        const slotBtn = slotBtnBySlot.get(String(tr.slot || ''));
+        if (!slotBtn) continue;
+        const tm = formatTrayMeta(tr);
+        slotBtn.classList.toggle('active', tm.isAct);
+        const sw = slotBtn.querySelector('[data-db-live="tray-swatch"]');
+        if (sw) sw.style.background = safeCssColor(tr.color_hex, '#888');
+        const liveDot = slotBtn.querySelector('[data-db-live="tray-live"]');
+        if (liveDot) liveDot.classList.toggle('hidden', !tm.isAct);
+        const matEl = slotBtn.querySelector('[data-db-live="tray-mat"]');
+        if (matEl) {
+          if (matEl.textContent !== tm.spoolTitle) matEl.textContent = tm.spoolTitle;
+          matEl.title = tm.spoolTitle;
+        }
+        const subEl = slotBtn.querySelector('[data-db-live="tray-sub"]');
+        if (subEl && subEl.textContent !== tm.subText) subEl.textContent = tm.subText;
+      }
+      if (ap.armed) {
+        setText('ap-armed-txt', ap.hold_reason || `Powering off in ${fmtSeconds(ap.remaining_s)}`);
+      }
+      const apOptSub = el.querySelector('[data-og-key="auto_power"] .og-opt-sub');
+      if (apOptSub) {
+        const apSum = autoPowerSummaryLabel(ap);
+        if (apOptSub.textContent !== apSum) apOptSub.textContent = apSum;
+      }
+      if (openDashOpt === 'video' && vid.recording) {
+        const vidSmall = el.querySelector('.og-panel-head small');
+        if (vidSmall) {
+          const vTxt = `Recording now · ${Number(vid.frame_count || 0)} frames`;
+          if (vidSmall.textContent !== vTxt) vidSmall.textContent = vTxt;
+        }
+      }
+      setText('plug-sub', plugSubText);
+      if (heroMode !== 'camera') renderHeroOverlay();
+      if (heroMode === 'camera') startCameraStream(false);
+      else stopCameraStream({ clearCanvas: false });
+      return;
+    }
+
+    // Full structural render path: preserve scroll, WebGL 3D host, and live camera canvas across rebuilds
+    const prevScrollEl = el.querySelector('.db-scroll');
+    const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+    const existing3dHost = $('db-3d-host');
+    const preserve3d = Boolean(dashView && existing3dHost);
+    if (preserve3d) existing3dHost.remove();
+    if (camCanvasEl && camCanvasEl.parentNode) camCanvasEl.remove();
+
+    const renderTrayBtnHtml = (tr) => {
+      const { isAct, spoolTitle, subText } = formatTrayMeta(tr);
+      return `
+        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit slot ${esc(tr.slot)}">
+          <div class="db-tray-top">
+            <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
+            <span class="db-tray-slot">${esc(tr.slot)}</span>
+            ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
+            <span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>
+          </div>
+          <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
+          <div class="db-tray-sub" data-db-live="tray-sub">${esc(subText)}</div>
+        </button>
+      `;
+    };
+    const amsUnitsHtml = !trays.length
+      ? '<div class="db-ams-grid"><div class="db-muted">No AMS slots reported</div></div>'
+      : (groupedAms
+        ? `<div class="db-ams-groups">${groupAmsTraysByUnit(trays).map((grp) => `
+            <div class="db-ams-unit">
+              <div class="db-ams-unit-hdr">${esc(grp.label)}</div>
+              <div class="db-ams-grid">${grp.trays.map(renderTrayBtnHtml).join('')}</div>
+            </div>
+          `).join('')}</div>`
+        : `<div class="db-ams-grid">${trays.map(renderTrayBtnHtml).join('')}</div>`);
+    const prAvatarSrc = printerAssetForModel(pr.model);
+    const wifiSigStr = String(st?.wifi_signal || '');
+
     el.innerHTML = `
       <div class="db-shell">
         <header class="db-header">
           ${multiPrinter ? `
             <button type="button" class="db-head-left db-head-switch" data-act="switch-printer" title="Switch printer dashboard" aria-label="Switch printer dashboard">
-              <span class="db-status-dot ${sm.cls}"></span>
+              <img class="db-head-avatar" src="${esc(prAvatarSrc)}" alt="" />
+              <span class="db-status-dot ${sm.cls}" data-db-live="status-dot"></span>
               <div class="db-head-titles">
                 <div class="db-head-name">${esc(pr.name)} <span class="db-head-chev" aria-hidden="true">▾</span></div>
-                <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
+                <div class="db-head-sub"><span data-db-live="head-state">${esc(sm.label)}</span><span data-db-live="head-wifi" data-wifi-sig="${esc(wifiSigStr)}" class="${wifiSigStr ? '' : 'hidden'}">${wifiSigStr ? ` · ${renderWifiMeterHtml(wifiSigStr)}` : ''}</span></div>
               </div>
             </button>
           ` : `
             <div class="db-head-left">
-              <span class="db-status-dot ${sm.cls}"></span>
+              <img class="db-head-avatar" src="${esc(prAvatarSrc)}" alt="" />
+              <span class="db-status-dot ${sm.cls}" data-db-live="status-dot"></span>
               <div class="db-head-titles">
                 <div class="db-head-name">${esc(pr.name)}</div>
-                <div class="db-head-sub">${esc(sm.label)}${st?.wifi_signal ? ` · ${renderWifiMeterHtml(st.wifi_signal)}` : ''}</div>
+                <div class="db-head-sub"><span data-db-live="head-state">${esc(sm.label)}</span><span data-db-live="head-wifi" data-wifi-sig="${esc(wifiSigStr)}" class="${wifiSigStr ? '' : 'hidden'}">${wifiSigStr ? ` · ${renderWifiMeterHtml(wifiSigStr)}` : ''}</span></div>
               </div>
             </div>
           `}
@@ -1015,36 +1217,36 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             ${buildHeroHtml()}
 
             <!-- Live Progress Card (shown only when a print is active or just finished/failed) -->
-            ${(active || st?.state === 'FINISH' || st?.state === 'FAILED') ? `
+            ${hasActivePrint ? `
               <section class="db-card db-prog-card">
                 <div class="db-prog-head">
                   <div class="db-prog-title-wrap">
-                    <div class="db-prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
+                    <div class="db-prog-name" data-db-live="prog-name" title="${esc(taskName)}">${esc(taskName)}</div>
                     <div class="db-prog-stage">
-                      ${esc(sm.label)}${dash?.active_3d?.bed_label
+                      <span data-db-live="prog-stage-lbl">${esc(sm.label)}</span>${dash?.active_3d?.bed_label
                         ? (dash.active_3d.bed_temp_mismatch
                           ? ` · <span class="db-warn-txt">⚠ ${esc(dash.active_3d.bed_label)} (${dash.active_3d.gcode_bed_temp_c}°C ≠ ${Math.round(dash.active_3d.live_bed_target_c)}°C)</span>`
                           : ` · ${esc(dash.active_3d.bed_label)}`)
-                        : ''}${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}
+                        : ''}<span data-db-live="prog-slot" class="${active && st?.active_slot ? '' : 'hidden'}">${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</span>
                     </div>
                   </div>
-                  <div class="db-prog-pct ${sm.cls}">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
+                  <div class="db-prog-pct ${sm.cls}" data-db-live="prog-pct">${active || st?.state === 'FINISH' ? `${pct}%` : esc(sm.label)}</div>
                 </div>
                 <div class="db-prog-track">
-                  <div class="db-prog-fill ${sm.cls}" style="width:${active || st?.state === 'FINISH' ? pct : 0}%"></div>
+                  <div class="db-prog-fill ${sm.cls}" data-db-live="prog-fill" style="width:${active || st?.state === 'FINISH' ? pct : 0}%"></div>
                 </div>
                 <div class="db-stat-grid">
                   <div class="db-stat">
                     <span class="db-stat-lbl">Layer</span>
-                    <span class="db-stat-val">${esc(layerStr)}</span>
+                    <span class="db-stat-val" data-db-live="layer">${esc(layerStr)}</span>
                   </div>
                   <div class="db-stat">
                     <span class="db-stat-lbl">Remaining</span>
-                    <span class="db-stat-val">${esc(remStr)}</span>
+                    <span class="db-stat-val" data-db-live="remaining">${esc(remStr)}</span>
                   </div>
                   <div class="db-stat">
                     <span class="db-stat-lbl">Done at</span>
-                    <span class="db-stat-val">${esc(etaStr)}</span>
+                    <span class="db-stat-val" data-db-live="eta">${esc(etaStr)}</span>
                   </div>
                 </div>
               </section>
@@ -1059,15 +1261,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                       ? `<button class="db-btn db-btn-go" data-confirm="resume" ${busyAction ? 'disabled' : ''}>▶ Resume</button>`
                       : `<button class="db-btn db-btn-warn" data-confirm="pause" ${busyAction ? 'disabled' : ''}>⏸ Pause</button>`}
                     <button class="db-btn db-btn-danger" data-confirm="stop" ${busyAction ? 'disabled' : ''}>■ Stop</button>
-                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" ${busyAction ? 'disabled' : ''}>
-                      ${st.chamber_light ? '💡 On' : '💡 Off'}
-                    </button>
+                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" data-db-live="light-btn" ${busyAction ? 'disabled' : ''}>${st.chamber_light ? '💡 On' : '💡 Off'}</button>
                   </div>
                   <div class="db-speed-row">
                     <span class="db-row-lbl">Speed</span>
                     <div class="db-seg-group">
                       ${speeds.map((sp) => `
-                        <button class="db-seg ${Number(st.speed_level) === sp.level ? 'active' : ''}" data-speed="${sp.level}" ${busyAction ? 'disabled' : ''}>
+                        <button class="db-seg ${Number(st.speed_level) === sp.level ? 'active' : ''}" data-speed="${sp.level}" data-db-live="speed-btn" ${busyAction ? 'disabled' : ''}>
                           ${esc(sp.label)}
                         </button>
                       `).join('')}
@@ -1075,9 +1275,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                   </div>
                 ` : `
                   <div class="db-ctrl-row">
-                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" ${busyAction ? 'disabled' : ''}>
-                      ${st.chamber_light ? '💡 Light On' : '💡 Light Off'}
-                    </button>
+                    <button class="db-btn db-btn-ghost ${st.chamber_light ? 'on' : ''}" data-act="toggle-light" data-db-live="light-btn" ${busyAction ? 'disabled' : ''}>${st.chamber_light ? '💡 Light On' : '💡 Light Off'}</button>
                   </div>
                 `}
               </section>
@@ -1092,32 +1290,32 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               <div class="db-temp-grid" data-count="${tempTileCount}">
                 <button type="button" class="db-temp-tile ${tempEditor === 'nozzle' ? 'active' : ''}" data-temp-edit="nozzle" ${st?.connected ? '' : 'disabled'}>
                   <span class="db-temp-lbl">${hasNozzleR ? 'Nozzle L' : 'Nozzle'}</span>
-                  <span class="db-temp-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
-                  <span class="db-temp-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
+                  <span class="db-temp-now" data-db-live="temp-nozzle-now">${temps.nozzle != null ? `${Math.round(temps.nozzle)}°` : '—'}</span>
+                  <span class="db-temp-tgt" data-db-live="temp-nozzle-tgt">${temps.nozzle_target > 0 ? `→ ${Math.round(temps.nozzle_target)}°C` : 'Off'}</span>
                 </button>
                 ${hasNozzleR ? `
                   <button type="button" class="db-temp-tile ${tempEditor === 'nozzle_right' ? 'active' : ''}" data-temp-edit="nozzle_right" ${st?.connected ? '' : 'disabled'}>
                     <span class="db-temp-lbl">Nozzle R</span>
-                    <span class="db-temp-now">${Math.round(temps.nozzle_right)}°</span>
-                    <span class="db-temp-tgt">${temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off'}</span>
+                    <span class="db-temp-now" data-db-live="temp-nozzle_right-now">${Math.round(temps.nozzle_right)}°</span>
+                    <span class="db-temp-tgt" data-db-live="temp-nozzle_right-tgt">${temps.nozzle_right_target > 0 ? `→ ${Math.round(temps.nozzle_right_target)}°C` : 'Off'}</span>
                   </button>
                 ` : ''}
                 <button type="button" class="db-temp-tile ${tempEditor === 'bed' ? 'active' : ''}" data-temp-edit="bed" ${st?.connected ? '' : 'disabled'}>
                   <span class="db-temp-lbl">Bed</span>
-                  <span class="db-temp-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
-                  <span class="db-temp-tgt">${temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off'}</span>
+                  <span class="db-temp-now" data-db-live="temp-bed-now">${temps.bed != null ? `${Math.round(temps.bed)}°` : '—'}</span>
+                  <span class="db-temp-tgt" data-db-live="temp-bed-tgt">${temps.bed_target > 0 ? `→ ${Math.round(temps.bed_target)}°C` : 'Off'}</span>
                 </button>
                 ${chamberControllable ? `
                   <button type="button" class="db-temp-tile ${tempEditor === 'chamber' ? 'active' : ''}" data-temp-edit="chamber" ${st?.connected ? '' : 'disabled'}>
                     <span class="db-temp-lbl">Chamber</span>
-                    <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                    <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Heater Off'}</span>
+                    <span class="db-temp-now" data-db-live="temp-chamber-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
+                    <span class="db-temp-tgt" data-db-live="temp-chamber-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Heater Off'}</span>
                   </button>
                 ` : `
                   <div class="db-temp-tile static">
                     <span class="db-temp-lbl">Chamber</span>
-                    <span class="db-temp-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
-                    <span class="db-temp-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Ambient'}</span>
+                    <span class="db-temp-now" data-db-live="temp-chamber-now">${temps.chamber != null ? `${Math.round(temps.chamber)}°` : '—'}</span>
+                    <span class="db-temp-tgt" data-db-live="temp-chamber-tgt">${temps.chamber_target > 0 ? `→ ${Math.round(temps.chamber_target)}°C` : 'Ambient'}</span>
                   </div>
                 `}
               </div>
@@ -1140,8 +1338,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 <div class="db-ams-meta">
                   ${(st?.ams_units || []).filter((u) => u.dry_time > 0).map((u) => `<span class="db-dry-pill">${u.id >= 128 ? `HT${u.id - 127}` : (u.id === 32 ? '3H' : (u.id === 33 ? '3P' : `AMS ${u.id + 1}`))} Dry · ${fmtMinutes(u.dry_time)}</span>`).join('')}
                   ${st?.drying && !(st?.ams_units || []).some((u) => u.dry_time > 0) ? '<span class="db-dry-pill">Drying</span>' : ''}
-                  ${ams0?.temp != null ? `<span>${Math.round(ams0.temp)}°C</span>` : ''}
-                  ${ams0?.humidity_pct != null ? `<span>${Math.round(ams0.humidity_pct)}% RH</span>` : ''}
+                  <span data-db-live="ams-temp" class="${ams0?.temp != null ? '' : 'hidden'}">${ams0?.temp != null ? `${Math.round(ams0.temp)}°C` : ''}</span>
+                  <span data-db-live="ams-humidity" class="${ams0?.humidity_pct != null ? '' : 'hidden'}">${ams0?.humidity_pct != null ? `${Math.round(ams0.humidity_pct)}% RH` : ''}</span>
                   ${st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
                   ${trays.length ? '<span class="db-sec-hint">Tap slot to edit</span>' : ''}
                 </div>
@@ -1192,23 +1390,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
               ${ap.armed ? `
                 <div class="db-armed-banner">
-                  <span class="db-warn-txt">${esc(ap.hold_reason || `Powering off in ${fmtSeconds(ap.remaining_s)}`)}</span>
+                  <span class="db-warn-txt" data-db-live="ap-armed-txt">${esc(ap.hold_reason || `Powering off in ${fmtSeconds(ap.remaining_s)}`)}</span>
                   <button class="db-pill-btn warn" data-act="cancel-autopower">Cancel</button>
                 </div>
               ` : ''}
 
-              ${pr.has_smart_plug || st?.plug_state ? `
+              ${plugAvailable ? `
                 <div class="db-auto-row db-divider-top">
                   <div class="db-auto-info">
                     <div class="db-auto-title">Printer Mains Power</div>
-                    <div class="db-auto-sub">
-                      ${powerTransition
-                        ? (powerTransition.target === 'off'
-                          ? 'Powering off…'
-                          : (st?.plug_state === 'ON' && !st?.connected ? 'Plug ON · Booting printer…' : 'Powering on…'))
-                        : (st?.plug_state ? `Plug ${esc(st.plug_state)}` : 'Plug status unknown')}
-                      ${!powerTransition && st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}
-                    </div>
+                    <div class="db-auto-sub" data-db-live="plug-sub">${esc(plugSubText)}</div>
                   </div>
                   <button class="db-pill-btn ${powerTransition ? 'warn' : (st?.plug_state === 'ON' ? 'danger' : 'go')}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction || powerTransition ? 'disabled' : ''}>
                     ${powerTransition
@@ -1278,8 +1469,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         <div id="db-cam-fs-overlay" class="db-cam-fs-overlay ${camFsChromeHidden ? 'chrome-hidden' : ''}">
           <div class="db-cam-fs-top">
             <div class="db-cam-fs-meta">
-              <span class="db-status-dot ${sm.cls}"></span>
-              <span>${esc(pr.name)}${active ? ` · ${pct}% · L${st?.layer_num || 0}/${st?.total_layers || '?'}` : ''}</span>
+              <span class="db-status-dot ${sm.cls}" data-db-live="status-dot"></span>
+              <span data-db-live="fs-meta">${esc(pr.name)}${active ? ` · ${pct}% · L${st?.layer_num || 0}/${st?.total_layers || '?'}` : ''}</span>
               ${vid.recording ? '<span class="db-rec-pill"><span class="db-rec-dot"></span>REC</span>' : ''}
             </div>
             <button class="db-cam-fs-close" data-act="exit-cam-fullscreen" aria-label="Exit fullscreen">✕</button>
@@ -1297,6 +1488,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         </div>
       ` : ''}
     `;
+    renderedTopoKey = renderTopoKey;
 
     // Re-attach preserved WebGL 3D host & double-buffered live camera canvas seamlessly (zero flicker / zero flash)!
     if (preserve3d) {

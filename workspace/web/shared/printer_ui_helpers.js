@@ -1,7 +1,60 @@
 // Pure, DOM-free printer UI helpers (thermal presets, multi-AMS unit grouping,
-// canonical AMS slot matching, and multi-toolhead replay labels).
+// canonical AMS slot matching, printer silhouette assets, Z-height scale guard,
+// and multi-toolhead replay labels).
 
 export const AMS_SLOT_LABEL_RE = /^(?:[A-D]\d+|R\d+|HT\d+|EXT)\b/i;
+
+const PRINTER_MODEL_ASSETS = {
+  A1_MINI: '/assets/printer-a1-mini.svg',
+  A1MINI: '/assets/printer-a1-mini.svg',
+  A1: '/assets/printer-a1.svg',
+  A2L: '/assets/printer-a1.svg',
+  P1P: '/assets/printer-p1s.svg',
+  P1S: '/assets/printer-p1s.svg',
+  P2S: '/assets/printer-p1s.svg',
+  P3C: '/assets/printer-p3c.svg',
+  X1: '/assets/printer-x1c.svg',
+  X1C: '/assets/printer-x1c.svg',
+  X1_CARBON: '/assets/printer-x1c.svg',
+  X1CARBON: '/assets/printer-x1c.svg',
+  X1E: '/assets/printer-x1c.svg',
+  X2D: '/assets/printer-x1c.svg',
+  H2S: '/assets/printer-h2d.svg',
+  H2D: '/assets/printer-h2d.svg',
+  H2D_PRO: '/assets/printer-h2d.svg',
+  H2DPRO: '/assets/printer-h2d.svg',
+  H2C: '/assets/printer-h2d.svg',
+  H3C: '/assets/printer-h3c.svg',
+};
+
+export function printerAssetForModel(model) {
+  if (!model) return '/assets/printer-p1s.svg';
+  let s = String(model).trim().toUpperCase();
+  s = s.replace(/^BAMBU\s+LABS?\s+/, '');
+  s = s.replace(/\s+\d+(?:\.\d+)?\s*(?:MM\s+)?NOZZLE.*$/, '');
+  s = s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!s) return '/assets/printer-p1s.svg';
+  return PRINTER_MODEL_ASSETS[s] || PRINTER_MODEL_ASSETS[s.replace(/_/g, '')] || '/assets/printer-p1s.svg';
+}
+
+export function checkScaleZLimit(zMm, maxZMm) {
+  const z = Number(zMm);
+  const maxZ = Number(maxZMm);
+  const validMax = Number.isFinite(maxZ) && maxZ > 0 ? maxZ : null;
+  if (!validMax || !Number.isFinite(z) || z <= 0) {
+    return { exceeds: false, maxZMm: validMax, overByMm: 0, fitFactor: 1 };
+  }
+  const over = z - validMax;
+  if (over <= 1e-6) {
+    return { exceeds: false, maxZMm: validMax, overByMm: 0, fitFactor: 1 };
+  }
+  return {
+    exceeds: true,
+    maxZMm: validMax,
+    overByMm: Math.round(over * 100) / 100,
+    fitFactor: Math.max(0.01, validMax / z),
+  };
+}
 
 export function isAmsSlotLabel(raw) {
   return AMS_SLOT_LABEL_RE.test(String(raw || '').trim());

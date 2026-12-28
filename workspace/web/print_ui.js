@@ -24,6 +24,7 @@ import {
 import {
   bedPreheatPresets,
   groupAmsTraysByUnit,
+  printerAssetForModel,
   shouldGroupAmsTrays,
 } from './shared/printer_ui_helpers.js';
 
@@ -850,7 +851,7 @@ export function createPrintUI(ctx) {
 
   function renderMainPrintView(el) {
     const pl = printCtx.plate || {};
-    const pr = printCtx.printer || { name: 'P1S', asset: 'printer-p1s.png', capabilities: {} };
+    const pr = printCtx.printer || { name: 'P1S', model: 'P1S', capabilities: {} };
     const st = printCtx.status || {};
     const sum = printCtx.slice_summary;
     const pre = printCtx.pre_slice || {};
@@ -1031,7 +1032,7 @@ export function createPrintUI(ctx) {
       <div class="pd-hw-grid">
         <div class="pd-hw-card ${isBooting || isBusy || isAmsBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} clickable" id="pd-printer-card" title="${multiPrinter ? 'Switch printer or open dashboard' : 'Open printer dashboard'}">
           <div class="pd-hw-top">
-            <img class="pd-hw-img" src="/assets/${esc(pr.asset || 'printer-p1s.png')}" alt="${esc(pr.name)}" />
+            <img class="pd-hw-img" src="${esc(printerAssetForModel(pr.model))}" alt="${esc(pr.name)}" />
             <div class="pd-hw-meta">
               <strong>${esc(pr.name)}${amsOffline ? ' <span class="pd-ams-warn-tag">⚠ AMS</span>' : ''}</strong>
               <span class="${isCheckingStatus ? '' : (isBooting || isBusy || isAmsBusy || amsOffline ? 'warn' : (isOffline ? 'err' : 'ok'))}">${printerSubLine}</span>
@@ -1927,7 +1928,7 @@ export function createPrintUI(ctx) {
                 : '';
               return `
                 <div class="pd-tray-card pd-pr-card ${isSelected ? 'editing' : ''}" data-pr-card="${esc(p.id)}" role="button" tabindex="0">
-                  <img class="pd-hw-img" src="/assets/${esc(p.asset || 'printer-p1s.png')}" alt="" />
+                  <img class="pd-hw-img" src="${esc(printerAssetForModel(p.model))}" alt="" />
                   <div class="pd-tray-info">
                     <div class="pd-pr-name-row">
                       <strong>${esc(p.name)}</strong>

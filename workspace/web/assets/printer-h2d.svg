@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <!-- Bambu Lab H2S / H2D / H2D Pro / H2C: wide dual-nozzle enclosed H-series chamber -->
+  <!-- Wide enclosed H-series chassis -->
+  <rect x="11" y="18" width="98" height="86" rx="7.5" fill="#1e2738" stroke="#94a3b8" stroke-width="2.4"/>
+  <!-- Top glass lid & status touchscreen -->
+  <line x1="17" y1="24" x2="103" y2="24" stroke="#cbd5e1" stroke-width="1.6" stroke-linecap="round" opacity="0.65"/>
+  <rect x="74" y="28" width="27" height="7.5" rx="2.2" fill="#0f172a" stroke="#3da5ff" stroke-width="1.5"/>
+  <circle cx="21" cy="31.5" r="2.2" fill="#38bdf8"/>
+  <!-- Wide front glass chamber -->
+  <rect x="18" y="40" width="84" height="57" rx="4.5" fill="#0f141e" stroke="#475569" stroke-width="1.8"/>
+  <!-- Heavy H-series gantry rail -->
+  <line x1="22" y1="53" x2="98" y2="53" stroke="#64748b" stroke-width="2.8"/>
+  <!-- Dual-nozzle toolhead -->
+  <rect x="45" y="45" width="30" height="18" rx="3.5" fill="#283449" stroke="#e2e8f0" stroke-width="1.8"/>
+  <line x1="60" y1="47" x2="60" y2="61" stroke="#475569" stroke-width="1.4"/>
+  <circle cx="53" cy="52" r="2" fill="#3da5ff"/>
+  <circle cx="67" cy="52" r="2" fill="#38bdf8"/>
+  <!-- Dual nozzles -->
+  <path d="M50 63 L53 69 L56 63 Z" fill="#cbd5e1"/>
+  <path d="M64 63 L67 69 L70 63 Z" fill="#cbd5e1"/>
+  <!-- Wide H-series build plate -->
+  <rect x="26" y="83" width="68" height="5" rx="1.8" fill="#334155" stroke="#94a3b8" stroke-width="1.5"/>
+  <rect x="52" y="88" width="16" height="6" rx="1.5" fill="#263144"/>
+  <!-- Feet -->
+  <rect x="17" y="104" width="14" height="4" rx="2" fill="#475569"/>
+  <rect x="89" y="104" width="14" height="4" rx="2" fill="#475569"/>
+</svg>

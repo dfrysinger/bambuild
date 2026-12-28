@@ -59,6 +59,10 @@ import {
   pickSubRegionAtTri,
 } from '../workspace/web/three/mesh_subparts.js';
 import { sanitizeRichHtml } from '../workspace/web/project_details.js';
+import {
+  printerAssetForModel,
+  checkScaleZLimit,
+} from '../workspace/web/shared/printer_ui_helpers.js';
 
 // 1. shared/utils.js — escaping & sanitization
 {
@@ -1316,6 +1320,102 @@ import { sanitizeRichHtml } from '../workspace/web/project_details.js';
   const enqSnippet = appSrc.slice(enqIdx, enqIdx + 350);
   assert.ok(enqIdx > 0);
   assert.equal((enqSnippet.match(/updateUndoRedoBtns\(\)/g) || []).length, 2);
+}
+
+// 18. Slice F2: All-fleet printer SVG silhouettes, Z-height scale guard, & incremental dashboard DOM patching
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+
+  // 18a. printerAssetForModel across all 16 Bambu Lab models (+ raw label variations & fallback)
+  const expectedFleetAssets = [
+    ['A1_MINI', '/assets/printer-a1-mini.svg'],
+    ['A1 mini', '/assets/printer-a1-mini.svg'],
+    ['Bambu Lab A1 mini 0.4 nozzle', '/assets/printer-a1-mini.svg'],
+    ['A1', '/assets/printer-a1.svg'],
+    ['A2L', '/assets/printer-a1.svg'],
+    ['P1P', '/assets/printer-p1s.svg'],
+    ['P1S', '/assets/printer-p1s.svg'],
+    ['P2S', '/assets/printer-p1s.svg'],
+    ['P3C', '/assets/printer-p3c.svg'],
+    ['X1', '/assets/printer-x1c.svg'],
+    ['X1C', '/assets/printer-x1c.svg'],
+    ['Bambu Lab X1 Carbon', '/assets/printer-x1c.svg'],
+    ['X1E', '/assets/printer-x1c.svg'],
+    ['X2D', '/assets/printer-x1c.svg'],
+    ['H2S', '/assets/printer-h2d.svg'],
+    ['H2D', '/assets/printer-h2d.svg'],
+    ['H2D_PRO', '/assets/printer-h2d.svg'],
+    ['H2D Pro', '/assets/printer-h2d.svg'],
+    ['H2C', '/assets/printer-h2d.svg'],
+    ['H3C', '/assets/printer-h3c.svg'],
+    ['', '/assets/printer-p1s.svg'],
+    [null, '/assets/printer-p1s.svg'],
+    ['Unknown Future Model', '/assets/printer-p1s.svg'],
+  ];
+  const seenAssets = new Set();
+  for (const [model, expected] of expectedFleetAssets) {
+    const got = printerAssetForModel(model);
+    assert.equal(got, expected, `printerAssetForModel(${JSON.stringify(model)}) expected ${expected}, got ${got}`);
+    seenAssets.add(got);
+  }
+  assert.equal(seenAssets.size, 7, 'All 7 printer silhouette SVG families must be covered');
+  for (const relAsset of seenAssets) {
+    assert.match(relAsset, /^\/assets\/printer-[a-z0-9-]+\.svg$/);
+    const fullPath = path.join(webDir, relAsset.replace(/^\//, ''));
+    assert.ok(fs.existsSync(fullPath), `Referenced printer silhouette SVG missing on disk: ${fullPath}`);
+    const svgText = fs.readFileSync(fullPath, 'utf8');
+    assert.match(svgText, /<svg\b[^>]*viewBox="0 0 120 120"/, `${relAsset} must contain valid <svg viewBox="0 0 120 120">`);
+    assert.match(svgText, /<\/svg>\s*$/, `${relAsset} must close </svg> cleanly`);
+  }
+
+  // 18b. checkScaleZLimit (below limit, exact limit, exceeding limit with exact fitFactor & overByMm, invalid inputs)
+  assert.deepEqual(checkScaleZLimit(120, 180), { exceeds: false, maxZMm: 180, overByMm: 0, fitFactor: 1 });
+  assert.deepEqual(checkScaleZLimit(180, 180), { exceeds: false, maxZMm: 180, overByMm: 0, fitFactor: 1 });
+  assert.deepEqual(checkScaleZLimit(250, 250), { exceeds: false, maxZMm: 250, overByMm: 0, fitFactor: 1 });
+
+  const overA1m = checkScaleZLimit(200, 180);
+  assert.equal(overA1m.exceeds, true);
+  assert.equal(overA1m.maxZMm, 180);
+  assert.equal(overA1m.overByMm, 20);
+  assert.ok(Math.abs(overA1m.fitFactor - 0.9) < 1e-9);
+
+  const overP1s = checkScaleZLimit(275.5, 250);
+  assert.equal(overP1s.exceeds, true);
+  assert.equal(overP1s.maxZMm, 250);
+  assert.equal(overP1s.overByMm, 25.5);
+  assert.ok(Math.abs(overP1s.fitFactor - (250 / 275.5)) < 1e-9);
+  // Applying fitFactor brings height cleanly within limit
+  assert.equal(checkScaleZLimit(275.5 * overP1s.fitFactor, 250).exceeds, false);
+
+  assert.deepEqual(checkScaleZLimit(200, null), { exceeds: false, maxZMm: null, overByMm: 0, fitFactor: 1 });
+  assert.deepEqual(checkScaleZLimit(0, 250), { exceeds: false, maxZMm: 250, overByMm: 0, fitFactor: 1 });
+
+  // 18c. Static checks: dashboard_ui.js incremental DOM patching & printerAssetForModel wiring, plate_canvas_tools.js Z guard
+  const dashSrc = fs.readFileSync(path.join(webDir, 'dashboard_ui.js'), 'utf8');
+  assert.match(dashSrc, /\bconst renderTopoKey\s*=/, 'dashboard_ui.js must compute renderTopoKey');
+  assert.match(dashSrc, /if\s*\(renderedTopoKey === renderTopoKey && el\.querySelector\('\.db-shell'\)\)/, 'dashboard_ui.js must patch DOM in place when renderTopoKey is unchanged');
+  assert.match(dashSrc, /renderedTopoKey\s*=\s*renderTopoKey;/, 'dashboard_ui.js must record renderedTopoKey after full render');
+  for (const liveKey of [
+    'status-dot', 'head-state', 'prog-pct', 'prog-fill', 'layer', 'remaining', 'eta',
+    'temp-nozzle-now', 'temp-nozzle-tgt', 'temp-bed-now', 'temp-bed-tgt',
+    'temp-chamber-now', 'temp-chamber-tgt', 'light-btn', 'speed-btn', 'plug-sub',
+    'ams-temp', 'ams-humidity', 'tray-sub',
+  ]) {
+    assert.ok(dashSrc.includes(`data-db-live="${liveKey}"`), `dashboard_ui.js missing data-db-live="${liveKey}" hook`);
+  }
+  assert.match(dashSrc, /\bprinterAssetForModel\(pr\.model\)/);
+
+  const printSrc = fs.readFileSync(path.join(webDir, 'print_ui.js'), 'utf8');
+  assert.match(printSrc, /\bprinterAssetForModel\(pr\.model\)/);
+  assert.match(printSrc, /\bprinterAssetForModel\(p\.model\)/);
+
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  assert.match(appSrc, /\bprinterAssetForModel\(/);
+
+  const toolsSrc = fs.readFileSync(path.join(webDir, 'plate_canvas_tools.js'), 'utf8');
+  assert.match(toolsSrc, /\bcheckScaleZLimit\(/);
+  assert.match(toolsSrc, /id="scale-fit-z"/);
+  assert.match(toolsSrc, /Exceeds Z limit/);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

@@ -26,6 +26,7 @@ import {
   showToast as toast,
 } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
+import { printerAssetForModel } from './shared/printer_ui_helpers.js';
 import {
   CACHE_SCHEMA_VER,
   blobCache,
@@ -4351,7 +4352,7 @@ function renderSidebarPrinters() {
       const sub = [model, bed].filter(Boolean).join(' · ');
       listEl.innerHTML = `<div class="sb-printer-picker">`
         + `<button type="button" class="sb-printer-pick-btn" id="btn-sb-printer-picker" title="Switch active printer">`
-        + `<span class="sb-pr-left"><span class="db-status-dot off"></span><span class="sb-pr-stack"><span class="sb-pr-name">${escHtml(model || state.selected_printer_id)}</span>${sub ? `<span class="sb-pr-sub">${escHtml(sub)}</span>` : ''}</span></span>`
+        + `<span class="sb-pr-left"><img class="sb-pr-avatar" src="${escHtml(printerAssetForModel(model))}" alt="" /><span class="db-status-dot off"></span><span class="sb-pr-stack"><span class="sb-pr-name">${escHtml(model || state.selected_printer_id)}</span>${sub ? `<span class="sb-pr-sub">${escHtml(sub)}</span>` : ''}</span></span>`
         + `<span class="sb-pr-right"><span class="sb-chev-dd" aria-hidden="true">▾</span></span>`
         + `</button>`
         + `<button type="button" class="sb-pr-dash-btn" id="btn-sb-printer-dash" title="Open Printer Dashboard" aria-label="Open Printer Dashboard">`
@@ -4388,7 +4389,7 @@ function renderSidebarPrinters() {
 
   listEl.innerHTML = `<div class="sb-printer-picker">`
     + `<button type="button" class="sb-printer-pick-btn" id="btn-sb-printer-picker" title="Switch active printer (${safeName})">`
-    + `<span class="sb-pr-left"><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-stack"><span class="sb-pr-name">${safeName}</span>${subParts ? `<span class="sb-pr-sub">${escHtml(subParts)}</span>` : ''}</span></span>`
+    + `<span class="sb-pr-left"><img class="sb-pr-avatar" src="${escHtml(printerAssetForModel(activePr.model))}" alt="" /><span class="db-status-dot ${safeCls}"></span><span class="sb-pr-stack"><span class="sb-pr-name">${safeName}</span>${subParts ? `<span class="sb-pr-sub">${escHtml(subParts)}</span>` : ''}</span></span>`
     + `<span class="sb-pr-right">${countBadge}<span class="sb-chev-dd" aria-hidden="true">▾</span></span>`
     + `</button>`
     + `<button type="button" class="sb-pr-dash-btn" id="btn-sb-printer-dash" data-dash-printer="${encodeURIComponent(activePr.id)}" title="Open ${safeName} Dashboard" aria-label="Open ${safeName} Dashboard">`

@@ -3,6 +3,7 @@
 // multi-part bulk chip actions, and bed violation bar + 3D violation highlights.
 import { escHtml as escapeHtml, safeCssColor } from './shared/utils.js';
 import { radialSnapStepDeg, snapAngleDeg } from './shared/cad_coords.js';
+import { checkScaleZLimit } from './shared/printer_ui_helpers.js';
 import { apiPost } from './shared/api.js';
 
 export function createPlateCanvasTools(opts) {
@@ -635,6 +636,13 @@ export function createPlateCanvasTools(opts) {
     return { w: Math.max(0.1, bb[3] - bb[0]), d: Math.max(0.1, bb[4] - bb[1]), h: Math.max(0.1, bb[5] - bb[2]) };
   }
 
+  function getMaxZMm() {
+    const st = getState?.();
+    const meta = getPrintMeta?.();
+    const v = Number(st?.max_z_mm ?? meta?.max_z_mm ?? 0);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  }
+
   function formatDimInput(v) {
     if (!Number.isFinite(v)) return '';
     return v >= 100 ? v.toFixed(1) : v.toFixed(1);
@@ -688,6 +696,19 @@ export function createPlateCanvasTools(opts) {
         metaEl.textContent = `X ${pctX}% · Y ${pctY}% · Z ${pctZ}%`;
       }
     }
+
+    const zLimit = scaleBaseDims ? checkScaleZLimit(scaleBaseDims.h * scaleZ, getMaxZMm()) : { exceeds: false };
+    dock.querySelector('#scale-dim-h-wrap')?.classList.toggle('is-z-warn', zLimit.exceeds);
+    dock.querySelector('#scale-dim-h-field')?.classList.toggle('is-z-warn', zLimit.exceeds);
+    const zWarnEl = dock.querySelector('#scale-z-warn');
+    if (zWarnEl) {
+      zWarnEl.classList.toggle('hidden', !zLimit.exceeds);
+      if (zLimit.exceeds) {
+        const zWarnTxt = dock.querySelector('#scale-z-warn-txt');
+        if (zWarnTxt) zWarnTxt.textContent = `Exceeds Z limit (${Math.round(zLimit.maxZMm)}mm)`;
+      }
+    }
+
     const resetBtn = dock.querySelector('#scale-reset');
     if (resetBtn) resetBtn.classList.toggle('hidden', isScaleIdentity());
 
@@ -818,9 +839,9 @@ export function createPlateCanvasTools(opts) {
             <span>mm</span>
           </div>
         </label>
-        <label class="scale-dim-field">
+        <label class="scale-dim-field" id="scale-dim-h-field">
           <span class="scale-dim-lbl"><span>Z · H</span><em id="scale-pct-h">${Math.round(scaleZ * 100)}%</em></span>
-          <div class="scale-dim-inp-wrap">
+          <div class="scale-dim-inp-wrap" id="scale-dim-h-wrap">
             <input type="number" id="scale-dim-h" class="scale-dim-inp" inputmode="decimal" step="0.1" min="0.5" value="${hVal}" aria-label="Height in mm" />
             <span>mm</span>
           </div>
@@ -829,6 +850,10 @@ export function createPlateCanvasTools(opts) {
           ${lockSvg}
           <span>${scaleUniform ? 'Lock' : 'Free'}</span>
         </button>
+      </div>
+      <div class="scale-z-warn hidden" id="scale-z-warn" role="alert">
+        <span class="scale-z-warn-txt" id="scale-z-warn-txt"></span>
+        <button class="scale-fitz-btn" id="scale-fit-z" type="button">Fit Z</button>
       </div>` : ''}
       ${scaleUniform ? `
       <div class="scale-slider-row">
@@ -851,6 +876,24 @@ export function createPlateCanvasTools(opts) {
     dock.querySelector('#scale-back').onclick = () => closeScaleDock(true, { revert: true });
     dock.querySelector('#scale-close').onclick = () => closeScaleDock(false, { revert: true });
     dock.querySelector('#scale-reset').onclick = () => setScalePctLive(100);
+    const fitZBtn = dock.querySelector('#scale-fit-z');
+    if (fitZBtn) {
+      fitZBtn.onclick = () => {
+        if (!scaleBaseDims) return;
+        const maxZ = getMaxZMm();
+        const zChk = checkScaleZLimit(scaleBaseDims.h * scaleZ, maxZ);
+        if (!zChk.exceeds || !maxZ) return;
+        const targetFactor = Math.max(0.05, Math.min(20.0, scaleZ * zChk.fitFactor));
+        if (scaleUniform) {
+          scaleX = targetFactor;
+          scaleY = targetFactor;
+          scaleZ = targetFactor;
+        } else {
+          scaleZ = targetFactor;
+        }
+        applyLiveScalePreview();
+      };
+    }
     const lockBtn = dock.querySelector('#scale-lock');
     if (lockBtn) {
       lockBtn.onclick = () => {
