@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BamBuild — 3D printing, reimagined.</title>
+  <meta name="description" content="Build, inspect, and print by hand or by prompt. Full Bambu Lab 16-printer fleet control, native .3mf studio, slicer inspector, and 45.2% leaner MCP server in one browser." />
+  <meta property="og:title" content="BamBuild — 3D printing, reimagined." />
+  <meta property="og:description" content="Build, inspect, and print by hand or by prompt. Full Bambu Lab fleet control in one browser." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="shots/view-sliced.webp" />
+  <meta name="theme-color" content="#ededee" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Red+Hat+Mono:wght@400;500&family=Schibsted+Grotesk:wght@400..700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Sticky Architectural Navigation -->
+  <header class="nav" id="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="BamBuild home">
+        <svg class="brand-mark" width="26" height="26" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="4" y="4" width="56" height="56" rx="14" fill="#1a1815" />
+          <path d="M14 40 L32 50 L50 40 L32 30 Z" fill="#2a2723" stroke="#7c7770" stroke-width="1.8" stroke-linejoin="round" />
+          <path d="M20 34 L32 41 L44 34 L32 27 Z" fill="#00994d" fill-opacity="0.38" stroke="#00b85c" stroke-width="2" stroke-linejoin="round" />
+          <path d="M20 27 L32 34 L44 27 L32 20 Z" fill="#00994d" stroke="#00b85c" stroke-width="2" stroke-linejoin="round" />
+          <path d="M29 12 H35 L32 18 Z" fill="#fbfaf8" />
+          <circle cx="32" cy="27" r="2.2" fill="#fbfaf8" />
+        </svg>
+        <span class="brand-name">BamBuild</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#views">Views</a>
+        <a href="#fleet">Fleet</a>
+        <a href="#agents">Agents</a>
+        <a href="#film">Film</a>
+        <a href="#install">Install</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn-pill btn-ghost" href="https://github.com/dfrysinger/bambuild" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a class="btn-pill btn-dark" href="#install">Install</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero Section -->
+    <section class="hero" id="top">
+      <div class="hero-grid-bg" aria-hidden="true"></div>
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="eyebrow-pill">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span class="mono">OPEN-SOURCE · 16 BAMBU LAB PRINTERS · BROWSER + MCP</span>
+          </div>
+          <h1 class="hero-title">3D printing, reimagined.</h1>
+          <p class="hero-sub">
+            Build, inspect, and print by hand or by prompt. Full Bambu Lab fleet control in one browser.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn-pill btn-dark btn-lg" href="#install">Get BamBuild</a>
+            <a class="btn-pill btn-tile btn-lg" href="#film">
+              <svg width="13" height="13" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                <path d="M2.5 1.75L10.25 6L2.5 10.25V1.75Z" />
+              </svg>
+              <span>Watch launch film</span>
+            </a>
+            <a class="btn-pill btn-link btn-lg" href="https://github.com/dfrysinger/bambuild" target="_blank" rel="noopener noreferrer">
+              Source on GitHub
+              <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Hero Interactive Curtain Stage -->
+        <div class="curtain-shell">
+          <div
+            class="curtain-stage"
+            id="hero-curtain"
+            style="--split: 46%;"
+            aria-label="Interactive comparison between BamBuild Model 3D and Sliced Toolpaths"
+          >
+            <img
+              class="curtain-img curtain-base"
+              src="shots/view-model.webp"
+              width="1920"
+              height="1200"
+              alt="BamBuild Model 3D viewport displaying a black and cyan radial PCB baseplate on a Smooth PEI Plate"
+              decoding="async"
+              fetchpriority="high"
+            />
+            <img
+              class="curtain-img curtain-overlay"
+              src="shots/view-sliced.webp"
+              width="1920"
+              height="1200"
+              alt="BamBuild Sliced Toolpaths viewport showing layer 35 orange outer walls, teal top-surface extrusion lines, purple prime tower, and Auto-Fix collision alert"
+              decoding="async"
+              fetchpriority="high"
+            />
+
+            <div class="curtain-pill curtain-pill-left" id="curtain-label-left">
+              <span class="pill-dot pill-dot-cool" aria-hidden="true"></span>
+              <span>Model 3D</span>
+            </div>
+            <div class="curtain-pill curtain-pill-right" id="curtain-label-right">
+              <span class="pill-dot pill-dot-emerald" aria-hidden="true"></span>
+              <span>Sliced Toolpaths · L35</span>
+            </div>
+
+            <div class="curtain-laser" aria-hidden="true"></div>
+            <button
+              type="button"
+              class="curtain-handle"
+              id="hero-curtain-handle"
+              role="slider"
+              aria-label="Drag to compare Model 3D and Sliced Toolpaths"
+              aria-valuemin="4"
+              aria-valuemax="96"
+              aria-valuenow="46"
+              aria-valuetext="46% Model 3D, 54% Sliced Toolpaths"
+            >
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M7.5 6L3.5 10L7.5 14M12.5 6L16.5 10L12.5 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="stage-meta">
+            <span class="mono">DRAG OR PRESS ← / → TO SCRUB LIVE VIEWPORT</span>
+            <span class="mono stage-meta-right">PIXEL-ALIGNED · 1920×1200 RETINA CAPTURE</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 1: Launch Film -->
+    <section class="chapter" id="film">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">01 · LAUNCH FILM</div>
+          <h2 class="chapter-title">See it in motion.</h2>
+          <p class="chapter-sub">
+            From raw 3MF assembly to toolpath scrubbing, live collision Auto-Fix, multicolor filament assignment, and multi-printer control.
+          </p>
+        </div>
+
+        <div class="theater-card">
+          <div class="theater-frame">
+            <video
+              id="launch-video"
+              playsinline
+              muted
+              loop
+              controls
+              preload="metadata"
+              poster="shots/video-poster.webp"
+            >
+              <source src="media/bambuild-launch.mp4" type="video/mp4" />
+              <source src="media/bambuild-launch.webm" type="video/webm" />
+            </video>
+          </div>
+          <div class="theater-footer">
+            <p class="theater-caption">
+              Rendered deterministically at 60 fps from live BamBuild views via <code>scripts/render_promo_video.mjs</code>.
+            </p>
+            <a class="inline-download mono" href="media/bambuild-launch.mp4" download>
+              Download 1080p MP4 ↓
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 2: Six Views, One Browser (Kelvin Curtain Wipe) -->
+    <section class="chapter" id="views">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">02 · WORKSPACE STUDIO</div>
+          <h2 class="chapter-title">Six views, one browser.</h2>
+        </div>
+
+        <div class="views-bar">
+          <div class="views-tabs" role="tablist" aria-label="BamBuild workspace views" id="views-tabs">
+            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-view="0">Model 3D</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="1">Sliced Toolpaths</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="2">Slicer Settings</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="3">Assembly 3D</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="4">Multicolor AMS</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="5">Fleet Dashboard</button>
+          </div>
+          <p class="views-desc" id="views-desc" aria-live="polite">
+            Inspect multi-material .3mf meshes on true-scale Bambu build plates with live keepout zones.
+          </p>
+        </div>
+
+        <div class="views-stage-shell">
+          <div class="views-stage" id="views-stage" style="--wipe: 100%;">
+            <img
+              class="views-img views-underlay"
+              id="views-underlay"
+              src="shots/view-model.webp"
+              width="1920"
+              height="1200"
+              alt=""
+              aria-hidden="true"
+            />
+            <img
+              class="views-img views-current"
+              id="views-current"
+              src="shots/view-model.webp"
+              width="1920"
+              height="1200"
+              alt="BamBuild Model 3D view"
+            />
+            <div class="views-laser" id="views-laser" aria-hidden="true"></div>
+            <div class="views-hud-badge mono" id="views-badge">01 / 06 · MODEL 3D</div>
+          </div>
+
+          <div class="stage-meta">
+            <span class="mono">SELECT ANY VIEW OR USE ← / → KEYS</span>
+            <button type="button" class="cycle-toggle mono" id="views-cycle-toggle" aria-pressed="true">
+              <span class="cycle-dot" aria-hidden="true"></span>
+              <span id="views-cycle-label">AUTO-WIPE ON</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 3: All 16 Bambu Lab Printers Scoreboard -->
+    <section class="chapter" id="fleet">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">03 · HARDWARE CAPABILITY MATRIX</div>
+          <h2 class="chapter-title">All 16 Bambu Lab printers. One source of truth.</h2>
+          <p class="chapter-sub">
+            Exact build envelopes, front-left cutter exclusion zones, thermal safety limits, AMS rack topologies, and camera protocols — driven directly from <code>bambu_core/printer_specs.py</code>.
+          </p>
+        </div>
+
+        <div class="fleet-grid">
+          <!-- Left: Live Animated Blueprint + Telemetry Bars -->
+          <div class="fleet-stage tile-card" aria-live="polite">
+            <div class="fleet-stage-head">
+              <div class="fleet-icon-box">
+                <img id="fleet-svg" src="assets/printer-h2d.svg" width="60" height="60" alt="Bambu Lab H2D silhouette" />
+              </div>
+              <div class="fleet-identity">
+                <div class="fleet-name-row">
+                  <h3 class="fleet-model-name" id="fleet-model-name">Bambu Lab H2D</h3>
+                  <span class="fleet-tag mono" id="fleet-series-tag">H-SERIES</span>
+                </div>
+                <div class="fleet-badges" id="fleet-badges"></div>
+              </div>
+            </div>
+
+            <!-- Proportional SVG Build-Plate Blueprint -->
+            <div class="blueprint-box">
+              <div class="blueprint-top mono">
+                <span>BUILD PLATE BLUEPRINT · 1:1 SCALE VS 350×320 MAX</span>
+                <span id="bp-area-label">112,000 mm²</span>
+              </div>
+              <svg
+                class="blueprint-svg"
+                id="fleet-blueprint"
+                viewBox="0 0 420 310"
+                role="img"
+                aria-label="Proportional build plate blueprint for selected printer"
+              >
+                <defs>
+                  <pattern id="bp-grid" width="20" height="20" patternUnits="userSpaceOnUse">
+                    <path d="M 20 0 L 0 0 0 20" fill="none" stroke="rgba(26,24,21,0.06)" stroke-width="1" />
+                  </pattern>
+                  <pattern id="bp-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                    <line x1="0" y1="0" x2="0" y2="8" stroke="#c85a17" stroke-width="2" stroke-opacity="0.7" />
+                  </pattern>
+                </defs>
+
+                <!-- Max 350x320 reference envelope (0.76 px/mm -> 266 x 243.2 px, origin at x=42, y_bottom=274) -->
+                <rect x="42" y="30.8" width="266" height="243.2" rx="4" fill="url(#bp-grid)" stroke="rgba(26,24,21,0.16)" stroke-dasharray="4 4" stroke-width="1.2" />
+                <text x="314" y="42" class="bp-ref-text">350×320 max</text>
+
+                <!-- Active Printer Build Plate (morphs smoothly) -->
+                <rect id="bp-plate" class="bp-morph" x="42" y="30.8" width="266" height="243.2" rx="4" />
+                <!-- Build plate front tab indicator -->
+                <rect id="bp-tab" class="bp-morph" x="145" y="274" width="60" height="7" rx="2" />
+
+                <!-- Front-left Cutter Exclusion Zone (18x28mm on P1P/P1S/X1/X1C/X1E) -->
+                <g id="bp-exclude-group" class="bp-exclude is-hidden">
+                  <rect id="bp-exclude-rect" x="42" y="252.7" width="13.7" height="21.3" rx="1.5" fill="url(#bp-hatch)" stroke="#c85a17" stroke-width="1.4" />
+                  <line x1="56" y1="263" x2="70" y2="263" stroke="#c85a17" stroke-width="1.1" />
+                  <circle cx="70" cy="263" r="2.3" fill="#c85a17" />
+                  <text x="76" y="266.5" class="bp-warn-text">18×28 mm cutter keepout</text>
+                </g>
+
+                <!-- Zero exclusion callout -->
+                <g id="bp-clear-group" class="bp-clear">
+                  <circle cx="52" cy="262" r="3" fill="#00994d" />
+                  <text x="61" y="265.5" class="bp-ok-text">0 mm exclusion · full usable bed</text>
+                </g>
+
+                <!-- Origin crosshair (0,0) -->
+                <circle cx="42" cy="274" r="3" fill="#1a1815" />
+                <text x="20" y="290" class="bp-axis-text">0,0</text>
+
+                <!-- Live Dimension Labels -->
+                <text id="bp-dim-x" x="175" y="22" text-anchor="middle" class="bp-dim-text">X · 350 mm</text>
+                <text id="bp-dim-y" x="320" y="154" class="bp-dim-text">Y · 320 mm</text>
+                <text id="bp-dim-z" x="320" y="174" class="bp-z-text">Z · 325 mm</text>
+              </svg>
+            </div>
+
+            <!-- 4 Smooth Telemetry Comparison Bars -->
+            <div class="telemetry-bars">
+              <div class="tbar-row">
+                <div class="tbar-head">
+                  <span class="tbar-label">Build Area</span>
+                  <span class="tbar-val mono" id="bar-area-val">112,000 mm²</span>
+                </div>
+                <div class="tbar-track"><div class="tbar-fill tbar-emerald" id="bar-area-fill" style="width: 100%;"></div></div>
+              </div>
+
+              <div class="tbar-row">
+                <div class="tbar-head">
+                  <span class="tbar-label">Max Z Height</span>
+                  <span class="tbar-val mono" id="bar-z-val">325 mm</span>
+                </div>
+                <div class="tbar-track"><div class="tbar-fill tbar-emerald" id="bar-z-fill" style="width: 95.6%;"></div></div>
+              </div>
+
+              <div class="tbar-row">
+                <div class="tbar-head">
+                  <span class="tbar-label">Max Nozzle Temp</span>
+                  <span class="tbar-val mono" id="bar-nozzle-val">350 °C</span>
+                </div>
+                <div class="tbar-track"><div class="tbar-fill tbar-amber" id="bar-nozzle-fill" style="width: 100%;"></div></div>
+              </div>
+
+              <div class="tbar-row">
+                <div class="tbar-head">
+                  <span class="tbar-label">Max Bed Temp</span>
+                  <span class="tbar-val mono" id="bar-bed-val">120 °C</span>
+                </div>
+                <div class="tbar-track"><div class="tbar-fill tbar-amber" id="bar-bed-fill" style="width: 100%;"></div></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Clickable 16-Printer Matrix -->
+          <div class="fleet-table-card tile-card">
+            <div class="fleet-table-head mono" aria-hidden="true">
+              <span>MODEL</span>
+              <span>ENVELOPE (MM)</span>
+              <span>NOZ / BED</span>
+              <span>KEEPOUT</span>
+              <span>CAM</span>
+            </div>
+            <div class="fleet-rows" id="fleet-rows" role="listbox" aria-label="Select a Bambu Lab printer model"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 4: 45.2% Smaller MCP Surface + Interactive Agent Terminal -->
+    <section class="chapter" id="agents">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">04 · BUILT FOR AI AGENTS</div>
+          <h2 class="chapter-title"><span class="accent">45.2%</span> smaller MCP surface.</h2>
+          <p class="chapter-sub">
+            25 consolidated fleet-first tools dispatch in-process over localhost HTTP — keeping agent context windows lean without losing a single geometric, slicing, or printer control capability.
+          </p>
+        </div>
+
+        <!-- Kelvin-style SVG Pad-Matrix Visual -->
+        <div class="pad-card tile-card">
+          <div class="pad-rows">
+            <div class="pad-row">
+              <div class="pad-row-meta">
+                <div class="pad-row-title">
+                  <span class="pad-dot pad-dot-emerald" aria-hidden="true"></span>
+                  <strong>BamBuild MCP</strong>
+                  <span class="pad-delta mono">−45.2% SCHEMA</span>
+                </div>
+                <div class="pad-row-stats mono">22.5 KB · 25 fleet-first tools · in-process HTTP</div>
+              </div>
+              <div class="pad-matrix" id="pad-matrix-bambuild" aria-label="22.5 KB out of 42 KB scale"></div>
+            </div>
+
+            <div class="pad-row">
+              <div class="pad-row-meta">
+                <div class="pad-row-title">
+                  <span class="pad-dot pad-dot-muted" aria-hidden="true"></span>
+                  <strong>Legacy Wrapper</strong>
+                </div>
+                <div class="pad-row-stats mono">41.1 KB · 37 tools · subprocess-per-call</div>
+              </div>
+              <div class="pad-matrix" id="pad-matrix-legacy" aria-label="41.1 KB out of 42 KB scale"></div>
+            </div>
+          </div>
+
+          <div class="stat-strip">
+            <div class="stat-cell">
+              <div class="stat-num mono">0 ms</div>
+              <div class="stat-label">Subprocess overhead</div>
+              <div class="stat-note">In-process HTTP dispatch for workspace &amp; fleet</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-num mono">14</div>
+              <div class="stat-label">Deterministic arch guards</div>
+              <div class="stat-note">CI fitness functions blocking contract drift</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-num mono">177</div>
+              <div class="stat-label">Automated tests</div>
+              <div class="stat-note">Python, Node ES modules &amp; hygiene checks</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Agent Task Palette -->
+        <div class="agent-palette">
+          <div class="agent-tabs" role="tablist" aria-label="Agent workflow examples" id="agent-tabs">
+            <button type="button" class="agent-tab is-active" role="tab" aria-selected="true" data-task="0">Mate &amp; Hinge</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-task="1">Retarget P1S → A1 mini</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-task="2">Validate &amp; Slice</button>
+            <button type="button" class="agent-tab" role="tab" aria-selected="false" data-task="3">Dual-Nozzle Fleet Print</button>
+          </div>
+
+          <div class="console-card">
+            <div class="console-header">
+              <div class="console-title-wrap">
+                <span class="console-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="console-title mono" id="agent-task-summary">Mate planar faces with bolt-hole keying &amp; swing 1-DOF hinge</span>
+              </div>
+              <button type="button" class="copy-btn mono" id="copy-agent-btn">Copy snippet</button>
+            </div>
+
+            <div class="console-grid">
+              <div class="console-pane">
+                <div class="console-pane-label mono">BAMBUILD-MCP · TOOL CALL</div>
+                <pre class="console-pre"><code id="agent-mcp-code"></code></pre>
+              </div>
+              <div class="console-pane console-pane-stack">
+                <div class="console-subpane">
+                  <div class="console-pane-label mono">EQUIVALENT CLI · AGENTCTL</div>
+                  <pre class="console-pre"><code id="agent-cli-code"></code></pre>
+                </div>
+                <div class="console-subpane">
+                  <div class="console-pane-label mono">STRUCTURED OUTPUT · JSON</div>
+                  <pre class="console-pre console-pre-out"><code id="agent-out-code"></code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 5: Native .3mf. Zero Lock-In. -->
+    <section class="chapter" id="open">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">05 · OPEN ARCHITECTURE</div>
+          <h2 class="chapter-title">Native .3mf. Zero lock-in.</h2>
+          <p class="chapter-sub">
+            Your files stay standard Bambu Studio archives, your fleet can be exercised without touching hot hardware, and every control boundary fails closed.
+          </p>
+        </div>
+
+        <div class="card-grid-3">
+          <article class="arch-card tile-card">
+            <div class="arch-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <path d="M12 3L21 8V16L12 21L3 16V8L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                <path d="M12 12L21 8M12 12L3 8M12 12V21" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h3>Bidirectional Bambu Studio <code>.3mf</code></h3>
+            <p>
+              Reads and writes native <code>&lt;assemble&gt;</code> poses, rigid groups, hidden sub-parts, and 555 schema-driven settings reconciled directly against Bambu Studio's own profiles.
+            </p>
+            <div class="arch-meta mono">ROUND-TRIP SAFE · ZERO PROPRIETARY FORMATS</div>
+          </article>
+
+          <article class="arch-card tile-card">
+            <div class="arch-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="4" width="18" height="14" rx="2.5" stroke="currentColor" stroke-width="1.6" />
+                <path d="M7 20H17M12 18V20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                <path d="M7 11H10L11.5 8.5L13.5 13.5L15 11H17" stroke="#00994d" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h3>Full Virtual Fleet Simulator</h3>
+            <p>
+              Test A1 mini, X1C, H2D, P3C (7-slot), and H3C (9-slot) end-to-end with simulated MQTT telemetry, FTPS uploads, multi-angle cameras, and thermal faults using <code>bin/sim-farm</code>.
+            </p>
+            <div class="arch-meta mono">BIN/SIM-FARM · FIRMWARE WIRE PARITY</div>
+          </article>
+
+          <article class="arch-card tile-card">
+            <div class="arch-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                <path d="M12 3L19.5 6V11.8C19.5 16.4 16.3 19.9 12 21.2C7.7 19.9 4.5 16.4 4.5 11.8V6L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+                <path d="M9 12L11.1 14.1L15.4 9.8" stroke="#00994d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h3>Fail-Closed Hardware Safety</h3>
+            <p>
+              Dual-nozzle and active chamber cooldown gates before cutting power, negative-temperature rejection, CSRF and host-path sandboxing, and strict <code>0o600</code> credential storage.
+            </p>
+            <div class="arch-meta mono">VERIFIED BEFORE CLAIMING SUCCESS</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <div class="container"><div class="chapter-rule" aria-hidden="true"></div></div>
+
+    <!-- Chapter 6: Quick Install + FAQ -->
+    <section class="chapter" id="install">
+      <div class="container">
+        <div class="chapter-head">
+          <div class="chapter-eyebrow mono">06 · QUICK INSTALL</div>
+          <h2 class="chapter-title">Up and running in one command.</h2>
+          <p class="chapter-sub">
+            Zero frontend build step. Clone the repo, run the idempotent installer, and open <code>http://127.0.0.1:8012</code>.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-card tile-card">
+            <div class="install-card-head">
+              <div>
+                <h3>Install BamBuild</h3>
+                <p>Creates an isolated Python venv, installs requirements, and wires optional macOS LaunchAgents.</p>
+              </div>
+              <button type="button" class="copy-btn copy-btn-light mono" data-copy-target="install-cmd">Copy</button>
+            </div>
+            <pre class="code-box"><code id="install-cmd">git clone https://github.com/dfrysinger/bambuild.git &amp;&amp; \
+  cd bambuild &amp;&amp; ./scripts/install.sh</code></pre>
+            <div class="install-foot mono">
+              <span>No physical printer handy? Launch a 5-printer virtual farm: <code>./bin/sim-farm</code></span>
+            </div>
+          </div>
+
+          <div class="install-card tile-card">
+            <div class="install-card-head">
+              <div>
+                <h3>Connect to Claude Code, Codex, or Antigravity</h3>
+                <p>Zero extra dependencies — pure Python 3 stdlib MCP stdio server.</p>
+              </div>
+              <button type="button" class="copy-btn copy-btn-light mono" data-copy-target="mcp-config">Copy</button>
+            </div>
+            <pre class="code-box"><code id="mcp-config">{
+  "mcpServers": {
+    "bambuild": {
+      "command": "/path/to/bambuild/bambuild-mcp"
+    }
+  }
+}</code></pre>
+            <div class="install-foot mono">
+              <span>Exposes 25 fleet-first tools with inline image inspection for multimodal agents.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- FAQ -->
+        <div class="faq-block" id="faq">
+          <div class="faq-header">
+            <div class="chapter-eyebrow mono">FAQ</div>
+            <h3 class="faq-title">Common questions</h3>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>Which Bambu Lab printers and AMS configurations are supported?</summary>
+              <p>
+                All 16 Bambu Lab models are modeled from a single capability registry in <code>bambu_core/printer_specs.py</code>: A1 mini, A1, A2L, P1P, P1S, P2S, P3C, X1, X1C, X1E, X2D, H2S, H2D, H2D Pro, H2C, and H3C — including multi-AMS 4-slot stacks (A1–D4), AMS 2 Pro, AMS-HT, P3C 7-slot AMS 3P, and H3C 9-slot AMS 3H.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>Does BamBuild require Developer Mode or modify Bambu Studio?</summary>
+              <p>
+                No. BamBuild never patches, hooks, or impersonates Bambu software. In cloud mode with Developer Mode off, it drives the official signed Bambu Studio app and reads status through a separate read-only Bambu Cloud MQTT listener using your own account token. LAN-mode printers can also connect directly over TLS MQTT, FTPS, and LAN cameras (<code>:6000</code> TLS JPEG / <code>:322</code> RTSPS).
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>How does BamBuild protect real hardware during automated runs?</summary>
+              <p>
+                Safety checks fail closed. Smart-plug power-off waits until every hotend (left, right, and multi-nozzle arrays) and active chamber heater drops below safe thresholds; negative or out-of-range temperatures are rejected; every print action supports <code>--dry-run</code>; and mutating actions capture structured evidence bundles with screen and telemetry verification.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can I test the workspace and MCP tools without connecting a physical printer?</summary>
+              <p>
+                Yes. Run <code>./bin/sim-farm</code> to spin up simulated A1 mini, X1C, H2D, P3C, and H3C printers with realistic MQTT state, FTPS job uploads, virtual AMS spools, camera feeds, and injectable thermal faults.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>What license is BamBuild released under?</summary>
+              <p>
+                BamBuild is open source under the MIT License. It is an independent community project and is not affiliated with or endorsed by Bambu Lab.
+              </p>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-left">
+        <span class="brand-name">BamBuild</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span class="footer-note">MIT License · Not affiliated with or endorsed by Bambu Lab.</span>
+      </div>
+      <div class="footer-links mono">
+        <a href="https://github.com/dfrysinger/bambuild" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/dfrysinger/bambuild/actions" target="_blank" rel="noopener noreferrer">CI</a>
+        <a href="#top">Top ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

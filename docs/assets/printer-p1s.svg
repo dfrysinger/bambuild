@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <!-- Bambu Lab P1P / P1S / P2S: enclosed CoreXY -->
+  <!-- Outer dark enclosure -->
+  <rect x="20" y="18" width="80" height="86" rx="7" fill="#1e2636" stroke="#64748b" stroke-width="2.4"/>
+  <!-- Top glass lid accent -->
+  <line x1="25" y1="24" x2="95" y2="24" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" opacity="0.7"/>
+  <!-- Upper control strip + compact LCD -->
+  <rect x="26" y="28" width="22" height="7" rx="2" fill="#0f172a" stroke="#3da5ff" stroke-width="1.4"/>
+  <circle cx="91" cy="31.5" r="2" fill="#34d399"/>
+  <!-- Front glass door -->
+  <rect x="26" y="39" width="68" height="58" rx="4" fill="#101520" stroke="#475569" stroke-width="1.8"/>
+  <!-- Door handle -->
+  <line x1="89" y1="58" x2="89" y2="74" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round"/>
+  <!-- CoreXY gantry rail + toolhead inside -->
+  <line x1="30" y1="53" x2="90" y2="53" stroke="#475569" stroke-width="2.4"/>
+  <rect x="52" y="47" width="16" height="17" rx="3" fill="#283346" stroke="#cbd5e1" stroke-width="1.8"/>
+  <path d="M57 64 L60 69 L63 64 Z" fill="#94a3b8"/>
+  <!-- Internal build plate -->
+  <rect x="35" y="83" width="50" height="4.5" rx="1.5" fill="#334155" stroke="#94a3b8" stroke-width="1.4"/>
+  <rect x="55" y="87.5" width="10" height="7" rx="1.5" fill="#263144"/>
+  <!-- Feet -->
+  <rect x="25" y="104" width="12" height="4" rx="2" fill="#475569"/>
+  <rect x="83" y="104" width="12" height="4" rx="2" fill="#475569"/>
+</svg>

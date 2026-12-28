@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1a1815"/>
+  <!-- Isometric build plate -->
+  <path d="M14 40 L32 50 L50 40 L32 30 Z" fill="#2a2723" stroke="#6b665f" stroke-width="1.6" stroke-linejoin="round"/>
+  <!-- Extruded architectural layers in Bambu Filament Emerald -->
+  <path d="M20 34 L32 41 L44 34 L32 27 Z" fill="#00994d" fill-opacity="0.35" stroke="#00b85c" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M20 27 L32 34 L44 27 L32 20 Z" fill="#00994d" stroke="#00b85c" stroke-width="1.8" stroke-linejoin="round"/>
+  <!-- Precision nozzle reticle -->
+  <path d="M29 12 H35 L32 18 Z" fill="#fbfaf8"/>
+  <circle cx="32" cy="27" r="2.2" fill="#fbfaf8"/>
+</svg>
