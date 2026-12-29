@@ -12,7 +12,7 @@ import plistlib
 import re
 import threading
 
-from bambu_core import bambu_profiles, printer_specs
+from bambu_core import bambu_profiles, printer_specs, slicer_engines
 from bambu_core.bambu_profiles import (  # noqa: F401
     BED_TYPES,
     DEFAULT_APP_PATH,
@@ -171,10 +171,17 @@ _HELP_MEDIA_EXTS = (
 
 def _tooltip_images_dir(app_path=None):
     ap = app_path if app_path is not None else (os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH)
-    if not ap:
-        return None
-    d = os.path.join(ap, "Contents", "Resources", "tooltip", "images")
-    return d if os.path.isdir(d) else None
+    cands = []
+    if ap:
+        cands.append(os.path.join(ap, "Contents", "Resources", "tooltip", "images"))
+    # Fall back to BambuStudio tooltip media for OrcaSlicer/custom forks that omit tooltip images
+    bs_ap = os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH
+    if bs_ap and bs_ap != ap:
+        cands.append(os.path.join(bs_ap, "Contents", "Resources", "tooltip", "images"))
+    for d in cands:
+        if os.path.isdir(d):
+            return d
+    return None
 
 
 def resolve_help_media_path(key, app_path=None):
@@ -214,10 +221,10 @@ def _list_help_media_keys(app_path=None):
     return keys
 
 
-def scan_installed_studio(app_path=None):
-    """Inspect installed BambuStudio profiles & version using the shared SSOT profile loader."""
+def scan_installed_studio(app_path=None, profiles_dir=None):
+    """Inspect installed slicer (BambuStudio, OrcaSlicer, or custom fork) profiles & version."""
     ap = app_path if app_path is not None else (os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH)
-    bbl_root = bambu_system_profile_dir(app_path=app_path)
+    bbl_root = profiles_dir if (profiles_dir and os.path.isdir(profiles_dir)) else bambu_system_profile_dir(app_path=app_path)
     if not bbl_root:
         return {
             "installed": False,
@@ -292,9 +299,9 @@ def scan_installed_studio(app_path=None):
     return info
 
 
-def list_process_presets(printer_model=None, nozzle_mm=None, app_path=None):
+def list_process_presets(printer_model=None, nozzle_mm=None, app_path=None, profiles_dir=None):
     """Return sorted list of selectable process presets filtered for the active printer & nozzle."""
-    bundle = scan_installed_studio(app_path=app_path)
+    bundle = scan_installed_studio(app_path=app_path, profiles_dir=profiles_dir)
     profs = bundle.get("process_profiles") or {}
     if not profs:
         return []
@@ -324,7 +331,7 @@ def list_process_presets(printer_model=None, nozzle_mm=None, app_path=None):
                 continue
         elif p_noz != noz_str:
             continue
-        resolved = resolve_process_preset(name, app_path=app_path)
+        resolved = resolve_process_preset(name, app_path=(profiles_dir or app_path))
         lh = resolved.get("layer_height") or ""
         short_lbl = re.sub(r"\s*@BBL.*$", "", name).strip()
         out.append({
@@ -335,6 +342,10 @@ def list_process_presets(printer_model=None, nozzle_mm=None, app_path=None):
             "printer_tag": p_tag,
         })
     out.sort(key=lambda x: (float(x["layer_height"]) if re.fullmatch(r"\d+(?:\.\d+)?", x["layer_height"]) else 9.9, x["label"]))
+    # If an OrcaSlicer / custom fork doesn't bundle presets for a brand-new Bambu printer model (e.g. P3C/H3C),
+    # fall back cleanly to Bambu Studio's bundled presets for that printer so the Preset picker stays usable.
+    if not out and (app_path is not None or profiles_dir is not None):
+        return list_process_presets(printer_model=printer_model, nozzle_mm=nozzle_mm, app_path=None, profiles_dir=None)
     return out
 
 
@@ -374,10 +385,22 @@ def reconcile_schema(
     scope=None,
     extra_project_cfg=None,
     app_path=None,
+    slicer_engine=None,
 ):
     """Build the reconciled, version-aware, hardware-aware slicer schema for UI and LLM/MCP."""
     base = load_base_schema()
-    bundle = scan_installed_studio(app_path=app_path)
+    eng = None
+    profiles_dir = None
+    eff_app_path = app_path
+    if app_path is None:
+        try:
+            eng = slicer_engines.get_slicer_engine(slicer_engine)
+        except ValueError:
+            eng = slicer_engines.get_slicer_engine(slicer_engines.DEFAULT_ENGINE_ID)
+        if eng["id"] != slicer_engines.DEFAULT_ENGINE_ID:
+            eff_app_path = eng.get("app_path")
+            profiles_dir = eng.get("profiles_dir")
+    bundle = scan_installed_studio(app_path=eff_app_path, profiles_dir=profiles_dir)
     installed = bool(bundle.get("installed"))
     supported = bundle.get("supported_keys") or set()
 
@@ -433,10 +456,14 @@ def reconcile_schema(
                 f["help_media"] = "/api/slicer/help-media/%s" % k
             fields_out.append(f)
 
+    all_engines = slicer_engines.list_slicer_engines(include_unavailable=False)
+    active_eng = eng or next((e for e in all_engines if e["id"] == slicer_engines.DEFAULT_ENGINE_ID), None)
     return {
         "ok": True,
         "schema_version": base.get("schema_version", 1),
-        "studio_version": bundle.get("version") or base.get("generated_from_studio_version"),
+        "studio_version": (active_eng.get("version") if active_eng else None) or bundle.get("version") or base.get("generated_from_studio_version"),
+        "slicer_engine": active_eng,
+        "slicer_engines": all_engines,
         "installed_detected": installed,
         "printer_model": model_u,
         "nozzle_mm": str(nozzle_mm or "0.4"),
@@ -449,7 +476,7 @@ def reconcile_schema(
         },
         "tabs": base.get("tabs") or [],
         "plate_scoped_keys": [k for k in (base.get("plate_scoped_keys") or []) if k != "first_layer_print_sequence"],
-        "presets": list_process_presets(printer_model=model_u, nozzle_mm=nozzle_mm, app_path=app_path),
+        "presets": list_process_presets(printer_model=model_u, nozzle_mm=nozzle_mm, app_path=eff_app_path, profiles_dir=profiles_dir),
         "field_count": len(fields_out),
         "fields": fields_out,
     }

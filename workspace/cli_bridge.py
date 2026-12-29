@@ -511,6 +511,29 @@ def register_workspace_subcommands(wsub):
     p.add_argument("--plate-id")
     p.add_argument("--printer-id")
     p.add_argument("--scope", choices=["project", "plate", "object", "part"])
+    p.add_argument("--slicer-engine", help="optional slicer engine id (e.g. bambu_studio, orca_slicer, or custom fork id)")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("slicer-engines", help="list available slicer engines (Bambu Studio, OrcaSlicer, and custom forks)")
+    p.add_argument("--all", action="store_true", help="include unavailable/uninstalled engines")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("slicer-select", help="select the active slicer engine (e.g. bambu_studio, orca_slicer, or a custom fork)")
+    p.add_argument("engine_id", help="slicer engine id from `slicer-engines`")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("slicer-add", help="register a custom slicer build or OrcaSlicer fork so users can select it in Settings")
+    p.add_argument("--id", required=True, help="unique lowercase slug (e.g. orca-fine-layers)")
+    p.add_argument("--name", required=True, help="display name shown in the Slicer Picker UI")
+    p.add_argument("--app-path", help="macOS .app bundle path (e.g. /Applications/OrcaSlicer-FineLayers.app)")
+    p.add_argument("--binary", help="explicit CLI binary path (inferred from --app-path if omitted)")
+    p.add_argument("--profiles-dir", help="optional BBL system profiles directory")
+    p.add_argument("--family", choices=["bambu", "orca"], help="slicer family (auto-inferred if omitted)")
+    p.add_argument("--notes", default="", help="short description of what this fork/build adds")
+    p.add_argument("--port", type=int)
+
+    p = plsub.add_parser("slicer-remove", help="remove a custom slicer engine from slicers.json")
+    p.add_argument("engine_id", help="custom slicer engine id to remove")
     p.add_argument("--port", type=int)
 
     p = plsub.add_parser("settings-state", help="read full 4-tier effective settings cascade (Preset -> Project -> Plate -> Object -> Part) and child overrides")
@@ -764,7 +787,7 @@ def _dry_run_allowed_workspace(a):
     if wcmd == "plate":
         return a.pl_cmd in (
             "list", "meta", "violations", "layer-gcode",
-            "settings", "settings-schema", "settings-state",
+            "settings", "settings-schema", "settings-state", "slicer-engines",
             "duplicate",
         )
     if wcmd == "pins":
@@ -1363,8 +1386,26 @@ def _handle_workspace_impl(a):
                 port=port,
             )
         if pc == "settings-schema":
-            q = _qs({"plate_id": a.plate_id, "printer_id": a.printer_id, "scope": a.scope})
+            q = _qs({"plate_id": a.plate_id, "printer_id": a.printer_id, "scope": a.scope, "slicer_engine": a.slicer_engine})
             return _call_json("GET", "/api/slicer/schema" + q, port=port)
+        if pc == "slicer-engines":
+            q = _qs({"all": "1" if a.all else None})
+            return _call_json("GET", "/api/slicer/engines" + q, port=port)
+        if pc == "slicer-select":
+            return _call_json("POST", "/api/slicer/engine", {"engine_id": a.engine_id}, port=port)
+        if pc == "slicer-add":
+            body = {
+                "id": a.id,
+                "name": a.name,
+                "app_path": a.app_path,
+                "binary": a.binary,
+                "profiles_dir": a.profiles_dir,
+                "family": a.family,
+                "notes": a.notes,
+            }
+            return _call_json("POST", "/api/slicer/engines", body, port=port)
+        if pc == "slicer-remove":
+            return _call_json("DELETE", "/api/slicer/engines/" + urllib.parse.quote(str(a.engine_id), safe=""), port=port)
         if pc == "settings-state":
             q = _qs({"plate_id": a.plate_id, "object_id": a.object_id, "part_id": a.part_id})
             return _call_json("GET", "/api/slicer/state" + q, port=port)

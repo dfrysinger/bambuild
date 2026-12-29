@@ -89,7 +89,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let openTempOpt = null; // null | 'nozzle' | 'nozzle_right' | 'bed' | 'chamber'
   let animateTempOpt = null;
   let jogStepMm = 1;
-  let openDryUnitId = null; // number | null
+  let openDryUnitId = null; // number | 'bed' | null
   let dryDraft = { temp_c: 55, duration_h: 8, rotate_tray: true };
   let amsSelectUnitKey = null; // null | unit group key (checkbox multi-select for Load / Unload)
   let amsBatchSelected = new Set();
@@ -977,7 +977,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         ? (st.plug_state === 'OFF' ? 'off' : 'offline')
         : (active ? (paused ? 'paused' : 'printing') : (st.state === 'FINISH' ? 'finish' : (st.state === 'FAILED' ? 'failed' : 'idle'))));
     const camIds = camAngles.map((c) => c.id).join(',');
-    const amsDryKey = `${amsUnitsList.map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
+    const amsDryKey = `${amsUnitsList.map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.can_bed_dry ? 1 : 0}|${st?.ams_dry_transport || ''}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
     const amsStructureKey = `${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}:${t.in_hotend === true ? 1 : (t.in_hotend === false ? 0 : 'x')}`).join(',')}`;
     const batchSelKey = `${amsSelectUnitKey || ''}:${[...amsBatchSelected].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
     const dryUiKey = `${openDryUnitId ?? ''}:${dryDraft.temp_c}:${dryDraft.duration_h}:${dryDraft.rotate_tray ? 1 : 0}`;
@@ -1259,6 +1259,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const renderDryerPanelHtml = (unit) => {
       const maxC = Number(unit.max_dry_temp_c || 65);
       const isDryingNow = Number(unit.dry_time || 0) > 0;
+      const viaGcode = st?.ams_dry_transport === 'gcode_print';
       const curTemp = Math.max(45, Math.min(maxC, Number(dryDraft.temp_c || 55)));
       const curHrs = Math.max(1, Math.min(48, Number(dryDraft.duration_h || 8)));
       const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
@@ -1269,7 +1270,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               <strong>${esc(amsUnitLabel(unit))} Dryer</strong>
               <small>${isDryingNow
                 ? `Active · ${fmtMinutes(unit.dry_time)} remaining · ${unit.temp != null ? `${Math.round(unit.temp)}°C` : ''}${unit.humidity_pct != null ? ` · ${Math.round(unit.humidity_pct)}% RH` : ''}`
-                : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}`}</small>
+                : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}${viaGcode ? ' · via post-print G-code' : ''}`}</small>
             </div>
             <button type="button" class="db-dry-close" data-dry-toggle="${unit.id}" aria-label="Close dryer panel">✕</button>
           </div>
@@ -1303,6 +1304,47 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             ` : ''}
             <button type="button" class="db-btn db-btn-primary" data-dry-start="${unit.id}" ${busyAction || active ? 'disabled' : ''}>
               ${isDryingNow ? 'Update Dryer' : `Start Drying (${curTemp}°C · ${curHrs}h)`}
+            </button>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderBedDryPanelHtml = () => {
+      const maxC = Math.min(90, Number(pr.capabilities?.max_bed_temp_c || 100));
+      const curTemp = Math.max(40, Math.min(maxC, Number(dryDraft.temp_c || 55)));
+      const curHrs = Math.max(1, Math.min(24, Number(dryDraft.duration_h || 6)));
+      const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
+      return `
+        <div class="db-dry-panel">
+          <div class="db-dry-head">
+            <div>
+              <strong>Heatbed Chamber Dry</strong>
+              <small>Zero-extrusion G-code hold · Place spool on empty bed</small>
+            </div>
+            <button type="button" class="db-dry-close" data-bed-dry-toggle="1" aria-label="Close bed dryer panel">✕</button>
+          </div>
+          <div class="pg-chips db-dry-presets">
+            ${availPresets.map((p) => `
+              <button type="button" class="pg-chip ${curTemp === Number(p.temp_c) && curHrs === Number(p.duration_h) ? 'on' : ''}"
+                      data-dry-preset="${p.temp_c}:${p.duration_h}">
+                ${esc(p.label)} ${p.temp_c}°·${p.duration_h}h
+              </button>
+            `).join('')}
+          </div>
+          <div class="db-dry-inputs">
+            <label class="db-num-field">
+              <span>Bed (°C)</span>
+              <input type="number" id="db-dry-temp" min="40" max="${maxC}" step="1" value="${curTemp}" />
+            </label>
+            <label class="db-num-field">
+              <span>Duration (h)</span>
+              <input type="number" id="db-dry-hours" min="1" max="24" step="1" value="${curHrs}" />
+            </label>
+          </div>
+          <div class="db-dry-actions">
+            <button type="button" class="db-btn db-btn-primary" data-bed-dry-start="1" ${busyAction || active ? 'disabled' : ''}>
+              Start Bed Dry (${curTemp}°C · ${curHrs}h)
             </button>
           </div>
         </div>
@@ -1602,6 +1644,20 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 </div>
               ` : ''}
               ${amsUnitsHtml}
+              ${st?.connected && !active && st?.can_bed_dry && !amsUnitsList.some((u) => u.can_dry) ? `
+                <div class="db-ams-unit db-divider-top">
+                  <div class="db-ams-unit-hdr-row">
+                    <div class="db-ams-unit-hdr-left">
+                      <span class="db-ams-unit-hdr">Chamber Bed Drying</span>
+                      <span class="db-ams-unit-meta">Dry spool on build plate</span>
+                    </div>
+                    <div class="db-ams-unit-acts">
+                      <button type="button" class="db-chip-act ${openDryUnitId === 'bed' ? 'active' : ''}" data-bed-dry-toggle="1">Dry</button>
+                    </div>
+                  </div>
+                  ${openDryUnitId === 'bed' ? renderBedDryPanelHtml() : ''}
+                </div>
+              ` : ''}
             </section>
 
             <!-- Tier 2: Rarely-Changed Print Presets (Video & Auto Power-Off) + Mains Power -->
@@ -2067,6 +2123,23 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       btn.addEventListener('click', () => {
         const uid = Number(btn.dataset.dryStop);
         runControl('ams_dry', { ams_id: uid, start: false }, 'AMS drying stopped');
+      });
+    });
+
+    el.querySelectorAll('[data-bed-dry-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openDryUnitId = openDryUnitId === 'bed' ? null : 'bed';
+        render();
+      });
+    });
+
+    el.querySelectorAll('[data-bed-dry-start]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const t = Number(el.querySelector('#db-dry-temp')?.value || dryDraft.temp_c || 55);
+        const h = Number(el.querySelector('#db-dry-hours')?.value || dryDraft.duration_h || 6);
+        dryDraft = { ...dryDraft, temp_c: t, duration_h: h };
+        openDryUnitId = null;
+        runControl('bed_dry', { start: true, temp_c: t, duration_h: h }, `Bed drying started (${t}°C · ${h}h)`);
       });
     });
 

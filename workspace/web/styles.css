@@ -4927,6 +4927,25 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   padding: 8px 10px 7px; border-bottom: 1px solid var(--border);
   background: var(--panel);
 }
+.ss-engine-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%;
+}
+.ss-eng-lbl {
+  flex: none; font-size: 11px; font-weight: 700; color: var(--muted);
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+.ss-select.ss-engine-sel {
+  flex: 1 1 auto; min-width: 0; max-width: none;
+  padding: 4px 7px; height: 27px; font-size: 12px;
+}
+.ss-eng-badge {
+  flex: none; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+  padding: 2px 6px; border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.3);
+}
+.ss-eng-badge.orca {
+  background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.42);
+}
 .ss-top-row {
   display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%;
 }

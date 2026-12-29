@@ -857,11 +857,16 @@ class Handler(BaseHTTPRequestHandler):
             except (KeyError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
+        if p == "/api/slicer/engines":
+            inc_unavail = (qs.get("all", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+            self._send_json(200, hub.list_slicer_engines(include_unavailable=inc_unavail))
+            return
         if p == "/api/slicer/schema":
             pl_id = (qs.get("plate_id", [""])[0] or None)
             pr_id = (qs.get("printer_id", [""])[0] or None)
             sc_q = (qs.get("scope", [""])[0] or "").strip() or None
-            self._send_json(200, hub.get_slicer_schema(plate_id=pl_id, printer_id=pr_id, scope=sc_q))
+            eng_q = (qs.get("slicer_engine", [""])[0] or "").strip() or None
+            self._send_json(200, hub.get_slicer_schema(plate_id=pl_id, printer_id=pr_id, scope=sc_q, slicer_engine=eng_q))
             return
         if p.startswith("/api/slicer/help-media/"):
             from workspace import slicer_catalog as _sc
@@ -1234,6 +1239,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("dry_run is not supported for /api/slicer/preset")
                 self._send_json(200, hub.apply_slicer_preset(body))
                 return
+            if p == "/api/slicer/engine":
+                body = self._read_json()
+                self._send_json(200, hub.set_slicer_engine((body or {}).get("engine_id") or (body or {}).get("slicer_engine")))
+                return
+            if p == "/api/slicer/engines":
+                body = self._read_json()
+                self._send_json(200, hub.add_slicer_engine(body))
+                return
             if p == "/api/plates/duplicate":
                 self._send_json(200, hub.plate_edit("duplicate", self._read_json()))
                 return
@@ -1565,6 +1578,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/projects/recent":
                 body = self._read_json()
                 self._send_json(200, hub.remove_recent_project(body.get("path")))
+                return
+            if u.path.startswith("/api/slicer/engines/"):
+                eng_id = urllib.parse.unquote(u.path[len("/api/slicer/engines/"):]).strip()
+                self._send_json(200, hub.remove_slicer_engine(eng_id))
                 return
             if u.path == "/api/project/aux":
                 body = self._read_json()

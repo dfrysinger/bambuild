@@ -117,8 +117,16 @@ def bambu_system_profile_dir(app_path=None):
     with `~/.config/BambuStudio/system/BBL` and `/Applications/BambuStudio.app/.../BBL` fallback.
     """
     if app_path is not None:
-        c = os.path.join(app_path, "Contents", "Resources", "profiles", "BBL")
-        return c if os.path.isdir(c) else None
+        cands_explicit = [
+            app_path if (os.path.isdir(app_path) and os.path.isdir(os.path.join(app_path, "process"))) else None,
+            os.path.join(app_path, "Contents", "Resources", "profiles", "BBL"),
+            os.path.join(app_path, "resources", "profiles", "BBL"),
+            os.path.join(app_path, "profiles", "BBL"),
+        ]
+        for c in cands_explicit:
+            if c and os.path.isdir(c):
+                return c
+        return None
     ap = os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH
     cands = [
         os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),

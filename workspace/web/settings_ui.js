@@ -692,6 +692,7 @@ export function createSettingsUI({
     const preFetchState = getState();
     const plId = activePlateId();
     const prId = activePrinterId();
+    const engId = String(preFetchState?.slicer_engine || 'bambu_studio');
     const sel = selectedObj();
     if (!plId) {
       slicerState = null;
@@ -699,7 +700,7 @@ export function createSettingsUI({
       return;
     }
 
-    const nextKey = `${prId || ''}|${plId}`;
+    const nextKey = `${prId || ''}|${plId}|${engId}`;
     loading = true;
     try {
       const promises = [];
@@ -707,6 +708,7 @@ export function createSettingsUI({
         const qs = new URLSearchParams();
         if (plId) qs.set('plate_id', plId);
         if (prId) qs.set('printer_id', prId);
+        if (engId) qs.set('slicer_engine', engId);
         promises.push(apiGet(`/api/slicer/schema?${qs.toString()}`).then((d) => {
           if (d?.ok && seq === refreshSeq) {
             schema = d;
@@ -1468,6 +1470,31 @@ export function createSettingsUI({
       }
     }
 
+    // Row 0: Compact Slicer Engine Picker (Bambu Studio, OrcaSlicer, and custom forks)
+    const enginesList = Array.isArray(schema.slicer_engines) ? schema.slicer_engines : [];
+    const activeEngId = String(st?.slicer_engine || schema.slicer_engine?.id || 'bambu_studio');
+    const activeEng = enginesList.find((e) => e.id === activeEngId) || schema.slicer_engine || null;
+    let engineRowHtml = '';
+    if (enginesList.length) {
+      const engOptsHtml = enginesList.map((e) => {
+        const ver = e.version ? ` (${e.version})` : '';
+        return `<option value="${escHtml(e.id)}"${e.id === activeEngId ? ' selected' : ''}>${escHtml(`${e.name}${ver}`)}</option>`;
+      }).join('');
+      const badgeTxt = activeEng?.custom
+        ? 'Fork'
+        : (activeEng?.discovered ? 'Custom' : (activeEng?.family === 'orca' ? 'Orca' : ''));
+      const badgeHtml = badgeTxt
+        ? `<span class="ss-eng-badge${activeEng?.family === 'orca' ? ' orca' : ''}" title="${escHtml(activeEng?.notes || activeEng?.binary || '')}">${escHtml(badgeTxt)}</span>`
+        : '';
+      engineRowHtml = (
+        `<div class="ss-engine-row">`
+        + `<span class="ss-eng-lbl">Slicer</span>`
+        + `<select id="ss-engine-sel" class="ss-select ss-engine-sel" aria-label="Slicer engine" title="${escHtml(activeEng?.notes || 'Choose slicer engine')}">${engOptsHtml}</select>`
+        + badgeHtml
+        + `</div>`
+      );
+    }
+
     // Row 1: Compact merged Top Bar — Base Process Preset + Universal Search on one line
     let presetSelHtml = '';
     if (Array.isArray(schema.presets) && schema.presets.length) {
@@ -1538,6 +1565,7 @@ export function createSettingsUI({
 
     host.innerHTML = (
       `<div class="ss-sticky-top">`
+      + engineRowHtml
       + topBarHtml
       + scopeRowHtml
       + tabsBarHtml
@@ -1720,6 +1748,33 @@ export function createSettingsUI({
       advInp.onchange = () => {
         showAdvanced = Boolean(advInp.checked);
         render();
+      };
+    }
+
+    const engSel = host.querySelector('#ss-engine-sel');
+    if (engSel) {
+      engSel.onchange = async () => {
+        const nextEng = engSel.value;
+        engSel.disabled = true;
+        try {
+          const res = await apiPost('/api/slicer/engine', { engine_id: nextEng });
+          if (res?.state) {
+            recordHandledStateRev(res.state);
+            suppressWorkspaceRefresh = true;
+            try {
+              onStateUpdated?.(res.state);
+            } finally {
+              suppressWorkspaceRefresh = false;
+            }
+          }
+          await refresh({ forceSchema: true, scrollSnap: captureScrollState(host) });
+          const nm = res?.slicer_engine?.name || nextEng;
+          const vr = res?.slicer_engine?.version ? ` ${res.slicer_engine.version}` : '';
+          toast(`Slicer switched to ${nm}${vr}`, 1800);
+        } catch (err) {
+          toast(`Failed to switch slicer: ${err.message}`, 2400);
+          await refresh({ forceSchema: true });
+        }
       };
     }
 

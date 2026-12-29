@@ -55,6 +55,7 @@ from workspace import (
     threemf,
     video_recorder,
 )
+from bambu_core import slicer_engines
 from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
@@ -127,6 +128,7 @@ class WorkspaceHub:
             "palette": {},
             "note": "",
             "recovery_warning": None,
+            "slicer_engine": slicer_engines.DEFAULT_ENGINE_ID,
         }
         self.parsed_slice = None
         self.lint_report = None
@@ -1296,8 +1298,10 @@ class WorkspaceHub:
             prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
         except Exception:
             prof_paths = []
+        slicer_eng = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
         return print_pipeline.build_slice_key(
-            print_sig, pn, bed_type, False, skip_objs, prof_paths, printer_model=printer_model,
+            print_sig, pn, bed_type, False, skip_objs, prof_paths,
+            printer_model=printer_model, slicer_engine=slicer_eng,
         )
 
     def _ensure_plate_loaded(self, pl):
@@ -2713,11 +2717,97 @@ class WorkspaceHub:
             pr = {}
         return str((pr or {}).get("model") or "").strip()
 
-    def get_slicer_schema(self, plate_id=None, printer_id=None, scope=None):
+    def list_slicer_engines(self, include_unavailable=False):
+        """Return available slicer engines plus the currently selected engine ID."""
+        with self.lock:
+            active_id = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID)
+        engines = slicer_engines.list_slicer_engines(include_unavailable=include_unavailable)
+        if not any(e["id"] == active_id for e in engines):
+            active_id = slicer_engines.DEFAULT_ENGINE_ID
+        return {
+            "ok": True,
+            "active_engine_id": active_id,
+            "registry_path": slicer_engines.registry_path(),
+            "engines": engines,
+        }
+
+    def set_slicer_engine(self, engine_id):
+        """Switch active slicer engine (Bambu Studio, OrcaSlicer, or custom fork) and refresh cache hydration."""
+        eng = slicer_engines.get_slicer_engine(engine_id)
+        if not eng.get("available") and eng["id"] != slicer_engines.DEFAULT_ENGINE_ID:
+            raise ValueError("slicer engine %r is not installed at %s" % (eng["id"], eng.get("binary")))
+        with self.lock:
+            prev = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID)
+            self.state["slicer_engine"] = eng["id"]
+            if prev != eng["id"]:
+                active_id = self.state.get("active_plate_id")
+                for pl in self.plates:
+                    pl["_parsed_slice"] = None
+                    pl["_cached_gcode_path"] = None
+                    pl["_cached_cli_res"] = None
+                    pl["has_gcode"] = False
+                    if pl.get("id") == active_id:
+                        self.parsed_slice = None
+                        self.lint_report = None
+                        self.layer_cache = {}
+                        self._slice_3d_cache = None
+                        self.state["has_slice"] = False
+                    try:
+                        skey = self._default_slice_key_for_plate(pl)
+                        hit = self._lookup_disk_slice_cache(skey)
+                        if hit:
+                            cached_g, cached_meta = hit
+                            pl["_cached_gcode_path"] = cached_g
+                            pl["_cached_cli_res"] = cached_meta.get("cli")
+                            pl["has_gcode"] = True
+                            if pl.get("id") == active_id:
+                                self.state["has_slice"] = True
+                    except Exception:
+                        pass
+                self._bump_state_rev_locked()
+            snap = self.snapshot_state()
+        self._schedule_save_session()
+        self.broadcast("loaded", snap)
+        return {
+            "ok": True,
+            "slicer_engine": eng,
+            "engines": slicer_engines.list_slicer_engines(include_unavailable=False),
+            "state": snap,
+        }
+
+    def add_slicer_engine(self, spec):
+        """Register or update a custom slicer engine (OrcaSlicer fork or derivative) in slicers.json."""
+        eng = slicer_engines.upsert_slicer_engine(spec)
+        return {
+            "ok": True,
+            "slicer_engine": eng,
+            "registry_path": slicer_engines.registry_path(),
+            "engines": slicer_engines.list_slicer_engines(include_unavailable=False),
+        }
+
+    def remove_slicer_engine(self, engine_id):
+        """Remove a custom slicer engine; falls back to bambu_studio if it was active."""
+        res = slicer_engines.remove_slicer_engine(engine_id)
+        with self.lock:
+            if str(self.state.get("slicer_engine") or "") == res["removed"]:
+                self.state["slicer_engine"] = slicer_engines.DEFAULT_ENGINE_ID
+                self._bump_state_rev_locked()
+            snap = self.snapshot_state()
+        self._schedule_save_session()
+        self.broadcast("loaded", snap)
+        return {
+            "ok": True,
+            "removed": res["removed"],
+            "active_engine_id": snap.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID,
+            "engines": slicer_engines.list_slicer_engines(include_unavailable=False),
+        }
+
+    def get_slicer_schema(self, plate_id=None, printer_id=None, scope=None, slicer_engine=None):
         """Return version- & hardware-reconciled slicer schema + process presets for UI & MCP."""
         with self.lock:
             model = self._selected_printer_model_locked(printer_id) or "P1S"
             nozzle = str(self.state.get("nozzle_mm") or "0.4")
+            active_eng = str(slicer_engine or self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
             extra_cfg = None
             try:
                 sess, _ = self._ensure_plate_session_locked(plate_id)
@@ -2734,6 +2824,7 @@ class WorkspaceHub:
             nozzle_mm=nozzle,
             scope=scope,
             extra_project_cfg=extra_cfg,
+            slicer_engine=active_eng,
         )
 
     @staticmethod
@@ -4592,6 +4683,7 @@ class WorkspaceHub:
                     bed_mm=slice_req.get("bed_mm"),
                     exclude_mm=slice_req.get("exclude_mm"),
                     prime_tower=slice_req.get("prime_tower"),
+                    slicer_engine=slice_req.get("slicer_engine"),
                 )
             except gui_slicer.SlicerError as exc:
                 conflict = getattr(exc, "conflict", None)
@@ -4978,10 +5070,12 @@ class WorkspaceHub:
             parts = (mesh or {}).get("parts") or []
             pt_slice = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=tuple(bed_mm))
             client_mapping = body.get("mapping") or []
+            slicer_eng = str(body.get("slicer_engine") or self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
         mapping = client_mapping if client_mapping else self._derive_canonical_mapping(pl, parts, printer_id, mesh=mesh)
         prof_paths = self._resolve_profile_paths_for_mapping(mapping, printer_id, project_cfg=proj_cfg)
         skey = print_pipeline.build_slice_key(
-            print_sig, pn, bed_type, timelapse, skip_objs, prof_paths, printer_model=printer_model,
+            print_sig, pn, bed_type, timelapse, skip_objs, prof_paths,
+            printer_model=printer_model, slicer_engine=slicer_eng,
         )
         req = {
             "plate_id": pl_id,
@@ -4991,6 +5085,7 @@ class WorkspaceHub:
             "plate_num": pn,
             "bed_type": bed_type,
             "printer_model": printer_model,
+            "slicer_engine": slicer_eng,
             "bed_mm": bed_mm,
             "exclude_mm": excl_mm,
             "prime_tower": pt_slice,
@@ -5496,6 +5591,16 @@ class WorkspaceHub:
                 temp_c=body.get("temp_c", 55),
                 duration_h=body.get("duration_h", 8),
                 rotate_tray=bool(body.get("rotate_tray", False)),
+                dry_run=bool(body.get("dry_run", False)),
+            )
+        elif action == "bed_dry":
+            res = self.printer_mgr.bed_dry(
+                pr,
+                start=bool(body.get("start", True)),
+                temp_c=body.get("temp_c", 55),
+                duration_h=body.get("duration_h", 6),
+                fan_pct=body.get("fan_pct", 40),
+                dry_run=bool(body.get("dry_run", False)),
             )
         else:
             raise ValueError("unsupported control action: %r" % action)
@@ -5556,6 +5661,7 @@ class WorkspaceHub:
                         "plate_label": f"Plate {pn}",
                         "printer_id": printer_id,
                         "printer_model": str((pr or {}).get("model") or "").strip().upper(),
+                        "slicer_engine": str(body.get("slicer_engine") or self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip(),
                         "bed_mm": list(bed_mm),
                         "exclude_mm": list(excl_mm),
                         "prime_tower": pt_print,

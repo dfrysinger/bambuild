@@ -9,12 +9,14 @@ import json
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from bambu_core import drying_gcode
 from bambu_core.printer_specs import (  # noqa: F401
     AMS3H_UNIT_ID,
     AMS3P_UNIT_ID,
@@ -1127,6 +1129,14 @@ class PrinterManager:
             "total_layers": (live or {}).get("total_layers") if connected else None,
             "busy": busy,
             "drying": drying,
+            "ams_dry_transport": (
+                "lan_mqtt" if self._is_direct_lan(printer)
+                else ("gcode_print" if printer.get("bsgui_url") else "none")
+            ),
+            "can_bed_dry": bool(
+                drying_gcode.supports_bed_drying(printer.get("model"))
+                and (self._is_direct_lan(printer) or printer.get("bsgui_url"))
+            ),
             "plug_state": plug_state,
             "plug_power_w": plug_power_w,
             "plug_backend": plug_backend,
@@ -1524,27 +1534,133 @@ class PrinterManager:
         except cloud_lan.LanPrinterError as e:
             raise AdapterError("ams_control(%s) failed: %s" % (param, e))
 
-    def ams_dry(self, printer, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False):
+    def _dispatch_drying_3mf(self, printer, *, mode, temp_c, duration_h, start=True, ams_id=0, fan_pct=40, max_temp_c=None, dry_run=False):
+        """Generate a minimal zero-extrusion drying `.gcode.3mf` and dispatch via LAN or bsgui."""
+        dry_dir = os.path.join(tempfile.gettempdir(), "bambuild-drying")
+        os.makedirs(dry_dir, exist_ok=True)
+        fname = "bambuild_%s_%s_%dC_%dh.gcode.3mf" % (
+            re.sub(r"[^a-zA-Z0-9_-]+", "_", str(printer.get("id") or "printer")),
+            mode,
+            int(round(float(temp_c or 0))),
+            int(round(float(duration_h or 0))),
+        )
+        out_path = os.path.join(dry_dir, fname)
+        pkg = drying_gcode.build_drying_3mf(
+            out_path,
+            mode=mode,
+            printer_model=printer.get("model") or "P1S",
+            temp_c=temp_c,
+            duration_h=duration_h,
+            start=start,
+            ams_id=ams_id,
+            fan_pct=fan_pct,
+            max_temp_c=max_temp_c,
+        )
+        resp = self.send_print(
+            printer,
+            pkg["file"],
+            plate_num=1,
+            mapping_slots=[],
+            bed_leveling=False,
+            timelapse=False,
+            pre_sliced=True,
+            dry_run=bool(dry_run),
+        )
+        return pkg, resp
+
+    def ams_dry(self, printer, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, dry_run=False):
         st = self._require_not_busy(printer, "AMS drying")
-        if not self._is_direct_lan(printer):
-            raise AdapterError("AMS drying requires direct LAN printer connection")
         uid = int(ams_id)
         unit = next((u for u in (st.get("ams_units") or ()) if int(u.get("id", -1)) == uid), None)
-        if unit is None:
-            raise ValueError("AMS unit %d not found on printer" % uid)
-        max_c = int(unit.get("max_dry_temp_c") or 0)
-        if max_c <= 0:
-            raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
+        if self._is_direct_lan(printer):
+            if unit is None:
+                raise ValueError("AMS unit %d not found on printer" % uid)
+            max_c = int(unit.get("max_dry_temp_c") or 0)
+            if max_c <= 0:
+                raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
+            eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
+            eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
+            eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
+            if dry_run:
+                return {
+                    "ok": True, "method": "lan_mqtt", "dry_run": True,
+                    "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur,
+                }
+            try:
+                data = self._get_lan_client(printer).ams_drying(
+                    uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
+                )
+                return {
+                    "ok": True, "method": "lan_mqtt",
+                    "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data,
+                }
+            except cloud_lan.LanPrinterError as e:
+                raise AdapterError("AMS drying failed: %s" % e)
+
+        if not printer.get("bsgui_url"):
+            raise AdapterError("AMS drying requires direct LAN connection or bsgui_url for G-code fallback")
+        if unit is not None:
+            max_c = int(unit.get("max_dry_temp_c") or 0)
+            if max_c <= 0:
+                raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
+        else:
+            max_c = 65
         eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
         eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
-        eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
-        try:
-            data = self._get_lan_client(printer).ams_drying(
-                uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
-            )
-            return {"ok": True, "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data}
-        except cloud_lan.LanPrinterError as e:
-            raise AdapterError("AMS drying failed: %s" % e)
+        pkg, resp = self._dispatch_drying_3mf(
+            printer,
+            mode="ams_gcode",
+            temp_c=eff_temp,
+            duration_h=eff_dur,
+            start=bool(start),
+            ams_id=uid,
+            max_temp_c=max_c,
+            dry_run=dry_run,
+        )
+        return {
+            "ok": True,
+            "method": "gcode_print",
+            "experimental_gcode": True,
+            "dry_run": bool(dry_run),
+            "ams_id": uid,
+            "drying": bool(start),
+            "temp_c": pkg["temp_c"],
+            "duration_h": pkg["duration_h"],
+            "gcode_file": pkg["file"],
+            "response": resp,
+        }
+
+    def bed_dry(self, printer, start=True, temp_c=55, duration_h=6, fan_pct=40, dry_run=False):
+        """Start or stop enclosed heatbed filament drying via a minimal zero-extrusion `.gcode.3mf`."""
+        if not start:
+            if dry_run:
+                return {"ok": True, "method": "bed_dry", "dry_run": True, "drying": False}
+            return {"ok": True, "method": "bed_dry", "drying": False, "response": self.control_print(printer, "stop")}
+        self._require_not_busy(printer, "Heatbed drying")
+        if not drying_gcode.supports_bed_drying(printer.get("model")):
+            raise ValueError("Printer model %r does not have an enclosed chamber for heatbed drying" % (printer.get("model"),))
+        if not self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+            raise AdapterError("Heatbed drying requires direct LAN connection or bsgui_url")
+        pkg, resp = self._dispatch_drying_3mf(
+            printer,
+            mode="bed_dry",
+            temp_c=temp_c,
+            duration_h=duration_h,
+            start=True,
+            fan_pct=fan_pct,
+            dry_run=dry_run,
+        )
+        return {
+            "ok": True,
+            "method": "bed_dry",
+            "dry_run": bool(dry_run),
+            "drying": True,
+            "temp_c": pkg["temp_c"],
+            "duration_h": pkg["duration_h"],
+            "fan_pct": pkg["fan_pct"],
+            "gcode_file": pkg["file"],
+            "response": resp,
+        }
 
     def _camera_lock(self, printer_id, cam_id):
         key = (str(printer_id or ""), str(cam_id or "liveview"))

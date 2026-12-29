@@ -832,6 +832,10 @@ class ArchGuardsTest(unittest.TestCase):
                 "settings_schema": {"scope": "project"},
                 "settings_state": {"plate_id": "pl_1"},
                 "preset": {"preset_id": "0.20mm Standard @BBL X1C"},
+                "slicer_engines": {"include_unavailable": False},
+                "slicer_select": {"engine_id": "orca_slicer"},
+                "slicer_add": {"engine_id": "orca-fork", "name": "Orca Fork", "app_path": "/Applications/OrcaSlicer.app"},
+                "slicer_remove": {"engine_id": "orca-fork"},
             },
             "workspace_pins": {
                 "list": {},

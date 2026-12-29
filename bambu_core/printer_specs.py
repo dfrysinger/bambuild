@@ -266,6 +266,23 @@ _MODEL_ID_ALIASES = {
     "O1S": "H2S", "O1D": "H2D", "O1E": "H2D_PRO", "H2DPRO": "H2D_PRO",
     "O1C": "H2C", "O1C2": "H2C", "N11": "P3C", "N10": "H3C",
 }
+_CANONICAL_MODEL_TO_ID = {}
+for _mid, _mcanon in _MODEL_ID_ALIASES.items():
+    if _mcanon not in _CANONICAL_MODEL_TO_ID and "_" not in _mid and not _mid.endswith("CARBON") and not _mid.endswith("MINI") and not _mid.endswith("PRO"):
+        _CANONICAL_MODEL_TO_ID[_mcanon] = _mid
+_OPEN_FRAME_MODELS = frozenset({"P1P", "A1", "A1_MINI", "A2L"})
+
+
+def printer_model_id_for_model(model):
+    """Return canonical Bambu Studio `printer_model_id` (e.g. 'C12' for P1S, 'BL-P001' for X1C)."""
+    canon = normalize_printer_model(model) or "P1S"
+    return _CANONICAL_MODEL_TO_ID.get(canon, "C12")
+
+
+def printer_is_enclosed(model):
+    """Return True if the printer model has an enclosed chamber (suitable for heatbed filament drying)."""
+    canon = normalize_printer_model(model)
+    return bool(canon and canon in PRINTER_SPECS and canon not in _OPEN_FRAME_MODELS)
 
 
 def normalize_printer_model(model):

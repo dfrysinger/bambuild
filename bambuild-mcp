@@ -374,8 +374,17 @@ TOOLS = [
                         "bed_type", "prime_tower", "violations", "autofix", "undo", "redo", "flush",
                         "slice", "slice_cancel", "slice_prioritize", "layer_gcode",
                         "settings_get", "settings_set", "settings_schema", "settings_state", "preset",
+                        "slicer_engines", "slicer_select", "slicer_add", "slicer_remove",
                     ],
                 },
+                "engine_id": {"type": "string", "description": "Slicer engine id (e.g. 'bambu_studio', 'orca_slicer', or custom fork id)."},
+                "slicer_engine": {"type": "string", "description": "Optional slicer engine id for settings_schema."},
+                "app_path": {"type": "string", "description": "macOS .app bundle path for slicer_add."},
+                "binary": {"type": "string", "description": "CLI binary path for slicer_add (auto-inferred from app_path if omitted)."},
+                "profiles_dir": {"type": "string", "description": "Optional BBL profiles directory for slicer_add."},
+                "family": {"type": "string", "enum": ["bambu", "orca"], "description": "Slicer family for slicer_add."},
+                "notes": {"type": "string", "description": "Short description for slicer_add."},
+                "include_unavailable": {"type": "boolean", "default": False},
                 "scope": {"type": "string", "enum": ["project", "plate", "object", "part"]},
                 "preset_id": {"type": "string"},
                 "keep_overrides": {"type": "boolean", "default": True},
@@ -1404,7 +1413,35 @@ def build_argv(name, args):
                 argv += ["--printer-id", str(args["printer_id"])]
             if args.get("scope"):
                 argv += ["--scope", str(args["scope"])]
+            if args.get("slicer_engine"):
+                argv += ["--slicer-engine", str(args["slicer_engine"])]
             return argv, None
+        if act == "slicer_engines":
+            argv = ["workspace", "plate", "slicer-engines"]
+            if args.get("include_unavailable"):
+                argv.append("--all")
+            return argv, None
+        if act == "slicer_select":
+            return ["workspace", "plate", "slicer-select", _require_str(args, "engine_id")], None
+        if act == "slicer_add":
+            argv = [
+                "workspace", "plate", "slicer-add",
+                "--id", _require_str(args, "engine_id"),
+                "--name", _require_str(args, "name"),
+            ]
+            if args.get("app_path"):
+                argv += ["--app-path", str(args["app_path"])]
+            if args.get("binary"):
+                argv += ["--binary", str(args["binary"])]
+            if args.get("profiles_dir"):
+                argv += ["--profiles-dir", str(args["profiles_dir"])]
+            if args.get("family"):
+                argv += ["--family", str(args["family"])]
+            if args.get("notes"):
+                argv += ["--notes", str(args["notes"])]
+            return argv, None
+        if act == "slicer_remove":
+            return ["workspace", "plate", "slicer-remove", _require_str(args, "engine_id")], None
         if act == "settings_state":
             argv = ["workspace", "plate", "settings-state"]
             if args.get("plate_id"):

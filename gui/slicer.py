@@ -20,8 +20,81 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
+from bambu_core import slicer_engines
+
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
 BINARY = os.environ.get("BSGUI_CLI") or os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
+
+# Sentinel/schema normalizations when slicing Bambu Studio .3mf configs with OrcaSlicer (or Orca forks).
+def _sanitize_config_for_orca(cfg):
+    """Return a copy of a BambuStudio config dict normalized for OrcaSlicer CLI validation."""
+    if not isinstance(cfg, dict):
+        return cfg
+    out = dict(cfg)
+    changed = False
+    # Bambu Studio 2.x uses "-1" (Auto) for tree_support_wall_count; OrcaSlicer enforces range [0, 2] where 0 = Auto.
+    tswc = out.get("tree_support_wall_count")
+    if isinstance(tswc, list):
+        fixed = ["0" if str(x).strip() == "-1" else x for x in tswc]
+        if fixed != tswc:
+            out["tree_support_wall_count"] = fixed
+            changed = True
+    elif tswc is not None and str(tswc).strip() == "-1":
+        out["tree_support_wall_count"] = "0"
+        changed = True
+    return out if changed else cfg
+
+
+def _sanitize_3mf_project_cfg_for_orca(path):
+    """Patch Metadata/project_settings.config inside a staged .3mf when slicing with OrcaSlicer."""
+    if not path or not os.path.isfile(path) or not str(path).lower().endswith(".3mf"):
+        return
+    try:
+        with zipfile.ZipFile(path, "r") as zin:
+            if "Metadata/project_settings.config" not in zin.namelist():
+                return
+            raw = zin.read("Metadata/project_settings.config")
+            cfg = json.loads(raw.decode("utf-8"))
+            fixed = _sanitize_config_for_orca(cfg)
+            if fixed is cfg:
+                return
+            tmp = path + ".orca.tmp"
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    if info.filename == "Metadata/project_settings.config":
+                        zout.writestr(info, json.dumps(fixed, indent=2).encode("utf-8"))
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _resolve_slice_engine(slicer_engine=None):
+    """Resolve (engine_dict, cli_binary) preserving legacy module BINARY overrides when default."""
+    if not slicer_engine or str(slicer_engine).strip().lower() == slicer_engines.DEFAULT_ENGINE_ID:
+        try:
+            eng = slicer_engines.get_slicer_engine(slicer_engines.DEFAULT_ENGINE_ID)
+        except Exception:
+            eng = {
+                "id": slicer_engines.DEFAULT_ENGINE_ID,
+                "name": "Bambu Studio",
+                "family": "bambu",
+                "app_path": APP_PATH,
+                "binary": BINARY,
+                "version": None,
+                "bundle_id": "com.bambulab.bambu-studio",
+            }
+        # Preserve monkeypatched gui.slicer.BINARY in isolated tests
+        return eng, BINARY
+    try:
+        eng = slicer_engines.get_slicer_engine(slicer_engine)
+    except ValueError as exc:
+        raise SlicerError(str(exc), exit_code=64)
+    cli_bin = eng.get("binary") or ""
+    if not cli_bin or not os.path.isfile(cli_bin):
+        raise SlicerError("Slicer engine %r CLI binary not found at %s" % (eng["id"], cli_bin), exit_code=3)
+    return eng, cli_bin
 
 
 class SlicerError(Exception):
@@ -1718,17 +1791,19 @@ def _restore_exported_filament_colours(out_abs, orig_colors):
 
 def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, skip_objects=None,
                load_filaments=None, load_settings=None, progress_cb=None, timeout=300, cancel_event=None,
-               expected_bed_type=None, printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None):
-    """Slice one plate of `path` headlessly with BambuStudio CLI.
+               expected_bed_type=None, printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None,
+               slicer_engine=None):
+    """Slice one plate of `path` headlessly with BambuStudio, OrcaSlicer, or a custom fork CLI.
 
     Returns dict with output `file`, `plate`, `plate_name`, `layers`, `estimated_seconds`, `estimated_time`,
-    `filaments`, `objects`, `warnings`, and `temp_dir` (non-None only when caller did not provide `out_path`).
+    `filaments`, `objects`, `warnings`, `slicer_engine`, and `temp_dir` (non-None only when caller did not provide `out_path`).
     """
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise SlicerError("no such file: %s" % path, exit_code=64)
-    if not os.path.isfile(BINARY):
-        raise SlicerError("Bambu Studio CLI binary not found at %s" % BINARY, exit_code=3)
+    eng, cli_bin = _resolve_slice_engine(slicer_engine)
+    if not os.path.isfile(cli_bin):
+        raise SlicerError("%s CLI binary not found at %s" % (eng.get("name") or "Slicer", cli_bin), exit_code=3)
 
     if load_settings:
         for p in load_settings:
@@ -1806,7 +1881,19 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             eff_settings = prep["load_settings"]
             eff_filaments = prep["load_filaments"]
             orig_colors = prep["orig_colors"]
-            cmd = [BINARY]
+            if eng.get("family") == "orca":
+                _sanitize_3mf_project_cfg_for_orca(cli_input_path)
+                for sp in (eff_settings or ()):
+                    try:
+                        with open(sp, "r", encoding="utf-8") as sfh:
+                            scfg = json.load(sfh)
+                        sfixed = _sanitize_config_for_orca(scfg)
+                        if sfixed is not scfg:
+                            with open(sp, "w", encoding="utf-8") as sfh:
+                                json.dump(sfixed, sfh, indent=2)
+                    except Exception:
+                        pass
+            cmd = [cli_bin]
             # Preserve exact 3MF Model-view coordinates instead of letting BambuStudio CLI auto-repack parts
             if str(cli_input_path).lower().endswith(".3mf"):
                 cmd += ["--arrange", "0"]
@@ -1837,15 +1924,20 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
 
             if cancel_event is not None and cancel_event.is_set():
                 raise SliceCancelledError("Slice cancelled before start")
-            # Prevent macOS AppKit from blocking headless BambuStudio CLI inside glfwCreateWindow with an
+            # Prevent macOS AppKit from blocking headless slicer CLI inside glfwCreateWindow with an
             # invisible "Reopen windows?" crash-history NSAlert after any previously cancelled/killed slice.
-            if sys.platform == "darwin" and not getattr(slice_file, "_mac_persist_disabled", False):
+            bundle_id = eng.get("bundle_id") or "com.bambulab.bambu-studio"
+            disabled_bundles = getattr(slice_file, "_mac_persist_disabled_bundles", None)
+            if disabled_bundles is None:
+                disabled_bundles = set()
+                slice_file._mac_persist_disabled_bundles = disabled_bundles
+            if sys.platform == "darwin" and bundle_id not in disabled_bundles:
                 try:
                     subprocess.run(
-                        ["defaults", "write", "com.bambulab.bambu-studio", "ApplePersistenceIgnoreState", "-bool", "true"],
+                        ["defaults", "write", bundle_id, "ApplePersistenceIgnoreState", "-bool", "true"],
                         capture_output=True, timeout=3.0,
                     )
-                    slice_file._mac_persist_disabled = True
+                    disabled_bundles.add(bundle_id)
                 except Exception:
                     pass
             if progress_cb:
@@ -1963,6 +2055,10 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             for o in sp.get("objects") or []
         ],
         "warnings": sp.get("warning_message") or "",
+        "slicer_engine": eng.get("id") or slicer_engines.DEFAULT_ENGINE_ID,
+        "slicer_name": eng.get("name") or "Bambu Studio",
+        "slicer_version": eng.get("version"),
+        "slicer_family": eng.get("family") or "bambu",
         "min_save": bool(min_save),
         "temp_dir": temp_dir,
     }

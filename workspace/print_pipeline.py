@@ -85,7 +85,7 @@ def _stage_clean_send_file(sliced_file, slice_req):
 
 
 def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_filament_profiles,
-                    printer_model=None):
+                    printer_model=None, slicer_engine=None):
     """Immutable cache/join identity covering every input that alters sliced G-code."""
     base = (
         str(print_sig or ""),
@@ -96,7 +96,11 @@ def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, res
         tuple(str(x or "") for x in (resolved_filament_profiles or ())),
     )
     pm = str(printer_model or "").strip().upper()
-    return (base + (pm,)) if pm else base
+    out = (base + (pm,)) if pm else base
+    se = str(slicer_engine or "").strip().lower()
+    if se and se != "bambu_studio":
+        out = out + ("eng:" + se,)
+    return out
 
 
 def compute_video_mode(video_opts, host_video_enabled):
@@ -946,9 +950,10 @@ class PrintOrchestrator:
         bed_type = str(req.get("bed_type") or "Textured PEI Plate")
         print_sig = str(req.get("print_sig") or "")
         printer_model = str(req.get("printer_model") or pr.get("model") or "").strip().upper()
+        slicer_engine = str(req.get("slicer_engine") or "").strip() or None
         pinned_key = build_slice_key(
             print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_profiles,
-            printer_model=printer_model,
+            printer_model=printer_model, slicer_engine=slicer_engine,
         )
 
         raw_excl = req.get("exclude_mm") if req.get("exclude_mm") is not None else pr.get("exclude_mm")
@@ -960,6 +965,7 @@ class PrintOrchestrator:
             "plate_num": plate_num,
             "bed_type": bed_type,
             "printer_model": printer_model,
+            "slicer_engine": slicer_engine,
             "bed_mm": list(req.get("bed_mm") or pr.get("bed_mm") or [256.0, 256.0]),
             "exclude_mm": list(printers.resolve_exclude_mm(raw_excl)),
             "prime_tower": req.get("prime_tower"),
