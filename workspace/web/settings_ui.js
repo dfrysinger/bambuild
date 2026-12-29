@@ -158,6 +158,7 @@ export function createSettingsUI({
   let activeTab = 'essentials';
   let searchQuery = '';
   let showAdvanced = false;
+  let showDeveloper = false;
   let modifiedOnly = false;
   let visible = false;
   let loading = false;
@@ -1136,7 +1137,9 @@ export function createSettingsUI({
     else if (f.unit) rangeBits.push(f.unit);
     rangeBits.push(scopeNames.join(', '));
     const tabLbl = tabLabelById.get(f.tab) || f.tab || '';
-    const desc = f.tooltip || `${f.tier === 'advanced' ? 'Advanced' : 'Standard'} slicer setting in ${tabLbl}${f.group ? ` › ${f.group}` : ''}.`;
+    const tierLbl = f.tier === 'developer' ? 'Developer' : (f.tier === 'advanced' ? 'Advanced' : 'Standard');
+    const desc = f.tooltip || `${tierLbl} slicer setting in ${tabLbl}${f.group ? ` › ${f.group}` : ''}.`;
+    if (f.tier === 'developer' || f.tier === 'advanced') rangeBits.push(tierLbl);
     const mediaHtml = f.help_media
       ? `<div class="ss-help-media"><img class="ss-help-img" src="${escHtml(f.help_media)}" alt="${escHtml(f.label)}" loading="lazy" /></div>`
       : '';
@@ -1144,7 +1147,10 @@ export function createSettingsUI({
     const jumpBtn = showJumpBtn
       ? `<button type="button" class="ss-help-jump" data-jump-key="${escHtml(f.key)}">Open in ${escHtml(jumpLabel)}</button>`
       : '';
-    const wikiUrl = `https://wiki.bambulab.com/en/search?q=${encodeURIComponent(f.label || f.key)}`;
+    const isOrca = schema?.slicer_engine?.family === 'orca';
+    const wikiUrl = isOrca
+      ? `https://github.com/SoftFever/OrcaSlicer/wiki`
+      : `https://wiki.bambulab.com/en/search?q=${encodeURIComponent(f.label || f.key)}`;
     return (
       `<div class="ss-help-body">`
       + `<p class="ss-help-desc">${escHtml(desc)}</p>`
@@ -1201,8 +1207,9 @@ export function createSettingsUI({
       + (showContextTag ? ' data-row-ctx="1"' : '')
     );
 
+    const isDev = f.tier === 'developer';
     return (
-      `<div class="ss-row${mod ? ' modified' : ''}${isSessionEdited ? ' session-dirty' : ''}${fullW ? ' full-width' : ''}${helpOpen ? ' help-open' : ''}"${dataAttrs}>`
+      `<div class="ss-row${mod ? ' modified' : ''}${isSessionEdited ? ' session-dirty' : ''}${isDev ? ' tier-dev' : ''}${fullW ? ' full-width' : ''}${helpOpen ? ' help-open' : ''}"${dataAttrs}>`
       + `<div class="ss-row-main">`
       + `<div class="ss-row-head">`
       + `<button type="button" class="ss-lbl-btn${hasMedia ? ' has-media' : ''}" data-help-row-id="${escHtml(rowId)}" aria-expanded="${helpOpen ? 'true' : 'false'}" title="Tap for help${hasMedia ? ' & diagram' : ''}">`
@@ -1363,9 +1370,13 @@ export function createSettingsUI({
           } else if (f.tab !== activeTab) {
             return false;
           }
-          if (!showAdvanced && activeTab !== 'essentials' && f.tier === 'advanced') {
-            const rId = makeRowId(curTarget, f.key);
-            if (!isModifiedForTarget(f.key, curTarget) && !revertedRows.get(rId)?.showInRegular) return false;
+          if (activeTab !== 'essentials') {
+            const hideAdv = !showAdvanced && f.tier === 'advanced';
+            const hideDev = !showDeveloper && f.tier === 'developer';
+            if (hideAdv || hideDev) {
+              const rId = makeRowId(curTarget, f.key);
+              if (!isModifiedForTarget(f.key, curTarget) && !revertedRows.get(rId)?.showInRegular) return false;
+            }
           }
         }
         if (!evalDependsOn(f, getEffective)) return false;
@@ -1395,9 +1406,10 @@ export function createSettingsUI({
       }
     }
 
-    // Quiet BS version micro-caption at bottom of scroll body (out of crowded header)
+    // Quiet active slicer version micro-caption at bottom of scroll body (out of crowded header)
+    const engName = schema.slicer_engine?.name || 'Bambu Studio';
     const verFooterHtml = schema.studio_version
-      ? `<div class="ss-ver-foot">Bambu Studio ${escHtml(schema.studio_version)}${schema.printer_model ? ` · ${escHtml(schema.printer_model)}` : ''}</div>`
+      ? `<div class="ss-ver-foot">${escHtml(engName)} ${escHtml(schema.studio_version)}${schema.printer_model ? ` · ${escHtml(schema.printer_model)}` : ''}</div>`
       : '';
 
     return bodyHtml + verFooterHtml;
@@ -1536,24 +1548,24 @@ export function createSettingsUI({
       + `</div>`
     );
 
-    // Row 3: Horizontally scrollable Category Subtabs + Pinned right-side Adv mini-switch
+    // Row 3: Horizontally scrollable Category Subtabs + Pinned right-side Adv / Dev tier pills
     let tabsBarHtml = '';
     if (!modifiedOnly && scope !== 'plate' && availTabs.length > 1) {
-      const advDimmed = activeTab === 'essentials';
-      const advTitle = advDimmed
-        ? 'Advanced filter applies to category tabs (Quality, Strength, Speed, etc.)'
-        : 'Show advanced slicer settings in this category';
+      const tierDimmed = activeTab === 'essentials';
+      const advTitle = tierDimmed
+        ? 'Visibility tiers apply to category tabs (Quality, Strength, Speed, etc.)'
+        : 'Show Advanced slicer settings in this category';
+      const devTitle = tierDimmed
+        ? 'Visibility tiers apply to category tabs (Quality, Strength, Speed, etc.)'
+        : 'Show Developer / experimental slicer settings (implies Advanced)';
       tabsBarHtml = (
         `<div class="ss-tabs-bar${q ? ' hidden' : ''}">`
         + `<div class="ss-cat-tabs" role="tablist" aria-label="Settings categories">`
         + availTabs.map((t) => `<button type="button" class="ss-cat-tab${t.id === activeTab ? ' active' : ''}" data-tab="${escHtml(t.id)}">${escHtml(t.label)}</button>`).join('')
         + `</div>`
         + `<div class="ss-adv-dock">`
-        + `<label class="ss-adv-toggle${showAdvanced ? ' active' : ''}${advDimmed ? ' disabled' : ''}" title="${escHtml(advTitle)}">`
-        + `<input type="checkbox" id="ss-btn-adv" ${showAdvanced ? 'checked' : ''}${advDimmed ? ' disabled' : ''} />`
-        + `<span class="ss-adv-lbl">Adv</span>`
-        + `<span class="ss-adv-track" aria-hidden="true"></span>`
-        + `</label>`
+        + `<button type="button" id="ss-btn-adv" class="ss-tier-pill ss-tier-adv${showAdvanced ? ' active' : ''}"${tierDimmed ? ' disabled' : ''} aria-pressed="${showAdvanced ? 'true' : 'false'}" title="${escHtml(advTitle)}">Adv</button>`
+        + `<button type="button" id="ss-btn-dev" class="ss-tier-pill ss-tier-dev${showDeveloper ? ' active' : ''}"${tierDimmed ? ' disabled' : ''} aria-pressed="${showDeveloper ? 'true' : 'false'}" title="${escHtml(devTitle)}">Dev</button>`
         + `</div>`
         + `</div>`
       );
@@ -1655,7 +1667,10 @@ export function createSettingsUI({
 
     if (scope !== 'plate') {
       activeTab = f.tab || 'essentials';
-      if (f.tier === 'advanced') {
+      if (f.tier === 'developer') {
+        showAdvanced = true;
+        showDeveloper = true;
+      } else if (f.tier === 'advanced') {
         showAdvanced = true;
       }
     }
@@ -1743,10 +1758,22 @@ export function createSettingsUI({
       };
     }
 
-    const advInp = host.querySelector('#ss-btn-adv');
-    if (advInp) {
-      advInp.onchange = () => {
-        showAdvanced = Boolean(advInp.checked);
+    const advBtn = host.querySelector('#ss-btn-adv');
+    if (advBtn) {
+      advBtn.onclick = () => {
+        if (advBtn.disabled) return;
+        showAdvanced = !showAdvanced;
+        if (!showAdvanced) showDeveloper = false;
+        render();
+      };
+    }
+
+    const devBtn = host.querySelector('#ss-btn-dev');
+    if (devBtn) {
+      devBtn.onclick = () => {
+        if (devBtn.disabled) return;
+        showDeveloper = !showDeveloper;
+        if (showDeveloper) showAdvanced = true;
         render();
       };
     }

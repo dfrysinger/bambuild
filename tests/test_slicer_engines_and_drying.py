@@ -163,7 +163,17 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         self.assertIn("zaa_dont_alternate_fill_direction", orca_by_key)
 
         bs_schema = slicer_catalog.reconcile_schema(printer_model="P1S", slicer_engine="bambu_studio")
-        self.assertNotIn("zaa_enabled", {f["key"] for f in bs_schema["fields"]})
+        bs_by_key = {f["key"]: f for f in bs_schema["fields"]}
+        self.assertNotIn("zaa_enabled", bs_by_key)
+        # Unified Bambu Studio C++ probe must surface C++-only settings with tooltips, diagrams, and developer tier
+        self.assertIn("conformal_infill", bs_by_key)
+        self.assertTrue(bs_by_key["conformal_infill"].get("tooltip"))
+        self.assertIn("alternate_extra_wall", bs_by_key)
+        self.assertTrue(bs_by_key["alternate_extra_wall"].get("help_media"))
+        self.assertIn("precise_outer_wall", bs_by_key)
+        self.assertTrue(any(f.get("tier") == "developer" for f in bs_schema["fields"]))
+        self.assertNotIn("conformal_infill", orca_by_key)
+        self.assertTrue(any(f.get("tier") == "developer" for f in orca_schema["fields"]))
 
 
 class DryingGcodeTest(unittest.TestCase):

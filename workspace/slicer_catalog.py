@@ -58,69 +58,8 @@ _ALWAYS_SUPPORTED_KEYS = frozenset({
 _LOCK = threading.Lock()
 _BASE_SCHEMA_CACHE = None
 _BUNDLE_CACHE = {}  # cache_key -> bundle_info
-_ENGINE_PROBE_CACHE = {}  # (binary, mtime) -> {key: sample_str}
+_ENGINE_PROBE_CACHE = {}  # (binary, mtime, size) -> {key: sample_str}
 _PRESET_INDEX_CACHE = bambu_profiles._PRESET_INDEX_CACHE
-
-# Curated rich metadata for C++-defined OrcaSlicer / fork settings not emitted in BBL/*.json.
-# Only surfaced when the active slicer engine's binary/probe confirms support for the key.
-_CURATED_ENGINE_FIELDS = [
-    {
-        "key": "zaa_enabled",
-        "label": "Z contouring",
-        "tab": "quality",
-        "group": "Z contouring",
-        "tier": "standard",
-        "type": "bool",
-        "scopes": ["project", "object"],
-        "default": "0",
-        "tooltip": "Z-axis anti-aliasing (OrcaSlicer 2.4+): contours shallow sloped top surfaces using micro-Z adjustments to smooth out stair-stepping.",
-    },
-    {
-        "key": "zaa_min_z",
-        "label": "Minimum Z height",
-        "tab": "quality",
-        "group": "Z contouring",
-        "tier": "standard",
-        "type": "float",
-        "unit": "mm",
-        "min": 0.01,
-        "max": 0.4,
-        "step": 0.01,
-        "scopes": ["project", "object"],
-        "default": "0.05",
-        "depends_on": {"zaa_enabled": "1"},
-        "tooltip": "Minimum local contoured layer height allowed when Z contouring is active.",
-    },
-    {
-        "key": "zaa_minimize_perimeter_height",
-        "label": "Minimize wall height angle",
-        "tab": "quality",
-        "group": "Z contouring",
-        "tier": "standard",
-        "type": "float",
-        "unit": "°",
-        "min": 0,
-        "max": 90,
-        "step": 1,
-        "scopes": ["project", "object"],
-        "default": "35",
-        "depends_on": {"zaa_enabled": "1"},
-        "tooltip": "Maximum slope angle (degrees) where Z contouring reduces outer wall height to blend shallow slopes smoothly.",
-    },
-    {
-        "key": "zaa_dont_alternate_fill_direction",
-        "label": "Don't alternate fill direction",
-        "tab": "quality",
-        "group": "Z contouring",
-        "tier": "advanced",
-        "type": "bool",
-        "scopes": ["project", "object"],
-        "default": "0",
-        "depends_on": {"zaa_enabled": "1"},
-        "tooltip": "Keep top surface infill direction consistent across Z-contoured layers for a more uniform sheen.",
-    },
-]
-_CURATED_BY_KEY = {f["key"]: f for f in _CURATED_ENGINE_FIELDS}
 
 
 def _engine_probe_cache_dir():
@@ -131,13 +70,13 @@ def _engine_probe_cache_dir():
 
 
 def _probe_engine_config_keys(engine):
-    """Discover all C++ PrintConfigDef keys & defaults supported by a non-default slicer binary.
+    """Discover all C++ PrintConfigDef keys & defaults supported by ANY slicer binary.
 
     Runs a 1-time tiny 10mm cube headless slice (~0.7s) and caches the parsed CONFIG_BLOCK
-    on disk keyed by (binary_path, mtime) so OrcaSlicer and any future custom forks automatically
-    expose their C++-defined settings (such as Z contouring `zaa_*` or Fine Layers).
+    on disk keyed by (binary_path, mtime, size) so Bambu Studio, OrcaSlicer, and any custom
+    forks automatically expose their compiled C++ settings and refresh whenever upgraded.
     """
-    if not engine or engine.get("id") == slicer_engines.DEFAULT_ENGINE_ID:
+    if not engine:
         return {}
     bin_p = engine.get("binary") or ""
     if not bin_p or not os.path.isfile(bin_p):
@@ -312,7 +251,7 @@ def _infer_unknown_field(key, sample_val, category="process"):
         "label": _humanize_key(key),
         "tab": tab,
         "group": "Installed Slicer (New)",
-        "tier": "advanced",
+        "tier": "developer",
         "type": ftype,
         "scopes": ["project"],
         "auto_discovered": True,
@@ -573,7 +512,7 @@ def reconcile_schema(
     supported = set(bundle.get("supported_keys") or set())
     key_samples = dict(bundle.get("key_samples") or {})
     key_cats = dict(bundle.get("key_cats") or {})
-    probed_keys = _probe_engine_config_keys(eng) if (eng and eng.get("id") != slicer_engines.DEFAULT_ENGINE_ID) else {}
+    probed_keys = _probe_engine_config_keys(eng) if eng else {}
     if probed_keys:
         for pk, pv in probed_keys.items():
             if pk in _SKIP_EXTRA_KEYS:
@@ -591,6 +530,7 @@ def reconcile_schema(
 
     bed_opts = [{"value": bt, "label": bt} for bt in BED_TYPES]
     help_media_keys = bundle.get("help_media_keys") or set()
+    help_q = ("?engine=%s" % eng["id"]) if (eng and eng.get("id") and eng.get("id") != slicer_engines.DEFAULT_ENGINE_ID) else ""
     seen_keys = set()
     fields_out = []
 
@@ -598,7 +538,8 @@ def reconcile_schema(
         k = raw_f.get("key")
         if not k or k in _SKIP_EXTRA_KEYS:
             continue
-        # Older BS build check: hide keys absent from the installed BS bundle
+        # Gate every catalog field against the active slicer binary/bundle so older BS builds,
+        # Bambu Studio, OrcaSlicer, and custom forks only show keys they truly support.
         if installed and k not in supported and k not in _ALWAYS_SUPPORTED_KEYS:
             if not (isinstance(extra_project_cfg, dict) and k in extra_project_cfg):
                 continue
@@ -610,23 +551,7 @@ def reconcile_schema(
 
         f = _apply_thermal_and_bed_bounds(dict(raw_f), bed_opts, max_noz_c, max_bed_c, max_ch_c)
         if k in help_media_keys:
-            f["help_media"] = "/api/slicer/help-media/%s" % k
-        seen_keys.add(k)
-        fields_out.append(f)
-
-    # Curated OrcaSlicer / fork C++ settings (e.g. Z contouring `zaa_*`) when supported by active engine
-    for raw_cf in _CURATED_ENGINE_FIELDS:
-        k = raw_cf["key"]
-        if k in seen_keys:
-            continue
-        if k not in supported and not (isinstance(extra_project_cfg, dict) and k in extra_project_cfg):
-            continue
-        scopes = list(raw_cf.get("scopes") or ["project"])
-        if scope and scope not in scopes:
-            continue
-        f = _apply_thermal_and_bed_bounds(dict(raw_cf), bed_opts, max_noz_c, max_bed_c, max_ch_c)
-        if k in help_media_keys:
-            f["help_media"] = "/api/slicer/help-media/%s" % k
+            f["help_media"] = "/api/slicer/help-media/%s%s" % (k, help_q)
         seen_keys.add(k)
         fields_out.append(f)
 
@@ -648,7 +573,7 @@ def reconcile_schema(
             f = _infer_unknown_field(k, sample, category=cat)
             _apply_thermal_and_bed_bounds(f, bed_opts, max_noz_c, max_bed_c, max_ch_c)
             if k in help_media_keys:
-                f["help_media"] = "/api/slicer/help-media/%s" % k
+                f["help_media"] = "/api/slicer/help-media/%s%s" % (k, help_q)
             fields_out.append(f)
 
     all_engines = slicer_engines.list_slicer_engines(include_unavailable=False)
@@ -656,7 +581,7 @@ def reconcile_schema(
     return {
         "ok": True,
         "schema_version": base.get("schema_version", 1),
-        "studio_version": (active_eng.get("version") if active_eng else None) or bundle.get("version") or base.get("generated_from_studio_version"),
+        "studio_version": bundle.get("version") or (active_eng.get("version") if active_eng else None) or base.get("generated_from_studio_version"),
         "slicer_engine": active_eng,
         "slicer_engines": all_engines,
         "installed_detected": installed,

@@ -161,6 +161,23 @@ CURATED_FIELDS = [
     {"key": "detect_overhang_wall", "label": "Detect overhang walls", "tab": "quality", "group": "Overhangs", "tier": "standard",
      "type": "bool", "scopes": ["project", "object"]},
 
+    # Z contouring (OrcaSlicer 2.4+ C++ feature; gated by engine probe so hidden on Bambu Studio)
+    {"key": "zaa_enabled", "label": "Z contouring", "tab": "quality", "group": "Z contouring", "tier": "standard",
+     "type": "bool", "scopes": ["project", "object"], "aliases": ["z-aliasing", "z anti-aliasing", "stair stepping"],
+     "tooltip": "Z-axis anti-aliasing (OrcaSlicer 2.4+): contours shallow sloped top surfaces using micro-Z adjustments to smooth out stair-stepping."},
+    {"key": "zaa_min_z", "label": "Minimum Z height", "tab": "quality", "group": "Z contouring", "tier": "standard",
+     "type": "float", "unit": "mm", "min": 0.01, "max": 0.4, "step": 0.01, "scopes": ["project", "object"],
+     "depends_on": {"zaa_enabled": "1"},
+     "tooltip": "Minimum local contoured layer height allowed when Z contouring is active."},
+    {"key": "zaa_minimize_perimeter_height", "label": "Minimize wall height angle", "tab": "quality", "group": "Z contouring", "tier": "standard",
+     "type": "float", "unit": "°", "min": 0, "max": 90, "step": 1, "scopes": ["project", "object"],
+     "depends_on": {"zaa_enabled": "1"},
+     "tooltip": "Maximum slope angle (degrees) where Z contouring reduces outer wall height to blend shallow slopes smoothly."},
+    {"key": "zaa_dont_alternate_fill_direction", "label": "Don't alternate fill direction", "tab": "quality", "group": "Z contouring", "tier": "advanced",
+     "type": "bool", "scopes": ["project", "object"],
+     "depends_on": {"zaa_enabled": "1"},
+     "tooltip": "Keep top surface infill direction consistent across Z-contoured layers for a more uniform sheen."},
+
     # ==================== STRENGTH ====================
     {"key": "wall_loops", "label": "Wall loops", "tab": "strength", "group": "Walls", "tier": "essential",
      "type": "int", "min": 0, "max": 25, "step": 1, "scopes": ["project", "object", "part"],
@@ -510,6 +527,10 @@ _GROUP_RULES = [
     ("wipe_tower", "others", "Prime tower"),
     ("flush", "others", "Flush options"),
     ("fuzzy_skin", "others", "Fuzzy skin"),
+    ("interlocking", "others", "Beam interlocking"),
+    ("conformal", "strength", "Conformal infill"),
+    ("zaa_", "quality", "Z contouring"),
+    ("scarf", "quality", "Seam"),
     ("seam", "quality", "Seam"),
     ("ironing", "quality", "Ironing"),
     ("overhang", "speed", "Overhang speed"),
@@ -522,7 +543,10 @@ _GROUP_RULES = [
     ("bottom_shell", "strength", "Top/bottom shells"),
     ("speed", "speed", "Other layers"),
     ("acceleration", "speed", "Acceleration"),
+    ("accel_", "speed", "Acceleration"),
     ("jerk", "speed", "Jerk"),
+    ("pressure_advance", "filament", "Pressure advance"),
+    ("flow", "quality", "Flow"),
     ("line_width", "quality", "Line width"),
     ("layer_height", "quality", "Layer height"),
     ("gcode", "printer", "Machine G-code"),
@@ -669,15 +693,56 @@ def infer_field_from_samples(key, values, category_hint="process"):
     return out
 
 
-def parse_cpp_print_config(source_dir):
-    """Parse BambuStudio's PrintConfig.cpp for labels, tooltips, bounds, and enum values."""
-    pc_path = os.path.join(source_dir, "src", "libslic3r", "PrintConfig.cpp")
-    if not os.path.isfile(pc_path):
+_CPP_CATEGORY_TO_TAB = {
+    "quality": "quality",
+    "strength": "strength",
+    "layers and perimeters": "strength",
+    "speed": "speed",
+    "support": "support",
+    "others": "others",
+    "other": "others",
+    "flush options": "others",
+    "multimaterial": "others",
+    "advanced": "others",
+    "filament": "filament",
+    "cooling": "filament",
+    "extruders": "printer",
+    "machine limits": "printer",
+    "printable space": "printer",
+}
+
+_CPP_MODE_TO_TIER = {
+    "comSimple": "standard",
+    "comAdvanced": "advanced",
+    "comDevelop": "developer",
+    "comExpert": "developer",
+}
+
+
+def _extract_cpp_str_field(blk, field_name):
+    """Extract a possibly multi-line concatenated C++ string literal assigned to def-><field_name>."""
+    fm = re.search(r'def->' + field_name + r'\s*=\s*(?:L|_\w*)?\s*\((.*?)\)\s*;', blk, re.S)
+    if not fm:
+        fm = re.search(r'def->' + field_name + r'\s*=\s*((?:"(?:\\.|[^"\\])*"\s*)+);', blk, re.S)
+    if not fm:
+        return None
+    parts = re.findall(r'"((?:\\.|[^"\\])*)"', fm.group(1))
+    if not parts:
+        return None
+    raw = "".join(parts)
+    raw = raw.replace("\\n", "\n").replace('\\"', '"').replace("\\t", " ").replace("\\\\", "\\")
+    lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in raw.splitlines()]
+    text = "\n".join(lines).strip()
+    return text or None
+
+
+def parse_cpp_print_config_file(pc_path):
+    """Parse a PrintConfig.cpp file (Bambu Studio or OrcaSlicer) for labels, tooltips, modes, bounds, and enums."""
+    if not pc_path or not os.path.isfile(pc_path):
         return {}
     with open(pc_path, "r", encoding="utf-8", errors="replace") as fh:
         src = fh.read()
     parsed = {}
-    # Match def = this->add("key", coType); ... blocks
     blocks = re.split(r'(?=def\s*=\s*this->add\s*\(\s*")', src)
     for blk in blocks[1:]:
         m = re.match(r'def\s*=\s*this->add\s*\(\s*"([^"]+)"\s*,\s*(co[A-Za-z0-9_]+)\s*\)', blk)
@@ -685,23 +750,52 @@ def parse_cpp_print_config(source_dir):
             continue
         key, co_type = m.group(1), m.group(2)
         rec = {"key": key, "co_type": co_type}
-        lm = re.search(r'def->label\s*=\s*(?:L|_\w*)?\(\s*"([^"]+)"\s*\)', blk)
-        if lm:
-            rec["label"] = lm.group(1)
-        tm = re.search(r'def->tooltip\s*=\s*(?:L|_\w*)?\(\s*"([^"]+)"\s*\)', blk)
-        if tm:
-            rec["tooltip"] = tm.group(1)
-        sm = re.search(r'def->sidetext\s*=\s*(?:L|_\w*)?\(\s*"([^"]+)"\s*\)', blk)
-        if sm:
-            rec["unit"] = sm.group(1)
+        lbl = _extract_cpp_str_field(blk, "label")
+        if lbl:
+            rec["label"] = lbl
+        tip = _extract_cpp_str_field(blk, "tooltip")
+        if tip:
+            rec["tooltip"] = tip
+        unit = _extract_cpp_str_field(blk, "sidetext")
+        if unit:
+            rec["unit"] = unit
+        cat = _extract_cpp_str_field(blk, "category")
+        if cat:
+            rec["category"] = cat
+            tab = _CPP_CATEGORY_TO_TAB.get(cat.strip().lower())
+            if tab:
+                rec["tab"] = tab
+        mode_m = re.search(r'def->mode\s*=\s*(com[A-Za-z]+)', blk)
+        if mode_m:
+            rec["mode"] = mode_m.group(1)
+            tier = _CPP_MODE_TO_TIER.get(mode_m.group(1))
+            if tier:
+                rec["tier"] = tier
         min_m = re.search(r'def->min\s*=\s*(-?\d+(?:\.\d+)?)', blk)
         max_m = re.search(r'def->max\s*=\s*(-?\d+(?:\.\d+)?)', blk)
         if min_m:
             rec["min"] = float(min_m.group(1))
         if max_m:
             rec["max"] = float(max_m.group(1))
+        enum_vals = re.findall(r'def->enum_values\.(?:emplace_back|push_back)\(\s*"([^"]+)"\s*\)', blk)
+        enum_lbls = re.findall(r'def->enum_labels\.(?:emplace_back|push_back)\(\s*(?:L|_\w*)?\(\s*"([^"]+)"\s*\)\s*\)', blk)
+        if enum_vals:
+            opts = []
+            for idx, ev in enumerate(enum_vals):
+                el = enum_lbls[idx] if idx < len(enum_lbls) else humanize_key(ev)
+                opts.append({"value": ev, "label": el})
+            rec["enum_options"] = opts
         parsed[key] = rec
     return parsed
+
+
+def parse_cpp_print_config(source_dir):
+    """Parse BambuStudio/OrcaSlicer PrintConfig.cpp from a source checkout directory."""
+    if not source_dir:
+        return {}
+    if os.path.isfile(source_dir):
+        return parse_cpp_print_config_file(source_dir)
+    return parse_cpp_print_config_file(os.path.join(source_dir, "src", "libslic3r", "PrintConfig.cpp"))
 
 
 def scan_app_profiles(app_path):
@@ -837,11 +931,67 @@ _CURATED_TOOLTIPS = {
 }
 
 
-def build_schema(app_path=None, source_dir=None):
+def _apply_cpp_meta(inferred, cm):
+    """Overlay parsed C++ PrintConfig.cpp metadata onto an inferred field spec."""
+    if not cm:
+        return inferred
+    co = cm.get("co_type") or ""
+    if cm.get("label"):
+        inferred["label"] = cm["label"]
+    if cm.get("tooltip"):
+        inferred["tooltip"] = cm["tooltip"]
+    if cm.get("unit") and not inferred.get("unit"):
+        inferred["unit"] = cm["unit"]
+    if "min" in cm:
+        inferred["min"] = cm["min"]
+    if "max" in cm:
+        inferred["max"] = cm["max"]
+    if cm.get("tab") and inferred.get("tab") == "others":
+        inferred["tab"] = cm["tab"]
+    if cm.get("tier"):
+        inferred["tier"] = cm["tier"]
+    if cm.get("enum_options") and not inferred.get("enum_options"):
+        inferred["type"] = "enum"
+        inferred["enum_options"] = cm["enum_options"]
+    elif inferred.get("type") == "string":
+        if co in ("coBool", "coBools"):
+            inferred["type"] = "bool"
+        elif co in ("coInt", "coInts"):
+            inferred["type"] = "int"
+        elif co in ("coFloat", "coFloats"):
+            inferred["type"] = "float"
+        elif co in ("coPercent", "coPercents"):
+            inferred["type"] = "percent"
+            inferred.setdefault("unit", "%")
+        elif co in ("coFloatOrPercent", "coFloatsOrPercents"):
+            inferred["type"] = "float_or_percent"
+    return inferred
+
+
+def build_schema(app_path=None, source_dir=None, cpp_files=None, extra_apps=None, probed_files=None):
     by_key = {f["key"]: dict(f) for f in CURATED_FIELDS}
     source_ver = None
 
-    cpp_meta = parse_cpp_print_config(source_dir) if source_dir else {}
+    # Merge PrintConfig.cpp metadata (earlier files take precedence, e.g. Bambu Studio before OrcaSlicer)
+    cpp_meta = {}
+    cpp_paths = []
+    if source_dir:
+        cpp_paths.append(source_dir)
+    for cp in (cpp_files or ()):
+        if cp:
+            cpp_paths.append(cp)
+    for cp in cpp_paths:
+        parsed = parse_cpp_print_config(cp)
+        for k, rec in parsed.items():
+            if k not in cpp_meta:
+                cpp_meta[k] = dict(rec)
+            else:
+                # Fill any missing fields (e.g. tooltip, enum_options, tab) from secondary C++ source
+                dst = cpp_meta[k]
+                for fk, fv in rec.items():
+                    if fv and not dst.get(fk):
+                        dst[fk] = fv
+
     for k, rec in cpp_meta.items():
         if k in by_key:
             if rec.get("tooltip") and not by_key[k].get("tooltip"):
@@ -849,37 +999,64 @@ def build_schema(app_path=None, source_dir=None):
             if rec.get("unit") and not by_key[k].get("unit"):
                 by_key[k]["unit"] = rec["unit"]
 
+    observed = {}  # key -> {"cat": ..., "values": [...]}
+    apps_to_scan = []
     if app_path and os.path.isdir(app_path):
-        source_ver, observed = scan_app_profiles(app_path)
-        for k, info in sorted(observed.items()):
-            if k in by_key:
-                # Enrich curated enum options with any newly added options shipped in this BS build
-                f = by_key[k]
-                if f.get("type") == "enum" and isinstance(f.get("enum_options"), list):
-                    have = {o["value"] for o in f["enum_options"]}
-                    for v in info["values"]:
-                        if isinstance(v, str) and v and v not in have and len(v) <= 48:
-                            have.add(v)
-                            f["enum_options"].append({"value": v, "label": humanize_key(v)})
-                # Tag Bambu 2.9+ list-typed scalar/code keys so writers preserve list shape
-                if f.get("type") not in ("per_extruder_array", "per_filament_array", "matrix"):
-                    if any(isinstance(v, list) for v in info["values"]):
-                        f["is_list"] = True
+        apps_to_scan.append((app_path, True))
+    for ea in (extra_apps or ()):
+        if ea and os.path.isdir(ea):
+            apps_to_scan.append((ea, False))
+
+    for ap_dir, is_primary in apps_to_scan:
+        ver, obs = scan_app_profiles(ap_dir)
+        if is_primary and ver:
+            source_ver = ver
+        for k, info in obs.items():
+            if k not in observed:
+                observed[k] = {"cat": info["cat"], "values": list(info["values"])}
+            else:
+                cur_vals = observed[k]["values"]
+                if len(cur_vals) < 64:
+                    cur_vals.extend(info["values"][: 64 - len(cur_vals)])
+
+    # Merge any probed CONFIG_BLOCK JSON dumps (from live Bambu Studio / OrcaSlicer binary probes)
+    for pf in (probed_files or ()):
+        if not pf or not os.path.isfile(pf):
+            continue
+        try:
+            with open(pf, "r", encoding="utf-8") as fh:
+                pdata = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(pdata, dict):
+            continue
+        for k, v in pdata.items():
+            if k in _SKIP_META_KEYS:
                 continue
-            inferred = infer_field_from_samples(k, info["values"], category_hint=info["cat"])
-            if k in cpp_meta:
-                cm = cpp_meta[k]
-                if cm.get("label"):
-                    inferred["label"] = cm["label"]
-                if cm.get("tooltip"):
-                    inferred["tooltip"] = cm["tooltip"]
-                if cm.get("unit"):
-                    inferred["unit"] = cm["unit"]
-                if "min" in cm:
-                    inferred["min"] = cm["min"]
-                if "max" in cm:
-                    inferred["max"] = cm["max"]
-            by_key[k] = inferred
+            if k not in observed:
+                cat_hint = "filament" if k.startswith("filament_") else ("machine" if k.startswith(("machine_", "extruder_")) else "process")
+                observed[k] = {"cat": cat_hint, "values": [v]}
+
+    for k, info in sorted(observed.items()):
+        if k in by_key:
+            f = by_key[k]
+            if f.get("type") == "enum" and isinstance(f.get("enum_options"), list):
+                have = {o["value"] for o in f["enum_options"]}
+                for v in info["values"]:
+                    if isinstance(v, str) and v and v not in have and len(v) <= 48:
+                        have.add(v)
+                        f["enum_options"].append({"value": v, "label": humanize_key(v)})
+            if f.get("type") not in ("per_extruder_array", "per_filament_array", "matrix"):
+                if any(isinstance(v, list) for v in info["values"]):
+                    f["is_list"] = True
+            continue
+        inferred = infer_field_from_samples(k, info["values"], category_hint=info["cat"])
+        if k in cpp_meta:
+            inferred = _apply_cpp_meta(inferred, cpp_meta[k])
+        else:
+            # Uncatalogued key without C++ mode metadata defaults to developer tier
+            inferred["tier"] = "developer"
+        by_key[k] = inferred
 
     # Preserve curated order first, then sorted inferred keys
     for k, tip in _CURATED_TOOLTIPS.items():
@@ -914,11 +1091,20 @@ def build_schema(app_path=None, source_dir=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--app", default=DEFAULT_APP, help="Path to BambuStudio.app bundle")
+    ap.add_argument("--app", default=DEFAULT_APP, help="Path to primary BambuStudio.app bundle")
+    ap.add_argument("--extra-app", action="append", default=[], help="Additional slicer .app bundle (e.g. OrcaSlicer.app)")
     ap.add_argument("--source-dir", help="Optional path to BambuStudio C++ source checkout")
+    ap.add_argument("--cpp", action="append", default=[], help="Optional PrintConfig.cpp file(s) for tooltips, modes, and enums")
+    ap.add_argument("--probe-json", action="append", default=[], help="Optional CONFIG_BLOCK probe JSON file(s)")
     ap.add_argument("--out", default=DEFAULT_OUT, help="Output schema JSON path")
     a = ap.parse_args()
-    schema = build_schema(app_path=a.app if os.path.isdir(a.app) else None, source_dir=a.source_dir)
+    schema = build_schema(
+        app_path=a.app if os.path.isdir(a.app) else None,
+        source_dir=a.source_dir,
+        cpp_files=a.cpp,
+        extra_apps=a.extra_app,
+        probed_files=a.probe_json,
+    )
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as fh:
         json.dump(schema, fh, indent=2)

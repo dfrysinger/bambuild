@@ -870,8 +870,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/slicer/help-media/"):
             from workspace import slicer_catalog as _sc
+            from bambu_core import slicer_engines as _se
             key_raw = urllib.parse.unquote(p[len("/api/slicer/help-media/"):]).strip()
-            media_path, mime = _sc.resolve_help_media_path(key_raw)
+            eng_q = (qs.get("engine", [""])[0] or "").strip() or None
+            eff_ap = None
+            if eng_q:
+                try:
+                    eff_ap = _se.get_slicer_engine(eng_q).get("app_path")
+                except ValueError:
+                    eff_ap = None
+            media_path, mime = _sc.resolve_help_media_path(key_raw, app_path=eff_ap)
             if not media_path or not mime:
                 self._send_json(404, {"ok": False, "error": "help media not found"})
                 return

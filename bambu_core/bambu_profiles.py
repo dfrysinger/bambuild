@@ -102,7 +102,19 @@ _SKIP_EXTRA_KEYS = frozenset({
     "filament_diameter_map", "filament_map_2", "filament_is_mixed",
     "filament_mixed_components", "filament_mixed_gradient",
     "filament_mixed_gradient_curve", "filament_mixed_gradient_per_part",
+    "filament_mixed_gradient_range", "filament_mixed_sublayer_ratios",
     "enable_filament_dynamic_map",
+    # Internal C++ ConfigBlock serialization / host / clearance / drying-limit keys (not slicer UI settings)
+    "inherits_group", "filament_nozzle_map", "filament_volume_map", "extruder_nozzle_stats_new",
+    "filament_colour_type", "compatible_machine_expression_group", "compatible_process_expression_group",
+    "has_scarf_joint_seam", "flush_volumes_vector", "has_filament_switcher",
+    "filament_dev_ams_drying_temperature", "filament_dev_ams_drying_time",
+    "filament_dev_chamber_drying_bed_temperature", "filament_dev_chamber_drying_time",
+    "extruder_clearance_max_radius", "extruder_clearance_height_to_lid",
+    "extruder_clearance_height_to_rod", "extruder_clearance_radius",
+    "host_type", "print_host", "print_host_webui", "printhost_apikey", "printhost_cafile",
+    "printhost_client_cert", "printhost_password", "printhost_port",
+    "printhost_ssl_ignore_revoke", "printhost_user", "thumbnails_format",
 }) | PROTECTED_HARDWARE_KEYS
 
 _LOCK = threading.Lock()
