@@ -485,6 +485,7 @@ button.mini { padding: 3px 7px; font-size: 11px; }
   bottom: auto;
   left: 50%;
   transform: translateX(-50%);
+  width: max-content;
   max-width: calc(100vw - 24px);
   overflow-wrap: anywhere;
   text-align: center;
@@ -1805,8 +1806,11 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   #stage:has(#sel-float-chip:not(.hidden), #measure-bar:not(.hidden), #asm-steps-bar:not(.hidden), #mesh-stats-pill:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-bottom-hud-h) + 60px);
   }
-  #stage:has(#print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden), #mesh-stats-pill.is-health:not(.hidden)) .canvas-hud {
+  #stage:has(#print-bulk-chip:not(.hidden), #violation-bar:not(.hidden), #save-error-bar:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-bottom-hud-h) + 92px);
+  }
+  #stage:has(#mesh-stats-pill.is-health:not(.hidden)) .canvas-hud {
+    bottom: calc(var(--mob-bottom-hud-h) + 98px);
   }
   #stage:has(#mesh-stats-pill:not(.hidden)):has(#sel-float-chip:not(.hidden)) .canvas-hud {
     bottom: calc(var(--mob-bottom-hud-h) + 144px);
@@ -1897,7 +1901,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     max-width: calc(100vw - 144px - var(--safe-l) - var(--safe-r));
   }
   .toast {
-    max-width: calc(100vw - 32px);
+    max-width: calc(100vw - 128px - var(--safe-l) - var(--safe-r));
   }
   .desktop-only-hint { display: none; }
 }
