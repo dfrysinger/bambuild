@@ -257,19 +257,23 @@ def _build_engine_record(spec, *, builtin=False, discovered=False):
     }
 
 
-def _load_custom_specs():
+def _load_custom_specs(strict=False):
     rp = registry_path()
     if not os.path.isfile(rp):
         return []
     try:
         with open(rp, "r", encoding="utf-8") as fh:
             doc = json.load(fh)
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ValueError("cannot read slicer registry %s: %s" % (rp, exc)) from exc
         return []
     if isinstance(doc, dict) and isinstance(doc.get("engines"), list):
         return [x for x in doc["engines"] if isinstance(x, dict)]
     if isinstance(doc, list):
         return [x for x in doc if isinstance(x, dict)]
+    if strict:
+        raise ValueError("corrupt slicer registry %s: expected JSON object with 'engines' list" % rp)
     return []
 
 
@@ -331,64 +335,66 @@ def _discover_mac_apps(seen_apps):
 
 def list_slicer_engines(include_unavailable=False):
     """Return ordered list of all slicer engines (built-ins, auto-discovered forks, and custom registry)."""
+    bs_app = os.path.abspath(os.path.expanduser(os.environ.get("BSGUI_APP") or bambu_profiles.DEFAULT_APP_PATH))
+    bs_bin = os.environ.get("BSGUI_CLI") or None
+    orca_app = os.path.abspath(os.path.expanduser(os.environ.get("BAMBUILD_ORCA_APP") or DEFAULT_ORCA_APP_PATH))
+    orca_bin = os.environ.get("BAMBUILD_ORCA_CLI") or None
+
+    builtins = [
+        _build_engine_record({
+            "id": DEFAULT_ENGINE_ID,
+            "name": "Bambu Studio",
+            "family": "bambu",
+            "app_path": bs_app,
+            "binary": bs_bin,
+            "notes": "Official Bambu Lab slicer",
+        }, builtin=True),
+        _build_engine_record({
+            "id": "orca_slicer",
+            "name": "OrcaSlicer",
+            "family": "orca",
+            "app_path": orca_app,
+            "binary": orca_bin,
+            "notes": "Community slicer with Z-aliasing, scarf seams & calibration",
+        }, builtin=True),
+    ]
+
+    by_id = {}
+    order = []
+    seen_apps = set()
+
+    def _put(rec):
+        if not rec:
+            return
+        eid = rec["id"]
+        if eid not in by_id:
+            order.append(eid)
+        by_id[eid] = rec
+        if rec.get("app_path"):
+            seen_apps.add(os.path.abspath(rec["app_path"]))
+
+    for b in builtins:
+        _put(b)
+
+    for d in _discover_mac_apps(seen_apps):
+        _put(d)
+
     with _LOCK:
-        bs_app = os.path.abspath(os.path.expanduser(os.environ.get("BSGUI_APP") or bambu_profiles.DEFAULT_APP_PATH))
-        bs_bin = os.environ.get("BSGUI_CLI") or None
-        orca_app = os.path.abspath(os.path.expanduser(os.environ.get("BAMBUILD_ORCA_APP") or DEFAULT_ORCA_APP_PATH))
-        orca_bin = os.environ.get("BAMBUILD_ORCA_CLI") or None
+        custom_specs = _load_custom_specs(strict=False)
 
-        builtins = [
-            _build_engine_record({
-                "id": DEFAULT_ENGINE_ID,
-                "name": "Bambu Studio",
-                "family": "bambu",
-                "app_path": bs_app,
-                "binary": bs_bin,
-                "notes": "Official Bambu Lab slicer",
-            }, builtin=True),
-            _build_engine_record({
-                "id": "orca_slicer",
-                "name": "OrcaSlicer",
-                "family": "orca",
-                "app_path": orca_app,
-                "binary": orca_bin,
-                "notes": "Community slicer with Z-aliasing, scarf seams & calibration",
-            }, builtin=True),
-        ]
+    for spec in custom_specs:
+        rec = _build_engine_record(spec, builtin=False, discovered=False)
+        if rec:
+            # Preserve builtin flag if a custom entry overrides notes/path of a builtin ID
+            if rec["id"] in by_id and by_id[rec["id"]].get("builtin"):
+                rec["builtin"] = True
+            _put(rec)
 
-        by_id = {}
-        order = []
-        seen_apps = set()
-
-        def _put(rec):
-            if not rec:
-                return
-            eid = rec["id"]
-            if eid not in by_id:
-                order.append(eid)
-            by_id[eid] = rec
-            if rec.get("app_path"):
-                seen_apps.add(os.path.abspath(rec["app_path"]))
-
-        for b in builtins:
-            _put(b)
-
-        for d in _discover_mac_apps(seen_apps):
-            _put(d)
-
-        for spec in _load_custom_specs():
-            rec = _build_engine_record(spec, builtin=False, discovered=False)
-            if rec:
-                # Preserve builtin flag if a custom entry overrides notes/path of a builtin ID
-                if rec["id"] in by_id and by_id[rec["id"]].get("builtin"):
-                    rec["builtin"] = True
-                _put(rec)
-
-        result = [by_id[eid] for eid in order]
-        if not include_unavailable:
-            # Always keep bambu_studio even if unavailable in headless test envs, filter missing optional engines
-            result = [e for e in result if e["available"] or e["id"] == DEFAULT_ENGINE_ID]
-        return result
+    result = [by_id[eid] for eid in order]
+    if not include_unavailable:
+        # Always keep bambu_studio even if unavailable in headless test envs, filter missing optional engines
+        result = [e for e in result if e["available"] or e["id"] == DEFAULT_ENGINE_ID]
+    return result
 
 
 def get_slicer_engine(engine_id=None):
@@ -505,7 +511,7 @@ def upsert_slicer_engine(spec):
         "notes": rec["notes"],
     }
     with _LOCK:
-        specs = [s for s in _load_custom_specs() if normalize_engine_id(s.get("id")) != eid]
+        specs = [s for s in _load_custom_specs(strict=True) if normalize_engine_id(s.get("id")) != eid]
         specs.append(stored)
         _save_custom_specs(specs)
     return get_slicer_engine(eid)
@@ -519,7 +525,7 @@ def remove_slicer_engine(engine_id):
     if eid in (DEFAULT_ENGINE_ID, "orca_slicer"):
         raise ValueError("cannot remove built-in slicer engine %r" % eid)
     with _LOCK:
-        specs = _load_custom_specs()
+        specs = _load_custom_specs(strict=True)
         kept = [s for s in specs if normalize_engine_id(s.get("id")) != eid]
         if len(kept) == len(specs):
             raise KeyError("custom slicer engine %r not found" % eid)

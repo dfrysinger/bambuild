@@ -300,6 +300,15 @@ class PrintOrchestrator:
                 slice_req = dict(rreq.get("slice_req") or {})
                 if isinstance(slice_req.get("slice_key"), list):
                     sk = slice_req["slice_key"]
+                    extra = sk[6:] if len(sk) > 6 else []
+                    sk_pm = None
+                    sk_eng = None
+                    for tok in extra:
+                        ts = str(tok or "")
+                        if ts.startswith("eng:"):
+                            sk_eng = ts[4:]
+                        elif ts and sk_pm is None:
+                            sk_pm = ts
                     slice_req["slice_key"] = build_slice_key(
                         sk[0] if len(sk) > 0 else "",
                         sk[1] if len(sk) > 1 else 1,
@@ -307,7 +316,8 @@ class PrintOrchestrator:
                         sk[3] if len(sk) > 3 else False,
                         sk[4] if len(sk) > 4 else (),
                         sk[5] if len(sk) > 5 else (),
-                        printer_model=(sk[6] if len(sk) > 6 else slice_req.get("printer_model")),
+                        printer_model=(sk_pm or slice_req.get("printer_model")),
+                        slicer_engine=(sk_eng or slice_req.get("slicer_engine")),
                     )
                 mapping = list(rreq.get("mapping") or job.get("mapping") or [])
                 with self.lock:
@@ -1012,7 +1022,7 @@ class PrintOrchestrator:
                 "slice_key": [
                     pinned_key[0], pinned_key[1], pinned_key[2], pinned_key[3],
                     list(pinned_key[4]), list(pinned_key[5]),
-                ] + ([pinned_key[6]] if len(pinned_key) > 6 else []),
+                ] + list(pinned_key[6:]),
             },
             "mapping": mapping,
         }

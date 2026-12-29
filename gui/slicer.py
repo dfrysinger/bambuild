@@ -9,6 +9,7 @@ on the Preview tab with "Print plate" already enabled — eliminating both GUI t
 selection and GUI Cmd+R slicing.
 """
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import zipfile
 
 from bambu_core import slicer_engines
 
+_LOG = logging.getLogger(__name__)
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
 BINARY = os.environ.get("BSGUI_CLI") or os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
 
@@ -49,6 +51,7 @@ def _sanitize_3mf_project_cfg_for_orca(path):
     """Patch Metadata/project_settings.config inside a staged .3mf when slicing with OrcaSlicer."""
     if not path or not os.path.isfile(path) or not str(path).lower().endswith(".3mf"):
         return
+    tmp = path + ".orca.tmp"
     try:
         with zipfile.ZipFile(path, "r") as zin:
             if "Metadata/project_settings.config" not in zin.namelist():
@@ -58,7 +61,6 @@ def _sanitize_3mf_project_cfg_for_orca(path):
             fixed = _sanitize_config_for_orca(cfg)
             if fixed is cfg:
                 return
-            tmp = path + ".orca.tmp"
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
                     if info.filename == "Metadata/project_settings.config":
@@ -66,8 +68,32 @@ def _sanitize_3mf_project_cfg_for_orca(path):
                     else:
                         zout.writestr(info, zin.read(info.filename))
             os.replace(tmp, path)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("failed to sanitize 3MF project_settings.config for OrcaSlicer (%s): %s", path, exc)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _engine_system_profile_dir(slicer_engine=None):
+    """Resolve the active slicer engine's BBL system profile dir, falling back to Bambu Studio."""
+    if slicer_engine and str(slicer_engine).strip().lower() != slicer_engines.DEFAULT_ENGINE_ID:
+        try:
+            eng = slicer_engines.get_slicer_engine(slicer_engine)
+            pd = eng.get("profiles_dir")
+            if pd and os.path.isdir(pd):
+                return pd
+            ap = eng.get("app_path")
+            if ap:
+                d = _bambu_system_profile_dir(app_path=ap)
+                if d:
+                    return d
+        except Exception:
+            pass
+    return _bambu_system_profile_dir()
 
 
 def _resolve_slice_engine(slicer_engine=None):
@@ -167,11 +193,12 @@ def _fmt_duration(sec):
     return "%dm%ds" % (m, s)
 
 
-def info(path, timeout=60):
-    """Inspect a .3mf / .gcode.3mf / .stl headlessly: plates, embedded layers, and BambuStudio --info metrics."""
+def info(path, timeout=60, slicer_engine=None):
+    """Inspect a .3mf / .gcode.3mf / .stl headlessly: plates, embedded layers, and slicer --info metrics."""
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise SlicerError("no such file: %s" % path, exit_code=64)
+    _, cli_bin = _resolve_slice_engine(slicer_engine)
     plates = plate_names(path)
     sliced = sliced_plates(path)
     out = {
@@ -182,8 +209,8 @@ def info(path, timeout=60):
         "is_min_save": is_min_save(path),
         "model": {},
     }
-    if os.path.isfile(BINARY):
-        p = subprocess.run([BINARY, "--info", path], capture_output=True, text=True, timeout=timeout)
+    if cli_bin and os.path.isfile(cli_bin):
+        p = subprocess.run([cli_bin, "--info", path], capture_output=True, text=True, timeout=timeout)
         if p.returncode == 0:
             for line in (p.stdout or "").splitlines():
                 m = re.match(r"\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", line)
@@ -947,7 +974,7 @@ def _retarget_multiplate_model_xml(model_bytes, ms_bytes, old_bed, new_bed):
 
 def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, bed_mm=None,
                                   exclude_mm=None, prime_tower=None, load_settings=None,
-                                  effective_bed_type=None):
+                                  effective_bed_type=None, slicer_engine=None):
     """Retarget a temp copy of a .3mf to the selected printer's bed/exclusion/machine profile.
 
     Crucial BambuStudio CLI behavior: passing `--load-settings <smaller machine>.json` against a
@@ -999,8 +1026,14 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     elif isinstance(raw_noz, str) and raw_noz.strip():
         noz = raw_noz.strip()
 
-    sys_dir = _bambu_system_profile_dir()
+    sys_dir = _engine_system_profile_dir(slicer_engine)
     mach_name, mach_path = resolve_machine_preset_for_model(target_model, nozzle_mm=noz, sys_dir=sys_dir) if target_model else (None, None)
+    if target_model and not mach_name:
+        bs_sys_dir = _bambu_system_profile_dir()
+        if bs_sys_dir and bs_sys_dir != sys_dir:
+            mach_name, mach_path = resolve_machine_preset_for_model(target_model, nozzle_mm=noz, sys_dir=bs_sys_dir)
+            if mach_name:
+                sys_dir = bs_sys_dir
     mchain = _load_bambu_preset_chain(sys_dir, "machine", mach_name) if (sys_dir and mach_name) else {}
     preset_bed = _parse_printable_area_size(mchain.get("printable_area")) if mchain else None
 
@@ -1279,11 +1312,14 @@ def _apply_target_printer_for_cli(path, cli_plate, out_dir, printer_model=None, 
     return retargeted_path, (settings_out or None)
 
 
-def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filaments=None, source_path=None):
+def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filaments=None, source_path=None,
+                                slicer_engine=None):
     """Supply flattened target-compatible filament JSON(s) preserving per-slot user overrides."""
     if load_filaments or not printer_model or not str(path).lower().endswith(".3mf") or not os.path.isfile(path):
         return load_filaments
-    sys_dir = _bambu_system_profile_dir()
+    sys_dir = _engine_system_profile_dir(slicer_engine)
+    if sys_dir and not os.path.isdir(os.path.join(sys_dir, "filament")):
+        sys_dir = _bambu_system_profile_dir()
     if not sys_dir:
         return load_filaments
     try:
@@ -1348,12 +1384,19 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
     out_paths = []
     for idx, fid in enumerate(fil_ids):
         mat_i = raw_types[idx] if idx < len(raw_types) else None
-        fnm, _ = resolve_filament_preset_for_model(printer_model, orig_fil_id=fid, material=mat_i, sys_dir=sys_dir)
+        slot_sys_dir = sys_dir
+        fnm, _ = resolve_filament_preset_for_model(printer_model, orig_fil_id=fid, material=mat_i, sys_dir=slot_sys_dir)
+        if not fnm:
+            bs_sys_dir = _bambu_system_profile_dir()
+            if bs_sys_dir and bs_sys_dir != slot_sys_dir:
+                fnm, _ = resolve_filament_preset_for_model(printer_model, orig_fil_id=fid, material=mat_i, sys_dir=bs_sys_dir)
+                if fnm:
+                    slot_sys_dir = bs_sys_dir
         if not fnm:
             return load_filaments
-        tgt_fchain = _load_bambu_preset_chain(sys_dir, "filament", fnm)
+        tgt_fchain = _load_bambu_preset_chain(slot_sys_dir, "filament", fnm)
         orig_fid = orig_fil_ids[idx] if (orig_fil_ids and idx < len(orig_fil_ids)) else None
-        src_fchain = _load_bambu_preset_chain(sys_dir, "filament", orig_fid) if orig_fid else {}
+        src_fchain = _load_bambu_preset_chain(slot_sys_dir, "filament", orig_fid) if orig_fid else {}
         if not src_fchain and orig_fid:
             src_fchain = _core_profiles.resolve_filament_preset(orig_fid)
 
@@ -1396,7 +1439,7 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
         if len(fil_ids) > 1:
             ov["name"] = "%s #%d" % (fnm, idx + 1)
         fp = os.path.join(out_dir, "_retarget_fil_%d.json" % idx)
-        written = _write_flattened_bambu_preset(sys_dir, "filament", fnm, fp, extra_overrides=ov)
+        written = _write_flattened_bambu_preset(slot_sys_dir, "filament", fnm, fp, extra_overrides=ov)
         if not written:
             return load_filaments
         out_paths.append(written)
@@ -1404,7 +1447,7 @@ def _retarget_filaments_for_cli(path, out_dir, printer_model=None, load_filament
 
 
 def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None, load_filaments=None,
-                                              default_bed_type=None, printer_model=None):
+                                              default_bed_type=None, printer_model=None, slicer_engine=None):
     """When a minimal/synthetic .3mf (or raw .stl) lacks BambuStudio machine/filament presets,
     promote it into a complete BambuStudio project .3mf (256x256 bed, full presets, Bambu headers)
     AND supply bundled system defaults so BambuStudio CLI slices with `--arrange 0` at exact
@@ -1433,7 +1476,12 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
     if has_machine and has_fil_profiles and (not is_3mf or has_bambu_hdr):
         return path, load_settings, load_filaments, []
 
-    sys_dir = _bambu_system_profile_dir()
+    sys_dir = _engine_system_profile_dir(slicer_engine)
+    if sys_dir and not (
+        os.path.isdir(os.path.join(sys_dir, "machine"))
+        and os.path.isdir(os.path.join(sys_dir, "filament"))
+    ):
+        sys_dir = _bambu_system_profile_dir()
     if not sys_dir:
         return path, load_settings, load_filaments, []
 
@@ -1581,7 +1629,7 @@ def _parse_cli_conflict(p_stdout, p_stderr, res=None):
 
 
 def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_settings=None, load_filaments=None,
-                        printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None):
+                        printer_model=None, bed_mm=None, exclude_mm=None, prime_tower=None, slicer_engine=None):
     """Fail-closed gateway preparing an input .3mf/.stl for headless BambuStudio CLI slicing.
 
     1. Validates .3mf ZIP safety (zip-slip, symlinks, size bounds, 3D/3dmodel.model).
@@ -1661,6 +1709,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         load_filaments=load_filaments,
         default_bed_type=effective_bed,
         printer_model=printer_model,
+        slicer_engine=slicer_engine,
     )
     pre_retarget_path = cli_input_path
     cli_input_path, eff_settings = _apply_target_printer_for_cli(
@@ -1673,6 +1722,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
         prime_tower=prime_tower,
         load_settings=eff_settings,
         effective_bed_type=effective_bed,
+        slicer_engine=slicer_engine,
     )
     if cli_input_path != pre_retarget_path and not eff_filaments:
         eff_filaments = _retarget_filaments_for_cli(
@@ -1681,6 +1731,7 @@ def prepare_3mf_for_cli(path, plate, work_dir, expected_bed_type=None, load_sett
             printer_model=printer_model,
             load_filaments=eff_filaments,
             source_path=pre_retarget_path,
+            slicer_engine=slicer_engine,
         )
     return {
         "input_path": cli_input_path,
@@ -1875,6 +1926,7 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
                 bed_mm=bed_mm,
                 exclude_mm=exclude_mm,
                 prime_tower=prime_tower,
+                slicer_engine=slicer_engine,
             )
             cli_input_path = prep["input_path"]
             cli_plate = prep["cli_plate"]
@@ -2068,21 +2120,22 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
     }
 
 
-def arrange_file(path, out_path, timeout=120):
-    """Run BambuStudio CLI `--arrange 1` as optional secondary consolidation engine."""
+def arrange_file(path, out_path, timeout=120, slicer_engine=None):
+    """Run slicer CLI `--arrange 1` as optional secondary consolidation engine."""
     path = os.path.abspath(path)
     out_abs = os.path.abspath(os.path.expanduser(out_path))
     if not os.path.isfile(path):
         raise SlicerError("no such file: %s" % path, exit_code=64)
-    if not os.path.isfile(BINARY):
-        raise SlicerError("Bambu Studio CLI binary not found at %s" % BINARY, exit_code=3)
+    eng, cli_bin = _resolve_slice_engine(slicer_engine)
+    if not cli_bin or not os.path.isfile(cli_bin):
+        raise SlicerError("%s CLI binary not found at %s" % (eng.get("name") or "Slicer", cli_bin), exit_code=3)
     out_dir = os.path.dirname(out_abs) or "."
     os.makedirs(out_dir, exist_ok=True)
-    cmd = [BINARY, "--arrange", "1", "--outputdir", out_dir, "--export-3mf", os.path.basename(out_abs), path]
+    cmd = [cli_bin, "--arrange", "1", "--outputdir", out_dir, "--export-3mf", os.path.basename(out_abs), path]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise SlicerError("BambuStudio CLI arrange timed out after %ds" % timeout, exit_code=6)
+        raise SlicerError("%s CLI arrange timed out after %ds" % (eng.get("name") or "Slicer", timeout), exit_code=6)
     if p.returncode != 0 or not os.path.isfile(out_abs):
         err = (p.stderr or p.stdout or "exit %d" % p.returncode).strip()[-300:]
         raise SlicerError("CLI arrange failed: %s" % err, exit_code=6)

@@ -6,13 +6,16 @@ SSOT architecture:
   - Printer capability bounds: `bambu_core.printer_specs.PRINTER_MODEL_CAPABILITIES` (SSOT)
   - Bed types: `bambu_core.bambu_profiles.BED_TYPES` (SSOT)
 """
+import collections
 import hashlib
 import json
+import logging
 import os
 import plistlib
 import re
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 
@@ -56,10 +59,15 @@ _ALWAYS_SUPPORTED_KEYS = frozenset({
     "enable_prime_tower",
 })
 
+_LOG = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _BASE_SCHEMA_CACHE = None
-_BUNDLE_CACHE = {}  # cache_key -> bundle_info
+_BUNDLE_CACHE = collections.OrderedDict()  # cache_key -> bundle_info
+_BUNDLE_CACHE_MAX = 8
 _ENGINE_PROBE_CACHE = {}  # (binary, mtime, size) -> {key: sample_str}
+_ENGINE_PROBE_FAILED = {}  # (binary, mtime, size) -> monotonic failure timestamp
+_ENGINE_PROBE_FAIL_TTL_S = 30.0
+_ENGINE_PROBE_LOCKS = {}  # (binary, mtime, size) -> threading.Lock
 _PRESET_INDEX_CACHE = bambu_profiles._PRESET_INDEX_CACHE
 
 
@@ -70,12 +78,14 @@ def _engine_probe_cache_dir():
     return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "slicer-keys")
 
 
-def _probe_engine_config_keys(engine):
+def _probe_engine_config_keys(engine, allow_subprocess=True):
     """Discover all C++ PrintConfigDef keys & defaults supported by ANY slicer binary.
 
     Runs a 1-time tiny 10mm cube headless slice (~0.7s) and caches the parsed CONFIG_BLOCK
     on disk keyed by (binary_path, mtime, size) so Bambu Studio, OrcaSlicer, and any custom
     forks automatically expose their compiled C++ settings and refresh whenever upgraded.
+    Concurrent cold calls for the same binary coalesce to at most one subprocess, and
+    transient failures retry after `_ENGINE_PROBE_FAIL_TTL_S` instead of poisoning cache.
     """
     if not engine:
         return {}
@@ -93,79 +103,140 @@ def _probe_engine_config_keys(engine):
     if sz < 4096:
         return {}
     ck = (os.path.abspath(bin_p), mt, sz)
+    now = time.monotonic()
     with _LOCK:
         hit = _ENGINE_PROBE_CACHE.get(ck)
         if hit is not None:
             return hit
+        failed_at = _ENGINE_PROBE_FAILED.get(ck)
+        if failed_at is not None and (now - failed_at) < _ENGINE_PROBE_FAIL_TTL_S:
+            return {}
+        probe_lock = _ENGINE_PROBE_LOCKS.setdefault(ck, threading.Lock())
 
     cdir = _engine_probe_cache_dir()
     h = hashlib.sha256(("%s|%d|%d" % ck).encode("utf-8")).hexdigest()[:20]
     cpath = os.path.join(cdir, "%s.json" % h)
-    if os.path.isfile(cpath):
-        try:
-            with open(cpath, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                with _LOCK:
-                    _ENGINE_PROBE_CACHE[ck] = data
-                return data
-        except Exception:
-            pass
 
-    probed = {}
-    try:
-        from gui import slicer as gui_slicer
-        with tempfile.TemporaryDirectory(prefix="bam-probe-") as td:
-            stl = os.path.join(td, "probe.stl")
-            with open(stl, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "solid c\n"
-                    "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 10 10 0\nendloop\nendfacet\n"
-                    "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 10 0\nvertex 0 10 0\nendloop\nendfacet\n"
-                    "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 10 10 10\nvertex 10 0 10\nendloop\nendfacet\n"
-                    "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 0 10 10\nvertex 10 10 10\nendloop\nendfacet\n"
-                    "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 10 0 10\nvertex 10 0 0\nendloop\nendfacet\n"
-                    "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 0 0 10\nvertex 10 0 10\nendloop\nendfacet\n"
-                    "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 0\nvertex 10 10 10\nendloop\nendfacet\n"
-                    "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 10\nvertex 0 10 10\nendloop\nendfacet\n"
-                    "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 0\nvertex 0 10 10\nendloop\nendfacet\n"
-                    "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 10\nvertex 0 0 10\nendloop\nendfacet\n"
-                    "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 0 10\nvertex 10 10 10\nendloop\nendfacet\n"
-                    "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 10 10\nvertex 10 10 0\nendloop\nendfacet\n"
-                    "endsolid c\n"
-                )
-            out_3mf = os.path.join(td, "probe.gcode.3mf")
-            gui_slicer.slice_file(
-                stl, plate=1, out_path=out_3mf, expected_bed_type="Textured PEI Plate",
-                printer_model="P1S", slicer_engine=engine["id"], timeout=30,
-            )
-            with zipfile.ZipFile(out_3mf, "r") as zf:
-                gc = zf.read("Metadata/plate_1.gcode").decode("utf-8", errors="ignore")
-            in_cb = False
-            for line in gc.splitlines():
-                if line.startswith("; CONFIG_BLOCK_START"):
-                    in_cb = True
-                    continue
-                if line.startswith("; CONFIG_BLOCK_END"):
-                    break
-                if in_cb:
-                    m = re.match(r"^;\s*([a-z][a-z0-9_]*)\s*=\s*(.*)$", line)
-                    if m:
-                        probed[m.group(1)] = m.group(2).strip()
-        if probed:
+    with probe_lock:
+        now = time.monotonic()
+        with _LOCK:
+            hit = _ENGINE_PROBE_CACHE.get(ck)
+            if hit is not None:
+                return hit
+            failed_at = _ENGINE_PROBE_FAILED.get(ck)
+            if failed_at is not None and (now - failed_at) < _ENGINE_PROBE_FAIL_TTL_S:
+                return {}
+
+        if os.path.isfile(cpath):
             try:
-                os.makedirs(cdir, exist_ok=True)
-                tmp = "%s.tmp.%d.%d.%s" % (cpath, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(probed, fh, separators=(",", ":"))
-                os.replace(tmp, cpath)
-            except OSError:
+                with open(cpath, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and data:
+                    with _LOCK:
+                        _ENGINE_PROBE_CACHE[ck] = data
+                        _ENGINE_PROBE_FAILED.pop(ck, None)
+                    return data
+            except Exception:
                 pass
-    except Exception:
+
+        if not allow_subprocess:
+            return {}
+
         probed = {}
-    with _LOCK:
-        _ENGINE_PROBE_CACHE[ck] = probed
-    return probed
+        try:
+            from gui import slicer as gui_slicer
+            with tempfile.TemporaryDirectory(prefix="bam-probe-") as td:
+                stl = os.path.join(td, "probe.stl")
+                with open(stl, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "solid c\n"
+                        "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 10 10 0\nendloop\nendfacet\n"
+                        "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 10 0\nvertex 0 10 0\nendloop\nendfacet\n"
+                        "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 10 10 10\nvertex 10 0 10\nendloop\nendfacet\n"
+                        "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 0 10 10\nvertex 10 10 10\nendloop\nendfacet\n"
+                        "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 10 0 10\nvertex 10 0 0\nendloop\nendfacet\n"
+                        "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 0 0 10\nvertex 10 0 10\nendloop\nendfacet\n"
+                        "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 0\nvertex 10 10 10\nendloop\nendfacet\n"
+                        "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 10\nvertex 0 10 10\nendloop\nendfacet\n"
+                        "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 0\nvertex 0 10 10\nendloop\nendfacet\n"
+                        "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 10\nvertex 0 0 10\nendloop\nendfacet\n"
+                        "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 0 10\nvertex 10 10 10\nendloop\nendfacet\n"
+                        "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 10 10\nvertex 10 10 0\nendloop\nendfacet\n"
+                        "endsolid c\n"
+                    )
+                out_3mf = os.path.join(td, "probe.gcode.3mf")
+                gui_slicer.slice_file(
+                    stl, plate=1, out_path=out_3mf, expected_bed_type="Textured PEI Plate",
+                    printer_model="P1S", slicer_engine=engine["id"], timeout=30,
+                )
+                with zipfile.ZipFile(out_3mf, "r") as zf:
+                    gc = zf.read("Metadata/plate_1.gcode").decode("utf-8", errors="ignore")
+                in_cb = False
+                for line in gc.splitlines():
+                    if line.startswith("; CONFIG_BLOCK_START"):
+                        in_cb = True
+                        continue
+                    if line.startswith("; CONFIG_BLOCK_END"):
+                        break
+                    if in_cb:
+                        m = re.match(r"^;\s*([a-z][a-z0-9_]*)\s*=\s*(.*)$", line)
+                        if m:
+                            probed[m.group(1)] = m.group(2).strip()
+            if probed:
+                try:
+                    os.makedirs(cdir, exist_ok=True)
+                    tmp = "%s.tmp.%d.%d.%s" % (cpath, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(probed, fh, separators=(",", ":"))
+                    os.replace(tmp, cpath)
+                except OSError:
+                    pass
+        except Exception as exc:
+            _LOG.warning("slicer config probe failed for engine %r: %s", engine.get("id"), exc)
+            probed = {}
+
+        with _LOCK:
+            if probed:
+                _ENGINE_PROBE_CACHE[ck] = probed
+                _ENGINE_PROBE_FAILED.pop(ck, None)
+            else:
+                _ENGINE_PROBE_FAILED[ck] = time.monotonic()
+        return probed
+
+
+def get_engine_probed_process_defaults(slicer_engine=None, allow_subprocess=False):
+    """Return cached C++-probed process defaults `{key: default_str}` for `slicer_engine`.
+
+    Excludes protected/internal keys and filament/machine-tab keys so callers can safely
+    use this map as fallback defaults for C++-only process settings (`zaa_enabled`,
+    `conformal_infill`, `alternate_extra_wall`, `precise_outer_wall`, etc.).
+    """
+    try:
+        eng = slicer_engines.get_slicer_engine(slicer_engine)
+    except ValueError:
+        try:
+            eng = slicer_engines.get_slicer_engine(slicer_engines.DEFAULT_ENGINE_ID)
+        except ValueError:
+            return {}
+    probed = _probe_engine_config_keys(eng, allow_subprocess=allow_subprocess)
+    if not probed:
+        return {}
+    base = load_base_schema()
+    non_proc_keys = {
+        f.get("key")
+        for f in (base.get("fields") or ())
+        if f.get("key") and f.get("tab") in ("filament", "printer")
+    }
+    out = {}
+    for k, v in probed.items():
+        if k in _SKIP_EXTRA_KEYS or k in PROTECTED_HARDWARE_KEYS or k in non_proc_keys:
+            continue
+        if (k.startswith(("filament_", "nozzle_temperature", "bed_temperature", "fan_", "chamber_temperature",
+                          "machine_", "retract", "z_hop", "nozzle_", "deretract", "wipe"))
+                or "_plate_temp" in k):
+            continue
+        out[k] = v
+    return out
 
 
 def load_base_schema():
@@ -384,6 +455,7 @@ def scan_installed_studio(app_path=None, profiles_dir=None):
     with _LOCK:
         cached = _BUNDLE_CACHE.get(cache_key)
         if cached is not None:
+            _BUNDLE_CACHE.move_to_end(cache_key)
             return cached
 
     supported_keys = set()
@@ -417,8 +489,13 @@ def scan_installed_studio(app_path=None, profiles_dir=None):
         "help_media_keys": _list_help_media_keys(app_path=ap),
     }
     with _LOCK:
-        _BUNDLE_CACHE.clear()
+        stale_keys = [k for k in _BUNDLE_CACHE if k[:2] == (bbl_root, ap) and k != cache_key]
+        for sk in stale_keys:
+            _BUNDLE_CACHE.pop(sk, None)
         _BUNDLE_CACHE[cache_key] = info
+        _BUNDLE_CACHE.move_to_end(cache_key)
+        while len(_BUNDLE_CACHE) > _BUNDLE_CACHE_MAX:
+            _BUNDLE_CACHE.popitem(last=False)
     return info
 
 
@@ -566,6 +643,8 @@ def reconcile_schema(
             continue
 
         f = _apply_thermal_and_bed_bounds(dict(raw_f), bed_opts, max_noz_c, max_bed_c, max_ch_c)
+        if k in probed_keys and "default" not in f:
+            f["default"] = probed_keys[k]
         if k in help_media_keys:
             f["help_media"] = "/api/slicer/help-media/%s%s" % (k, help_q)
         seen_keys.add(k)
@@ -587,6 +666,8 @@ def reconcile_schema(
                 continue
             seen_keys.add(k)
             f = _infer_unknown_field(k, sample, category=cat)
+            if k in probed_keys and "default" not in f:
+                f["default"] = probed_keys[k]
             _apply_thermal_and_bed_bounds(f, bed_opts, max_noz_c, max_bed_c, max_ch_c)
             if k in help_media_keys:
                 f["help_media"] = "/api/slicer/help-media/%s%s" % (k, help_q)

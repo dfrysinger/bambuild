@@ -2882,6 +2882,7 @@ class PlateWorkingSession:
         preset_defaults=None,
         filament_defaults=None,
         machine_defaults=None,
+        schema_defaults=None,
     ):
         """Return full 4-tier cascade (Preset -> Project -> Plate -> Object -> Part), diffs, and child overrides."""
         return slicer_settings_ops.get_effective_slicer_state(
@@ -2892,6 +2893,7 @@ class PlateWorkingSession:
             preset_defaults=preset_defaults,
             filament_defaults=filament_defaults,
             machine_defaults=machine_defaults,
+            schema_defaults=schema_defaults,
         )
 
     def update_slicer_settings(
@@ -2904,6 +2906,8 @@ class PlateWorkingSession:
         preset_defaults=None,
         filament_defaults=None,
         machine_defaults=None,
+        schema_defaults=None,
+        printer_model=None,
         defer_disk=True,
     ):
         """Patch slicer settings at project, plate, object, or part scope with Undo/Redo & diff tracking."""
@@ -2917,11 +2921,25 @@ class PlateWorkingSession:
             preset_defaults=preset_defaults,
             filament_defaults=filament_defaults,
             machine_defaults=machine_defaults,
+            schema_defaults=schema_defaults,
+            printer_model=printer_model,
             defer_disk=defer_disk,
         )
 
-    def apply_process_preset(self, preset_name, resolved_defaults, keep_overrides=True, defer_disk=True):
+    def apply_process_preset(
+        self,
+        preset_name,
+        resolved_defaults,
+        keep_overrides=True,
+        defer_disk=True,
+        schema_defaults=None,
+    ):
         """Switch the project's base process preset while optionally preserving modified keys."""
         return slicer_settings_ops.apply_process_preset(
-            self, preset_name, resolved_defaults, keep_overrides=keep_overrides, defer_disk=defer_disk,
+            self,
+            preset_name,
+            resolved_defaults,
+            keep_overrides=keep_overrides,
+            defer_disk=defer_disk,
+            schema_defaults=schema_defaults,
         )

@@ -8,6 +8,7 @@ import os
 import threading
 import time
 
+from bambu_core import slicer_engines
 from workspace import assembly, http_routes, plate_ops
 
 HostPathDeniedError = http_routes.HostPathDeniedError
@@ -78,6 +79,7 @@ def save_session(hub, strict=False):
             "pins": hub.state.get("pins"),
             "pin_seq": hub._pin_seq,
             "manual_ams_picks": hub._manual_ams_picks,
+            "slicer_engine": hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID,
             "orchestrator": hub.orchestrator.export_persisted_state(),
         }
         try:
@@ -100,11 +102,21 @@ def restore_session(hub):
             data = json.load(f)
     except Exception:
         return False
+    saved_eng = data.get("slicer_engine")
+    restored_eng = slicer_engines.DEFAULT_ENGINE_ID
+    if isinstance(saved_eng, str) and saved_eng.strip():
+        try:
+            eng_rec = slicer_engines.get_slicer_engine(saved_eng.strip())
+            if eng_rec.get("available") or eng_rec["id"] == slicer_engines.DEFAULT_ENGINE_ID:
+                restored_eng = eng_rec["id"]
+        except ValueError:
+            restored_eng = slicer_engines.DEFAULT_ENGINE_ID
     hub._restoring = True
     defer_asm_file = None
     try:
         with hub.lock:
             hub.state["recovery_warning"] = None
+            hub.state["slicer_engine"] = restored_eng
             if isinstance(data.get("project_names"), dict):
                 hub.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
             if isinstance(data.get("project_printers"), dict):

@@ -1093,6 +1093,299 @@ class SlicerCatalogTest(unittest.TestCase):
             self.assertEqual(os.path.realpath(p), os.path.realpath(dark_png))
             self.assertEqual(mime, "image/png")
 
+    def test_cpp_probed_reset_and_preset_switch_and_validation_caps(self):
+        from workspace import slicer_settings_ops
+
+        # 1. Reset (v is None) and apply_process_preset(keep_overrides=False) clear/restore C++-probed keys
+        with tempfile.TemporaryDirectory(prefix="bam_cpp_reset_") as td:
+            src = os.path.join(td, "cpp_probed.3mf")
+            _make_sample_3mf(src)
+            sess = plate_ops.PlateWorkingSession(src, work_root=os.path.join(td, "work"))
+            pdefs = {"layer_height": "0.2", "wall_loops": "2", "sparse_infill_density": "15%"}
+            sdefs = {"zaa_enabled": "0", "conformal_infill": "0"}
+
+            # Enable C++-only keys (not in pdefs)
+            sess.update_slicer_settings(
+                {"zaa_enabled": "1", "conformal_infill": "1"},
+                scope="project",
+                preset_defaults=pdefs,
+                schema_defaults=sdefs,
+                defer_disk=False,
+            )
+            st1 = sess.get_effective_slicer_state(preset_defaults=pdefs, schema_defaults=sdefs)
+            self.assertEqual(st1["project"]["zaa_enabled"], "1")
+            self.assertEqual(st1["project"]["conformal_infill"], "1")
+            self.assertIn("zaa_enabled", st1["project_modified"])
+            self.assertIn("conformal_infill", st1["project_modified"])
+
+            # Reset zaa_enabled WITH schema_defaults -> restores "0", clears diff
+            sess.update_slicer_settings(
+                {"zaa_enabled": None},
+                scope="project",
+                preset_defaults=pdefs,
+                schema_defaults=sdefs,
+                defer_disk=False,
+            )
+            st2 = sess.get_effective_slicer_state(preset_defaults=pdefs, schema_defaults=sdefs)
+            self.assertEqual(st2["project"]["zaa_enabled"], "0")
+            self.assertNotIn("zaa_enabled", st2["project_modified"])
+
+            # Reset conformal_infill WITHOUT schema_defaults -> cleanly pops key from project_settings.config
+            sess.update_slicer_settings(
+                {"conformal_infill": None},
+                scope="project",
+                preset_defaults=pdefs,
+                defer_disk=False,
+            )
+            st3 = sess.get_effective_slicer_state(preset_defaults=pdefs)
+            self.assertNotIn("conformal_infill", st3["project"])
+            self.assertNotIn("conformal_infill", st3["project_modified"])
+
+            # Re-enable both, then apply_process_preset(..., keep_overrides=False) (used by Cancel!)
+            sess.update_slicer_settings(
+                {"zaa_enabled": "1", "conformal_infill": "1", "wall_loops": "5"},
+                scope="project",
+                preset_defaults=pdefs,
+                schema_defaults=sdefs,
+                defer_disk=False,
+            )
+            sess.apply_process_preset(
+                "0.20mm Standard @BBL X1C",
+                pdefs,
+                keep_overrides=False,
+                defer_disk=False,
+                schema_defaults=sdefs,
+            )
+            st4 = sess.get_effective_slicer_state(preset_defaults=pdefs, schema_defaults=sdefs)
+            self.assertEqual(st4["project"].get("zaa_enabled"), "0")
+            self.assertEqual(st4["project"].get("conformal_infill"), "0")
+            self.assertEqual(st4["project"].get("wall_loops"), "2")
+            self.assertNotIn("zaa_enabled", st4["project_modified"])
+            self.assertNotIn("conformal_infill", st4["project_modified"])
+
+            # Also verify keep_overrides=False WITHOUT schema_defaults pops C++-probed keys from diff_sets[0]
+            sess.update_slicer_settings(
+                {"zaa_enabled": "1", "conformal_infill": "1"},
+                scope="project",
+                preset_defaults=pdefs,
+                defer_disk=False,
+            )
+            sess.apply_process_preset(
+                "0.20mm Standard @BBL X1C",
+                pdefs,
+                keep_overrides=False,
+                defer_disk=False,
+            )
+            st5 = sess.get_effective_slicer_state(preset_defaults=pdefs)
+            self.assertNotEqual(st5["project"].get("zaa_enabled"), "1")
+            self.assertNotEqual(st5["project"].get("conformal_infill"), "1")
+
+        # 2. validate_slicer_setting_write blocks _SKIP_EXTRA_KEYS & enforces active printer thermal caps
+        for blocked_k in ("different_settings_to_system", "printer_settings_id", "print_settings_id", "printhost_apikey"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for _SKIP_EXTRA_KEYS member {blocked_k!r}"):
+                slicer_settings_ops.validate_slicer_setting_write(blocked_k, "tampered", "project")
+
+        with self.assertRaises(ValueError):
+            slicer_settings_ops.validate_slicer_setting_write("textured_plate_temp", "110", "project", printer_model="A1_MINI")
+        slicer_settings_ops.validate_slicer_setting_write("textured_plate_temp", "80", "project", printer_model="A1_MINI")
+        with self.assertRaises(ValueError):
+            slicer_settings_ops.validate_slicer_setting_write("chamber_temperature", "60", "project", printer_model="P1S")
+        slicer_settings_ops.validate_slicer_setting_write("chamber_temperature", "60", "project", printer_model="X1E")
+
+    def test_custom_fork_only_process_preset_applies_via_hub(self):
+        from bambu_core import slicer_engines
+        from workspace import assembly, server as ws_server
+
+        with tempfile.TemporaryDirectory(prefix="bam_fork_preset_") as td:
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG",
+                    "BAMBUILD_SLICERS_FILE", "BAMBUILD_DISABLE_APP_AUTODISCOVERY", "BAMBUILD_ALLOWED_SLICER_ROOTS",
+                )
+            }
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-fork", "name": "P1S", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            os.environ["BAMBUILD_SLICERS_FILE"] = os.path.join(td, "slicers.json")
+            os.environ["BAMBUILD_DISABLE_APP_AUTODISCOVERY"] = "1"
+            os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = td
+            try:
+                app = os.path.join(td, "OrcaForkPreset.app")
+                mac = os.path.join(app, "Contents", "MacOS")
+                pdir = os.path.join(app, "Contents", "Resources", "profiles", "BBL", "process")
+                os.makedirs(mac, exist_ok=True)
+                os.makedirs(pdir, exist_ok=True)
+                bin_p = os.path.join(mac, "OrcaSlicer")
+                with open(bin_p, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 0\n")
+                os.chmod(bin_p, 0o755)
+                with open(os.path.join(app, "Contents", "Info.plist"), "wb") as fh:
+                    plistlib.dump({
+                        "CFBundleName": "OrcaForkPreset",
+                        "CFBundleExecutable": "OrcaSlicer",
+                        "CFBundleShortVersionString": "2.4.9-fork",
+                        "CFBundleIdentifier": "com.orcaslicer.ForkPreset",
+                    }, fh)
+                with open(os.path.join(pdir, "0.12mm ForkUltra @BBL X1C.json"), "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "type": "process",
+                        "name": "0.12mm ForkUltra @BBL X1C",
+                        "instantiation": "true",
+                        "layer_height": "0.12",
+                        "wall_loops": "4",
+                        "fork_only_magic_ratio": "0.75",
+                    }, fh)
+
+                slicer_engines.upsert_slicer_engine({
+                    "id": "orca-fork-preset",
+                    "name": "Orca Fork Preset",
+                    "app_path": app,
+                })
+
+                hub = ws_server.WorkspaceHub()
+                src = os.path.join(td, "cube.3mf")
+                verts = [
+                    (110, 110, 0), (130, 110, 0), (130, 130, 0), (110, 130, 0),
+                    (110, 110, 10), (130, 110, 10), (130, 130, 10), (110, 130, 10),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "Cube", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                    src, title="ForkPreset",
+                )
+                hub.open_file(src, world="print")
+                pl = hub.plates[0]
+                hub.set_slicer_engine("orca-fork-preset")
+
+                res = hub.apply_slicer_preset({
+                    "plate_id": pl["id"],
+                    "preset_id": "0.12mm ForkUltra @BBL X1C",
+                    "keep_overrides": False,
+                })
+                self.assertTrue(res["ok"])
+                st = hub.get_slicer_state(plate_id=pl["id"])
+                self.assertEqual(st["preset_id"], "0.12mm ForkUltra @BBL X1C")
+                self.assertEqual(st["project"]["layer_height"], "0.12")
+                self.assertEqual(st["project"]["wall_loops"], "4")
+                self.assertEqual(st["project"]["fork_only_magic_ratio"], "0.75")
+                for sess in hub.plate_sessions.values():
+                    sess.flush_to_disk(wait=True)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_probe_coalescing_and_transient_failure_recovery(self):
+        import threading
+        import time
+        from unittest import mock
+        from gui import slicer as gui_slicer
+
+        with tempfile.TemporaryDirectory(prefix="bam_probe_coal_") as td:
+            old_state = os.environ.get("BAM_STATE_DIR")
+            old_roots = os.environ.get("BAMBUILD_ALLOWED_SLICER_ROOTS")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = td
+            try:
+                app = os.path.join(td, "FakeProbe.app")
+                mac = os.path.join(app, "Contents", "MacOS")
+                os.makedirs(mac, exist_ok=True)
+                bin_p = os.path.join(mac, "OrcaSlicer")
+                # Must be >= 4096 bytes to pass the real-binary size threshold
+                with open(bin_p, "wb") as fh:
+                    fh.write(b"#!/bin/sh\n# " + b"A" * 5000 + b"\nexit 0\n")
+                os.chmod(bin_p, 0o755)
+                eng = {"id": "fake-probe", "binary": bin_p, "builtin": False}
+
+                # 1. Concurrent cold probes coalesce to at most ONE subprocess
+                calls = []
+                barrier = threading.Event()
+
+                def _fake_slice_ok(stl, plate=1, out_path=None, **kw):
+                    calls.append(1)
+                    time.sleep(0.08)
+                    with zipfile.ZipFile(out_path, "w") as zf:
+                        zf.writestr(
+                            "Metadata/plate_1.gcode",
+                            "; CONFIG_BLOCK_START\n; zaa_enabled = 0\n; wall_loops = 2\n; CONFIG_BLOCK_END\n",
+                        )
+                    return {"file": out_path}
+
+                results = []
+                with mock.patch.object(gui_slicer, "slice_file", side_effect=_fake_slice_ok):
+                    def _worker():
+                        barrier.wait()
+                        results.append(slicer_catalog._probe_engine_config_keys(eng))
+
+                    threads = [threading.Thread(target=_worker) for _ in range(4)]
+                    for t in threads:
+                        t.start()
+                    barrier.set()
+                    for t in threads:
+                        t.join(timeout=5.0)
+
+                self.assertEqual(len(calls), 1, "concurrent cold probes must spawn at most 1 subprocess")
+                self.assertEqual(len(results), 4)
+                for r in results:
+                    self.assertEqual(r.get("zaa_enabled"), "0")
+
+                # 2. Transient probe failure must NOT permanently poison _ENGINE_PROBE_CACHE
+                bin_p2 = os.path.join(mac, "OrcaSlicerTransient")
+                with open(bin_p2, "wb") as fh:
+                    fh.write(b"#!/bin/sh\n# " + b"B" * 5000 + b"\nexit 0\n")
+                os.chmod(bin_p2, 0o755)
+                eng2 = {"id": "fake-probe-transient", "binary": bin_p2, "builtin": False}
+
+                attempt = {"n": 0}
+
+                def _flaky_slice(stl, plate=1, out_path=None, **kw):
+                    attempt["n"] += 1
+                    if attempt["n"] == 1:
+                        raise RuntimeError("transient slicer busy")
+                    with zipfile.ZipFile(out_path, "w") as zf:
+                        zf.writestr(
+                            "Metadata/plate_1.gcode",
+                            "; CONFIG_BLOCK_START\n; conformal_infill = 0\n; CONFIG_BLOCK_END\n",
+                        )
+                    return {"file": out_path}
+
+                orig_ttl = slicer_catalog._ENGINE_PROBE_FAIL_TTL_S
+                try:
+                    slicer_catalog._ENGINE_PROBE_FAIL_TTL_S = 0.05
+                    with mock.patch.object(gui_slicer, "slice_file", side_effect=_flaky_slice):
+                        r1 = slicer_catalog._probe_engine_config_keys(eng2)
+                        self.assertEqual(r1, {})
+                        # Within TTL -> does not hammer immediately
+                        r2 = slicer_catalog._probe_engine_config_keys(eng2)
+                        self.assertEqual(r2, {})
+                        self.assertEqual(attempt["n"], 1)
+                        # After TTL -> retries and succeeds cleanly!
+                        time.sleep(0.08)
+                        r3 = slicer_catalog._probe_engine_config_keys(eng2)
+                        self.assertEqual(r3.get("conformal_infill"), "0")
+                        self.assertEqual(attempt["n"], 2)
+                finally:
+                    slicer_catalog._ENGINE_PROBE_FAIL_TTL_S = orig_ttl
+            finally:
+                if old_state is None:
+                    os.environ.pop("BAM_STATE_DIR", None)
+                else:
+                    os.environ["BAM_STATE_DIR"] = old_state
+                if old_roots is None:
+                    os.environ.pop("BAMBUILD_ALLOWED_SLICER_ROOTS", None)
+                else:
+                    os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = old_roots
+
 
 if __name__ == "__main__":
     unittest.main()

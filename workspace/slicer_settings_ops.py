@@ -7,8 +7,28 @@ diff maintenance, and process preset switching) live in one cohesive, acyclic mo
 """
 import math
 
-from bambu_core import threemf
+from bambu_core import printer_specs, threemf
 from bambu_core.bambu_profiles import BED_TYPES, PROTECTED_HARDWARE_KEYS, _SKIP_EXTRA_KEYS
+
+_CORE_PROCESS_FALLBACK_KEYS = frozenset({
+    "curr_bed_type",
+    "flush_volumes_matrix",
+    "flush_multiplier",
+    "print_sequence",
+    "spiral_mode",
+    "timelapse_type",
+    "layer_height",
+    "initial_layer_print_height",
+    "wall_loops",
+    "sparse_infill_density",
+    "sparse_infill_pattern",
+    "enable_support",
+    "support_type",
+    "brim_type",
+    "brim_width",
+    "seam_position",
+    "enable_prime_tower",
+})
 
 STRUCTURAL_XML_META_KEYS = frozenset({
     "plater_id", "plater_name", "locked", "thumbnail_file", "thumbnail_no_light_file",
@@ -41,25 +61,32 @@ def _normalize_setting_val(v):
     return v
 
 
-def validate_slicer_setting_write(key, value, scope):
+def validate_slicer_setting_write(key, value, scope, printer_model=None):
     """Fail-closed validation before mutating XML or project_settings.config."""
     if scope in ("plate", "object", "part") and key in STRUCTURAL_XML_META_KEYS:
         raise ValueError("cannot modify structural metadata key %r at %s scope" % (key, scope))
-    if key in PROTECTED_MACHINE_KEYS:
-        raise ValueError("cannot modify protected machine key %r" % (key,))
+    if key in PROTECTED_MACHINE_KEYS or key in _SKIP_EXTRA_KEYS:
+        raise ValueError("cannot modify protected/internal key %r" % (key,))
     if value is None:
         return
     if key == "curr_bed_type":
         if value not in BED_TYPES:
             raise ValueError("unsupported bed_type: %r" % (value,))
         return
+    caps = None
+    if printer_model:
+        model_u = printer_specs.normalize_printer_model(printer_model)
+        caps = printer_specs.PRINTER_MODEL_CAPABILITIES.get(model_u) if model_u else None
     max_temp = None
     if key.startswith("nozzle_temperature"):
-        max_temp = 380.0
+        max_temp = float(caps["max_nozzle_temp_c"]) if (caps and caps.get("max_nozzle_temp_c") is not None) else 380.0
     elif _is_bed_temp_key(key):
-        max_temp = 150.0
+        max_temp = float(caps["max_bed_temp_c"]) if (caps and caps.get("max_bed_temp_c") is not None) else 150.0
     elif key.startswith("chamber_temperature"):
-        max_temp = 100.0
+        if caps is not None:
+            max_temp = float(caps.get("chamber_temp_max_c") or 0)
+        else:
+            max_temp = 100.0
     if max_temp is not None:
         items = value if isinstance(value, (list, tuple)) else [value]
         if not items:
@@ -247,6 +274,7 @@ def get_effective_slicer_state(
     preset_defaults=None,
     filament_defaults=None,
     machine_defaults=None,
+    schema_defaults=None,
 ):
     """Return full 4-tier cascade (Preset -> Project -> Plate -> Object -> Part), diffs, and child overrides."""
     _, _, _, ms_root, cfg = session._read_xml_state()
@@ -254,6 +282,7 @@ def get_effective_slicer_state(
     pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
     fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
     mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
+    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
 
     # Build filament slot descriptors for per-filament & flush matrix editors
     fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
@@ -262,8 +291,9 @@ def get_effective_slicer_state(
     n_fil = max(len(fcols), len(ftypes), len(fids), len(fdefs), 1)
     k_var = detect_filament_variant_factor(cfg, len(fids) or len(fcols) or len(fdefs))
 
-    # Merge effective defaults for UI display (machine -> filament per-slot -> process)
-    combined_defaults = dict(mdefs)
+    # Merge effective defaults for UI display (schema probed -> machine -> filament per-slot -> process)
+    combined_defaults = dict(sdefs)
+    combined_defaults.update(mdefs)
     fil_keys = set()
     for fd in fdefs:
         fil_keys.update(fd.keys())
@@ -282,7 +312,7 @@ def get_effective_slicer_state(
             combined_defaults[fk] = slot_vals
     combined_defaults.update(pdefs)
 
-    # Project-level modified keys (diff against process/filament/machine defaults union different_settings_to_system)
+    # Project-level modified keys (diff against process/filament/machine/probed defaults union different_settings_to_system)
     diff_list = cfg.get("different_settings_to_system")
     diff_set = set()
     if isinstance(diff_list, list):
@@ -294,6 +324,9 @@ def get_effective_slicer_state(
                         diff_set.add(ts)
     for k, dv in pdefs.items():
         if k in cfg and not norm_setting_values_equal(cfg[k], dv):
+            diff_set.add(k)
+    for k, dv in sdefs.items():
+        if k in cfg and k not in pdefs and k not in mdefs and k not in fil_keys and not norm_setting_values_equal(cfg[k], dv):
             diff_set.add(k)
     for k, dv in mdefs.items():
         if k in cfg and k not in pdefs and not norm_setting_values_equal(cfg[k], dv):
@@ -398,6 +431,8 @@ def update_slicer_settings(
     preset_defaults=None,
     filament_defaults=None,
     machine_defaults=None,
+    schema_defaults=None,
+    printer_model=None,
     defer_disk=True,
 ):
     """Patch slicer settings at project, plate, object, or part scope with Undo/Redo & diff tracking."""
@@ -425,7 +460,7 @@ def update_slicer_settings(
         ks = str(k).strip()
         if not ks:
             continue
-        validate_slicer_setting_write(ks, v, eff_scope)
+        validate_slicer_setting_write(ks, v, eff_scope, printer_model=printer_model)
 
     if eff_scope in ("plate", "object", "part"):
         el = find_scope_el(ms_root, eff_scope, plate_num=plate_num, object_id=object_id, part_id=part_id)
@@ -460,6 +495,7 @@ def update_slicer_settings(
     pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
     fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
     mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
+    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
     fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
     fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
     n_fils = max(len(fids), len(fcols), len(fdefs))
@@ -489,13 +525,22 @@ def update_slicer_settings(
         existing = cfg.get(ks)
         if v is None:
             preserve_diff_slots = set()
-            # Reset restores true preset default and NEVER deletes the key via cfg.pop(ks, None)
+            # Reset restores true preset default (or C++-probed schema default / clean removal for C++-only process keys)
+            # and NEVER deletes core filament/machine keys.
             if cat == "process" and ks in pdefs:
                 dv = pdefs[ks]
                 if isinstance(existing, list) and existing and not isinstance(dv, list):
                     cfg[ks] = [str(dv)] * len(existing)
                 else:
                     cfg[ks] = list(dv) if isinstance(dv, list) else dv
+            elif cat == "process" and ks in sdefs:
+                dv = sdefs[ks]
+                if isinstance(existing, list) and existing and not isinstance(dv, list):
+                    cfg[ks] = [str(dv)] * len(existing)
+                else:
+                    cfg[ks] = list(dv) if isinstance(dv, list) else dv
+            elif cat == "process" and (bool(pdefs) or ks not in _CORE_PROCESS_FALLBACK_KEYS):
+                cfg.pop(ks, None)
             elif cat == "filament" and ks in fil_key_set:
                 restored = []
                 slot_count = max(n_fils, len(fdefs), 1)
@@ -574,6 +619,8 @@ def update_slicer_settings(
             if cat == "process":
                 if ks in pdefs and norm_setting_values_equal(written, pdefs[ks]):
                     diff_sets[0].discard(ks)
+                elif ks not in pdefs and ks in sdefs and norm_setting_values_equal(written, sdefs[ks]):
+                    diff_sets[0].discard(ks)
                 else:
                     diff_sets[0].add(ks)
             elif cat == "filament":
@@ -609,21 +656,28 @@ def update_slicer_settings(
     return {"ok": True, "scope": "project", "updated_keys": updated_keys, "revision": rev}
 
 
-def apply_process_preset(session, preset_name, resolved_defaults, keep_overrides=True, defer_disk=True):
+def apply_process_preset(
+    session,
+    preset_name,
+    resolved_defaults,
+    keep_overrides=True,
+    defer_disk=True,
+    schema_defaults=None,
+):
     """Switch the project's base process preset while optionally preserving modified keys."""
     if not preset_name or not isinstance(resolved_defaults, dict) or not resolved_defaults:
         raise ValueError("preset_name and non-empty resolved_defaults are required")
     _, _, _, ms_root, cfg = session._read_xml_state()
     cfg = dict(cfg) if isinstance(cfg, dict) else {}
+    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
     plate_nums = (
         [int(threemf.get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
         if ms_root is not None else []
     )
 
     diff_list = list(cfg.get("different_settings_to_system") or [""])
-    kept = set()
-    if keep_overrides and diff_list:
-        kept = {x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()}
+    prev_proc_diffs = {x.strip() for x in str(diff_list[0] or "").split(";") if x.strip()} if diff_list else set()
+    kept = set(prev_proc_diffs) if keep_overrides else set()
 
     applied_count = 0
     for k, v in resolved_defaults.items():
@@ -638,13 +692,42 @@ def apply_process_preset(session, preset_name, resolved_defaults, keep_overrides
             cfg[k] = v
         applied_count += 1
 
+    if not keep_overrides:
+        # Also restore or cleanly remove C++-probed process keys (e.g. zaa_enabled, conformal_infill)
+        # that are absent from JSON presets so Cancel / fresh preset switch never leaves them stuck active.
+        extra_proc_keys = set(prev_proc_diffs) | {k for k in sdefs if k in cfg}
+        for k in sorted(extra_proc_keys):
+            if k in resolved_defaults or k in _SKIP_EXTRA_KEYS or k in PROTECTED_MACHINE_KEYS:
+                continue
+            if _classify_project_key(k, resolved_defaults, set(), {}) != "process":
+                continue
+            if k in sdefs:
+                dv = sdefs[k]
+                existing = cfg.get(k)
+                if not isinstance(dv, list) and isinstance(existing, list) and existing:
+                    cfg[k] = [_coerce_scalar_str(dv)] * len(existing)
+                elif isinstance(dv, list):
+                    cfg[k] = list(dv)
+                else:
+                    cfg[k] = dv
+                applied_count += 1
+            elif k in cfg:
+                cfg.pop(k, None)
+                applied_count += 1
+
     cfg["print_settings_id"] = str(preset_name)
     if not keep_overrides:
         diff_list[0] = ""
     else:
-        # Drop any kept key that now matches the new preset default
+        # Drop any kept key that now matches the new preset or probed schema default
         diff_list[0] = ";".join(
-            sorted(k for k in kept if k not in resolved_defaults or not norm_setting_values_equal(cfg.get(k), resolved_defaults[k]))
+            sorted(
+                k for k in kept
+                if not (
+                    (k in resolved_defaults and norm_setting_values_equal(cfg.get(k), resolved_defaults[k]))
+                    or (k not in resolved_defaults and k in sdefs and norm_setting_values_equal(cfg.get(k), sdefs[k]))
+                )
+            )
         )
     cfg["different_settings_to_system"] = diff_list
 

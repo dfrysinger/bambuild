@@ -204,6 +204,233 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         self.assertNotIn("conformal_infill", orca_by_key)
         self.assertTrue(any(f.get("tier") == "developer" for f in orca_schema["fields"]))
 
+    def test_session_roundtrip_preserves_slicer_engine_and_fallback_and_invalidation(self):
+        from unittest import mock
+        from workspace import assembly, server as ws_server
+
+        app, _ = self._make_fake_app("OrcaSlicer-SessionFork")
+        slicer_engines.upsert_slicer_engine({
+            "id": "orca-session-fork",
+            "name": "OrcaSlicer Session Fork",
+            "app_path": app,
+        })
+
+        with tempfile.TemporaryDirectory(prefix="bam-eng-sess-") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-eng", "name": "P1S", "model": "P1S", "bed_mm": [256, 256]}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
+            persist_path = os.path.join(td, "session.json")
+            try:
+                hub = ws_server.WorkspaceHub(persist_path=persist_path)
+                src = os.path.join(td, "box.3mf")
+                verts = [
+                    (110, 110, 0), (130, 110, 0), (130, 130, 0), (110, 130, 0),
+                    (110, 110, 10), (130, 110, 10), (130, 130, 10), (110, 130, 10),
+                ]
+                tris = [
+                    (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+                    (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+                    (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+                ]
+                assembly.write_assembly_3mf(
+                    [{"name": "Box", "vertices": verts, "triangles": tris, "color_hex": "#3DA5FF"}],
+                    src, title="EngSess",
+                )
+                hub.open_file(src, world="print")
+                pl = hub.plates[0]
+                pl["_lint_report"] = {"findings": ["stale"]}
+                pl["_layer_cache"] = {1: "stale"}
+                pl["_slice_3d_cache"] = {"mesh": "stale"}
+                pl["has_gcode"] = True
+                hub.slice_summaries[(pl["file"], pl["plate_num"])] = {"time_s": 99}
+
+                # Verify _lookup_disk_slice_cache is NOT called while holding hub.lock (another thread can acquire lock)
+                lock_free_observed = []
+
+                def _check_unlocked(skey):
+                    import threading
+                    acquired = [False]
+
+                    def _probe():
+                        if hub.lock.acquire(blocking=False):
+                            acquired[0] = True
+                            hub.lock.release()
+
+                    t = threading.Thread(target=_probe)
+                    t.start()
+                    t.join(timeout=2.0)
+                    lock_free_observed.append(acquired[0])
+                    return None
+
+                with mock.patch.object(hub, "_lookup_disk_slice_cache", side_effect=_check_unlocked), \
+                     mock.patch.object(hub.orchestrator, "cancel_slice", wraps=hub.orchestrator.cancel_slice) as m_cancel:
+                    hub.set_slicer_engine("orca-session-fork")
+                    m_cancel.assert_called_with(cancel_all=True)
+
+                self.assertTrue(lock_free_observed and all(lock_free_observed), "disk cache lookup must run outside hub.lock")
+                self.assertIsNone(pl["_lint_report"])
+                self.assertEqual(pl["_layer_cache"], {})
+                self.assertIsNone(pl["_slice_3d_cache"])
+                self.assertNotIn((pl["file"], pl["plate_num"]), hub.slice_summaries)
+                self.assertEqual(hub.state["slicer_engine"], "orca-session-fork")
+
+                # Save and restore into a fresh hub -> preserves custom engine
+                hub.save_session(strict=True)
+                hub2 = ws_server.WorkspaceHub(persist_path=persist_path)
+                self.assertTrue(hub2.restore_session())
+                self.assertEqual(hub2.state["slicer_engine"], "orca-session-fork")
+
+                # Removing active engine clears caches, cancels slices, and falls back to bambu_studio
+                pl2 = hub2.plates[0]
+                pl2["_lint_report"] = {"findings": ["stale2"]}
+                pl2["_layer_cache"] = {2: "stale2"}
+                pl2["_slice_3d_cache"] = {"mesh": "stale2"}
+                hub2.slice_summaries[(pl2["file"], pl2["plate_num"])] = {"time_s": 55}
+                with mock.patch.object(hub2.orchestrator, "cancel_slice", wraps=hub2.orchestrator.cancel_slice) as m_cancel2:
+                    rem = hub2.remove_slicer_engine("orca-session-fork")
+                    m_cancel2.assert_called_with(cancel_all=True)
+                self.assertEqual(rem["active_engine_id"], slicer_engines.DEFAULT_ENGINE_ID)
+                self.assertIsNone(pl2["_lint_report"])
+                self.assertEqual(pl2["_layer_cache"], {})
+                self.assertIsNone(pl2["_slice_3d_cache"])
+                self.assertNotIn((pl2["file"], pl2["plate_num"]), hub2.slice_summaries)
+
+                # Restoring an older session pointing at a removed engine falls back cleanly to bambu_studio
+                hub3 = ws_server.WorkspaceHub(persist_path=persist_path)
+                self.assertTrue(hub3.restore_session())
+                self.assertEqual(hub3.state["slicer_engine"], slicer_engines.DEFAULT_ENGINE_ID)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_recover_orphaned_jobs_preserves_slicer_engine_in_pinned_key(self):
+        import time
+        from unittest import mock
+
+        src_3mf = os.path.join(self._tmp.name, "recover.3mf")
+        with open(src_3mf, "wb") as fh:
+            fh.write(b"PK\x05\x06" + b"\x00" * 18)
+
+        class _FakePM:
+            printers = [{"id": "p1s-1", "name": "P1S", "model": "P1S", "bed_mm": [256.0, 256.0]}]
+            by_id = {"p1s-1": printers[0]}
+
+            def get(self, pid):
+                return self.printers[0]
+
+            def get_status(self, pr, include_plug=False):
+                return {"connected": True, "busy": False, "state": "IDLE"}
+
+            def delete_preheat_hold(self, pr, hold_id):
+                pass
+
+        orch = print_pipeline.PrintOrchestrator(_FakePM(), slice_runner=lambda req, cb: {})
+        pinned = print_pipeline.build_slice_key(
+            "sig-orca", 1, "Textured PEI Plate", False, [], [],
+            printer_model="P1S", slicer_engine="orca_slicer",
+        )
+        self.assertEqual(len(pinned), 8)
+        self.assertEqual(pinned[7], "eng:orca_slicer")
+
+        saved_state = {
+            "selected_printer_id": "p1s-1",
+            "owned_wake_printers": [],
+            "jobs": {
+                "p1s-1": {
+                    "job_id": "job_orca_rec",
+                    "state": "slicing",
+                    "updated_at": time.time(),
+                    "recovery_attempts": 0,
+                    "resume_req": {
+                        "source_3mf": src_3mf,
+                        "live_source_3mf": src_3mf,
+                        "slice_req": {
+                            "plate_id": "pl1",
+                            "slice_key": [
+                                pinned[0], pinned[1], pinned[2], pinned[3],
+                                list(pinned[4]), list(pinned[5]),
+                            ] + list(pinned[6:]),
+                            "print_sig": "sig-orca",
+                            "plate_num": 1,
+                            "bed_type": "Textured PEI Plate",
+                            "printer_model": "P1S",
+                            "slicer_engine": "orca_slicer",
+                            "source_3mf": src_3mf,
+                            "live_source_3mf": src_3mf,
+                        },
+                        "mapping": [],
+                    },
+                }
+            },
+        }
+
+        resumed_reqs = []
+        started_slices = []
+        with mock.patch.object(orch, "start_slice", side_effect=lambda sreq: started_slices.append(sreq)), \
+             mock.patch.object(orch, "_run_job", side_effect=lambda pr, jid, sreq, *a, **kw: resumed_reqs.append(sreq)):
+            recovered = orch.recover_orphaned_jobs(saved_state)
+            for t in list(orch._workers.values()):
+                t.join(timeout=2.0)
+
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(len(started_slices), 1)
+        self.assertEqual(len(resumed_reqs), 1)
+        rec_key = resumed_reqs[0]["slice_key"]
+        self.assertEqual(rec_key, pinned)
+        self.assertEqual(rec_key[7], "eng:orca_slicer")
+        self.assertEqual(started_slices[0]["slice_key"], pinned)
+
+        # Also verify start_print itself persists all 8 elements of pinned_key (including eng:orca_slicer)
+        orch2 = print_pipeline.PrintOrchestrator(_FakePM(), slice_runner=lambda req, cb: {})
+        with mock.patch.object(orch2, "start_slice"), mock.patch.object(orch2, "_run_job"):
+            orch2.start_print({
+                "printer_id": "p1s-1",
+                "plate_id": "pl1",
+                "plate_num": 1,
+                "print_sig": "sig-orca-live",
+                "bed_type": "Textured PEI Plate",
+                "printer_model": "P1S",
+                "slicer_engine": "orca_slicer",
+                "source_3mf": src_3mf,
+                "mapping": [{"slot": "A1", "expected_material": "PLA"}],
+                "preheat": {"enabled": False},
+            })
+            for t in list(orch2._workers.values()):
+                t.join(timeout=2.0)
+        persisted_sk = orch2.export_persisted_state()["jobs"]["p1s-1"]["resume_req"]["slice_req"]["slice_key"]
+        self.assertEqual(len(persisted_sk), 8)
+        self.assertEqual(persisted_sk[7], "eng:orca_slicer")
+
+    def test_corrupt_slicers_json_not_wiped_and_orca_tmp_cleaned_on_error(self):
+        reg_p = slicer_engines.registry_path()
+        corrupt_body = "{not valid json!!!"
+        with open(reg_p, "w", encoding="utf-8") as fh:
+            fh.write(corrupt_body)
+
+        app, _ = self._make_fake_app("OrcaSlicer-CorruptTest")
+        with self.assertRaises(ValueError):
+            slicer_engines.upsert_slicer_engine({"id": "orca-corrupt", "name": "Corrupt", "app_path": app})
+        with self.assertRaises(ValueError):
+            slicer_engines.remove_slicer_engine("orca-corrupt")
+        with open(reg_p, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), corrupt_body, "corrupt slicers.json must not be silently overwritten")
+
+        # Verify _sanitize_3mf_project_cfg_for_orca cleans up .orca.tmp on failure
+        from unittest import mock
+        bad_3mf = os.path.join(self._tmp.name, "fail_orca.3mf")
+        with zipfile.ZipFile(bad_3mf, "w") as zf:
+            zf.writestr("Metadata/project_settings.config", json.dumps({"tree_support_wall_count": "-1"}))
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            gui_slicer._sanitize_3mf_project_cfg_for_orca(bad_3mf)
+        self.assertFalse(os.path.exists(bad_3mf + ".orca.tmp"), ".orca.tmp must be cleaned up in finally:")
+
 
 class DryingGcodeTest(unittest.TestCase):
     def setUp(self):

@@ -2731,21 +2731,25 @@ class WorkspaceHub:
             "engines": engines,
         }
 
-    def set_slicer_engine(self, engine_id):
-        """Switch active slicer engine (Bambu Studio, OrcaSlicer, or custom fork) and refresh cache hydration."""
-        eng = slicer_engines.get_slicer_engine(engine_id)
-        if not eng.get("available") and eng["id"] != slicer_engines.DEFAULT_ENGINE_ID:
-            raise ValueError("slicer engine %r is not installed at %s" % (eng["id"], eng.get("binary")))
+    def _switch_active_slicer_engine(self, new_engine_id):
+        """Switch active slicer engine, invalidate caches, cancel in-flight slices, and hydrate disk cache outside lock."""
+        keys_to_lookup = []
+        changed = False
         with self.lock:
             prev = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID)
-            self.state["slicer_engine"] = eng["id"]
-            if prev != eng["id"]:
+            self.state["slicer_engine"] = new_engine_id
+            if prev != new_engine_id:
+                changed = True
                 active_id = self.state.get("active_plate_id")
                 for pl in self.plates:
                     pl["_parsed_slice"] = None
+                    pl["_lint_report"] = None
+                    pl["_layer_cache"] = {}
+                    pl["_slice_3d_cache"] = None
                     pl["_cached_gcode_path"] = None
                     pl["_cached_cli_res"] = None
                     pl["has_gcode"] = False
+                    self.slice_summaries.pop((pl.get("file"), pl.get("plate_num")), None)
                     if pl.get("id") == active_id:
                         self.parsed_slice = None
                         self.lint_report = None
@@ -2753,19 +2757,54 @@ class WorkspaceHub:
                         self._slice_3d_cache = None
                         self.state["has_slice"] = False
                     try:
-                        skey = self._default_slice_key_for_plate(pl)
-                        hit = self._lookup_disk_slice_cache(skey)
-                        if hit:
-                            cached_g, cached_meta = hit
-                            pl["_cached_gcode_path"] = cached_g
-                            pl["_cached_cli_res"] = cached_meta.get("cli")
-                            pl["has_gcode"] = True
-                            if pl.get("id") == active_id:
-                                self.state["has_slice"] = True
+                        keys_to_lookup.append((pl.get("id"), self._default_slice_key_for_plate(pl)))
                     except Exception:
                         pass
                 self._bump_state_rev_locked()
-            snap = self.snapshot_state()
+            if not changed:
+                return self.snapshot_state()
+
+        # Cancel in-flight slices and look up disk cache OUTSIDE self.lock
+        self.orchestrator.cancel_slice(cancel_all=True)
+        disk_hits = {}
+        for pid, skey in keys_to_lookup:
+            try:
+                hit = self._lookup_disk_slice_cache(skey)
+                if hit:
+                    disk_hits[pid] = (skey, hit)
+            except Exception:
+                pass
+
+        with self.lock:
+            if disk_hits and str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID) == new_engine_id:
+                active_id = self.state.get("active_plate_id")
+                hydrated_any = False
+                for pl in self.plates:
+                    entry = disk_hits.get(pl.get("id"))
+                    if not entry:
+                        continue
+                    skey, (cached_g, cached_meta) = entry
+                    try:
+                        if self._default_slice_key_for_plate(pl) != skey:
+                            continue
+                    except Exception:
+                        continue
+                    pl["_cached_gcode_path"] = cached_g
+                    pl["_cached_cli_res"] = cached_meta.get("cli")
+                    pl["has_gcode"] = True
+                    if pl.get("id") == active_id:
+                        self.state["has_slice"] = True
+                    hydrated_any = True
+                if hydrated_any:
+                    self._bump_state_rev_locked()
+            return self.snapshot_state()
+
+    def set_slicer_engine(self, engine_id):
+        """Switch active slicer engine (Bambu Studio, OrcaSlicer, or custom fork) and refresh cache hydration."""
+        eng = slicer_engines.get_slicer_engine(engine_id)
+        if not eng.get("available") and eng["id"] != slicer_engines.DEFAULT_ENGINE_ID:
+            raise ValueError("slicer engine %r is not installed at %s" % (eng["id"], eng.get("binary")))
+        snap = self._switch_active_slicer_engine(eng["id"])
         self._schedule_save_session()
         self.broadcast("loaded", snap)
         return {
@@ -2789,10 +2828,10 @@ class WorkspaceHub:
         """Remove a custom slicer engine; falls back to bambu_studio if it was active."""
         res = slicer_engines.remove_slicer_engine(engine_id)
         with self.lock:
-            if str(self.state.get("slicer_engine") or "") == res["removed"]:
-                self.state["slicer_engine"] = slicer_engines.DEFAULT_ENGINE_ID
-                self._bump_state_rev_locked()
-            snap = self.snapshot_state()
+            was_active = (str(self.state.get("slicer_engine") or "") == res["removed"])
+            snap = None if was_active else self.snapshot_state()
+        if was_active:
+            snap = self._switch_active_slicer_engine(slicer_engines.DEFAULT_ENGINE_ID)
         self._schedule_save_session()
         self.broadcast("loaded", snap)
         return {
@@ -2828,18 +2867,39 @@ class WorkspaceHub:
         )
 
     @staticmethod
-    def _resolve_project_preset_defaults(cfg, printer_model=None):
+    def _engine_profile_arg(slicer_engine=None):
+        """Return active engine's profiles_dir or app_path for preset resolution (None for default Bambu Studio)."""
+        if not slicer_engine or str(slicer_engine).strip().lower() == slicer_engines.DEFAULT_ENGINE_ID:
+            return None
+        try:
+            eng = slicer_engines.get_slicer_engine(slicer_engine)
+        except ValueError:
+            return None
+        return eng.get("profiles_dir") or eng.get("app_path") or None
+
+    @classmethod
+    def _resolve_project_preset_defaults(cls, cfg, printer_model=None, slicer_engine=None):
         """Resolve (process_defaults, filament_defaults_list, machine_defaults) for project_settings.config."""
         cfg = cfg if isinstance(cfg, dict) else {}
+        eng_prof = cls._engine_profile_arg(slicer_engine)
         proc_id = str(cfg.get("print_settings_id") or "").strip()
         mach_id = str(cfg.get("printer_settings_id") or "").strip()
         fil_ids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
-        pdefs = slicer_catalog.resolve_process_preset(proc_id) if proc_id else {}
-        fdefs = [
-            slicer_catalog.resolve_filament_preset(str(fid or ""), printer_model=printer_model) if fid else {}
-            for fid in fil_ids
-        ]
-        mdefs = slicer_catalog.resolve_machine_preset(mach_id) if mach_id else {}
+        pdefs = slicer_catalog.resolve_process_preset(proc_id, app_path=eng_prof) if proc_id else {}
+        if not pdefs and proc_id and eng_prof is not None:
+            pdefs = slicer_catalog.resolve_process_preset(proc_id)
+        fdefs = []
+        for fid in fil_ids:
+            if not fid:
+                fdefs.append({})
+                continue
+            fd = slicer_catalog.resolve_filament_preset(str(fid), app_path=eng_prof, printer_model=printer_model)
+            if not fd and eng_prof is not None:
+                fd = slicer_catalog.resolve_filament_preset(str(fid), printer_model=printer_model)
+            fdefs.append(fd)
+        mdefs = slicer_catalog.resolve_machine_preset(mach_id, app_path=eng_prof) if mach_id else {}
+        if not mdefs and mach_id and eng_prof is not None:
+            mdefs = slicer_catalog.resolve_machine_preset(mach_id)
         return pdefs, fdefs, mdefs
 
     def _invalidate_slicer_settings_plates_locked(self, sess, pl, plate_only_num=None):
@@ -2884,11 +2944,16 @@ class WorkspaceHub:
             pn = int(pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
             printer_model = self._selected_printer_model_locked()
-        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
+            active_eng = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
+        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(
+            cfg, printer_model=printer_model, slicer_engine=active_eng,
+        )
+        sdefs = slicer_catalog.get_engine_probed_process_defaults(active_eng)
         with self.lock:
             res = sess.get_effective_slicer_state(
                 plate_num=pn, object_id=object_id, part_id=part_id,
                 preset_defaults=pdefs, filament_defaults=fdefs, machine_defaults=mdefs,
+                schema_defaults=sdefs,
             )
             res["plate_id"] = pl["id"]
             res["plate_name"] = pl.get("name") or ("Plate %d" % pn)
@@ -2901,13 +2966,21 @@ class WorkspaceHub:
         preset_id = str(body.get("preset_id") or "").strip()
         if not preset_id:
             raise ValueError("preset_id is required")
-        resolved = slicer_catalog.resolve_process_preset(preset_id)
+        with self.lock:
+            active_eng = str(body.get("slicer_engine") or self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
+        eng_prof = self._engine_profile_arg(active_eng)
+        resolved = slicer_catalog.resolve_process_preset(preset_id, app_path=eng_prof)
+        if not resolved and eng_prof is not None:
+            resolved = slicer_catalog.resolve_process_preset(preset_id)
         if not resolved:
-            raise ValueError("process preset not found in installed Bambu Studio: %r" % preset_id)
+            raise ValueError("process preset not found in active slicer (%s): %r" % (active_eng, preset_id))
+        sdefs = slicer_catalog.get_engine_probed_process_defaults(active_eng)
         keep = bool(body.get("keep_overrides", True))
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
-            res = sess.apply_process_preset(preset_id, resolved, keep_overrides=keep, defer_disk=True)
+            res = sess.apply_process_preset(
+                preset_id, resolved, keep_overrides=keep, defer_disk=True, schema_defaults=sdefs,
+            )
             st, invalidated_pids = self._invalidate_slicer_settings_plates_locked(sess, pl, plate_only_num=None)
         for pid in invalidated_pids:
             self.orchestrator.cancel_slice(plate_id=pid)
@@ -2940,12 +3013,17 @@ class WorkspaceHub:
             pn = int(body.get("plate_num") or pl["plate_num"])
             _, _, _, _, cfg = sess._read_xml_state()
             printer_model = self._selected_printer_model_locked()
-        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(cfg, printer_model=printer_model)
+            active_eng = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
+        pdefs, fdefs, mdefs = self._resolve_project_preset_defaults(
+            cfg, printer_model=printer_model, slicer_engine=active_eng,
+        )
+        sdefs = slicer_catalog.get_engine_probed_process_defaults(active_eng)
         with self.lock:
             res = sess.update_slicer_settings(
                 settings, object_id=object_id, scope=scope, plate_num=pn,
                 part_id=part_id, preset_defaults=pdefs, filament_defaults=fdefs,
-                machine_defaults=mdefs, defer_disk=True,
+                machine_defaults=mdefs, schema_defaults=sdefs,
+                printer_model=printer_model or None, defer_disk=True,
             )
             plate_only = pn if res.get("scope") == "plate" else None
             st, invalidated_pids = self._invalidate_slicer_settings_plates_locked(sess, pl, plate_only_num=plate_only)
