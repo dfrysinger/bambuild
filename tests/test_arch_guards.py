@@ -1394,6 +1394,106 @@ class ArchGuardsTest(unittest.TestCase):
             )
             self.assertNotEqual(proc_fail.returncode, 0, "Failing unittest.TestCase method must fail --run-pytest-file")
 
+    # ==================== GUARD 14: SLICER ENGINE & HTTP BOUNDARY SECURITY ====================
+
+    def test_guard14_slicer_engine_and_http_boundary_security(self):
+        """Enforce allowlisted slicer bundles, bundle_id regex, credential path denylist,
+        bsgui_url scheme/shared_fs hardening, and gui/server.py CSRF/Host guards."""
+        from bambu_core import slicer_engines
+        from workspace import http_routes, printers
+
+        # 14a. Strict bundle_id regex rejects option-injection flags like -globalDomain
+        self.assertFalse(slicer_engines.is_valid_bundle_id("-globalDomain"))
+        self.assertFalse(slicer_engines.is_valid_bundle_id("com.evil/slash"))
+        self.assertFalse(slicer_engines.is_valid_bundle_id("com.evil space"))
+        self.assertTrue(slicer_engines.is_valid_bundle_id("com.bambulab.bambu-studio"))
+
+        # 14b. gui/slicer.py must re-validate bundle_id before invoking `defaults write`
+        with open(os.path.join(REPO_ROOT, "gui", "slicer.py"), "r", encoding="utf-8") as fh:
+            slicer_src = fh.read()
+        self.assertIn("is_valid_bundle_id(bundle_id)", slicer_src)
+
+        # 14c. upsert_slicer_engine rejects arbitrary shell/host binaries fail-closed
+        for bad_spec in (
+            {"id": "guard14-sh", "name": "Sh", "binary": "/bin/sh"},
+            {"id": "guard14-etc", "name": "Etc", "binary": "/etc/passwd"},
+            {"id": "guard14-bid", "name": "Bid", "app_path": "/Applications/OrcaSlicer.app", "bundle_id": "-globalDomain"},
+        ):
+            with self.assertRaises(ValueError):
+                slicer_engines.upsert_slicer_engine(bad_spec)
+
+        # 14d. validate_host_path blocks ~/.bambuild/printers.json and ~/.config/bambuild/printer on read
+        home = os.path.expanduser("~")
+        for cred_p in (
+            os.path.join(home, ".bambuild", "printers.json"),
+            os.path.join(home, ".config", "bambuild", "printer"),
+        ):
+            with self.assertRaises(http_routes.HostPathDeniedError):
+                http_routes.validate_host_path(cred_p, purpose="read")
+
+        # 14e. add_printer rejects file:// bsgui_url and ignores shared_fs=True on non-loopback URLs
+        with tempfile.TemporaryDirectory(prefix="bam_guard14_") as td:
+            pm = printers.PrinterManager(
+                config_path=os.path.join(td, "printers.json"),
+                ams_cache_path=os.path.join(td, "ams.json"),
+            )
+            with self.assertRaises(ValueError):
+                pm.add_printer({"name": "Bad", "model": "P1S", "bsgui_url": "file:///etc/hosts"})
+            with self.assertRaises(ValueError):
+                pm.add_printer({"name": "BadSSRF", "model": "P1S", "gateway_url": "http://192.168.1.5:8010", "shared_fs": True})
+
+        # 14f. gui/server.py enforces Origin & Host validation on POST /action
+        with open(os.path.join(REPO_ROOT, "gui", "server.py"), "r", encoding="utf-8") as fh:
+            gui_srv_src = fh.read()
+        self.assertIn("_check_origin_and_host", gui_srv_src)
+
+    # ==================== GUARD 15: THERMAL DRYING & CREDENTIAL SAFETY ====================
+
+    def test_guard15_thermal_drying_and_credential_safety(self):
+        """Forbid falsy-zero / upward-clamp thermal patterns in drying & preheat paths,
+        and enforce fail-closed validation on drying temperatures and FTPS remote names."""
+        from bambu_core import drying_gcode
+        from cloud import lan_printer as cloud_lan
+
+        # 15a. Static check: zero falsy-zero traps or upward thermal clamps in drying/preheat modules
+        bad_patterns = (
+            re.compile(r"\btemp_c\s+or\s+\d+"),
+            re.compile(r"\bduration_h\s+or\s+\d+"),
+            re.compile(r"preheat\.get\([^)]+\)\s+or\s+\d+"),
+            re.compile(r"\bmax\s*\(\s*(?:40|45)\s*,"),
+        )
+        violations = []
+        for rel in (
+            "bambu_core/drying_gcode.py",
+            "cloud/lan_printer.py",
+            "workspace/print_pipeline.py",
+        ):
+            full = os.path.join(REPO_ROOT, rel)
+            with open(full, "r", encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh.read().splitlines(), 1):
+                    for pat in bad_patterns:
+                        if pat.search(line):
+                            violations.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Upward thermal clamp or falsy-zero trap found in drying/preheat code:\n" + "\n".join(violations),
+        )
+
+        # 15b. Runtime fail-closed checks on drying_gcode & upload_ftps
+        for bad_t in (0, -10, True, float("nan"), float("inf"), 130):
+            with self.assertRaises(ValueError):
+                drying_gcode.build_bed_drying_gcode(temp_c=bad_t, duration_h=4)
+            with self.assertRaises(ValueError):
+                drying_gcode.build_ams_drying_gcode(temp_c=bad_t, duration_h=4, start=True)
+
+        with tempfile.TemporaryDirectory(prefix="bam_guard15_") as td:
+            f = os.path.join(td, "x.gcode.3mf")
+            with open(f, "wb") as fh:
+                fh.write(b"PK\x03\x04")
+            with self.assertRaises(ValueError):
+                cloud_lan.upload_ftps("127.0.0.1", "12345678", f, remote_name="x.3mf\r\nDELE y.3mf")
+
 
 if __name__ == "__main__":
     unittest.main()

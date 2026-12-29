@@ -12,6 +12,7 @@ import plistlib
 import re
 import sys
 import threading
+import uuid
 
 from . import bambu_profiles
 
@@ -19,9 +20,102 @@ DEFAULT_ENGINE_ID = "bambu_studio"
 DEFAULT_ORCA_APP_PATH = "/Applications/OrcaSlicer.app"
 DEFAULT_REGISTRY_PATH = os.path.expanduser("~/.config/bambuild/slicers.json")
 _SAFE_ENGINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 _VALID_FAMILIES = ("bambu", "orca")
 
 _LOCK = threading.Lock()
+
+
+def is_valid_bundle_id(bundle_id):
+    """Return True iff bundle_id matches strict reverse-DNS syntax (no leading '-', whitespace, or slashes)."""
+    if not isinstance(bundle_id, str):
+        return False
+    return bool(_SAFE_BUNDLE_ID_RE.fullmatch(bundle_id.strip()))
+
+
+def _is_within_root(path_str, root_str):
+    if not path_str or not root_str:
+        return False
+    try:
+        return os.path.commonpath([root_str, path_str]) == root_str
+    except ValueError:
+        return False
+
+
+def _allowed_slicer_roots():
+    """Return canonical realpath list of directories allowed to host registered .app slicer bundles."""
+    raw_roots = ["/Applications", os.path.expanduser("~/Applications")]
+    extra = str(os.environ.get("BAMBUILD_ALLOWED_SLICER_ROOTS") or "").strip()
+    if extra:
+        for item in extra.split(","):
+            s = item.strip()
+            if s:
+                raw_roots.append(os.path.expanduser(s))
+    roots = []
+    for r in raw_roots:
+        rp = os.path.realpath(os.path.abspath(r))
+        if rp not in roots:
+            roots.append(rp)
+    return roots
+
+
+def _is_safe_exe_basename(name):
+    if not isinstance(name, str):
+        return False
+    s = name.strip()
+    if not s or s in (".", ".."):
+        return False
+    if "/" in s or "\\" in s or "\x00" in s:
+        return False
+    return os.path.basename(s) == s
+
+
+def _path_strictly_inside_dir(cand_path, parent_dir):
+    if not cand_path or not parent_dir:
+        return False
+    p_real = os.path.realpath(os.path.abspath(parent_dir))
+    c_real = os.path.realpath(os.path.abspath(cand_path))
+    return _is_within_root(c_real, p_real) and c_real != p_real
+
+
+def _find_enclosing_app_bundle(path_str, allowed_roots=None):
+    """Find the enclosing `<Name>.app` bundle under allowed_roots for a candidate binary inside Contents/MacOS."""
+    roots = _allowed_slicer_roots() if allowed_roots is None else allowed_roots
+    real_p = os.path.realpath(os.path.abspath(os.path.expanduser(str(path_str))))
+    cur = os.path.dirname(real_p)
+    while True:
+        if cur.lower().endswith(".app"):
+            if any(_is_within_root(cur, r) and cur != r for r in roots):
+                macos_dir = os.path.join(cur, "Contents", "MacOS")
+                if _path_strictly_inside_dir(real_p, macos_dir):
+                    return cur
+            return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def is_allowed_slicer_app_path(app_path):
+    """Return True if app_path resolves to a .app bundle inside an allowed slicer root."""
+    if not app_path or not isinstance(app_path, str):
+        return False
+    real_ap = os.path.realpath(os.path.abspath(os.path.expanduser(app_path.strip())))
+    if not real_ap.lower().endswith(".app"):
+        return False
+    roots = _allowed_slicer_roots()
+    return any(_is_within_root(real_ap, r) and real_ap != r for r in roots)
+
+
+def is_allowed_slicer_binary(binary_path):
+    """Return True if binary_path resolves to an executable strictly inside an allowed .app/Contents/MacOS."""
+    if not binary_path or not isinstance(binary_path, str):
+        return False
+    real_bin = os.path.realpath(os.path.abspath(os.path.expanduser(binary_path.strip())))
+    enc = _find_enclosing_app_bundle(real_bin)
+    if not enc:
+        return False
+    return os.path.isfile(real_bin) and os.access(real_bin, os.X_OK)
 
 
 def registry_path():
@@ -63,23 +157,22 @@ def _infer_binary(app_path=None, binary=None, family="bambu", plist_exe=None):
     if not app_path:
         return ""
     ap = os.path.abspath(os.path.expanduser(str(app_path).strip()))
-    if os.path.isfile(ap):
-        return ap
+    macos_dir = os.path.join(ap, "Contents", "MacOS")
     cands = []
-    if plist_exe:
-        cands.append(os.path.join(ap, "Contents", "MacOS", plist_exe))
+    if plist_exe and _is_safe_exe_basename(plist_exe):
+        cand = os.path.join(macos_dir, plist_exe.strip())
+        if _path_strictly_inside_dir(cand, macos_dir):
+            cands.append(cand)
     if family == "orca":
-        cands += [
-            os.path.join(ap, "Contents", "MacOS", "OrcaSlicer"),
-            os.path.join(ap, "Contents", "MacOS", "orca-slicer"),
-        ]
+        default_names = ("OrcaSlicer", "orca-slicer")
     else:
-        cands += [
-            os.path.join(ap, "Contents", "MacOS", "BambuStudio"),
-            os.path.join(ap, "Contents", "MacOS", "bambu-studio"),
-        ]
+        default_names = ("BambuStudio", "bambu-studio")
+    for nm in default_names:
+        cand = os.path.join(macos_dir, nm)
+        if _path_strictly_inside_dir(cand, macos_dir):
+            cands.append(cand)
     for c in cands:
-        if os.path.isfile(c):
+        if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     return cands[0] if cands else ""
 
@@ -128,22 +221,25 @@ def _build_engine_record(spec, *, builtin=False, discovered=False):
     if app_path:
         app_path = os.path.abspath(os.path.expanduser(app_path))
     ver_pl, bid_pl, exe_pl, name_pl = _read_plist_meta(app_path)
+    safe_bid_pl = bid_pl if is_valid_bundle_id(bid_pl) else None
+    raw_spec_bid = str(spec.get("bundle_id") or "").strip()
+    safe_spec_bid = raw_spec_bid if is_valid_bundle_id(raw_spec_bid) else None
     family = _infer_family(
         spec.get("family"),
         eid=eid,
         name=spec.get("name") or name_pl,
         app_path=app_path,
         binary=spec.get("binary"),
-        bundle_id=spec.get("bundle_id") or bid_pl,
+        bundle_id=safe_spec_bid or safe_bid_pl,
     )
     binary = _infer_binary(app_path=app_path, binary=spec.get("binary"), family=family, plist_exe=exe_pl)
     profiles_dir = _infer_profiles_dir(app_path=app_path, binary=binary, profiles_dir=spec.get("profiles_dir"))
     version = str(spec.get("version") or ver_pl or "").strip() or None
-    bundle_id = str(spec.get("bundle_id") or bid_pl or "").strip() or (
+    bundle_id = safe_spec_bid or safe_bid_pl or (
         "com.orcaslicer.OrcaSlicer" if family == "orca" else "com.bambulab.bambu-studio"
     )
     name = str(spec.get("name") or name_pl or eid).strip()
-    available = bool(binary and os.path.isfile(binary))
+    available = bool(binary and os.path.isfile(binary) and os.access(binary, os.X_OK))
     return {
         "id": eid,
         "name": name,
@@ -180,12 +276,20 @@ def _load_custom_specs():
 def _save_custom_specs(specs):
     rp = registry_path()
     os.makedirs(os.path.dirname(rp), exist_ok=True)
-    tmp = rp + ".tmp"
+    tmp = "%s.tmp.%d.%d.%s" % (rp, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
     payload = {"version": 1, "engines": specs}
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, rp)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, rp)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _discover_mac_apps(seen_apps):
@@ -311,25 +415,84 @@ def upsert_slicer_engine(spec):
     if eid in (DEFAULT_ENGINE_ID, "orca_slicer"):
         raise ValueError("cannot overwrite built-in slicer engine id %r; use a custom id" % eid)
 
+    raw_bid = spec.get("bundle_id")
+    if raw_bid is not None and str(raw_bid).strip():
+        if not is_valid_bundle_id(str(raw_bid).strip()):
+            raise ValueError("invalid slicer bundle_id")
+        clean_bid = str(raw_bid).strip()
+    else:
+        clean_bid = None
+
     app_path = str(spec.get("app_path") or "").strip()
     binary = str(spec.get("binary") or "").strip()
     if not app_path and not binary:
         raise ValueError("provide either app_path (e.g. /Applications/OrcaSlicer-Fork.app) or binary path")
 
+    allowed_roots = _allowed_slicer_roots()
+    resolved_app = None
+    resolved_bin = None
+
+    if app_path:
+        app_real = os.path.realpath(os.path.abspath(os.path.expanduser(app_path)))
+        if not app_real.lower().endswith(".app") or not any(
+            _is_within_root(app_real, r) and app_real != r for r in allowed_roots
+        ):
+            raise ValueError("slicer path must be a valid .app bundle inside an allowed Applications directory")
+        resolved_app = app_real
+
+    if binary:
+        bin_real = os.path.realpath(os.path.abspath(os.path.expanduser(binary)))
+        enc_app = _find_enclosing_app_bundle(bin_real, allowed_roots=allowed_roots)
+        if not enc_app:
+            raise ValueError("slicer path must be a valid .app bundle inside an allowed Applications directory")
+        if resolved_app is not None and enc_app != resolved_app:
+            raise ValueError("slicer binary must reside inside the specified .app bundle")
+        resolved_app = enc_app
+        resolved_bin = bin_real
+
+    raw_profiles = str(spec.get("profiles_dir") or "").strip()
+    resolved_profiles = None
+    if raw_profiles:
+        prof_real = os.path.realpath(os.path.abspath(os.path.expanduser(raw_profiles)))
+        if not any(_is_within_root(prof_real, r) for r in allowed_roots):
+            raise ValueError("slicer profiles_dir must be inside an allowed Applications directory")
+        resolved_profiles = prof_real
+
+    if not resolved_app or not os.path.isdir(resolved_app):
+        raise ValueError("slicer bundle not found in allowed Applications directory")
+
+    _, bid_pl, exe_pl, _ = _read_plist_meta(resolved_app)
+    if exe_pl is not None:
+        macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
+        if not _is_safe_exe_basename(exe_pl) or not _path_strictly_inside_dir(
+            os.path.join(macos_dir, exe_pl.strip()), macos_dir
+        ):
+            raise ValueError("invalid CFBundleExecutable in slicer bundle")
+    if bid_pl is not None and not is_valid_bundle_id(bid_pl) and clean_bid is None:
+        raise ValueError("invalid CFBundleIdentifier in slicer bundle")
+
     rec = _build_engine_record({
         "id": eid,
         "name": str(spec.get("name") or eid).strip(),
         "family": spec.get("family"),
-        "app_path": app_path or None,
-        "binary": binary or None,
-        "profiles_dir": spec.get("profiles_dir") or None,
-        "bundle_id": spec.get("bundle_id") or None,
+        "app_path": resolved_app,
+        "binary": resolved_bin,
+        "profiles_dir": resolved_profiles,
+        "bundle_id": clean_bid,
         "notes": str(spec.get("notes") or "").strip(),
     }, builtin=False, discovered=False)
     if not rec:
         raise ValueError("invalid slicer engine specification")
-    if not rec["available"]:
-        raise ValueError("slicer binary not found on disk: %s" % (rec.get("binary") or app_path or binary))
+    if not is_valid_bundle_id(rec.get("bundle_id")):
+        raise ValueError("invalid slicer bundle_id")
+    macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
+    if (
+        not rec["available"]
+        or not rec.get("binary")
+        or not _path_strictly_inside_dir(rec["binary"], macos_dir)
+        or not os.access(rec["binary"], os.X_OK)
+    ):
+        raise ValueError("executable slicer binary not found inside .app bundle")
 
     stored = {
         "id": rec["id"],

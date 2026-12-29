@@ -13,6 +13,7 @@ import plistlib
 import re
 import tempfile
 import threading
+import uuid
 import zipfile
 
 from bambu_core import bambu_profiles, printer_specs, slicer_engines
@@ -79,7 +80,9 @@ def _probe_engine_config_keys(engine):
     if not engine:
         return {}
     bin_p = engine.get("binary") or ""
-    if not bin_p or not os.path.isfile(bin_p):
+    if not bin_p or not os.path.isfile(bin_p) or not os.access(bin_p, os.X_OK):
+        return {}
+    if not engine.get("builtin") and not slicer_engines.is_allowed_slicer_binary(bin_p):
         return {}
     try:
         mt = int(os.path.getmtime(bin_p))
@@ -152,7 +155,7 @@ def _probe_engine_config_keys(engine):
         if probed:
             try:
                 os.makedirs(cdir, exist_ok=True)
-                tmp = cpath + ".tmp"
+                tmp = "%s.tmp.%d.%d.%s" % (cpath, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump(probed, fh, separators=(",", ":"))
                 os.replace(tmp, cpath)
@@ -280,15 +283,23 @@ def _tooltip_images_dir(app_path=None):
     ap = app_path if app_path is not None else (os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH)
     cands = []
     if ap:
-        cands.append(os.path.join(ap, "Contents", "Resources", "tooltip", "images"))
+        cands.append(ap)
     # Fall back to BambuStudio tooltip media for OrcaSlicer/custom forks that omit tooltip images
     bs_ap = os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH
     if bs_ap and bs_ap != ap:
-        cands.append(os.path.join(bs_ap, "Contents", "Resources", "tooltip", "images"))
-    for d in cands:
-        if os.path.isdir(d):
-            return d
-    return None
+        cands.append(bs_ap)
+    for base_ap in cands:
+        tooltip_root = os.path.realpath(os.path.join(base_ap, "Contents", "Resources", "tooltip"))
+        img_dir = os.path.realpath(os.path.join(tooltip_root, "images"))
+        if not os.path.isdir(img_dir):
+            continue
+        try:
+            if os.path.commonpath([tooltip_root, img_dir]) != tooltip_root:
+                continue
+        except ValueError:
+            continue
+        return img_dir, tooltip_root
+    return None, None
 
 
 def resolve_help_media_path(key, app_path=None):
@@ -296,13 +307,18 @@ def resolve_help_media_path(key, app_path=None):
     k = str(key or "").strip()
     if not _SAFE_HELP_KEY_RE.fullmatch(k):
         return None, None
-    img_dir = _tooltip_images_dir(app_path=app_path)
-    if not img_dir:
+    img_dir, tooltip_root = _tooltip_images_dir(app_path=app_path)
+    if not img_dir or not tooltip_root:
         return None, None
     real_root = os.path.realpath(img_dir)
     for suffix, mime in _HELP_MEDIA_EXTS:
         cand = os.path.realpath(os.path.join(real_root, k + suffix))
-        if os.path.commonpath([real_root, cand]) != real_root:
+        try:
+            if os.path.commonpath([tooltip_root, cand]) != tooltip_root:
+                continue
+            if os.path.commonpath([real_root, cand]) != real_root:
+                continue
+        except ValueError:
             continue
         if os.path.isfile(cand):
             return cand, mime
@@ -310,7 +326,7 @@ def resolve_help_media_path(key, app_path=None):
 
 
 def _list_help_media_keys(app_path=None):
-    img_dir = _tooltip_images_dir(app_path=app_path)
+    img_dir, _ = _tooltip_images_dir(app_path=app_path)
     if not img_dir:
         return set()
     keys = set()

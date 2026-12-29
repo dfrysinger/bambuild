@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 
 if __package__:
     from . import bsapp, device, evidence, printjob
@@ -113,8 +114,40 @@ def _run_action(cmd, args, dry):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
     def log_message(self, fmt, *a):
         pass
+
+    def _check_origin_and_host(self):
+        """Enforce loopback Host (DNS rebinding) and Origin (CSRF) checks on mutating /action requests."""
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            try:
+                req_host = (urllib.parse.urlsplit("//" + raw_host).hostname or "").strip().lower()
+            except ValueError:
+                req_host = ""
+            if req_host not in self._LOOPBACK_HOSTS:
+                self.send_json(403, {"ok": False, "error": "forbidden host", "exit_code": 64})
+                return False
+
+        origin = self.headers.get("Origin")
+        if origin is not None and str(origin).strip():
+            raw_origin = str(origin).strip()
+            if raw_origin.lower() == "null":
+                self.send_json(403, {"ok": False, "error": "forbidden origin", "exit_code": 64})
+                return False
+            try:
+                parsed = urllib.parse.urlsplit(raw_origin)
+                origin_scheme = (parsed.scheme or "").strip().lower()
+                origin_host = (parsed.hostname or "").strip().lower()
+            except ValueError:
+                self.send_json(403, {"ok": False, "error": "forbidden origin", "exit_code": 64})
+                return False
+            if origin_scheme != "http" or origin_host not in self._LOOPBACK_HOSTS:
+                self.send_json(403, {"ok": False, "error": "forbidden cross-origin request", "exit_code": 64})
+                return False
+        return True
 
     def send_json(self, code, obj):
         b = json.dumps(obj, default=str).encode()
@@ -132,6 +165,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/action":
             return self.send_json(404, {"ok": False, "error": "not found"})
+        if not self._check_origin_and_host():
+            return
         raw_cl = self.headers.get("Content-Length")
         try:
             cl = int(str(raw_cl).strip()) if raw_cl is not None and str(raw_cl).strip() != "" else 0

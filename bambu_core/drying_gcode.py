@@ -10,12 +10,43 @@ Supports two zero-extrusion drying modes packaged as valid Bambu `.gcode.3mf` ar
 """
 import hashlib
 import json
+import math
 import os
 import struct
+import threading
+import uuid
 import zipfile
 import zlib
+from xml.sax.saxutils import escape as _xml_escape
 
 from . import bambu_profiles, printer_specs
+
+
+def validate_int_range(value, name, *, min_val, max_val, default=None):
+    """Fail-closed integer bounds validator (rejects bool, non-numeric, NaN/inf, and out-of-range values).
+
+    Only substitutes `default` when `value is None` (genuinely omitted), never on 0 or False.
+    """
+    if value is None:
+        if default is None:
+            raise ValueError("%s is required" % name)
+        value = default
+    if isinstance(value, bool):
+        raise ValueError("%s must be numeric, not bool" % name)
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be numeric: %r" % (name, value))
+    if not math.isfinite(fval):
+        raise ValueError("%s must be finite: %r" % (name, value))
+    ival = int(round(fval))
+    if fval < min_val or fval > max_val or ival < min_val or ival > max_val:
+        raise ValueError("%s=%r is out of safe range [%d, %d]" % (name, value, min_val, max_val))
+    return ival
+
+
+def _xml_attr(val):
+    return _xml_escape(str(val), {'"': "&quot;", "'": "&apos;"})
 
 
 def _solid_png_bytes(width=16, height=16, rgb=(24, 38, 62)):
@@ -117,10 +148,11 @@ def supports_bed_drying(printer_model):
 
 def build_ams_drying_gcode(temp_c=55, duration_h=8, *, start=True, ams_id=0, max_temp_c=85):
     """Generate minimal zero-extrusion G-code triggering AMS 2 Pro / AMS-HT active drying."""
-    cap = max(45, min(90, int(max_temp_c or 85)))
+    cap = validate_int_range(max_temp_c, "max_temp_c", min_val=40, max_val=90, default=85)
+    uid = validate_int_range(ams_id, "ams_id", min_val=0, max_val=255, default=0)
     if start:
-        t_c = max(45, min(cap, int(round(float(temp_c or 55)))))
-        dur_h = max(1, min(48, int(round(float(duration_h or 8)))))
+        t_c = validate_int_range(temp_c, "temp_c", min_val=40, max_val=cap, default=55)
+        dur_h = validate_int_range(duration_h, "duration_h", min_val=1, max_val=48, default=8)
     else:
         t_c = 0
         dur_h = 0
@@ -148,7 +180,7 @@ def build_ams_drying_gcode(temp_c=55, duration_h=8, *, start=True, ams_id=0, max
         "G1 X0.01 Y0 F3000",
         "G1 X-0.01 Y0 F3000",
         "G90",
-        "; Trigger AMS unit %d active drying (%dC for %dh)" % (int(ams_id or 0), t_c, dur_h),
+        "; Trigger AMS unit %d active drying (%dC for %dh)" % (uid, t_c, dur_h),
         "M1002 dry_ams S%d T%d" % (t_c, dur_h),
         "M117 %s" % (("AMS Drying %dC %dh" % (t_c, dur_h)) if start else "AMS Drying Stopped"),
         "M73 P100 R0",
@@ -158,16 +190,23 @@ def build_ams_drying_gcode(temp_c=55, duration_h=8, *, start=True, ams_id=0, max
     return "\n".join(lines), {"temp_c": t_c, "duration_h": dur_h, "estimated_seconds": 60}
 
 
-def build_bed_drying_gcode(temp_c=55, duration_h=6, *, fan_pct=40, max_bed_temp_c=100):
+def build_bed_drying_gcode(temp_c=55, duration_h=6, *, fan_pct=40, max_bed_temp_c=90, nozzle_count=1):
     """Generate zero-extrusion enclosed heatbed drying G-code with 5-minute M73 progress chunks."""
-    cap = max(45, min(90, int(max_bed_temp_c or 100)))
-    t_c = max(40, min(cap, int(round(float(temp_c or 55)))))
-    dur_h = max(1, min(24, int(round(float(duration_h or 6)))))
+    bed_limit = validate_int_range(max_bed_temp_c, "max_bed_temp_c", min_val=40, max_val=120, default=90)
+    cap = min(90, bed_limit)
+    t_c = validate_int_range(temp_c, "temp_c", min_val=40, max_val=cap, default=55)
+    dur_h = validate_int_range(duration_h, "duration_h", min_val=1, max_val=24, default=6)
     total_min = dur_h * 60
     chunk_min = 5
     chunks = max(1, total_min // chunk_min)
-    fp = max(0, min(100, int(round(float(fan_pct if fan_pct is not None else 40)))))
+    fp = validate_int_range(fan_pct, "fan_pct", min_val=0, max_val=100, default=40)
     fan_pwm = int(round(fp * 255.0 / 100.0))
+    n_noz = validate_int_range(nozzle_count, "nozzle_count", min_val=1, max_val=16, default=1)
+
+    nozzle_off_lines = ["M104 S0 ; ensure nozzle remains off"]
+    if n_noz > 1:
+        for idx in range(n_noz):
+            nozzle_off_lines.append("M104 T%d S0 ; ensure nozzle %d remains off" % (idx, idx))
 
     lines = [
         "; HEADER_BLOCK_START",
@@ -193,7 +232,8 @@ def build_bed_drying_gcode(temp_c=55, duration_h=6, *, fan_pct=40, max_bed_temp_
         "G1 X0.01 Y0 F3000",
         "G1 X-0.01 Y0 F3000",
         "G90",
-        "M104 S0 ; ensure nozzle remains off",
+        *nozzle_off_lines,
+        "M141 S0 ; ensure chamber heater remains off",
         "M106 P1 S0 ; part fan off",
         "M106 P2 S0 ; aux fan off",
         "M106 P3 S%d ; gentle chamber exhaust (%d%%) to vent moisture" % (fan_pwm, fp),
@@ -263,22 +303,36 @@ def build_drying_3mf(
     caps = printer_specs.printer_capabilities_for_model(model_u)
     model_id = printer_specs.printer_model_id_for_model(model_u)
 
+    n_noz = max(1, int(caps.get("nozzle_count") or 1))
     if mode == "bed_dry":
-        bed_cap = min(int(caps.get("max_bed_temp_c") or 100), int(max_temp_c or 90))
-        gcode, meta = build_bed_drying_gcode(temp_c=temp_c, duration_h=duration_h, fan_pct=fan_pct, max_bed_temp_c=bed_cap)
+        req_cap = validate_int_range(max_temp_c, "max_temp_c", min_val=40, max_val=120, default=90)
+        bed_cap = min(int(caps.get("max_bed_temp_c") or 100), req_cap, 90)
+        gcode, meta = build_bed_drying_gcode(
+            temp_c=temp_c,
+            duration_h=duration_h,
+            fan_pct=fan_pct,
+            max_bed_temp_c=bed_cap,
+            nozzle_count=n_noz,
+        )
         plate_name = "Bed Dry %dC %dh" % (meta["temp_c"], meta["duration_h"])
     elif mode == "ams_gcode":
         gcode, meta = build_ams_drying_gcode(
-            temp_c=temp_c, duration_h=duration_h, start=start, ams_id=ams_id, max_temp_c=max_temp_c or 85,
+            temp_c=temp_c,
+            duration_h=duration_h,
+            start=start,
+            ams_id=ams_id,
+            max_temp_c=85 if max_temp_c is None else max_temp_c,
         )
         plate_name = ("AMS Dry %dC %dh" % (meta["temp_c"], meta["duration_h"])) if start else "AMS Dry Stop"
     else:
         raise ValueError("unsupported drying mode: %r (expected 'ams_gcode' or 'bed_dry')" % (mode,))
 
     studio_ver = _installed_studio_version()
+    studio_ver_xml = _xml_attr(studio_ver)
+    model_id_xml = _xml_attr(model_id)
+    plate_name_xml = _xml_attr(plate_name)
     proj_cfg = _minimal_project_settings(model_u, studio_ver=studio_ver)
     bed_w, bed_d = [float(x) for x in (caps.get("bed_mm") or [256.0, 256.0])[:2]]
-    n_noz = max(1, int(caps.get("nozzle_count") or 1))
     ext_types_str = " ".join(["0"] * n_noz)
     noz_diams_str = ",".join(["0.4"] * n_noz)
 
@@ -332,7 +386,7 @@ def build_drying_3mf(
         ' </resources>\n'
         ' <build/>\n'
         '</model>\n'
-    ) % (studio_ver, plate_name)
+    ) % (studio_ver_xml, plate_name_xml)
     model_settings = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<config>\n'
@@ -350,7 +404,7 @@ def build_drying_3mf(
         '    <metadata key="pick_file" value="Metadata/pick_1.png"/>\n'
         '  </plate>\n'
         '</config>\n'
-    ) % plate_name
+    ) % plate_name_xml
     slice_info = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<config>\n'
@@ -387,7 +441,7 @@ def build_drying_3mf(
         '    </layer_filament_lists>\n'
         '  </plate>\n'
         '</config>\n'
-    ) % (studio_ver, ext_types_str, ext_types_str, model_id, noz_diams_str, est_s, plate_name)
+    ) % (studio_ver_xml, ext_types_str, ext_types_str, model_id_xml, noz_diams_str, est_s, plate_name_xml)
     cx, cy = bed_w * 0.5, bed_d * 0.5
     plate_json = json.dumps({
         "bbox_all": [cx - 1.0, cy - 1.0, cx + 1.0, cy + 1.0],
@@ -406,25 +460,33 @@ def build_drying_3mf(
 
     out_abs = os.path.abspath(os.path.expanduser(out_path))
     os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
-    tmp = out_abs + ".tmp"
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
-        zf.writestr("_rels/.rels", rels.encode("utf-8"))
-        zf.writestr("3D/3dmodel.model", model_xml.encode("utf-8"))
-        zf.writestr("Metadata/_rels/model_settings.config.rels", model_settings_rels.encode("utf-8"))
-        zf.writestr("Metadata/model_settings.config", model_settings.encode("utf-8"))
-        zf.writestr("Metadata/slice_info.config", slice_info.encode("utf-8"))
-        zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg, indent=2).encode("utf-8"))
-        zf.writestr("Metadata/plate_1.json", plate_json.encode("utf-8"))
-        zf.writestr("Metadata/filament_sequence.json", filament_seq.encode("utf-8"))
-        zf.writestr("Metadata/plate_1.png", png_bytes)
-        zf.writestr("Metadata/plate_1_small.png", png_bytes)
-        zf.writestr("Metadata/plate_no_light_1.png", png_bytes)
-        zf.writestr("Metadata/top_1.png", png_bytes)
-        zf.writestr("Metadata/pick_1.png", png_bytes)
-        zf.writestr("Metadata/plate_1.gcode", gcode_bytes)
-        zf.writestr("Metadata/plate_1.gcode.md5", gcode_md5.encode("utf-8"))
-    os.replace(tmp, out_abs)
+    tmp = "%s.tmp.%d.%d.%s" % (out_abs, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+            zf.writestr("_rels/.rels", rels.encode("utf-8"))
+            zf.writestr("3D/3dmodel.model", model_xml.encode("utf-8"))
+            zf.writestr("Metadata/_rels/model_settings.config.rels", model_settings_rels.encode("utf-8"))
+            zf.writestr("Metadata/model_settings.config", model_settings.encode("utf-8"))
+            zf.writestr("Metadata/slice_info.config", slice_info.encode("utf-8"))
+            zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg, indent=2).encode("utf-8"))
+            zf.writestr("Metadata/plate_1.json", plate_json.encode("utf-8"))
+            zf.writestr("Metadata/filament_sequence.json", filament_seq.encode("utf-8"))
+            zf.writestr("Metadata/plate_1.png", png_bytes)
+            zf.writestr("Metadata/plate_1_small.png", png_bytes)
+            zf.writestr("Metadata/plate_no_light_1.png", png_bytes)
+            zf.writestr("Metadata/top_1.png", png_bytes)
+            zf.writestr("Metadata/pick_1.png", png_bytes)
+            zf.writestr("Metadata/plate_1.gcode", gcode_bytes)
+            zf.writestr("Metadata/plate_1.gcode.md5", gcode_md5.encode("utf-8"))
+        os.replace(tmp, out_abs)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return {
         "file": out_abs,
         "mode": mode,

@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from bambu_core import drying_gcode
 from bambu_core.printer_specs import (  # noqa: F401
@@ -180,15 +181,29 @@ def _is_loopback(url):
         return False
 
 
+def _validate_http_url(raw_url, field_name):
+    url = str(raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("invalid %s: %r" % (field_name, url))
+    return url
+
+
 def validate_printer_config(p):
     """Enforce Phase 1 single-host filesystem contract (Non-Goal #8 / §5.4)."""
     shared_fs = bool(p.get("shared_fs", False))
     for key in ("gateway_url", "bsgui_url"):
         url = p.get(key)
-        if url and not _is_loopback(url) and not shared_fs:
-            raise PrinterConfigError(
-                "printer %r uses non-loopback %s (%s) without shared_fs=true" % (p.get("id"), key, url)
-            )
+        if url:
+            parsed = urllib.parse.urlparse(str(url))
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise PrinterConfigError("printer %r has invalid %s (%s)" % (p.get("id"), key, url))
+            if not _is_loopback(url) and not shared_fs:
+                raise PrinterConfigError(
+                    "printer %r uses non-loopback %s (%s) without shared_fs=true" % (p.get("id"), key, url)
+                )
     return p
 
 
@@ -721,11 +736,8 @@ class PrinterManager:
         if access_code and (len(access_code) > 64 or any(ord(ch) < 32 for ch in access_code)):
             raise ValueError("invalid printer access code")
 
-        raw_gw = str(payload.get("gateway_url") or "").strip().rstrip("/")
-        if raw_gw:
-            parsed_gw = urllib.parse.urlparse(raw_gw)
-            if parsed_gw.scheme not in ("http", "https") or not parsed_gw.hostname:
-                raise ValueError("invalid gateway_url: %r" % raw_gw)
+        raw_gw = _validate_http_url(payload.get("gateway_url"), "gateway_url")
+        raw_bsgui_in = _validate_http_url(payload.get("bsgui_url"), "bsgui_url")
 
         spec = printer_capabilities_for_model(norm_model)
         caps = {k: v for k, v in spec.items() if k not in ("bed_mm", "max_z_mm", "exclude_mm")}
@@ -745,13 +757,15 @@ class PrinterManager:
 
             next_num = max((int(p.get("printer_num") or 0) for p in self.printers), default=0) + 1
             is_lan = bool(ip and serial and access_code and not raw_gw)
-            raw_bsgui = str(payload.get("bsgui_url") or "").strip().rstrip("/")
-            if raw_bsgui:
-                bsgui_url = raw_bsgui
+            if raw_bsgui_in:
+                bsgui_url = raw_bsgui_in
             elif is_lan:
                 bsgui_url = ""
             else:
-                bsgui_url = str(os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011").strip().rstrip("/")
+                bsgui_url = _validate_http_url(
+                    os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011",
+                    "bsgui_url",
+                )
             entry = {
                 "id": pid,
                 "name": name,
@@ -766,7 +780,7 @@ class PrinterManager:
                 "gateway_url": raw_gw,
                 "bsgui_url": bsgui_url,
                 "smart_plug_id": payload.get("smart_plug_id"),
-                "shared_fs": bool(payload.get("shared_fs", False)),
+                "shared_fs": False,
                 "capabilities": caps,
             }
             if ip:
@@ -1301,13 +1315,32 @@ class PrinterManager:
                 return {"ok": True, "action": act, "response": res}
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("print %s failed: %s" % (act, e))
-        pnum = int(printer.get("printer_num") or 1)
-        code, data = self.http.request_json(
-            "POST", "%s/api/v1/printers/%d/print/%s" % (printer["gateway_url"], pnum, act), body={}, timeout=30.0
-        )
-        if not (200 <= code < 300):
-            raise AdapterError("print %s failed (%s): %s" % (act, code, data))
-        return {"ok": True, "action": act, "response": data}
+        gw_url = str((printer or {}).get("gateway_url") or "").strip().rstrip("/")
+        if gw_url:
+            pnum = int(printer.get("printer_num") or 1)
+            code, data = self.http.request_json(
+                "POST", "%s/api/v1/printers/%d/print/%s" % (gw_url, pnum, act), body={}, timeout=30.0
+            )
+            if not (200 <= code < 300):
+                raise AdapterError("print %s failed (%s): %s" % (act, code, data))
+            return {"ok": True, "action": act, "response": data}
+        bs_url = str((printer or {}).get("bsgui_url") or "").strip().rstrip("/")
+        if bs_url:
+            bs_args = {}
+            if printer.get("name"):
+                bs_args["printer_name"] = printer["name"]
+            if printer.get("model"):
+                bs_args["printer_model"] = printer["model"]
+            code, data = self.http.request_json(
+                "POST",
+                "%s/action" % bs_url,
+                body={"cmd": act, "args": bs_args},
+                timeout=30.0,
+            )
+            if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
+                raise AdapterError("print %s failed (%s): %s" % (act, code, data))
+            return {"ok": True, "action": act, "response": data}
+        raise AdapterError("print %s requires direct LAN, gateway_url, or bsgui_url" % act)
 
     def set_light(self, printer, on):
         if self._is_direct_lan(printer):
@@ -1334,9 +1367,11 @@ class PrinterManager:
         if val < 0:
             raise ValueError("temperature target must be >= 0")
         t = int(round(val))
-        if t != 0:
-            t = max(min_on, min(max_c, t))
-        return t
+        if t == 0:
+            return 0
+        if val < min_on or t < min_on:
+            raise ValueError("temperature target %r is below minimum %dC (use 0 to turn off)" % (target_c, min_on))
+        return min(max_c, t)
 
     def set_nozzle_temp(self, printer, target_c, nozzle=None):
         model_caps = printer_capabilities_for_model((printer or {}).get("model"))
@@ -1561,7 +1596,12 @@ class PrinterManager:
         """Generate a minimal zero-extrusion drying `.gcode.3mf` and dispatch via LAN or bsgui."""
         dry_dir = os.path.join(tempfile.gettempdir(), "bambuild-drying")
         os.makedirs(dry_dir, exist_ok=True)
-        fname = "dry_%s.gcode.3mf" % ("bed" if mode == "bed_dry" else "ams")
+        pid_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str((printer or {}).get("id") or "printer")).strip("_") or "printer"
+        fname = "dry_%s_%s_%s.gcode.3mf" % (
+            "bed" if mode == "bed_dry" else "ams",
+            pid_slug,
+            uuid.uuid4().hex[:8],
+        )
         out_path = os.path.join(dry_dir, fname)
         pkg = drying_gcode.build_drying_3mf(
             out_path,
@@ -1590,16 +1630,21 @@ class PrinterManager:
         st = self._require_not_busy(printer, "AMS drying")
         if not self._is_direct_lan(printer):
             raise AdapterError("AMS remote drying requires direct LAN MQTT connection (start from printer screen on Cloud P1S/X1C)")
-        uid = int(ams_id)
+        uid = drying_gcode.validate_int_range(ams_id, "ams_id", min_val=0, max_val=255)
         unit = next((u for u in (st.get("ams_units") or ()) if int(u.get("id", -1)) == uid), None)
         if unit is None:
             raise ValueError("AMS unit %d not found on printer" % uid)
         max_c = int(unit.get("max_dry_temp_c") or 0)
         if max_c <= 0:
             raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
-        eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
-        eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
-        eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
+        if start:
+            eff_temp = drying_gcode.validate_int_range(temp_c, "temp_c", min_val=40, max_val=max_c, default=55)
+            eff_dur = drying_gcode.validate_int_range(duration_h, "duration_h", min_val=1, max_val=48, default=8)
+            eff_rot = bool(rotate_tray and unit.get("rotates_tray"))
+        else:
+            eff_temp = 0
+            eff_dur = 0
+            eff_rot = False
         if dry_run:
             return {
                 "ok": True, "method": "lan_mqtt", "dry_run": True,
@@ -1616,11 +1661,31 @@ class PrinterManager:
         except cloud_lan.LanPrinterError as e:
             raise AdapterError("AMS drying failed: %s" % e)
 
+    @staticmethod
+    def _is_active_bed_drying_job(st):
+        if not isinstance(st, dict):
+            return False
+        if st.get("drying"):
+            return True
+        sub = str(st.get("subtask_name") or "").strip().lower()
+        return any(tok in sub for tok in ("dry_bed", "bed_dry", "bed dry", "filament drying", "filament_drying"))
+
     def bed_dry(self, printer, start=True, temp_c=55, duration_h=6, fan_pct=40, dry_run=False):
         """Start or stop enclosed heatbed filament drying via a minimal zero-extrusion `.gcode.3mf`."""
         if not start:
+            st = self.get_status(printer, include_plug=False)
+            if not st.get("connected"):
+                raise AdapterError("Heatbed drying stop unavailable: printer is offline")
+            is_busy = bool(st.get("busy")) or str(st.get("state") or "").upper() in BUSY_STATES
+            if is_busy and not self._is_active_bed_drying_job(st):
+                raise PrinterBusyError(
+                    "Refusing to stop active print %r: not a heatbed drying job"
+                    % (st.get("subtask_name") or st.get("state") or "running print")
+                )
             if dry_run:
                 return {"ok": True, "method": "bed_dry", "dry_run": True, "drying": False}
+            if not is_busy and not self._is_active_bed_drying_job(st):
+                return {"ok": True, "method": "bed_dry", "drying": False, "response": {"ok": True, "noop": True}}
             return {"ok": True, "method": "bed_dry", "drying": False, "response": self.control_print(printer, "stop")}
         self._require_not_busy(printer, "Heatbed drying")
         if not drying_gcode.supports_bed_drying(printer.get("model")):

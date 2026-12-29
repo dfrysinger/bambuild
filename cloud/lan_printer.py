@@ -91,7 +91,14 @@ def upload_ftps(host, access_code, local_path, remote_name=None, port=DEFAULT_FT
     fpath = os.path.abspath(local_path)
     if not os.path.isfile(fpath):
         raise LanPrinterError("upload file not found: %s" % fpath)
-    rname = os.path.basename(remote_name or fpath)
+    raw_rname = remote_name if remote_name is not None else os.path.basename(fpath)
+    if not isinstance(raw_rname, str):
+        raise ValueError("invalid FTPS remote_name")
+    if any(ch in raw_rname for ch in ("\r", "\n", "\x00")):
+        raise ValueError("invalid FTPS remote_name: control characters are not allowed")
+    rname = os.path.basename(raw_rname)
+    if not rname or any(ch in rname for ch in ("\r", "\n", "\x00")):
+        raise ValueError("invalid FTPS remote_name")
     ctx = _make_lan_ssl_context()
     ftp = _ImplicitFTP_TLS(context=ctx)
     try:
@@ -691,11 +698,17 @@ class BambuLanClient:
         return {"ok": True, "param": p}
 
     def ams_drying(self, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, cooling_temp_c=45):
-        uid = int(ams_id)
+        from bambu_core import drying_gcode
+        uid = drying_gcode.validate_int_range(ams_id, "ams_id", min_val=0, max_val=255)
         mode = 1 if start else 0
-        t = int(round(float(temp_c))) if start else 0
-        dur = max(1, min(48, int(round(float(duration_h))))) if start else 0
-        cool = max(35, min(55, int(round(float(cooling_temp_c))))) if start else 0
+        if start:
+            t = drying_gcode.validate_int_range(temp_c, "temp_c", min_val=40, max_val=85, default=55)
+            dur = drying_gcode.validate_int_range(duration_h, "duration_h", min_val=1, max_val=48, default=8)
+            cool = drying_gcode.validate_int_range(cooling_temp_c, "cooling_temp_c", min_val=35, max_val=55, default=45)
+        else:
+            t = 0
+            dur = 0
+            cool = 0
         seq = self._next_seq()
         self._publish({
             "print": {

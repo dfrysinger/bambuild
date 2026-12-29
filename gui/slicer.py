@@ -1931,7 +1931,11 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             if disabled_bundles is None:
                 disabled_bundles = set()
                 slice_file._mac_persist_disabled_bundles = disabled_bundles
-            if sys.platform == "darwin" and bundle_id not in disabled_bundles:
+            if (
+                sys.platform == "darwin"
+                and slicer_engines.is_valid_bundle_id(bundle_id)
+                and bundle_id not in disabled_bundles
+            ):
                 try:
                     subprocess.run(
                         ["defaults", "write", bundle_id, "ApplePersistenceIgnoreState", "-bool", "true"],

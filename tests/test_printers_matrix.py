@@ -470,7 +470,7 @@ class Slice0SafetyAndSpecsTest(unittest.TestCase):
             self.assertEqual(pm_caps.set_bed_temp(mini, 100)["target"], 80)
             self.assertEqual(pm_caps.set_bed_temp(h2d, 120)["target"], 120)
 
-            # 3. End-to-end A1 mini preheat: requesting 100 C clamps to 80 C and succeeds at 79 C (no deadlock!)
+            # 3. End-to-end A1 mini preheat: over-max 100 C fails closed with ValueError; omitted/80 C succeeds at 79 C (no deadlock!)
             sliced = os.path.join(td, "plate1.gcode.3mf")
             with open(sliced, "wb") as fh:
                 fh.write(b"PK\x03\x04dummy")
@@ -498,6 +498,18 @@ class Slice0SafetyAndSpecsTest(unittest.TestCase):
                 warmup_timeout_s=30.0,
                 poll_interval_s=1.0,
             )
+            with self.assertRaises(ValueError):
+                orch.start_print({
+                    "printer_id": "mini",
+                    "plate_num": 1,
+                    "print_sig": "sig-mini-preheat",
+                    "mapping": [{"slot": "A1", "model_material": "PLA"}],
+                    "options": {
+                        "video": {},
+                        "calib": {"bed_leveling": True},
+                        "preheat": {"enabled": True, "temp_c": 100, "duration_min": 1},
+                    },
+                })
             res = orch.start_print({
                 "printer_id": "mini",
                 "plate_num": 1,
@@ -506,7 +518,7 @@ class Slice0SafetyAndSpecsTest(unittest.TestCase):
                 "options": {
                     "video": {},
                     "calib": {"bed_leveling": True},
-                    "preheat": {"enabled": True, "temp_c": 100, "duration_min": 1},
+                    "preheat": {"enabled": True, "duration_min": 1},
                 },
             })
             worker = orch._workers.get("mini")

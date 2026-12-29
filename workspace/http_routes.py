@@ -58,6 +58,7 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
         os.path.realpath(os.path.join(home, ".aws")),
         os.path.realpath(os.path.join(home, ".gnupg")),
         os.path.realpath(os.path.join(home, ".config", "bambu-printer")),
+        os.path.realpath(os.path.join(home, ".config", "bambuild")),
         os.path.realpath(os.path.join(home, "Library", "Keychains")),
         "/etc",
         os.path.realpath("/etc"),
@@ -73,6 +74,28 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
     for denied in denied_dirs:
         if _is_within_root(canon, denied, case_insensitive=True):
             raise HostPathDeniedError("access denied for sensitive path")
+
+    # Deny configured secret-bearing BamBuild files even when overridden via env
+    for env_cfg_key in ("BAM_PRINTERS_CONFIG", "BAMBUILD_SLICERS_FILE"):
+        raw_cfg_p = str(os.environ.get(env_cfg_key) or "").strip()
+        if raw_cfg_p:
+            cfg_real = os.path.realpath(os.path.abspath(os.path.expanduser(raw_cfg_p)))
+            if _is_within_root(canon, cfg_real, case_insensitive=True):
+                raise HostPathDeniedError("access denied for sensitive configuration file")
+
+    # Inside ~/.bambuild, allow read/list ONLY for project working/upload/download subdirs
+    # (blocking printers.json, ams_cache.json, automation.json, workspace_session.json, etc.)
+    bambuild_home = os.path.realpath(os.path.join(home, ".bambuild"))
+    if _is_within_root(canon, bambuild_home, case_insensitive=True):
+        if purpose == "write":
+            raise HostPathDeniedError("write access denied for protected configuration path")
+        safe_bambuild_subdirs = (
+            os.path.realpath(os.path.join(bambuild_home, "work")),
+            os.path.realpath(os.path.join(bambuild_home, "uploads")),
+            os.path.realpath(os.path.join(bambuild_home, "downloads")),
+        )
+        if not any(_is_within_root(canon, sd, case_insensitive=True) for sd in safe_bambuild_subdirs):
+            raise HostPathDeniedError("access denied for sensitive BamBuild state path")
 
     base_l = os.path.basename(canon).casefold()
     if base_l == ".env" or base_l.startswith(".env."):
@@ -415,7 +438,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             except Exception as e:
                 try:
-                    self._send_json(502, {"ok": False, "error": str(e)[:160]})
+                    from cloud import camera as cloud_camera
+                    msg = cloud_camera.redact_credentials(str(e), secret=(pr or {}).get("access_code"))
+                    self._send_json(502, {"ok": False, "error": msg[:160]})
                 except Exception:
                     pass
             self.close_connection = True
@@ -872,17 +897,41 @@ class Handler(BaseHTTPRequestHandler):
             key_raw = urllib.parse.unquote(p[len("/api/slicer/help-media/"):]).strip()
             eng_q = (qs.get("engine", [""])[0] or "").strip() or None
             eff_ap = None
+            allowed_tooltip_roots = []
             if eng_q:
                 try:
-                    eff_ap = _se.get_slicer_engine(eng_q).get("app_path")
+                    eng_rec = _se.get_slicer_engine(eng_q)
                 except ValueError:
-                    eff_ap = None
+                    self._send_json(404, {"ok": False, "error": "help media not found"})
+                    return
+                eff_ap = eng_rec.get("app_path")
+                if not eff_ap or not _se.is_allowed_slicer_app_path(eff_ap):
+                    self._send_json(403, {"ok": False, "error": "slicer engine path not allowed"})
+                    return
+                allowed_tooltip_roots.append(
+                    os.path.realpath(os.path.join(eff_ap, "Contents", "Resources", "tooltip"))
+                )
+            default_ap = os.environ.get("BSGUI_APP") or _sc.DEFAULT_APP_PATH
+            if default_ap and _se.is_allowed_slicer_app_path(default_ap):
+                tr = os.path.realpath(os.path.join(default_ap, "Contents", "Resources", "tooltip"))
+                if tr not in allowed_tooltip_roots:
+                    allowed_tooltip_roots.append(tr)
+            if not allowed_tooltip_roots:
+                self._send_json(403, {"ok": False, "error": "slicer engine path not allowed"})
+                return
             media_path, mime = _sc.resolve_help_media_path(key_raw, app_path=eff_ap)
             if not media_path or not mime:
                 self._send_json(404, {"ok": False, "error": "help media not found"})
                 return
+            media_real = os.path.realpath(media_path)
+            if not any(
+                _is_within_root(media_real, tr) and media_real != tr
+                for tr in allowed_tooltip_roots
+            ):
+                self._send_json(403, {"ok": False, "error": "help media outside tooltip directory"})
+                return
             try:
-                with open(media_path, "rb") as fh:
+                with open(media_real, "rb") as fh:
                     blob = fh.read()
             except OSError:
                 self._send_json(404, {"ok": False, "error": "help media unreadable"})
@@ -1247,10 +1296,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/slicer/engine":
                 body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/slicer/engine")
                 self._send_json(200, hub.set_slicer_engine((body or {}).get("engine_id") or (body or {}).get("slicer_engine")))
                 return
             if p == "/api/slicer/engines":
                 body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/slicer/engines")
                 self._send_json(200, hub.add_slicer_engine(body))
                 return
             if p == "/api/plates/duplicate":
@@ -1357,7 +1410,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, ctx)
                 return
             if p == "/api/printers":
-                res = hub.add_printer(self._read_json())
+                body = self._read_json()
+                if isinstance(body, dict) and body.get("dry_run"):
+                    raise ValueError("dry_run is not supported for /api/printers")
+                if isinstance(body, dict):
+                    body = dict(body)
+                    body["shared_fs"] = False
+                res = hub.add_printer(body)
                 self._send_json(201, res)
                 return
             if p.startswith("/api/printers/") and p.endswith("/wake"):
@@ -1554,6 +1613,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": str(e)})
         except HostPathDeniedError as e:
             self._send_json(403, {"ok": False, "error": str(e)})
+        except printers.PrinterBusyError as e:
+            self._send_json(409, {"ok": False, "error": str(e)})
         except (FileNotFoundError, ValueError, KeyError) as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         except Exception as e:  # noqa: BLE001
@@ -1620,6 +1681,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(413, {"ok": False, "error": str(e)})
         except HostPathDeniedError as e:
             self._send_json(403, {"ok": False, "error": str(e)})
+        except printers.PrinterBusyError as e:
+            self._send_json(409, {"ok": False, "error": str(e)})
         except (FileNotFoundError, ValueError, KeyError) as e:
             self._send_json(400, {"ok": False, "error": str(e)})
         finally:

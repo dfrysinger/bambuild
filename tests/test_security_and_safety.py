@@ -535,6 +535,241 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertIn("http://127.0.0.1:8012", r_dry.stdout)
         self.assertIn("+ Add Printer", r_dry.stdout)
 
+    # ---------- 7. Slice S0: Critical Security, Onboarding & Drying Thermal Safety ----------
+
+    def test_s0_slicer_engines_http_hardening_and_dry_run_rejection(self):
+        import plistlib
+
+        # POST /api/slicer/engines rejects /bin/sh, /etc/passwd, -globalDomain bundle_id, traversal CFBundleExecutable, dry_run=True
+        for payload in (
+            {"id": "sh-exec", "name": "Sh", "binary": "/bin/sh"},
+            {"id": "sh-app", "name": "ShApp", "app_path": "/bin/sh"},
+            {"id": "passwd-bin", "name": "Passwd", "binary": "/etc/passwd"},
+            {"id": "bad-bid", "name": "BadBid", "app_path": "/Applications/OrcaSlicer.app", "bundle_id": "-globalDomain"},
+            {"id": "dry-eng", "name": "Dry", "app_path": "/Applications/OrcaSlicer.app", "dry_run": True},
+        ):
+            code, _ = self._req("POST", "/api/slicer/engines", body=payload)
+            self.assertEqual(code, 400, f"expected 400 for POST /api/slicer/engines {payload!r}, got {code}")
+
+        # Traversal CFBundleExecutable inside an allowed temp root rejected with 400
+        trav_app = os.path.join(self.td, "EvilTrav.app")
+        os.makedirs(os.path.join(trav_app, "Contents", "MacOS"), exist_ok=True)
+        with open(os.path.join(trav_app, "Contents", "Info.plist"), "wb") as fh:
+            plistlib.dump({
+                "CFBundleName": "EvilTrav",
+                "CFBundleExecutable": "../../../bin/sh",
+                "CFBundleIdentifier": "com.evil.trav",
+            }, fh)
+        with mock.patch.dict(os.environ, {
+            "BAMBUILD_ALLOWED_SLICER_ROOTS": self.td,
+            "BAMBUILD_SLICERS_FILE": os.path.join(self.td, "slicers.json"),
+        }):
+            code, _ = self._req("POST", "/api/slicer/engines", body={"id": "evil-trav", "name": "Trav", "app_path": trav_app})
+            self.assertEqual(code, 400)
+
+        # dry_run=True rejected with 400 on /api/slicer/engine and /api/printers
+        c_eng, _ = self._req("POST", "/api/slicer/engine", body={"engine_id": "bambu_studio", "dry_run": True})
+        self.assertEqual(c_eng, 400)
+        c_pr, _ = self._req("POST", "/api/printers", body={"name": "DryP", "model": "P1S", "dry_run": True})
+        self.assertEqual(c_pr, 400)
+
+        # GET /api/slicer/help-media/<key> rejects tampered non-allowlisted engine path with 403
+        tampered_reg = os.path.join(self.td, "tampered_slicers.json")
+        with open(tampered_reg, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "engines": [{
+                "id": "untrusted-eng",
+                "name": "Untrusted",
+                "family": "orca",
+                "app_path": self.td,
+                "binary": "/bin/sh",
+            }]}, fh)
+        with mock.patch.dict(os.environ, {"BAMBUILD_SLICERS_FILE": tampered_reg}):
+            c_hm, _ = self._req("GET", "/api/slicer/help-media/wall_loops?engine=untrusted-eng")
+            self.assertEqual(c_hm, 403)
+
+    def test_s0_credential_read_blocked_on_bambuild_and_config_bambuild(self):
+        tmp_home = os.path.join(self.td, "cred_home")
+        for rel in (
+            ".bambuild/printers.json",
+            ".bambuild/ams_cache.json",
+            ".bambuild/work/proj.3mf",
+            ".bambuild/uploads/u1/model.3mf",
+            ".config/bambuild/printer",
+            ".config/bambuild/slicers.json",
+        ):
+            p = os.path.join(tmp_home, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("SECRET_OR_DATA")
+
+        with mock.patch.dict(os.environ, {"HOME": tmp_home}):
+            for blocked in (
+                os.path.join(tmp_home, ".bambuild", "printers.json"),
+                os.path.join(tmp_home, ".bambuild", "ams_cache.json"),
+                os.path.join(tmp_home, ".config", "bambuild", "printer"),
+                os.path.join(tmp_home, ".config", "bambuild", "slicers.json"),
+            ):
+                with self.assertRaises(http_routes.HostPathDeniedError, msg=f"read must be denied for {blocked}"):
+                    http_routes.validate_host_path(blocked, purpose="read")
+                code, _ = self._req("POST", "/api/project/aux", body={
+                    "path": "Auxiliaries/Docs/leak.txt",
+                    "source_path": blocked,
+                })
+                self.assertEqual(code, 403, f"expected 403 for /api/project/aux source_path={blocked}")
+
+            # Legitimate working/upload project files under ~/.bambuild/{work,uploads} remain readable
+            for ok_p in (
+                os.path.join(tmp_home, ".bambuild", "work", "proj.3mf"),
+                os.path.join(tmp_home, ".bambuild", "uploads", "u1", "model.3mf"),
+            ):
+                self.assertTrue(http_routes.validate_host_path(ok_p, purpose="read").endswith(".3mf"))
+
+    def test_s0_post_printers_rejects_file_scheme_and_ignores_shared_fs(self):
+        # file:// and ftp:// bsgui_url / gateway_url rejected with 400
+        for bad in (
+            {"name": "FileBsgui", "model": "P1S", "bsgui_url": "file:///etc/hosts"},
+            {"name": "FtpBsgui", "model": "P1S", "bsgui_url": "ftp://127.0.0.1/x"},
+            {"name": "FileGw", "model": "P1S", "gateway_url": "file:///etc/passwd"},
+            # shared_fs=True from HTTP payload MUST be ignored so non-loopback SSRF is blocked!
+            {"name": "SsrfGw", "model": "P1S", "gateway_url": "http://169.254.169.254", "shared_fs": True},
+            {"name": "SsrfBsgui", "model": "P1S", "bsgui_url": "http://192.168.1.99:8011", "shared_fs": True},
+        ):
+            code, raw = self._req("POST", "/api/printers", body=bad)
+            self.assertEqual(code, 400, f"expected 400 for {bad!r}, got {code}: {raw!r}")
+
+    def test_s0_gui_server_rejects_cross_origin_and_non_loopback_host(self):
+        from gui import server as gui_server
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), gui_server.Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _post(headers=None):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/action",
+                    data=json.dumps({"cmd": "light", "args": {"on": True}, "dry_run": True}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json", **(headers or {})},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.getcode(), resp.read()
+                except urllib.error.HTTPError as exc:
+                    try:
+                        return exc.code, exc.read()
+                    finally:
+                        exc.close()
+
+            with mock.patch.object(gui_server, "run_action", return_value=(0, {"ok": True})):
+                for bad_hdrs in (
+                    {"Origin": "https://evil.example"},
+                    {"Origin": "http://evil.example"},
+                    {"Origin": "null"},
+                    {"Host": "evil.example:8011"},
+                    {"Host": "attacker.local"},
+                ):
+                    c, _ = _post(bad_hdrs)
+                    self.assertEqual(c, 403, f"gui/server.py must reject {bad_hdrs!r} with 403, got {c}")
+
+                for ok_hdrs in (
+                    {},
+                    {"Origin": f"http://127.0.0.1:{port}"},
+                    {"Origin": "http://localhost:8012"},
+                    {"Origin": "http://[::1]:8012"},
+                ):
+                    c, _ = _post(ok_hdrs)
+                    self.assertEqual(c, 200, f"gui/server.py must allow {ok_hdrs!r}, got {c}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_s0_drying_preheat_lan_camera_and_ftps_safety(self):
+        from bambu_core import drying_gcode
+        from cloud import lan_printer as cloud_lan
+        from workspace import print_pipeline
+
+        # 1. cloud/lan_printer.py:ams_drying rejects 0, -10, True, NaN, inf, over-max
+        lp = cloud_lan.BambuLanClient("127.0.0.1", "01P00A000000001", "12345678")
+        lp._publish = mock.MagicMock()
+        for bad_t in (0, -10, 39, 86, True, False, float("nan"), float("inf"), "abc"):
+            with self.assertRaises(ValueError, msg=f"lan_printer.ams_drying must reject temp_c={bad_t!r}"):
+                lp.ams_drying(0, start=True, temp_c=bad_t, duration_h=6)
+        for bad_d in (0, -2, 49, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"lan_printer.ams_drying must reject duration_h={bad_d!r}"):
+                lp.ams_drying(0, start=True, temp_c=55, duration_h=bad_d)
+        lp._publish.assert_not_called()
+
+        # 2. printers.ams_dry & printers.bed_dry reject bad temps
+        lan_pr = {
+            **printers.default_printer_config(),
+            "id": "lan-h2d",
+            "model": "H2D",
+            "ip": "127.0.0.1",
+            "serial": "01P00A000000001",
+            "access_code": "12345678",
+            "gateway_url": "",
+            "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[lan_pr], ams_cache_path=os.path.join(self.td, "ams_s0.json"))
+        pm.get_status = lambda pr, include_plug=False: {
+            "connected": True, "busy": False, "drying": False, "state": "IDLE",
+            "ams_units": [{"id": 0, "ams_type_name": "ams_2_pro", "max_dry_temp_c": 65, "can_dry": True}],
+        }
+        for bad_t in (0, -10, 39, 66, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"ams_dry must reject temp_c={bad_t!r}"):
+                pm.ams_dry(lan_pr, 0, start=True, temp_c=bad_t, duration_h=6, dry_run=True)
+        for bad_t in (0, -10, 39, 91, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"bed_dry must reject temp_c={bad_t!r}"):
+                pm.bed_dry(lan_pr, start=True, temp_c=bad_t, duration_h=4, dry_run=True)
+
+        # 3. print_pipeline.start_print preheat rejects 0, -10, True, NaN, inf, over-max
+        p1s_pr = {**printers.default_printer_config(), "id": "p1s-pre", "model": "P1S"}
+        pm2 = printers.PrinterManager(printers=[p1s_pr], ams_cache_path=os.path.join(self.td, "ams_s0b.json"))
+        orch = print_pipeline.PrintOrchestrator(pm2, slice_runner=lambda req, cb: {"file": "", "blocking_errors": []})
+        for bad_t in (0, -10, 39, 101, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"start_print preheat must reject temp_c={bad_t!r}"):
+                orch.start_print({
+                    "printer_id": "p1s-pre",
+                    "plate_num": 1,
+                    "print_sig": "sig-pre",
+                    "mapping": [{"slot": "A1", "model_material": "PLA"}],
+                    "options": {"preheat": {"enabled": True, "temp_c": bad_t, "duration_min": 10}},
+                })
+
+        # 4. _proxy_camera_stream redacts credentials in 502 error response
+        secret_tok = "SuperSecretCamPass99"
+        pr_cam = self.hub.printer_mgr.get("p1s")
+        pr_cam["access_code"] = secret_tok
+        orig_urlopen = urllib.request.urlopen
+
+        def _selective_urlopen(req, *args, **kwargs):
+            target_url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "9999/stream" in target_url:
+                raise RuntimeError(f"failed connecting to http://bblp:{secret_tok}@127.0.0.1:9999/stream")
+            return orig_urlopen(req, *args, **kwargs)
+
+        with mock.patch.object(
+            self.hub.printer_mgr,
+            "camera_stream_url",
+            return_value=f"http://bblp:{secret_tok}@127.0.0.1:9999/stream",
+        ), mock.patch.object(
+            urllib.request,
+            "urlopen",
+            side_effect=_selective_urlopen,
+        ):
+            c_cam, raw_cam = self._req("GET", "/api/printers/p1s/camera/stream")
+            self.assertEqual(c_cam, 502)
+            self.assertNotIn(secret_tok.encode("ascii"), raw_cam)
+
+        # 5. upload_ftps rejects CR, LF, and NUL injection before connecting
+        dummy_3mf = os.path.join(self.td, "dummy.gcode.3mf")
+        with open(dummy_3mf, "wb") as fh:
+            fh.write(b"PK\x03\x04")
+        for bad_name in ("ok.3mf\r\nDELE other.3mf", "ok.3mf\nQUIT", "ok\x00.3mf"):
+            with self.assertRaises(ValueError, msg=f"upload_ftps must reject {bad_name!r}"):
+                cloud_lan.upload_ftps("127.0.0.1", "12345678", dummy_3mf, remote_name=bad_name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -941,8 +941,25 @@ class PrintOrchestrator:
             or printers.printer_capabilities_for_model(pr.get("model")).get("max_bed_temp_c")
             or 100
         )
-        preheat_temp = max(40, min(max_bed_c, int(preheat.get("temp_c") or 100)))
-        preheat_min = max(1, int(preheat.get("duration_min") or 30))
+        if preheat_enabled:
+            from bambu_core import drying_gcode
+            preheat_temp = drying_gcode.validate_int_range(
+                preheat.get("temp_c"),
+                "preheat.temp_c",
+                min_val=40,
+                max_val=max_bed_c,
+                default=min(100, max_bed_c),
+            )
+            preheat_min = drying_gcode.validate_int_range(
+                preheat.get("duration_min"),
+                "preheat.duration_min",
+                min_val=1,
+                max_val=240,
+                default=30,
+            )
+        else:
+            preheat_temp = 0
+            preheat_min = 0
 
         plate_num = int(req.get("plate_num") or 1)
         skip_objects = list(req.get("skip_objects") or [])
@@ -1298,7 +1315,13 @@ class PrintOrchestrator:
                     or printers.printer_capabilities_for_model(pr.get("model")).get("max_bed_temp_c")
                     or 100
                 )
-                target_c = max(40, min(max_bed_c, int(cur_job["preheat_temp_c"])))
+                from bambu_core import drying_gcode
+                target_c = drying_gcode.validate_int_range(
+                    cur_job["preheat_temp_c"],
+                    "preheat_temp_c",
+                    min_val=40,
+                    max_val=max_bed_c,
+                )
                 try:
                     bed_res = self.pm.set_bed_temp(pr, target_c)
                     if isinstance(bed_res, dict) and bed_res.get("target") is not None:

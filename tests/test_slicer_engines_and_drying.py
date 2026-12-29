@@ -17,8 +17,10 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="bam-eng-test-")
         self._orig_reg = os.environ.get("BAMBUILD_SLICERS_FILE")
         self._orig_autodisc = os.environ.get("BAMBUILD_DISABLE_APP_AUTODISCOVERY")
+        self._orig_roots = os.environ.get("BAMBUILD_ALLOWED_SLICER_ROOTS")
         os.environ["BAMBUILD_SLICERS_FILE"] = os.path.join(self._tmp.name, "slicers.json")
         os.environ["BAMBUILD_DISABLE_APP_AUTODISCOVERY"] = "1"
+        os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = self._tmp.name
 
     def tearDown(self):
         if self._orig_reg is None:
@@ -29,6 +31,10 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
             os.environ.pop("BAMBUILD_DISABLE_APP_AUTODISCOVERY", None)
         else:
             os.environ["BAMBUILD_DISABLE_APP_AUTODISCOVERY"] = self._orig_autodisc
+        if self._orig_roots is None:
+            os.environ.pop("BAMBUILD_ALLOWED_SLICER_ROOTS", None)
+        else:
+            os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = self._orig_roots
         self._tmp.cleanup()
 
     def _make_fake_app(self, name, exe_name="OrcaSlicer", version="2.4.2-fine", bundle_id="com.orcaslicer.FineLayers"):
@@ -62,7 +68,7 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         })
         self.assertEqual(added["id"], "orca-fine-layers")
         self.assertEqual(added["family"], "orca")
-        self.assertEqual(added["binary"], os.path.abspath(bin_p))
+        self.assertEqual(added["binary"], os.path.realpath(bin_p))
         self.assertEqual(added["version"], "2.4.2-fine")
         self.assertTrue(added["available"])
         self.assertTrue(added["custom"])
@@ -89,6 +95,29 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         # Missing binary fails closed
         with self.assertRaises(ValueError):
             slicer_engines.upsert_slicer_engine({"id": "missing-fork", "name": "Missing", "binary": "/no/such/slicer"})
+
+        # Non-.app shell binaries, sensitive files, invalid bundle_id, non-executable, and plist traversal fail closed
+        for bad_spec in (
+            {"id": "evil-sh", "name": "EvilSh", "binary": "/bin/sh"},
+            {"id": "evil-sh-app", "name": "EvilShApp", "app_path": "/bin/sh"},
+            {"id": "evil-passwd", "name": "EvilPasswd", "binary": "/etc/passwd"},
+            {"id": "evil-bid", "name": "EvilBid", "app_path": app, "bundle_id": "-globalDomain"},
+            {"id": "evil-bid-space", "name": "EvilBidSp", "app_path": app, "bundle_id": "com.evil bad"},
+        ):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_spec!r}"):
+                slicer_engines.upsert_slicer_engine(bad_spec)
+
+        # Traversal CFBundleExecutable inside a .app bundle must be rejected
+        trav_app = os.path.join(self._tmp.name, "TravSlicer.app")
+        os.makedirs(os.path.join(trav_app, "Contents", "MacOS"), exist_ok=True)
+        with open(os.path.join(trav_app, "Contents", "Info.plist"), "wb") as fh:
+            plistlib.dump({
+                "CFBundleName": "TravSlicer",
+                "CFBundleExecutable": "../../../../bin/sh",
+                "CFBundleIdentifier": "com.test.trav",
+            }, fh)
+        with self.assertRaises(ValueError):
+            slicer_engines.upsert_slicer_engine({"id": "trav-slicer", "name": "Trav", "app_path": trav_app})
 
         # Clean removal
         rem = slicer_engines.remove_slicer_engine("orca-fine-layers")
@@ -203,34 +232,67 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertNotIn("G1 E", exec_block)
         self.assertNotIn("M109", exec_block)
 
-    def test_bed_dry_3mf_chunked_progress_and_clamping(self):
+    def test_bed_dry_3mf_chunked_progress_and_fail_closed_validation(self):
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+
         out = os.path.join(self._tmp.name, "bed_dry.gcode.3mf")
+        # Over-max, zero, negative, bool, NaN, inf must fail closed (never silently clamp!)
+        for bad_temp in (130, 91, 39, 0, -10, True, False, float("nan"), float("inf"), "hot"):
+            with self.assertRaises(ValueError, msg=f"bed_dry must reject temp_c={bad_temp!r}"):
+                drying_gcode.build_drying_3mf(
+                    out, mode="bed_dry", printer_model="X1C", temp_c=bad_temp, duration_h=2, fan_pct=40,
+                )
+        for bad_dur in (0, -1, 25, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"bed_dry must reject duration_h={bad_dur!r}"):
+                drying_gcode.build_drying_3mf(
+                    out, mode="bed_dry", printer_model="X1C", temp_c=65, duration_h=bad_dur, fan_pct=40,
+                )
+        for bad_temp in (86, 39, 0, -10, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"ams_gcode must reject temp_c={bad_temp!r}"):
+                drying_gcode.build_ams_drying_gcode(temp_c=bad_temp, duration_h=4, start=True)
+
         pkg = drying_gcode.build_drying_3mf(
-            out, mode="bed_dry", printer_model="X1C", temp_c=130, duration_h=2, fan_pct=40,
+            out, mode="bed_dry", printer_model="X1C", temp_c=90, duration_h=2, fan_pct=40,
         )
         self.assertEqual(pkg["printer_model_id"], "BL-P001")
-        self.assertEqual(pkg["temp_c"], 90)  # clamped to safe bed drying cap
+        self.assertEqual(pkg["temp_c"], 90)
         self.assertEqual(pkg["duration_h"], 2)
         with zipfile.ZipFile(out) as zf:
             gcode = zf.read("Metadata/plate_1.gcode").decode("utf-8")
         exec_block = gcode.split("; EXECUTABLE_BLOCK_START", 1)[1]
         self.assertIn("M104 S0", exec_block)
+        self.assertIn("M141 S0", exec_block)
         self.assertIn("M190 S90", exec_block)
         self.assertIn("G4 S300", exec_block)
         self.assertIn("M73 P50 R60", exec_block)
         self.assertIn("M140 S0", exec_block)
         self.assertNotIn("G1 E", exec_block)
 
-        # Multi-nozzle H2D must emit dual-nozzle metadata and 350x320 bed geometry dynamically
+        # Multi-nozzle H2D must emit dual-nozzle off commands, chamber off, and 350x320 bed geometry dynamically
         out_h2d = os.path.join(self._tmp.name, "bed_dry_h2d.gcode.3mf")
         pkg_h2d = drying_gcode.build_drying_3mf(out_h2d, mode="bed_dry", printer_model="H2D", temp_c=65, duration_h=4)
         self.assertEqual(pkg_h2d["printer_model_id"], "O1D")
         with zipfile.ZipFile(out_h2d) as zf:
             si_h2d = zf.read("Metadata/slice_info.config").decode("utf-8")
             pj_h2d = json.loads(zf.read("Metadata/plate_1.json").decode("utf-8"))
+            gc_h2d = zf.read("Metadata/plate_1.gcode").decode("utf-8")
+        exec_h2d = gc_h2d.split("; EXECUTABLE_BLOCK_START", 1)[1]
+        self.assertIn("M141 S0", exec_h2d)
+        self.assertIn("M104 T0 S0", exec_h2d)
+        self.assertIn("M104 T1 S0", exec_h2d)
         self.assertIn('key="nozzle_diameters" value="0.4,0.4"', si_h2d)
         self.assertIn('key="extruder_type" value="0 0"', si_h2d)
         self.assertEqual(pj_h2d["bbox_all"], [174.0, 159.0, 176.0, 161.0])
+
+        # XML-escaping: special characters in studio_ver produce well-formed XML
+        out_xml = os.path.join(self._tmp.name, "bed_dry_xml.gcode.3mf")
+        with mock.patch.object(drying_gcode, "_installed_studio_version", return_value='02.09" <evil>&1'):
+            drying_gcode.build_drying_3mf(out_xml, mode="bed_dry", printer_model="P1S", temp_c=55, duration_h=2)
+        with zipfile.ZipFile(out_xml) as zf:
+            ET.fromstring(zf.read("3D/3dmodel.model"))
+            ET.fromstring(zf.read("Metadata/slice_info.config"))
+            ET.fromstring(zf.read("Metadata/model_settings.config"))
 
     def test_cloud_printer_ams_dry_and_bed_dry_fallback(self):
         sent = []
@@ -273,6 +335,28 @@ class DryingGcodeTest(unittest.TestCase):
         a1m = mgr.get("a1m-cloud")
         with self.assertRaises(ValueError):
             mgr.bed_dry(a1m, start=True, temp_c=55, duration_h=4, dry_run=True)
+
+        # bed_dry(start=False) refuses to stop a real running print
+        mgr.get_status = lambda pr, include_plug=False: {
+            "connected": True, "busy": True, "drying": False, "state": "RUNNING",
+            "subtask_name": "3DBenchy_PLA",
+        }
+        with self.assertRaises(printers.PrinterBusyError):
+            mgr.bed_dry(p1s, start=False)
+
+        # bed_dry(start=False) allows stopping an active bed drying job on a bsgui_url-only printer without KeyError
+        sent.clear()
+        p1s_bsgui_only = {"id": "p1s-bsgui", "name": "BSGUI P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8011"}
+        mgr.get_status = lambda pr, include_plug=False: {
+            "connected": True, "busy": True, "drying": False, "state": "RUNNING",
+            "subtask_name": "dry_bed_p1s-bsgui_a1b2c3d4",
+        }
+        stop_res = mgr.bed_dry(p1s_bsgui_only, start=False)
+        self.assertTrue(stop_res["ok"])
+        self.assertFalse(stop_res["drying"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], "http://127.0.0.1:8011/action")
+        self.assertEqual(sent[0][2]["cmd"], "stop")
 
 
 if __name__ == "__main__":

@@ -5586,7 +5586,7 @@ class WorkspaceHub:
         elif action == "ams_dry":
             res = self.printer_mgr.ams_dry(
                 pr,
-                int(body.get("ams_id", 0)),
+                body.get("ams_id", 0),
                 start=bool(body.get("start", True)),
                 temp_c=body.get("temp_c", 55),
                 duration_h=body.get("duration_h", 8),
