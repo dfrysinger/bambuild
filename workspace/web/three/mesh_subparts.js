@@ -228,6 +228,8 @@ export function getMeshTopology(geom) {
 
   const topo = {
     nTris,
+    triV,
+    triArea,
     fNorm,
     triAdj,
     extraAdj,
@@ -486,4 +488,192 @@ export function pickSubRegionAtTri(geom, seedTri, hiddenMask = null, creaseDeg =
     canHide: tris.length > 0 && tris.length < topo.nTris * 0.92,
     seedTri,
   };
+}
+
+const _wireEdgeCache = new WeakMap();
+const _healthCache = new WeakMap();
+
+export const MESH_HEALTH_CLASS = {
+  CLEAN: 0,
+  MICRO_FACET: 1,
+  SLIVER: 2,
+};
+
+/**
+ * Build deduplicated triangle-edge line-segment positions (`Float32Array`, 6 floats per unique edge)
+ * using welded vertex topology from `getMeshTopology(geom)`.
+ */
+export function buildUniqueWireEdges(geom) {
+  if (!geom?.attributes?.position) return new Float32Array(0);
+  const cached = _wireEdgeCache.get(geom);
+  if (cached) return cached;
+  const topo = getMeshTopology(geom);
+  if (!topo) return new Float32Array(0);
+
+  const arr = geom.attributes.position.array;
+  const { nTris, triV } = topo;
+  const seen = new Set();
+  const out = [];
+  for (let t = 0; t < nTris; t++) {
+    const o = t * 9;
+    const v0 = triV[t * 3];
+    const v1 = triV[t * 3 + 1];
+    const v2 = triV[t * 3 + 2];
+    const edges = [
+      [v0, v1, o, o + 3],
+      [v1, v2, o + 3, o + 6],
+      [v2, v0, o + 6, o],
+    ];
+    for (let k = 0; k < 3; k++) {
+      const a = edges[k][0], b = edges[k][1];
+      if (a === b) continue;
+      const lo = a < b ? a : b;
+      const hi = a < b ? b : a;
+      const ek = lo * 33554432 + hi;
+      if (seen.has(ek)) continue;
+      seen.add(ek);
+      const pA = edges[k][2], pB = edges[k][3];
+      out.push(arr[pA], arr[pA + 1], arr[pA + 2], arr[pB], arr[pB + 1], arr[pB + 2]);
+    }
+  }
+  const result = new Float32Array(out);
+  _wireEdgeCache.set(geom, result);
+  return result;
+}
+
+/**
+ * Analyze mesh geometry for unnecessary slicing / tessellation complications:
+ *  - Micro-facets: over-dense tiny triangles (< microAreaMm2, default 0.15 mm^2)
+ *  - Slivers: extreme aspect-ratio needle triangles (longestEdge / altitude > sliverRatio) or degenerate area
+ *  - Micro-creases: subtle 0.5°..8° ripples between adjacent faces that fracture flat walls & sub-part picks
+ *  - Open / non-manifold edges: boundary holes or edges shared by 3+ triangles
+ */
+export function analyzeMeshHealth(geom, {
+  microAreaMm2 = 0.15,
+  sliverRatio = 12.0,
+  minCreaseDeg = 0.5,
+  maxCreaseDeg = 8.0,
+} = {}) {
+  if (!geom?.attributes?.position) {
+    return {
+      nTris: 0,
+      triClass: new Uint8Array(0),
+      microCreasePositions: new Float32Array(0),
+      defectEdgePositions: new Float32Array(0),
+      stats: {
+        nTris: 0,
+        microFacetCount: 0,
+        microFacetPct: 0,
+        sliverCount: 0,
+        microCreaseEdges: 0,
+        openEdges: 0,
+        nonManifoldEdges: 0,
+      },
+    };
+  }
+  const isDefault = microAreaMm2 === 0.15 && sliverRatio === 12.0 && minCreaseDeg === 0.5 && maxCreaseDeg === 8.0;
+  if (isDefault) {
+    const cached = _healthCache.get(geom);
+    if (cached) return cached;
+  }
+
+  const topo = getMeshTopology(geom);
+  if (!topo) {
+    return analyzeMeshHealth(null);
+  }
+  const arr = geom.attributes.position.array;
+  const { nTris, triV, triArea, fNorm } = topo;
+  const triClass = new Uint8Array(nTris);
+  let microFacetCount = 0;
+  let sliverCount = 0;
+
+  for (let t = 0; t < nTris; t++) {
+    const area = triArea[t];
+    const o = t * 9;
+    const e0 = Math.hypot(arr[o + 3] - arr[o], arr[o + 4] - arr[o + 1], arr[o + 5] - arr[o + 2]);
+    const e1 = Math.hypot(arr[o + 6] - arr[o + 3], arr[o + 7] - arr[o + 4], arr[o + 8] - arr[o + 5]);
+    const e2 = Math.hypot(arr[o] - arr[o + 6], arr[o + 1] - arr[o + 7], arr[o + 2] - arr[o + 8]);
+    const longest = Math.max(e0, e1, e2);
+    const altitude = longest > 1e-9 ? (2.0 * area) / longest : 0.0;
+    const aspect = altitude > 1e-9 ? longest / altitude : Infinity;
+
+    if (area < 1e-4 || aspect > sliverRatio) {
+      triClass[t] = MESH_HEALTH_CLASS.SLIVER;
+      sliverCount += 1;
+    } else if (area < microAreaMm2) {
+      triClass[t] = MESH_HEALTH_CLASS.MICRO_FACET;
+      microFacetCount += 1;
+    }
+  }
+
+  // Classify welded edges for micro-creases (0.5°..8°), open boundaries, and non-manifold seams
+  const cosMaxDot = Math.cos((minCreaseDeg * Math.PI) / 180);
+  const cosMinDot = Math.cos((maxCreaseDeg * Math.PI) / 180);
+  const edgeMap = new Map();
+  for (let t = 0; t < nTris; t++) {
+    const o = t * 9;
+    const v0 = triV[t * 3];
+    const v1 = triV[t * 3 + 1];
+    const v2 = triV[t * 3 + 2];
+    const es = [
+      [v0, v1, o, o + 3],
+      [v1, v2, o + 3, o + 6],
+      [v2, v0, o + 6, o],
+    ];
+    for (let k = 0; k < 3; k++) {
+      const a = es[k][0], b = es[k][1];
+      if (a === b) continue;
+      const lo = a < b ? a : b;
+      const hi = a < b ? b : a;
+      const ek = lo * 33554432 + hi;
+      let rec = edgeMap.get(ek);
+      if (!rec) {
+        edgeMap.set(ek, { t0: t, t1: -1, count: 1, pA: es[k][2], pB: es[k][3] });
+      } else {
+        if (rec.count === 1) rec.t1 = t;
+        rec.count += 1;
+      }
+    }
+  }
+
+  const microCreaseOut = [];
+  const defectEdgeOut = [];
+  let microCreaseEdges = 0;
+  let openEdges = 0;
+  let nonManifoldEdges = 0;
+
+  for (const rec of edgeMap.values()) {
+    const { pA, pB, count, t0, t1 } = rec;
+    if (count === 1) {
+      openEdges += 1;
+      defectEdgeOut.push(arr[pA], arr[pA + 1], arr[pA + 2], arr[pB], arr[pB + 1], arr[pB + 2]);
+    } else if (count > 2) {
+      nonManifoldEdges += 1;
+      defectEdgeOut.push(arr[pA], arr[pA + 1], arr[pA + 2], arr[pB], arr[pB + 1], arr[pB + 2]);
+    } else if (t1 >= 0) {
+      const dot = fNorm[t0 * 3] * fNorm[t1 * 3] + fNorm[t0 * 3 + 1] * fNorm[t1 * 3 + 1] + fNorm[t0 * 3 + 2] * fNorm[t1 * 3 + 2];
+      if (dot < cosMaxDot && dot >= cosMinDot) {
+        microCreaseEdges += 1;
+        microCreaseOut.push(arr[pA], arr[pA + 1], arr[pA + 2], arr[pB], arr[pB + 1], arr[pB + 2]);
+      }
+    }
+  }
+
+  const result = {
+    nTris,
+    triClass,
+    microCreasePositions: new Float32Array(microCreaseOut),
+    defectEdgePositions: new Float32Array(defectEdgeOut),
+    stats: {
+      nTris,
+      microFacetCount,
+      microFacetPct: nTris > 0 ? Math.round((microFacetCount / nTris) * 100) : 0,
+      sliverCount,
+      microCreaseEdges,
+      openEdges,
+      nonManifoldEdges,
+    },
+  };
+  if (isDefault) _healthCache.set(geom, result);
+  return result;
 }

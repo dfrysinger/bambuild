@@ -13,7 +13,7 @@ import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.j
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
 import { analyzeMeshSnapFace, findContactingFacePair, buildPlaneSnapContext, findSharedHingePivots } from './three/snap_geometry.js';
-import { pickSubRegionAtTri } from './three/mesh_subparts.js';
+import { pickSubRegionAtTri, analyzeMeshHealth, buildUniqueWireEdges, MESH_HEALTH_CLASS } from './three/mesh_subparts.js';
 import { TransformGizmo } from './three/transform_gizmo.js';
 
 const DEFAULT_FINISHES = {
@@ -90,6 +90,23 @@ export class AssemblyView {
       side: THREE.DoubleSide,
     });
     this.explodeAmt = 0;
+    this.meshDisplayMode = 'solid';  // 'solid' | 'wireframe' | 'health'
+    this._wireMat = new THREE.LineBasicMaterial({
+      color: 0x34d399, transparent: true, opacity: 0.72, depthTest: true, depthWrite: false,
+    });
+    this._healthWireMat = new THREE.LineBasicMaterial({
+      color: 0x94a3b8, transparent: true, opacity: 0.24, depthTest: true, depthWrite: false,
+    });
+    this._healthFaceMat = new THREE.MeshLambertMaterial({
+      vertexColors: true, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: 0.5, polygonOffsetUnits: 0.5,
+    });
+    this._healthCreaseMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8, transparent: true, opacity: 0.92, depthTest: true, depthWrite: false,
+    });
+    this._healthDefectMat = new THREE.LineBasicMaterial({
+      color: 0xf43f5e, transparent: true, opacity: 0.98, depthTest: true, depthWrite: false,
+    });
     this.viewCubeEl = null;          // optional CSS 3D cube synced to camera orientation
     this.pinGroup = new THREE.Group();
     this.slice3dGroup = new THREE.Group();
@@ -888,6 +905,7 @@ export class AssemblyView {
     this.camera.lookAt(this.controls.target);
     this._userCamSeq += 1;
     this._syncClipPlanes();
+    this._applyMeshDisplayMode();
     this.markDirty(3);
   }
 
@@ -1776,6 +1794,10 @@ export class AssemblyView {
     this._modelBox = null;
     this._liveRotOrigin = null;
     for (const rec of this.partMeshes.values()) {
+      rec.wireOverlay?.geometry?.dispose();
+      rec.healthFaceOverlay?.geometry?.dispose();
+      rec.healthCreaseOverlay?.geometry?.dispose();
+      rec.healthDefectOverlay?.geometry?.dispose();
       rec.mesh.geometry?.dispose();
       rec.mesh.material?.dispose();
       rec.edgesGeo?.dispose();
@@ -2072,6 +2094,7 @@ export class AssemblyView {
       if (meta?.bed_type) this.setBedType(meta.bed_type);
       this.setPrimeTower(meta?.prime_tower || null);
     }
+    if (this.meshDisplayMode !== 'solid') this._applyMeshDisplayMode();
     if (!skipFit) this.fitCamera('iso');
   }
 
@@ -2115,6 +2138,7 @@ export class AssemblyView {
     this._syncGroundShadowVisibility();
     this.fitCamera('iso');
     this._syncClipPlanes();
+    this._applyMeshDisplayMode();
     this.markDirty(3);
   }
 
@@ -2143,6 +2167,180 @@ export class AssemblyView {
     this.scene.add(this.dragSnapGroup);
     this.scene.add(this.transformGizmo.group);
     if (this.buildPlateMode) this._syncBedTransform();
+    if (this.meshDisplayMode !== 'solid') this._applyMeshDisplayMode();
+  }
+
+  _ensureWireOverlay(rec) {
+    if (rec.wireOverlay) return rec.wireOverlay;
+    const geom = rec?.mesh?.geometry;
+    if (!geom?.attributes?.position) return null;
+    const segPos = buildUniqueWireEdges(geom);
+    const wGeo = new THREE.BufferGeometry();
+    wGeo.setAttribute('position', new THREE.BufferAttribute(segPos, 3));
+    const lines = new THREE.LineSegments(wGeo, this._wireMat);
+    lines.renderOrder = 3;
+    lines.raycast = () => {};
+    lines.userData._isMeshOverlay = true;
+    rec.mesh.add(lines);
+    rec.wireOverlay = lines;
+    return lines;
+  }
+
+  _ensureHealthOverlays(rec) {
+    if (rec.healthData) return rec.healthData;
+    const geom = rec?.mesh?.geometry;
+    if (!geom?.attributes?.position) return null;
+    const health = analyzeMeshHealth(geom);
+    rec.healthData = health;
+
+    const nTris = health.nTris;
+    if (nTris > 0) {
+      const rgb = new Uint8Array(nTris * 9);
+      const tc = health.triClass;
+      for (let t = 0; t < nTris; t++) {
+        const cls = tc[t];
+        let r = 82, g = 92, b = 108; // Clean neutral slate
+        if (cls === MESH_HEALTH_CLASS.MICRO_FACET) {
+          r = 245; g = 158; b = 11;  // Amber: over-dense micro-facet
+        } else if (cls === MESH_HEALTH_CLASS.SLIVER) {
+          r = 232; g = 121; b = 249; // Magenta: sliver / needle triangle
+        }
+        const o = t * 9;
+        rgb[o] = r; rgb[o + 1] = g; rgb[o + 2] = b;
+        rgb[o + 3] = r; rgb[o + 4] = g; rgb[o + 5] = b;
+        rgb[o + 6] = r; rgb[o + 7] = g; rgb[o + 8] = b;
+      }
+      const hGeo = new THREE.BufferGeometry();
+      hGeo.setAttribute('position', geom.attributes.position);
+      if (geom.attributes.normal) hGeo.setAttribute('normal', geom.attributes.normal);
+      hGeo.setAttribute('color', new THREE.BufferAttribute(rgb, 3, true));
+      const hMesh = new THREE.Mesh(hGeo, this._healthFaceMat);
+      hMesh.renderOrder = 2;
+      hMesh.raycast = () => {};
+      hMesh.userData._isMeshOverlay = true;
+      rec.mesh.add(hMesh);
+      rec.healthFaceOverlay = hMesh;
+    }
+
+    if (health.microCreasePositions.length > 0) {
+      const cGeo = new THREE.BufferGeometry();
+      cGeo.setAttribute('position', new THREE.BufferAttribute(health.microCreasePositions, 3));
+      const cLines = new THREE.LineSegments(cGeo, this._healthCreaseMat);
+      cLines.renderOrder = 4;
+      cLines.raycast = () => {};
+      cLines.userData._isMeshOverlay = true;
+      rec.mesh.add(cLines);
+      rec.healthCreaseOverlay = cLines;
+    }
+
+    if (health.defectEdgePositions.length > 0) {
+      const dGeo = new THREE.BufferGeometry();
+      dGeo.setAttribute('position', new THREE.BufferAttribute(health.defectEdgePositions, 3));
+      const dLines = new THREE.LineSegments(dGeo, this._healthDefectMat);
+      dLines.renderOrder = 5;
+      dLines.raycast = () => {};
+      dLines.userData._isMeshOverlay = true;
+      rec.mesh.add(dLines);
+      rec.healthDefectOverlay = dLines;
+    }
+
+    return health;
+  }
+
+  _applyMeshDisplayMode() {
+    const eff = this.view3dMode === 'model' ? this.meshDisplayMode : 'solid';
+    const isLight = this._backdropName === 'light';
+    this._wireMat.color.setHex(isLight ? 0x0f766e : 0x34d399);
+    this._wireMat.opacity = isLight ? 0.68 : 0.72;
+    this._healthWireMat.color.setHex(isLight ? 0x475569 : 0x94a3b8);
+    this._healthWireMat.opacity = isLight ? 0.28 : 0.24;
+
+    for (const rec of this.partMeshes.values()) {
+      if (eff === 'solid') {
+        if (rec.wireOverlay) rec.wireOverlay.visible = false;
+        if (rec.healthFaceOverlay) rec.healthFaceOverlay.visible = false;
+        if (rec.healthCreaseOverlay) rec.healthCreaseOverlay.visible = false;
+        if (rec.healthDefectOverlay) rec.healthDefectOverlay.visible = false;
+      } else if (eff === 'wireframe') {
+        const w = this._ensureWireOverlay(rec);
+        if (w) {
+          w.material = this._wireMat;
+          w.visible = true;
+        }
+        if (rec.healthFaceOverlay) rec.healthFaceOverlay.visible = false;
+        if (rec.healthCreaseOverlay) rec.healthCreaseOverlay.visible = false;
+        if (rec.healthDefectOverlay) rec.healthDefectOverlay.visible = false;
+      } else if (eff === 'health') {
+        const w = this._ensureWireOverlay(rec);
+        if (w) {
+          w.material = this._healthWireMat;
+          w.visible = true;
+        }
+        this._ensureHealthOverlays(rec);
+        if (rec.healthFaceOverlay) rec.healthFaceOverlay.visible = true;
+        if (rec.healthCreaseOverlay) rec.healthCreaseOverlay.visible = true;
+        if (rec.healthDefectOverlay) rec.healthDefectOverlay.visible = true;
+      }
+    }
+    this.markDirty(3);
+  }
+
+  setMeshDisplayMode(mode) {
+    const next = (mode === 'wireframe' || mode === 'health') ? mode : 'solid';
+    this.meshDisplayMode = next;
+    this._applyMeshDisplayMode();
+    return this.getMeshDisplayStats();
+  }
+
+  getMeshDisplayStats() {
+    const mode = this.view3dMode === 'model' ? this.meshDisplayMode : 'solid';
+    let recs = [];
+    let scopeLabel = '';
+    if (this.selectedIds.size > 0) {
+      for (const id of this.selectedIds) {
+        const r = this.partMeshes.get(id);
+        if (r && r.mesh.visible) recs.push(r);
+      }
+      if (recs.length === 1) scopeLabel = recs[0].meta?.name || 'Selected part';
+      else if (recs.length > 1) scopeLabel = `${recs.length} selected`;
+    }
+    if (!recs.length) {
+      recs = [...this.partMeshes.values()].filter((r) => r.mesh.visible);
+      scopeLabel = recs.length === 1 ? (recs[0].meta?.name || '1 part') : `${recs.length} parts`;
+    }
+    let totalTris = 0;
+    let microFacetCount = 0;
+    let sliverCount = 0;
+    let microCreaseEdges = 0;
+    let openEdges = 0;
+    let nonManifoldEdges = 0;
+    for (const r of recs) {
+      const pos = r.mesh?.geometry?.attributes?.position;
+      const nT = pos ? Math.floor(pos.count / 3) : 0;
+      totalTris += nT;
+      if (mode === 'health') {
+        const hd = r.healthData || analyzeMeshHealth(r.mesh?.geometry);
+        if (hd?.stats) {
+          microFacetCount += hd.stats.microFacetCount;
+          sliverCount += hd.stats.sliverCount;
+          microCreaseEdges += hd.stats.microCreaseEdges;
+          openEdges += hd.stats.openEdges;
+          nonManifoldEdges += hd.stats.nonManifoldEdges;
+        }
+      }
+    }
+    return {
+      mode,
+      scopeLabel,
+      partCount: recs.length,
+      totalTris,
+      microFacetCount,
+      microFacetPct: totalTris > 0 ? Math.round((microFacetCount / totalTris) * 100) : 0,
+      sliverCount,
+      microCreaseEdges,
+      openEdges,
+      nonManifoldEdges,
+    };
   }
 
   _animateTo(pos, target, animate = true) {
@@ -2204,6 +2402,7 @@ export class AssemblyView {
       this._rebuildFindingOutline(lay);
     }
     this._syncClipPlanes();
+    this._applyMeshDisplayMode();
     this.markDirty(3);
   }
 
@@ -2305,6 +2504,7 @@ export class AssemblyView {
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this.controls.target);
     this._syncClipPlanes();
+    this._applyMeshDisplayMode();
     this.markDirty(3);
   }
 
@@ -4423,6 +4623,12 @@ export class AssemblyView {
     if (this._violSurfaceMat) {
       this._violSurfaceMat.dispose();
       this._violSurfaceMat = null;
+    }
+    for (const mk of ['_wireMat', '_healthWireMat', '_healthFaceMat', '_healthCreaseMat', '_healthDefectMat']) {
+      if (this[mk]) {
+        this[mk].dispose();
+        this[mk] = null;
+      }
     }
     this._anim = null;
     this._dirtyFrames = 0;

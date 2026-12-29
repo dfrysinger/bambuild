@@ -169,6 +169,14 @@
             </svg>
           </button>
           <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
+          <button id="btn-hud-mesh" class="tb-icon-btn hidden" title="Mesh View: Solid / Wireframe / Mesh Health" aria-label="Mesh display mode">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/>
+              <line x1="12" y1="2" x2="12" y2="22"/>
+              <line x1="3" y1="7" x2="21" y2="17"/>
+              <line x1="21" y1="7" x2="3" y2="17"/>
+            </svg>
+          </button>
           <button id="btn-hud-measure" class="tb-icon-btn hidden" title="Measure distance & angle (M)" aria-label="Measure">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/>
@@ -198,6 +206,24 @@
             </svg>
           </button>
         </div>
+
+        <!-- Mesh View Mode Popover (anchored below top-left canvas HUD pill) -->
+        <div id="mesh-view-pop" class="color-menu-pop mesh-view-pop hidden" role="menu" aria-label="Mesh display mode">
+          <div class="cmenu-list">
+            <button type="button" class="cmenu-opt active" data-mv="solid" role="menuitemradio" aria-checked="true">
+              <span class="mv-opt-txt"><strong>Solid</strong><small>Studio shaded surface</small></span>
+            </button>
+            <button type="button" class="cmenu-opt" data-mv="wireframe" role="menuitemradio" aria-checked="false">
+              <span class="mv-opt-txt"><strong>Wireframe</strong><small>Underlying triangle mesh</small></span>
+            </button>
+            <button type="button" class="cmenu-opt" data-mv="health" role="menuitemradio" aria-checked="false">
+              <span class="mv-opt-txt"><strong>Mesh Health</strong><small>Micro-facets, slivers &amp; creases</small></span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Compact Mesh Wireframe / Health Stats & Legend Pill -->
+        <div id="mesh-stats-pill" class="mesh-stats-pill hidden" aria-live="polite"></div>
 
         <!-- Color View & Seams Floating Menu (anchored below Color button in unified top bar) -->
         <div id="color-menu-pop" class="color-menu-pop hidden">

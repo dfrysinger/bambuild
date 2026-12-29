@@ -778,6 +778,67 @@ body.hud-hidden .canvas-hud {
   pointer-events: none;
 }
 
+/* Mesh View Popover & Stats/Health Legend Pill */
+.mesh-view-pop { min-width: 214px; }
+.mv-opt-txt { display: flex; flex-direction: column; gap: 1px; line-height: 1.25; }
+.mv-opt-txt strong { font-size: 12.5px; font-weight: 600; }
+.mv-opt-txt small { font-size: 10.5px; color: var(--muted); font-weight: 400; }
+.mesh-stats-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-canvas-tools);
+  max-width: calc(100% - 170px);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(18, 22, 30, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 11px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.44);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  user-select: none;
+}
+.ms-main { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ms-main strong { color: #f8fafc; font-weight: 700; }
+.ms-scope { color: #94a3b8; max-width: 150px; display: inline-block; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.ms-items { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ms-tag { display: inline-flex; align-items: center; gap: 4px; color: #cbd5e1; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ms-tag.warn { color: #fda4af; font-weight: 600; }
+.ms-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.ms-dot.amber { background: #f59e0b; }
+.ms-dot.magenta { background: #e879f9; }
+.ms-dot.cyan { background: #38bdf8; }
+.ms-dot.red { background: #f43f5e; }
+.ms-act {
+  padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+  background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.42); color: #bae6fd;
+}
+.ms-act:hover { background: rgba(56, 189, 248, 0.28); color: #fff; }
+.ms-x {
+  width: 20px; height: 20px; border-radius: 6px; border: none; cursor: pointer;
+  background: rgba(255, 255, 255, 0.08); color: #94a3b8; font-size: 14px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ms-x:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+body.hud-hidden .mesh-stats-pill { display: none; }
+@media (max-width: 640px) {
+  .mesh-stats-pill {
+    top: 58px;
+    max-width: calc(100% - 24px);
+    padding: 5px 9px;
+    gap: 5px 8px;
+    font-size: 11px;
+  }
+}
+
 /* Right-Edge Minimal Vertical Layer Slider (aligned cleanly with top-right corner) */
 .slice-v-rail {
   position: absolute; right: calc(10px + var(--safe-r)); top: 12px; bottom: 52px; z-index: var(--z-slice-rail);

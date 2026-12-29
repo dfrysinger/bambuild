@@ -57,6 +57,9 @@ import {
   getMeshTopology,
   tryExtractThinBedTab,
   pickSubRegionAtTri,
+  buildUniqueWireEdges,
+  analyzeMeshHealth,
+  MESH_HEALTH_CLASS,
 } from '../workspace/web/three/mesh_subparts.js';
 import { sanitizeRichHtml } from '../workspace/web/project_details.js';
 import {
@@ -1471,6 +1474,68 @@ import {
   assert.match(toolsSrc, /\bcheckScaleZLimit\(/);
   assert.match(toolsSrc, /id="scale-fit-z"/);
   assert.match(toolsSrc, /Exceeds Z limit/);
+}
+
+// 19. three/mesh_subparts.js — buildUniqueWireEdges & analyzeMeshHealth (micro-facets, slivers, micro-creases, open edges)
+{
+  const makeGeom = (tris) => {
+    const arr = new Float32Array(tris.length * 9);
+    for (let i = 0; i < tris.length; i++) {
+      const [a, b, c] = tris[i];
+      arr.set([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]], i * 9);
+    }
+    return { attributes: { position: { array: arr, count: tris.length * 3 } } };
+  };
+
+  // 19a. Clean watertight 10x10x10 mm cube: 12 tris, 18 unique edges, 0 defects
+  const s = 10;
+  const cubeTris = [
+    // +Z
+    [[0, 0, s], [s, 0, s], [s, s, s]], [[0, 0, s], [s, s, s], [0, s, s]],
+    // -Z
+    [[s, 0, 0], [0, 0, 0], [0, s, 0]], [[s, 0, 0], [0, s, 0], [s, s, 0]],
+    // +X
+    [[s, 0, s], [s, 0, 0], [s, s, 0]], [[s, 0, s], [s, s, 0], [s, s, s]],
+    // -X
+    [[0, 0, 0], [0, 0, s], [0, s, s]], [[0, 0, 0], [0, s, s], [0, s, 0]],
+    // +Y
+    [[0, s, s], [s, s, s], [s, s, 0]], [[0, s, s], [s, s, 0], [0, s, 0]],
+    // -Y
+    [[0, 0, 0], [s, 0, 0], [s, 0, s]], [[0, 0, 0], [s, 0, s], [0, 0, s]],
+  ];
+  const cubeGeo = makeGeom(cubeTris);
+  const cubeEdges = buildUniqueWireEdges(cubeGeo);
+  assert.equal(cubeEdges.length / 6, 18, 'Watertight cube must deduplicate 36 half-edges into 18 unique edges');
+  const cubeHealth = analyzeMeshHealth(cubeGeo);
+  assert.equal(cubeHealth.stats.nTris, 12);
+  assert.equal(cubeHealth.stats.microFacetCount, 0);
+  assert.equal(cubeHealth.stats.sliverCount, 0);
+  assert.equal(cubeHealth.stats.microCreaseEdges, 0);
+  assert.equal(cubeHealth.stats.openEdges, 0);
+  assert.equal(cubeHealth.stats.nonManifoldEdges, 0);
+
+  // 19b. Synthetic defects: 1 micro-facet (0.045 mm²), 1 needle sliver (20mm x 0.05mm), 2 adjacent tris with 3° micro-crease
+  const rad3 = (3 * Math.PI) / 180;
+  const defectGeo = makeGeom([
+    // Tri 0: micro-facet (0.3 x 0.3 / 2 = 0.045 mm², equilateral-ish aspect < 12)
+    [[0, 0, 0], [0.3, 0, 0], [0.15, 0, 0.3]],
+    // Tri 1: needle sliver (base 20mm, height 0.05mm -> aspect 400 >> 12)
+    [[5, 0, 0], [25, 0, 0], [15, 0, 0.05]],
+    // Tri 2 & Tri 3: share edge (0,10,0)-(10,10,0) with 3° dihedral ripple
+    [[0, 10, 0], [10, 10, 0], [5, 10, 10]],
+    [[10, 10, 0], [0, 10, 0], [5, 10 + Math.sin(rad3) * 10, -Math.cos(rad3) * 10]],
+  ]);
+  const dh = analyzeMeshHealth(defectGeo);
+  assert.equal(dh.triClass[0], MESH_HEALTH_CLASS.MICRO_FACET);
+  assert.equal(dh.triClass[1], MESH_HEALTH_CLASS.SLIVER);
+  assert.equal(dh.triClass[2], MESH_HEALTH_CLASS.CLEAN);
+  assert.equal(dh.triClass[3], MESH_HEALTH_CLASS.CLEAN);
+  assert.equal(dh.stats.microFacetCount, 1);
+  assert.equal(dh.stats.sliverCount, 1);
+  assert.equal(dh.stats.microCreaseEdges, 1, '3° dihedral seam between tri 2 and tri 3 must register as a micro-crease');
+  assert.equal(dh.microCreasePositions.length, 6);
+  assert.equal(dh.stats.openEdges, 10, '4 open triangles sharing 1 interior edge have 10 open boundary edges');
+  assert.equal(dh.defectEdgePositions.length, 60);
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

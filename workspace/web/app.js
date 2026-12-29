@@ -604,6 +604,7 @@ const printView = new AssemblyView($('print-host'), {
     platesUI?.renderSelectionUI();
     filamentStudio.renderColorGroups();
     filamentStudio.renderSelectedPartControls();
+    syncMeshViewUi();
   },
   onPartDragLive: () => platesUI?.evaluateLiveViolations?.(),
   onPartTransformCommit: (transforms, rollbackFn) => platesUI?.handlePartTransformCommit(transforms, rollbackFn),
@@ -913,6 +914,7 @@ function enterPlateTransition(targetPv, {
     asmTools.closeMeasureMode();
   }
   asmTools?.syncHudToolButtons?.();
+  syncMeshViewUi();
   if (!clearPlateContext && !plateLoading) {
     renderPins();
   }
@@ -1076,6 +1078,7 @@ const openPinPopover = (pin) => pinController.openPinPopover(pin);
 const renderPins = () => pinController.renderPins();
 
 function renderContextChip() {
+  syncMeshViewUi();
   const chip = $('sel-float-chip');
   if (!chip || !state) return;
   const swBtn = $('btn-chip-swatch');
@@ -1964,6 +1967,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   platesUI?.renderSelectionUI();
   renderPlateList();
   asmTools?.syncHudToolButtons?.();
+  syncMeshViewUi();
   if (sync) pushState({ world, plate_view: state.plate_view });
 
   if (!skipLoad) {
@@ -2073,6 +2077,7 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   filamentStudio.renderPartList();
   filamentStudio.renderSelectedPartControls();
   asmTools?.syncHudToolButtons?.();
+  syncMeshViewUi();
   renderPlateList();
 }
 
@@ -2355,6 +2360,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     platesUI?.renderSelectionUI();
     filamentStudio.renderColorGroups();
     filamentStudio.renderSelectedPartControls();
+    syncMeshViewUi();
     if (wantSliceNow && printView.slice3d) {
       printUI?.finishSlice3DLoad?.(st.active_plate_id);
     }
@@ -3126,6 +3132,124 @@ $('btn-hud-backdrop').onclick = () => {
   toast(`Backdrop: ${b.label}`, 1200);
 };
 
+// ==================== MESH VIEW (SOLID / WIREFRAME / MESH HEALTH) ====================
+let meshDisplayMode = 'solid'; // 'solid' | 'wireframe' | 'health'
+
+function fmtTriCount(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(2)}k`;
+  return String(v);
+}
+
+function closeMeshViewMenu() {
+  $('mesh-view-pop')?.classList.add('hidden');
+}
+
+function syncMeshViewUi() {
+  const inAsm = Boolean(state?.world === 'assembly' && state?.has_assembly_world);
+  const inPrintModel = Boolean(state?.world === 'print' && state?.has_print_world && state?.plate_view === '3d_model');
+  const canShow = inAsm || inPrintModel;
+  const btn = $('btn-hud-mesh');
+  if (btn) {
+    btn.classList.toggle('hidden', !canShow);
+    btn.classList.toggle('active', canShow && meshDisplayMode !== 'solid');
+    const lbl = meshDisplayMode === 'wireframe' ? 'Wireframe' : (meshDisplayMode === 'health' ? 'Mesh Health' : 'Solid');
+    btn.title = `Mesh View: ${lbl}`;
+  }
+  if (!canShow) closeMeshViewMenu();
+  document.querySelectorAll('#mesh-view-pop [data-mv]').forEach((opt) => {
+    const isAct = opt.dataset.mv === meshDisplayMode;
+    opt.classList.toggle('active', isAct);
+    opt.setAttribute('aria-checked', String(isAct));
+  });
+  const pill = $('mesh-stats-pill');
+  if (!pill) return;
+  if (!canShow || meshDisplayMode === 'solid') {
+    pill.classList.add('hidden');
+    return;
+  }
+  const view = inAsm ? asmView : printView;
+  const stats = view?.getMeshDisplayStats?.();
+  if (!stats || !stats.partCount) {
+    pill.classList.add('hidden');
+    return;
+  }
+  const triStr = `${fmtTriCount(stats.totalTris)} tris`;
+  const scope = stats.scopeLabel ? `<span class="ms-scope">${escHtml(stats.scopeLabel)}</span>` : '';
+  if (meshDisplayMode === 'wireframe') {
+    pill.innerHTML = `
+      <span class="ms-main"><strong>${triStr}</strong>${scope ? ` · ${scope}` : ''}</span>
+      <button type="button" class="ms-act" data-mv-quick="health">Health</button>
+      <button type="button" class="ms-x" data-mv-quick="solid" aria-label="Exit wireframe">×</button>
+    `;
+  } else {
+    const openTot = (stats.openEdges || 0) + (stats.nonManifoldEdges || 0);
+    pill.innerHTML = `
+      <span class="ms-main"><strong>${triStr}</strong>${scope ? ` · ${scope}` : ''}</span>
+      <span class="ms-items">
+        <span class="ms-tag" title="Tiny triangles &lt; 0.15 mm² (dense tessellation that can cause choppy curved walls)"><i class="ms-dot amber"></i>${stats.microFacetPct}% micro</span>
+        <span class="ms-tag" title="Needle / high-aspect-ratio triangles (&gt; 12:1)"><i class="ms-dot magenta"></i>${fmtTriCount(stats.sliverCount)} slivers</span>
+        <span class="ms-tag" title="Subtle 0.5°–8° ripples between adjacent faces that fracture flat walls"><i class="ms-dot cyan"></i>${fmtTriCount(stats.microCreaseEdges)} creases</span>
+        <span class="ms-tag ${openTot > 0 ? 'warn' : ''}" title="Open boundary or non-manifold edges"><i class="ms-dot red"></i>${fmtTriCount(openTot)} open</span>
+      </span>
+      <button type="button" class="ms-x" data-mv-quick="solid" aria-label="Exit mesh health">×</button>
+    `;
+  }
+  pill.classList.remove('hidden');
+}
+
+function setMeshDisplayMode(nextMode, { announce = true } = {}) {
+  const mode = (nextMode === 'wireframe' || nextMode === 'health') ? nextMode : 'solid';
+  meshDisplayMode = mode;
+  asmView.setMeshDisplayMode(mode);
+  printView.setMeshDisplayMode(mode);
+  closeMeshViewMenu();
+  syncMeshViewUi();
+  if (announce) {
+    const lbl = mode === 'wireframe' ? 'Wireframe' : (mode === 'health' ? 'Mesh Health' : 'Solid');
+    toast(`Mesh View: ${lbl}`, 1300);
+  }
+}
+
+$('btn-hud-mesh')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = $('mesh-view-pop');
+  if (!pop) return;
+  const opening = pop.classList.contains('hidden');
+  $('color-menu-pop')?.classList.add('hidden');
+  pop.classList.toggle('hidden', !opening);
+  if (opening) {
+    const r = $('btn-hud-mesh').getBoundingClientRect();
+    pop.style.left = `${Math.max(10, Math.round(r.left))}px`;
+    pop.style.top = `${Math.round(r.bottom + 8)}px`;
+    pop.style.transform = 'none';
+  }
+});
+
+document.querySelectorAll('#mesh-view-pop [data-mv]').forEach((btn) => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setMeshDisplayMode(btn.dataset.mv);
+  });
+});
+
+$('mesh-stats-pill')?.addEventListener('click', (e) => {
+  const q = e.target?.closest?.('[data-mv-quick]')?.dataset?.mvQuick;
+  if (q) setMeshDisplayMode(q, { announce: false });
+});
+
+document.addEventListener('pointerdown', (e) => {
+  const pop = $('mesh-view-pop');
+  if (!pop || pop.classList.contains('hidden')) return;
+  if (pop.contains(e.target) || $('btn-hud-mesh')?.contains(e.target)) return;
+  closeMeshViewMenu();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeMeshViewMenu();
+});
+
 filamentStudio.bindEvents();
 asmTools = createAssemblyTools({
   $,
@@ -3532,6 +3656,7 @@ platesUI = createPlatesUI({
   onPrintSelectionChanged: () => {
     filamentStudio.renderColorGroups();
     filamentStudio.renderSelectedPartControls();
+    syncMeshViewUi();
     settingsUI?.onSelectionChanged?.();
   },
   isMultiSelectMode: () => multiSelectMode,
