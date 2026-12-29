@@ -680,17 +680,18 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   function enterCamFullscreen() {
     if (!dash?.camera?.available) return;
     const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
-    // Multi-camera printers use the overlay so angle-switcher pills remain accessible in fullscreen.
-    // Request fullscreen on persistent #printer-dashboard root (never the re-rendered overlay child)
-    // so angle switches and status polls never detach document.fullscreenElement!
-    if (camAngles.length > 1) {
+    const host = root();
+    const hasNativeDivFullscreen = Boolean(
+      host && typeof host.requestFullscreen === 'function' && document.fullscreenEnabled !== false
+    );
+    // Multi-camera printers use the angle-switcher overlay ONLY when true Element fullscreen
+    // is supported (desktop / Android). On iOS Safari (where div.requestFullscreen is unsupported),
+    // fall through to native AVPlayerViewController (webkitEnterFullscreen) for all printers!
+    if (camAngles.length > 1 && hasNativeDivFullscreen) {
       camFullscreen = true;
       camFsChromeHidden = false;
       render();
-      const host = root();
-      if (host && host.requestFullscreen) {
-        host.requestFullscreen().catch(() => {});
-      }
+      host.requestFullscreen().catch(() => {});
       return;
     }
     const vid = ensureNativeFullscreenVideo();
@@ -725,7 +726,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     camFullscreen = true;
     camFsChromeHidden = false;
     render();
-    const host = root();
     if (host && host.requestFullscreen) {
       host.requestFullscreen().catch(() => {});
     }
