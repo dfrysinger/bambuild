@@ -1586,4 +1586,77 @@ import {
   }
 }
 
+// 21. Smooth touch drag lift, shrunk pin head, optimistic pin delete, & measure probe plate-axis alignment
+{
+  const {
+    TOUCH_DRAG_LIFT_PX,
+    TOUCH_DRAG_LIFT_MS,
+    touchDragLiftPx,
+    applyPlateAxisAlignment,
+  } = await import('../workspace/web/shared/cad_coords.js');
+
+  // 21a. Touch drag lift starts at 0, eases smoothly upward, and settles at 40px (~1cm lower than old 78px)
+  assert.equal(TOUCH_DRAG_LIFT_PX, 40);
+  assert.equal(touchDragLiftPx(0), 0);
+  const midLift = touchDragLiftPx(TOUCH_DRAG_LIFT_MS / 2);
+  assert.ok(midLift > 25 && midLift < 40, `Expected ease-out-cubic midpoint > 25px, got ${midLift}`);
+  assert.equal(touchDragLiftPx(TOUCH_DRAG_LIFT_MS), 40);
+  assert.equal(touchDragLiftPx(999), 40);
+
+  // 21b. applyPlateAxisAlignment along a snapped straight edge parallel to Y
+  const edgeSnap = applyPlateAxisAlignment({
+    candidateCad: [50, 43.1, 10],
+    otherCad: [10, 42, 10],
+    edgeCadA: [50, 0, 10],
+    edgeCadB: [50, 100, 10],
+    normalCad: [0, 0, 1],
+    tolMm: 2.0,
+  });
+  assert.ok(edgeSnap, 'Expected Y-axis alignment along edge');
+  assert.deepEqual(edgeSnap.pointCad, [50, 42, 10]);
+  assert.ok(edgeSnap.alignedAxes.includes('Y'), `Expected Y in alignedAxes, got ${edgeSnap.alignedAxes}`);
+
+  // 21c. applyPlateAxisAlignment on a horizontal top surface
+  const surfSnap = applyPlateAxisAlignment({
+    candidateCad: [65, 31.2, 10],
+    otherCad: [20, 30, 10],
+    normalCad: [0, 0, 1],
+    tolMm: 2.0,
+  });
+  assert.ok(surfSnap, 'Expected surface plate-axis alignment');
+  assert.deepEqual(surfSnap.pointCad, [65, 30, 10]);
+  assert.ok(surfSnap.alignedAxes.includes('Y'));
+
+  // 21d. applyPlateAxisAlignment on a sloped face preserves plane equation dot(p - cand, n) == 0
+  const slopeN = [0, Math.SQRT1_2, Math.SQRT1_2];
+  const slopeSnap = applyPlateAxisAlignment({
+    candidateCad: [21.1, 40, 20],
+    otherCad: [20, 10, 10],
+    normalCad: slopeN,
+    tolMm: 2.0,
+  });
+  assert.ok(slopeSnap, 'Expected X-axis alignment on sloped face');
+  assert.equal(slopeSnap.pointCad[0], 20);
+  const planeErr = (slopeSnap.pointCad[0] - 21.1) * slopeN[0]
+    + (slopeSnap.pointCad[1] - 40) * slopeN[1]
+    + (slopeSnap.pointCad[2] - 20) * slopeN[2];
+  assert.ok(Math.abs(planeErr) < 1e-3, `Aligned point drifted off sloped face by ${planeErr}`);
+
+  // 21e. Outside tolerance returns null
+  const miss = applyPlateAxisAlignment({
+    candidateCad: [65, 45, 10],
+    otherCad: [20, 30, 25],
+    normalCad: [0, 0, 1],
+    tolMm: 2.0,
+  });
+  assert.equal(miss, null, 'Points far from all plate axes must not align');
+
+  // 21f. Static verification: smaller pin head & instant optimistic pin deletion
+  const avSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web/assembly_view.js'), 'utf8');
+  assert.ok(avSrc.includes('new THREE.SphereGeometry(1.04,'), 'Expected shrunk 1.04-radius pin head geometry');
+  const pcSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web/pin_controller.js'), 'utf8');
+  const delBody = pcSrc.slice(pcSrc.indexOf('async function deletePinById'), pcSrc.indexOf('async function deletePendingPin'));
+  assert.ok(delBody.indexOf('renderPins()') > 0 && delBody.indexOf('renderPins()') < delBody.indexOf('await apiDelete'), 'deletePinById must optimistically renderPins() before awaiting apiDelete');
+}
+
 console.log('WEB_MODULES_TESTS_PASS');

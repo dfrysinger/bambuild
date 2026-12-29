@@ -104,7 +104,7 @@ export const pinLayerMethods = {
   _pinScaleForDist(dist) {
     // FOV-invariant scaling so pins stay the exact same visual size in 38° 3D AND 7° 2D Top modes!
     const halfVisH = dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
-    return THREE.MathUtils.clamp(halfVisH * 0.021, 0.22, 1.65);
+    return THREE.MathUtils.clamp(halfVisH * 0.018, 0.20, 1.40);
   },
 
   _applyPinNormal(pinObj, normalThree) {
@@ -121,7 +121,7 @@ export const pinLayerMethods = {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const n = normalThree || this._pinUpVec;
     const tipNdc = worldPt.clone().project(this.camera);
-    const headWorld = worldPt.clone().addScaledVector(n, (5.65 + extraLift) * scale);
+    const headWorld = worldPt.clone().addScaledVector(n, (4.65 + extraLift) * scale);
     const headNdc = headWorld.project(this.camera);
     const tipX = rect.left + (tipNdc.x * 0.5 + 0.5) * rect.width;
     const tipY = rect.top + (-tipNdc.y * 0.5 + 0.5) * rect.height;
@@ -426,7 +426,7 @@ export const pinLayerMethods = {
       const n = m.userData?.normal || this._pinUpVec;
       const s = m.scale.x || 1;
       vTip.copy(m.position).project(this.camera);
-      vHead.copy(m.position).addScaledVector(n, 5.1 * s).project(this.camera);
+      vHead.copy(m.position).addScaledVector(n, 4.5 * s).project(this.camera);
       if (vTip.z < -1 || vTip.z > 1) continue;
       const tx = rect.left + (vTip.x * 0.5 + 0.5) * rect.width;
       const ty = rect.top + (-vTip.y * 0.5 + 0.5) * rect.height;

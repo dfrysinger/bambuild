@@ -3,6 +3,7 @@
 
 import { apiDelete, apiPost } from './shared/api.js';
 import { escHtml, safeClassToken, showToast as toast } from './shared/utils.js';
+import { TOUCH_DRAG_LIFT_PX, TOUCH_DRAG_LIFT_MS, touchDragLiftPx } from './shared/cad_coords.js';
 
 export function pinPlateView(pin) {
   if (pin?.plate_view === '3d_model' || pin?.plate_view === '3d_sliced') return pin.plate_view;
@@ -391,11 +392,36 @@ export function createPinController({
 
   async function deletePinById(pinId, { skipFlush = false, showToast = false } = {}) {
     if (!pinId) return;
-    if (pendingPin?.id === pinId) closePinPopover({ skipFlush });
+    if (pinEditTimer) {
+      clearTimeout(pinEditTimer);
+      pinEditTimer = null;
+    }
+    if (pendingPin?.id === pinId) closePinPopover({ skipFlush: true });
+    asmView.clearPinPreview();
+    printView.clearPinPreview();
+    const prevState = getState();
+    const prevPins = Array.isArray(prevState?.pins) ? prevState.pins : null;
+    if (prevPins && prevPins.some((p) => p.id === pinId)) {
+      setState({ ...prevState, pins: prevPins.filter((p) => p.id !== pinId) });
+      renderPins();
+    }
+    if (showToast) toast(`Deleted ${pinId}`, 1500);
     try {
-      await apiDelete(`/api/pins/${encodeURIComponent(pinId)}`);
-      if (showToast) toast(`Deleted ${pinId}`, 1500);
-    } catch (_) {}
+      const d = await apiDelete(`/api/pins/${encodeURIComponent(pinId)}`);
+      if (isFreshPartialState(d?.state)) {
+        if (Array.isArray(d.state.pins)) {
+          setState({ ...(getState() || {}), pins: d.state.pins });
+          renderPins();
+        }
+        advanceContiguousStateRev(d.state);
+      }
+    } catch (err) {
+      if (prevPins) {
+        setState({ ...(getState() || {}), pins: prevPins });
+        renderPins();
+      }
+      if (showToast) toast(`Delete pin failed: ${err?.message || 'error'}`, 2200);
+    }
   }
 
   async function deletePendingPin() {
@@ -552,39 +578,29 @@ export function createPinController({
     const pinGhostLabel = $('pin-drag-label');
     const pinCrosshair = $('pin-drop-crosshair');
 
+    let pinLiftRaf = 0;
     function hidePinDragVisuals() {
       hudPinBtn.classList.remove('dragging');
       pinGhost.classList.add('hidden');
       pinCrosshair?.classList.add('hidden');
       if (pinRayRaf) { cancelAnimationFrame(pinRayRaf); pinRayRaf = 0; }
+      if (pinLiftRaf) { cancelAnimationFrame(pinLiftRaf); pinLiftRaf = 0; }
     }
 
-    hudPinBtn.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || !getState()?.file) return;
-      e.preventDefault();
-      getFilamentStudio().closePopover();
-      closePinPopover();
-      const isTouch = e.pointerType === 'touch';
-      pinDrag = { x0: e.clientX, y0: e.clientY, tx: e.clientX, ty: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, lastHeadY: null, active: false };
-      try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
-    });
-    hudPinBtn.addEventListener('pointermove', (e) => {
-      if (!pinDrag) return;
-      if (!pinDrag.active) {
-        if (Math.hypot(e.clientX - pinDrag.x0, e.clientY - pinDrag.y0) < 4) return;
-        pinDrag.active = true;
-        hudPinBtn.classList.add('dragging');
-        pinGhost.classList.remove('hidden');
-        if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
-      }
-      const tx = e.clientX;
-      const ty = Math.max(56, e.clientY - pinDrag.offsetY);
-      pinDrag.tx = tx;
-      pinDrag.ty = ty;
-      const ghostY = Math.max(14, Math.min(ty - 96, (pinDrag.lastHeadY ?? ty) - 24));
-      pinGhost.style.transform = `translate3d(${tx}px, ${ghostY}px, 0) translate(-50%, -100%)`;
+    function currentPinLiftOffset(drag) {
+      if (!drag?.isTouch) return 0;
+      const elapsed = drag.liftStartMs != null ? (performance.now() - drag.liftStartMs) : 0;
+      return touchDragLiftPx(elapsed, drag.targetOffsetY, TOUCH_DRAG_LIFT_MS);
+    }
 
-      // 1x per animation frame fast AABB-culled raycast -> moves real shiny 3D pushpin smoothly (even over empty air!)
+    function updateHudPinPreview(drag) {
+      const liftY = currentPinLiftOffset(drag);
+      const tx = drag.clientX;
+      const ty = Math.max(56, drag.clientY - liftY);
+      drag.tx = tx;
+      drag.ty = ty;
+      const ghostY = Math.max(14, Math.min(ty - 58, (drag.lastHeadY ?? ty) - 20));
+      pinGhost.style.transform = `translate3d(${tx}px, ${ghostY}px, 0) translate(-50%, -100%)`;
       if (!pinRayRaf) {
         pinRayRaf = requestAnimationFrame(() => {
           pinRayRaf = 0;
@@ -594,16 +610,63 @@ export function createPinController({
           pinGhostLabel.textContent = onModel ? hit.title : 'Drop on model';
           if (hit?.headScreenY != null) {
             pinDrag.lastHeadY = hit.headScreenY;
-            const gy = Math.max(14, Math.min(pinDrag.ty - 96, hit.headScreenY - 24));
+            const gy = Math.max(14, Math.min(pinDrag.ty - 58, hit.headScreenY - 20));
             pinGhost.style.transform = `translate3d(${pinDrag.tx}px, ${gy}px, 0) translate(-50%, -100%)`;
           }
           if (pinCrosshair) pinCrosshair.classList.add('hidden');
         });
       }
+    }
+
+    function pumpHudPinLift() {
+      pinLiftRaf = 0;
+      if (!pinDrag || !pinDrag.active || !pinDrag.isTouch) return;
+      updateHudPinPreview(pinDrag);
+      if (performance.now() - pinDrag.liftStartMs < TOUCH_DRAG_LIFT_MS) {
+        pinLiftRaf = requestAnimationFrame(pumpHudPinLift);
+      }
+    }
+
+    hudPinBtn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !getState()?.file) return;
+      e.preventDefault();
+      getFilamentStudio().closePopover();
+      closePinPopover();
+      const isTouch = e.pointerType === 'touch';
+      pinDrag = {
+        x0: e.clientX, y0: e.clientY,
+        clientX: e.clientX, clientY: e.clientY,
+        tx: e.clientX, ty: e.clientY,
+        isTouch,
+        targetOffsetY: isTouch ? TOUCH_DRAG_LIFT_PX : 0,
+        liftStartMs: null,
+        lastHeadY: null,
+        active: false,
+      };
+      try { hudPinBtn.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    hudPinBtn.addEventListener('pointermove', (e) => {
+      if (!pinDrag) return;
+      pinDrag.clientX = e.clientX;
+      pinDrag.clientY = e.clientY;
+      if (!pinDrag.active) {
+        if (Math.hypot(e.clientX - pinDrag.x0, e.clientY - pinDrag.y0) < 4) return;
+        pinDrag.active = true;
+        pinDrag.liftStartMs = performance.now();
+        hudPinBtn.classList.add('dragging');
+        pinGhost.classList.remove('hidden');
+        if (pinDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
+        if (pinDrag.isTouch && !pinLiftRaf) {
+          pinLiftRaf = requestAnimationFrame(pumpHudPinLift);
+        }
+      }
+      updateHudPinPreview(pinDrag);
     });
     hudPinBtn.addEventListener('pointerup', (e) => {
       if (!pinDrag) return;
-      const { active: wasActive, offsetY } = pinDrag;
+      const drag = pinDrag;
+      const wasActive = drag.active;
+      const liftY = currentPinLiftOffset(drag);
       pinDrag = null;
       try { hudPinBtn.releasePointerCapture(e.pointerId); } catch (_) {}
       hidePinDragVisuals();
@@ -614,7 +677,7 @@ export function createPinController({
         return;
       }
       const tx = e.clientX;
-      const ty = Math.max(56, e.clientY - offsetY);
+      const ty = Math.max(56, e.clientY - liftY);
       const view = active3DView();
       const hit = view.pickPinAtClient(tx, ty, { animateDrop: true });
       if (hit) {

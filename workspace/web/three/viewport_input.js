@@ -4,7 +4,15 @@
 // this._onWindowBlur cleanup in AssemblyView.dispose().
 
 import * as THREE from 'three';
-import { cadToWorld, cadQuatToThree, radialSnapStepDeg, snapAngleDeg } from '../shared/cad_coords.js';
+import {
+  cadToWorld,
+  cadQuatToThree,
+  radialSnapStepDeg,
+  snapAngleDeg,
+  TOUCH_DRAG_LIFT_PX,
+  TOUCH_DRAG_LIFT_MS,
+  touchDragLiftPx,
+} from '../shared/cad_coords.js';
 
 export function bindViewportInput() {
   const dom = this.renderer.domElement;
@@ -120,9 +128,38 @@ export function bindViewportInput() {
     return false;
   };
 
+  let _touchLiftRaf = 0;
+  const cancelTouchLiftAnim = () => {
+    if (_touchLiftRaf) {
+      cancelAnimationFrame(_touchLiftRaf);
+      _touchLiftRaf = 0;
+    }
+  };
+  const currentNavLiftY = (nav) => {
+    if (!nav?.isTouch || !nav.targetOffsetY) return 0;
+    const elapsed = nav.liftStartMs != null ? (performance.now() - nav.liftStartMs) : TOUCH_DRAG_LIFT_MS;
+    return touchDragLiftPx(elapsed, nav.targetOffsetY, TOUCH_DRAG_LIFT_MS);
+  };
+  const startTouchLiftAnim = (nav, onTick) => {
+    cancelTouchLiftAnim();
+    if (!nav?.isTouch || !nav.targetOffsetY) return;
+    const step = () => {
+      _touchLiftRaf = 0;
+      if (this._nav !== nav) return;
+      nav.offsetY = currentNavLiftY(nav);
+      nav.pickY = Math.max(56, nav.y - nav.offsetY);
+      onTick(nav);
+      if (performance.now() - nav.liftStartMs < TOUCH_DRAG_LIFT_MS) {
+        _touchLiftRaf = requestAnimationFrame(step);
+      }
+    };
+    _touchLiftRaf = requestAnimationFrame(step);
+  };
+
   const resetNav = () => {
     clearLongPress();
     clearSingleTap();
+    cancelTouchLiftAnim();
     if (this._nav?.mode === 'pin_drag' || this._movingPinId) {
       this.clearMovingPin();
       this.clearPinPreview();
@@ -153,15 +190,17 @@ export function bindViewportInput() {
     if (this.cb.onStartMovePin) this.cb.onStartMovePin(pinHit.pin);
     this._updatePinScales();
     this._hidePivotDot();
-    // On touch, raise the target crosshair + pin 78px above the fingertip (matching HUD pin drag)
-    // so both the landing crosshair and needle tip remain clearly visible above the user's finger!
-    const offsetY = isTouch ? 78 : 0;
-    const pickY = Math.max(56, sy - offsetY);
-    this._nav = {
+    // On touch, smoothly ramp the target crosshair + pin 40px upward from its original surface
+    // position over 160ms so it glides out from under the user's fingertip without jumping!
+    const targetOffsetY = isTouch ? TOUCH_DRAG_LIFT_PX : 0;
+    const pickY = Math.max(56, sy);
+    const nav = {
       mode: 'pin_drag',
       pointerId,
       isTouch,
-      offsetY,
+      offsetY: 0,
+      targetOffsetY,
+      liftStartMs: isTouch ? performance.now() : null,
       pin: pinHit.pin,
       pinMesh: pinHit.mesh,
       x0: sx, y0: sy,
@@ -170,9 +209,15 @@ export function bindViewportInput() {
       lastInfo: null,
       moved: true,
     };
+    this._nav = nav;
     const info = this.previewPinAtClient(sx, pickY, true);
-    this._nav.lastInfo = info;
+    nav.lastInfo = info;
     setGestureBadge('Move Pin — drag & release');
+    if (isTouch) {
+      startTouchLiftAnim(nav, (cur) => {
+        cur.lastInfo = this.previewPinAtClient(cur.x, cur.pickY, true);
+      });
+    }
   };
 
   const startMeasureDrag = (slot, pointerId, isTouch, sx, sy) => {
@@ -181,20 +226,28 @@ export function bindViewportInput() {
     clearSingleTap();
     if (isTouch && navigator.vibrate) navigator.vibrate(12);
     this._hidePivotDot();
-    const offsetY = isTouch ? 78 : 0;
-    const pickY = Math.max(56, sy - offsetY);
-    this._nav = {
+    const targetOffsetY = isTouch ? TOUCH_DRAG_LIFT_PX : 0;
+    const pickY = Math.max(56, sy);
+    const nav = {
       mode: 'measure_drag',
       pointerId,
       isTouch,
       slot,
-      offsetY,
+      offsetY: 0,
+      targetOffsetY,
+      liftStartMs: isTouch ? performance.now() : null,
       x0: sx, y0: sy,
       x: sx, y: sy,
       pickY,
       moved: true,
     };
+    this._nav = nav;
     this.cb.onMeasureDragStart?.(slot, sx, pickY, isTouch);
+    if (isTouch) {
+      startTouchLiftAnim(nav, (cur) => {
+        this.cb.onMeasureDragMove?.(cur.slot, cur.x, cur.pickY, cur.isTouch);
+      });
+    }
   };
 
   const collectRigidDragIds = (selSet) => {
@@ -1027,7 +1080,8 @@ export function bindViewportInput() {
     if (nav.mode === 'measure_drag') {
       nav.x = e.clientX;
       nav.y = e.clientY;
-      nav.pickY = Math.max(56, e.clientY - (nav.offsetY || 0));
+      nav.offsetY = currentNavLiftY(nav);
+      nav.pickY = Math.max(56, e.clientY - nav.offsetY);
       this.cb.onMeasureDragMove?.(nav.slot, nav.x, nav.pickY, nav.isTouch);
       return;
     }
@@ -1035,7 +1089,8 @@ export function bindViewportInput() {
     if (nav.mode === 'pin_drag') {
       nav.x = e.clientX;
       nav.y = e.clientY;
-      nav.pickY = Math.max(56, e.clientY - (nav.offsetY || 0));
+      nav.offsetY = currentNavLiftY(nav);
+      nav.pickY = Math.max(56, e.clientY - nav.offsetY);
       const info = this.previewPinAtClient(nav.x, nav.pickY, true);
       nav.lastInfo = info;
       setGestureBadge(info?.overModel ? (info.title || 'Move Pin') : 'Drop pin on model');
@@ -1345,6 +1400,7 @@ export function bindViewportInput() {
     }
 
     if (nav.pointerId !== e.pointerId) return;
+    cancelTouchLiftAnim();
     this._nav = null;
     this._hidePivotDot();
     setGestureBadge('');

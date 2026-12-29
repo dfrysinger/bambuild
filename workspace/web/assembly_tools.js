@@ -4,7 +4,14 @@
 //   Tier 3: BambuStudio `Metadata/assembly_step.json` Build Guide Step Player
 import * as THREE from 'three';
 import { escHtml as escapeHtml, safeCssColor, describeAssemblySelection, expandAssemblySelectionIds } from './shared/utils.js';
-import { worldToCad, radialSnapStepDeg, snapAngleDeg } from './shared/cad_coords.js';
+import {
+  worldToCad,
+  radialSnapStepDeg,
+  snapAngleDeg,
+  TOUCH_DRAG_LIFT_PX,
+  TOUCH_DRAG_LIFT_MS,
+  touchDragLiftPx,
+} from './shared/cad_coords.js';
 import { apiPost } from './shared/api.js';
 import {
   buildBasisFromDominantDirCad,
@@ -1273,7 +1280,7 @@ export function createAssemblyTools(opts) {
     }
     txt.textContent = label;
     const anchorX = Math.max(60, Math.min(window.innerWidth - 60, hit?.headScreenX ?? clientX));
-    const anchorY = Math.max(46, Math.min(pickY - 58, (hit?.headScreenY ?? pickY) - 18));
+    const anchorY = Math.max(46, Math.min(pickY - 46, (hit?.headScreenY ?? pickY) - 14));
     pill.style.transform = `translate3d(${anchorX}px, ${anchorY}px, 0) translate(-50%, -100%)`;
     pill.classList.remove('hidden');
   }
@@ -1334,7 +1341,7 @@ export function createAssemblyTools(opts) {
       if (slot === 'A') measureA = hit;
       else measureB = hit;
       const snapKey = hit.snapKind !== 'surface'
-        ? `${hit.snapKind}:${hit.pointCad?.[0]}:${hit.pointCad?.[1]}:${hit.pointCad?.[2]}`
+        ? `${hit.snapKind}:${(hit.alignedAxes || []).join('')}:${hit.pointCad?.[0]}:${hit.pointCad?.[1]}:${hit.pointCad?.[2]}`
         : '';
       if (snapKey && snapKey !== measureDrag.lastSnapKey) {
         if (isTouch && navigator.vibrate) navigator.vibrate(8);
@@ -1360,9 +1367,10 @@ export function createAssemblyTools(opts) {
       if (slot === 'A') measureA = prevHit;
       else measureB = prevHit;
     } else {
+      const otherHit = slot === 'A' ? measureB : measureA;
       const finalHit = (lastHit && lastHit.overModel !== false)
         ? lastHit
-        : view.pickMeasurePointAt(clientX, pickY, { snap: measureSnap, isTouch });
+        : view.pickMeasurePointAt(clientX, pickY, { snap: measureSnap, isTouch, otherHit });
       if (finalHit && finalHit.overModel !== false) {
         if (slot === 'A') measureA = finalHit;
         else measureB = finalHit;
@@ -1377,7 +1385,8 @@ export function createAssemblyTools(opts) {
 
   function handleMeasurePick(clientX, clientY, isTouch = false) {
     const view = activeView();
-    const hit = view.pickMeasurePointAt(clientX, clientY, { snap: measureSnap, isTouch });
+    const otherHit = (!measureA && measureB) ? measureB : (measureA && !measureB ? measureA : null);
+    const hit = view.pickMeasurePointAt(clientX, clientY, { snap: measureSnap, isTouch, otherHit });
     if (!hit) {
       toast('Tap on a part or drag probe A / B onto the model', 1600);
       return;
@@ -1400,39 +1409,73 @@ export function createAssemblyTools(opts) {
   function bindMeasureChipDrag(el, slot) {
     if (!el) return;
     let chipDrag = null;
+    let chipLiftRaf = 0;
+    const cancelChipLift = () => {
+      if (chipLiftRaf) { cancelAnimationFrame(chipLiftRaf); chipLiftRaf = 0; }
+    };
+    const currentChipLift = (d) => {
+      if (!d?.isTouch) return 0;
+      const elapsed = d.liftStartMs != null ? (performance.now() - d.liftStartMs) : 0;
+      return touchDragLiftPx(elapsed, d.targetOffsetY, TOUCH_DRAG_LIFT_MS);
+    };
+    const pumpChipLift = () => {
+      chipLiftRaf = 0;
+      if (!chipDrag || !chipDrag.active || !chipDrag.isTouch) return;
+      const pickY = Math.max(56, chipDrag.clientY - currentChipLift(chipDrag));
+      handleMeasureDragMove(slot, chipDrag.clientX, pickY, true);
+      if (performance.now() - chipDrag.liftStartMs < TOUCH_DRAG_LIFT_MS) {
+        chipLiftRaf = requestAnimationFrame(pumpChipLift);
+      }
+    };
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || !measureOpen) return;
       e.preventDefault();
       e.stopPropagation();
       const isTouch = e.pointerType === 'touch';
-      chipDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
+      chipDrag = {
+        x0: e.clientX, y0: e.clientY,
+        clientX: e.clientX, clientY: e.clientY,
+        isTouch,
+        targetOffsetY: isTouch ? TOUCH_DRAG_LIFT_PX : 0,
+        liftStartMs: null,
+        active: false,
+      };
       try { el.setPointerCapture(e.pointerId); } catch (_) {}
     });
     el.addEventListener('pointermove', (e) => {
       if (!chipDrag) return;
-      const pickY = Math.max(56, e.clientY - chipDrag.offsetY);
+      chipDrag.clientX = e.clientX;
+      chipDrag.clientY = e.clientY;
       if (!chipDrag.active) {
         if (Math.hypot(e.clientX - chipDrag.x0, e.clientY - chipDrag.y0) < 4) return;
         chipDrag.active = true;
+        chipDrag.liftStartMs = performance.now();
         el.classList.add('dragging');
         if (chipDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
-        handleMeasureDragStart(slot, e.clientX, pickY, chipDrag.isTouch);
+        const startPickY = Math.max(56, e.clientY);
+        handleMeasureDragStart(slot, e.clientX, startPickY, chipDrag.isTouch);
+        if (chipDrag.isTouch && !chipLiftRaf) {
+          chipLiftRaf = requestAnimationFrame(pumpChipLift);
+        }
         return;
       }
+      const pickY = Math.max(56, e.clientY - currentChipLift(chipDrag));
       handleMeasureDragMove(slot, e.clientX, pickY, chipDrag.isTouch);
     });
     const finish = (e, cancelled) => {
       if (!chipDrag) return;
-      const { active, offsetY, isTouch } = chipDrag;
+      const d = chipDrag;
+      const liftY = currentChipLift(d);
       chipDrag = null;
+      cancelChipLift();
       el.classList.remove('dragging');
       try { el.releasePointerCapture(e.pointerId); } catch (_) {}
-      if (!active) {
+      if (!d.active) {
         toast(`Drag ${slot} onto any edge, corner, or hole`, 1600);
         return;
       }
-      const pickY = Math.max(56, e.clientY - offsetY);
-      handleMeasureDragEnd(slot, e.clientX, pickY, isTouch, cancelled);
+      const pickY = Math.max(56, e.clientY - liftY);
+      handleMeasureDragEnd(slot, e.clientX, pickY, d.isTouch, cancelled);
     };
     el.addEventListener('pointerup', (e) => finish(e, false));
     el.addEventListener('pointercancel', (e) => finish(e, true));

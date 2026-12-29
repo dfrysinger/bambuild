@@ -2308,8 +2308,8 @@ class WorkspaceHub:
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
             st = self.snapshot_state()
-        self._schedule_save_session(immediate=True)
         self.broadcast("state", st)
+        self._schedule_save_session(immediate=False)
         return st
 
     def slice_meta(self, plate_id=None):

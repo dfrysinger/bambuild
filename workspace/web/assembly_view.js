@@ -345,10 +345,10 @@ export class AssemblyView {
       new THREE.Vector2(0.00, 2.80),
     ];
     const pinNeedleGeo = new THREE.LatheGeometry(needlePts, 20);
-    const pinHeadGeo = new THREE.SphereGeometry(1.52, 28, 22);
-    pinHeadGeo.translate(0, 4.05, 0);
-    const pinHaloGeo = new THREE.SphereGeometry(1.88, 22, 16);
-    pinHaloGeo.translate(0, 4.05, 0);
+    const pinHeadGeo = new THREE.SphereGeometry(1.04, 28, 22);
+    pinHeadGeo.translate(0, 3.50, 0);
+    const pinHaloGeo = new THREE.SphereGeometry(1.30, 22, 16);
+    pinHaloGeo.translate(0, 3.50, 0);
 
     // Crisp 4-arm surface crosshair with center gap for the needle tip (depthTest: true so the 3D pin covers it!)
     const chPos = [];

@@ -5,7 +5,7 @@
 // dual-pass occluded dimension line, and floating 3D distance readout.
 
 import * as THREE from 'three';
-import { worldToCad } from '../shared/cad_coords.js';
+import { cadToWorld, worldToCad, applyPlateAxisAlignment } from '../shared/cad_coords.js';
 import { pointToSegDistSq2D } from './bead_geometry.js';
 import { getMeshSnapFeatures } from './mesh_subparts.js';
 
@@ -401,7 +401,7 @@ export const measureLayerMethods = {
       return;
     }
     const kind = hit.snapKind;
-    if ((kind === 'edge' || kind === 'midpoint') && hit.snapEdgeA && hit.snapEdgeB) {
+    if ((kind === 'edge' || kind === 'edge_axis' || kind === 'midpoint') && hit.snapEdgeA && hit.snapEdgeB) {
       const geo = new THREE.BufferGeometry().setFromPoints([hit.snapEdgeA, hit.snapEdgeB]);
       const line = new THREE.Line(
         geo,
@@ -438,6 +438,27 @@ export const measureLayerMethods = {
       );
       loop.renderOrder = 996;
       this._measureGuideGroup.add(loop);
+    }
+    // Crisp CAD-colored plate-axis alignment guide connecting the aligned probe to the other probe
+    if (Array.isArray(hit.alignedAxes) && hit.alignedAxes.length && hit.alignedOtherWorld && hit.pointWorld) {
+      const axisColor = hit.alignedAxes.length === 1
+        ? (hit.alignedAxes[0] === 'X' ? 0xf87171 : (hit.alignedAxes[0] === 'Y' ? 0x34d399 : 0x60a5fa))
+        : 0x34d399;
+      const geo = new THREE.BufferGeometry().setFromPoints([hit.alignedOtherWorld, hit.pointWorld]);
+      const axisLine = new THREE.Line(
+        geo,
+        new THREE.LineBasicMaterial({ color: axisColor, transparent: true, opacity: 0.92, depthTest: false })
+      );
+      axisLine.renderOrder = 996;
+      this._measureGuideGroup.add(axisLine);
+      const s = this._measureScaleForDist(this.camera.position.distanceTo(hit.pointWorld));
+      const tick = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.56 * s, 0),
+        new THREE.MeshBasicMaterial({ color: axisColor, depthTest: false })
+      );
+      tick.position.copy(hit.pointWorld);
+      tick.renderOrder = 997;
+      this._measureGuideGroup.add(tick);
     }
     this.markDirty(2);
   },
@@ -502,7 +523,7 @@ export const measureLayerMethods = {
     return bestSlot;
   },
 
-  pickMeasurePointAt(clientX, clientY, { snap = true, isTouch = false } = {}) {
+  pickMeasurePointAt(clientX, clientY, { snap = true, isTouch = false, otherHit = null } = {}) {
     let baseHit = this.pickSurfaceAt(clientX, clientY);
     if (!baseHit && snap) {
       // Forgiving silhouette halo so outer corners & edges snap cleanly even right off the edge
@@ -660,22 +681,61 @@ export const measureLayerMethods = {
       }
     }
 
-    if (!best) return result;
-    const pCad = worldToCad(best.pointWorld.x, best.pointWorld.y, best.pointWorld.z, this.originOffset);
-    const nCad = worldToCad(best.normalWorld.x, best.normalWorld.y, best.normalWorld.z);
-    return {
-      ...result,
-      ...best,
-      pointCad: [+pCad.x.toFixed(3), +pCad.y.toFixed(3), +pCad.z.toFixed(3)],
-      normalCad: [+nCad.x.toFixed(5), +nCad.y.toFixed(5), +nCad.z.toFixed(5)],
-    };
+    let out = result;
+    if (best) {
+      const pCad = worldToCad(best.pointWorld.x, best.pointWorld.y, best.pointWorld.z, this.originOffset);
+      const nCad = worldToCad(best.normalWorld.x, best.normalWorld.y, best.normalWorld.z);
+      out = {
+        ...result,
+        ...best,
+        pointCad: [+pCad.x.toFixed(3), +pCad.y.toFixed(3), +pCad.z.toFixed(3)],
+        normalCad: [+nCad.x.toFixed(5), +nCad.y.toFixed(5), +nCad.z.toFixed(5)],
+      };
+    }
+
+    // Plate-axis alignment snap against the other placed probe (X / Y / Z) when on a surface or sliding along an edge
+    if (snap && otherHit?.overModel !== false && Array.isArray(otherHit?.pointCad) && (!best || best.snapKind === 'edge')) {
+      const edgeCadA = out.snapEdgeA
+        ? (() => { const c = worldToCad(out.snapEdgeA.x, out.snapEdgeA.y, out.snapEdgeA.z, this.originOffset); return [c.x, c.y, c.z]; })()
+        : null;
+      const edgeCadB = out.snapEdgeB
+        ? (() => { const c = worldToCad(out.snapEdgeB.x, out.snapEdgeB.y, out.snapEdgeB.z, this.originOffset); return [c.x, c.y, c.z]; })()
+        : null;
+      const tolMm = Math.max(0.8, Math.min(4.5, hitDist * 0.015));
+      const aligned = applyPlateAxisAlignment({
+        candidateCad: out.pointCad,
+        otherCad: otherHit.pointCad,
+        edgeCadA,
+        edgeCadB,
+        normalCad: out.normalCad,
+        tolMm,
+      });
+      if (aligned && aligned.alignedAxes.length) {
+        const w = cadToWorld(aligned.pointCad[0], aligned.pointCad[1], aligned.pointCad[2], this.originOffset);
+        const alignedWorld = new THREE.Vector3(w.x, w.y, w.z);
+        const sc = _projectToScreen(alignedWorld, this.camera, rect, projTmp);
+        if (Math.hypot(sc.x - clientX, sc.y - clientY) <= snapPx * 1.2) {
+          const axLbl = aligned.alignedAxes.join(',');
+          out = {
+            ...out,
+            pointWorld: alignedWorld,
+            pointCad: aligned.pointCad,
+            alignedAxes: aligned.alignedAxes,
+            alignedOtherWorld: otherHit.pointWorld ? otherHit.pointWorld.clone() : null,
+            snapKind: best ? 'edge_axis' : 'axis',
+            snapLabel: best ? `Edge · Align ${axLbl}` : `Align ${axLbl}`,
+          };
+        }
+      }
+    }
+    return out;
   },
 
   previewMeasureProbeAtClient(slot, clientX, clientY, { snap = true, isTouch = false } = {}) {
     this._ensureMeasureGroup();
-    const hit = this.pickMeasurePointAt(clientX, clientY, { snap, isTouch });
     const otherSlot = slot === 'A' ? 'B' : 'A';
     const otherHit = this._measureState?.[otherSlot] || null;
+    const hit = this.pickMeasurePointAt(clientX, clientY, { snap, isTouch, otherHit });
 
     if (hit) {
       const nextA = slot === 'A' ? hit : otherHit;
