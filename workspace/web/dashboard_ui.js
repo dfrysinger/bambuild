@@ -1203,6 +1203,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const renderTrayBtnHtml = (tr, { selecting = false, isRack = false } = {}) => {
       const { isAct, spoolTitle, subText } = formatTrayMeta(tr);
       const isInHotend = tr.in_hotend === true;
+      const rackBadgeHtml = isRack
+        ? `<span class="db-tray-rack-badge ${isInHotend ? 'loaded' : 'standby'}">${isInHotend ? 'In Hotend' : 'Standby'}</span>`
+        : '';
       if (selecting) {
         const hasSpool = Boolean(tr.material || tr.color_hex || tr.name);
         const canSelect = hasSpool && String(tr.slot || '').toUpperCase() !== 'EXT';
@@ -1214,11 +1217,14 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             <div class="db-tray-top">
               <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
               <span class="db-tray-slot">${esc(tr.slot)}</span>
-              ${isRack ? `<span class="db-tray-rack-badge ${isInHotend ? 'loaded' : 'standby'}">${isInHotend ? 'In Hotend' : 'Standby'}</span>` : ''}
+              ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
               <span class="db-batch-chk ${checked ? 'on' : ''}">${checked ? '✓' : ''}</span>
             </div>
             <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
-            <div class="db-tray-sub" data-db-live="tray-sub">${canSelect ? esc(subText) : 'Empty slot'}</div>
+            <div class="db-tray-foot">
+              <div class="db-tray-sub" data-db-live="tray-sub">${canSelect ? esc(subText) : 'Empty slot'}</div>
+              ${rackBadgeHtml}
+            </div>
           </button>
         `;
       }
@@ -1228,12 +1234,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
             <span class="db-tray-slot">${esc(tr.slot)}</span>
             ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
-            ${isRack
-              ? `<span class="db-tray-rack-badge ${isInHotend ? 'loaded' : 'standby'}">${isInHotend ? 'In Hotend' : 'Standby'}</span>`
-              : `<span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>`}
+            <span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>
           </div>
           <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
-          <div class="db-tray-sub" data-db-live="tray-sub">${esc(subText)}</div>
+          <div class="db-tray-foot">
+            <div class="db-tray-sub" data-db-live="tray-sub">${esc(subText)}</div>
+            ${rackBadgeHtml}
+          </div>
         </button>
       `;
     };
