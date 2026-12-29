@@ -233,9 +233,6 @@
           </div>
         </div>
 
-        <!-- Compact Mesh Wireframe / Health Stats & Legend Pill -->
-        <div id="mesh-stats-pill" class="mesh-stats-pill hidden" aria-live="polite"></div>
-
         <!-- Color View & Seams Floating Menu (anchored below Color button in unified top bar) -->
         <div id="color-menu-pop" class="color-menu-pop hidden">
           <div class="cmenu-list">
@@ -354,22 +351,6 @@
           <p class="desktop-only-hint">or drag &amp; drop a <code>.gcode.3mf</code>, <code>.3mf</code>, <code>.stl</code>, <code>.obj</code>, or <code>.glb</code> anywhere</p>
         </div>
         <input id="file-picker-input" type="file" accept=".3mf,.stl,.obj,.glb,.gltf,.gcode" class="hidden" />
-        <div id="sel-float-chip" class="sel-float-chip hidden">
-          <button id="btn-chip-swatch" class="chip-swatch-btn hidden" title="Change filament color">
-            <span id="chip-swatch" class="swatch-chip"></span>
-          </button>
-          <button id="btn-chip-filament" class="chip-fil-btn" title="Tap to focus / frame">
-            <span id="chip-dot" class="swatch-chip hidden"></span>
-            <span id="chip-name" class="chip-name">Part</span>
-          </button>
-          <span id="chip-sep" class="v3d-sep"></span>
-          <button id="btn-chip-hide" class="chip-act-btn" title="Hide (H)">Hide</button>
-          <button id="btn-chip-multi" class="chip-act-btn chip-multi-btn hidden" type="button" title="Multi-select parts (tap parts to add or remove)">+ Select</button>
-          <button id="btn-chip-dup" class="chip-ico-btn hidden" title="Duplicate part" aria-label="Duplicate">+</button>
-          <button id="btn-chip-more" class="chip-ico-btn hidden" title="Part actions" aria-label="More actions">⋯</button>
-          <button id="btn-chip-clear" class="chip-close-btn" title="Deselect / Dismiss (Esc)" aria-label="Deselect">×</button>
-        </div>
-
         <!-- Direct-Manipulation Canvas Overlays (Print Model View & Assembly Snap) -->
         <button id="z-rot-handle" class="z-rot-handle hidden" title="Drag to rotate Z (drag outward for finer snap: 45° → 15° → 1°)" aria-label="Rotate Z">↻</button>
         <button id="asm-snap-rot-handle" class="z-rot-handle hidden" title="Drag to rotate (drag outward: 45° → 15° → 1°)" aria-label="Rotate">↻</button>
@@ -379,64 +360,90 @@
           <div class="z-ring r15"></div>
           <div class="z-ring r1"></div>
         </div>
-        <div id="z-rot-hud" class="z-rot-hud hidden">Z: 0° · 45° snap</div>
         <div id="part-ctx-menu" class="part-ctx-menu hidden"></div>
         <div id="asm-ctx-menu" class="part-ctx-menu hidden"></div>
-        <div id="dup-dock" class="dup-dock hidden"></div>
-        <div id="scale-dock" class="dup-dock hidden"></div>
-        <div id="asm-pose-dock" class="dup-dock hidden"></div>
-        <div id="asm-snap-bar" class="dup-dock hidden"></div>
-        <div id="measure-bar" class="measure-bar hidden"></div>
-        <div id="asm-steps-bar" class="measure-bar hidden"></div>
-        <div id="print-bulk-chip" class="print-bulk-chip hidden">
-          <strong id="pbc-title">2 parts selected</strong>
-          <div class="pbc-acts">
-            <button id="pbc-multi" class="pbc-btn" type="button" title="Tap parts to add or remove">+ Select</button>
-            <button id="pbc-color" class="pbc-btn" title="Change filament color">Color</button>
-            <button id="pbc-dup" class="pbc-btn">Duplicate</button>
-            <button id="pbc-plate" class="pbc-btn">→ Plate</button>
-            <button id="pbc-pack" class="pbc-btn primary">Pack</button>
-            <button id="pbc-all" class="pbc-btn">All</button>
-            <button id="pbc-more" class="pbc-btn" aria-label="More">⋯</button>
-            <button id="pbc-clear" class="chip-close-btn" aria-label="Clear">×</button>
+
+        <!-- Unified Top Status Pill Stack (anchored cleanly beneath #topbar; never overlaps) -->
+        <div id="canvas-top-stack" class="canvas-top-stack">
+          <button id="viol-revisit-pill" class="canvas-top-pill viol-revisit-pill hidden" type="button" title="Show plate layout errors">
+            <span class="viol-pill-dot">!</span>
+            <span id="viol-revisit-lbl">1 error</span>
+          </button>
+          <div id="autoslice-pill" class="canvas-top-pill autoslice-pill hidden">
+            <button id="as-jump" class="as-lbl-btn" type="button" title="Jump to slicing plate">Slicing…</button>
+            <div class="as-track"><div class="as-fill" data-scale-fill="1"></div></div>
+            <span class="as-pct mono">0%</span>
+            <span id="as-q-badge" class="as-q-badge hidden">+0</span>
+            <button id="btn-autoslice-cancel" class="as-x" type="button" title="Cancel slice" aria-label="Cancel slice">×</button>
           </div>
+          <div id="z-rot-hud" class="canvas-top-pill z-rot-hud hidden">Z: 0° · 45° snap</div>
+          <div id="gesture-pill" class="canvas-top-pill gesture-pill hidden"></div>
         </div>
-        <div id="violation-bar" class="violation-bar hidden">
-          <div id="viol-bar-list" class="viol-list hidden"></div>
-          <div class="viol-bar-main">
-            <button id="btn-viol-expand" class="viol-info viol-info-btn" type="button" title="View all plate errors">
-              <strong id="viol-bar-title">Part</strong>
-              <span id="viol-bar-sub">Outside build plate</span>
-            </button>
+
+        <!-- Unified Bottom Canvas Toolbar Stack (all mode bars, docks, selection bars & alerts share one layout/glass pattern) -->
+        <div id="canvas-bottom-dock" class="canvas-bottom-dock">
+          <div id="save-error-bar" class="canvas-bottom-bar violation-bar save-error-bar hidden" role="alert">
+            <div class="viol-info">
+              <strong>Save failed</strong>
+              <span id="save-error-sub">Edits are kept safely in memory — check disk space and retry.</span>
+            </div>
             <div class="viol-acts">
-              <span id="viol-bar-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Fixing…</span></span>
-              <button id="btn-viol-disable-tower" class="viol-link hidden" type="button">Disable tower</button>
-              <button id="btn-viol-autofix" class="viol-btn primary" type="button">Auto-Fix</button>
-              <button id="btn-viol-close" class="chip-close-btn" aria-label="Collapse errors" type="button">×</button>
+              <span id="save-error-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Retrying…</span></span>
+              <button id="btn-save-retry" class="viol-btn primary" type="button">Retry Save</button>
             </div>
           </div>
-        </div>
-        <button id="viol-revisit-pill" class="viol-revisit-pill hidden" type="button" title="Show plate layout errors">
-          <span class="viol-pill-dot">!</span>
-          <span id="viol-revisit-lbl">1 error</span>
-        </button>
-        <div id="save-error-bar" class="violation-bar save-error-bar hidden" role="alert">
-          <div class="viol-info">
-            <strong>Save failed</strong>
-            <span id="save-error-sub">Edits are kept safely in memory — check disk space and retry.</span>
+          <div id="violation-bar" class="canvas-bottom-bar violation-bar hidden">
+            <div id="viol-bar-list" class="viol-list hidden"></div>
+            <div class="viol-bar-main">
+              <button id="btn-viol-expand" class="viol-info viol-info-btn" type="button" title="View all plate errors">
+                <strong id="viol-bar-title">Part</strong>
+                <span id="viol-bar-sub">Outside build plate</span>
+              </button>
+              <div class="viol-acts">
+                <span id="viol-bar-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Fixing…</span></span>
+                <button id="btn-viol-disable-tower" class="viol-link hidden" type="button">Disable tower</button>
+                <button id="btn-viol-autofix" class="viol-btn primary" type="button">Auto-Fix</button>
+                <button id="btn-viol-close" class="chip-close-btn" aria-label="Collapse errors" type="button">×</button>
+              </div>
+            </div>
           </div>
-          <div class="viol-acts">
-            <span id="save-error-status" class="viol-status hidden"><span class="pd-mini-spin"></span><span>Retrying…</span></span>
-            <button id="btn-save-retry" class="viol-btn primary" type="button">Retry Save</button>
+          <div id="mesh-stats-pill" class="canvas-bottom-bar mesh-view-bar hidden" aria-live="polite"></div>
+          <div id="measure-bar" class="canvas-bottom-bar measure-bar hidden"></div>
+          <div id="asm-steps-bar" class="canvas-bottom-bar measure-bar hidden"></div>
+          <div id="asm-snap-bar" class="canvas-bottom-bar dup-dock hidden"></div>
+          <div id="dup-dock" class="canvas-bottom-bar dup-dock hidden"></div>
+          <div id="scale-dock" class="canvas-bottom-bar dup-dock hidden"></div>
+          <div id="asm-pose-dock" class="canvas-bottom-bar dup-dock hidden"></div>
+          <div id="print-bulk-chip" class="canvas-bottom-bar print-bulk-chip hidden">
+            <strong id="pbc-title">2 parts selected</strong>
+            <div class="pbc-acts">
+              <button id="pbc-multi" class="pbc-btn" type="button" title="Tap parts to add or remove">+ Select</button>
+              <button id="pbc-color" class="pbc-btn" title="Change filament color">Color</button>
+              <button id="pbc-dup" class="pbc-btn">Duplicate</button>
+              <button id="pbc-plate" class="pbc-btn">→ Plate</button>
+              <button id="pbc-pack" class="pbc-btn primary">Pack</button>
+              <button id="pbc-all" class="pbc-btn">All</button>
+              <button id="pbc-more" class="pbc-btn" aria-label="More">⋯</button>
+              <button id="pbc-clear" class="chip-close-btn" aria-label="Clear">×</button>
+            </div>
+          </div>
+          <div id="sel-float-chip" class="canvas-bottom-bar sel-float-chip hidden">
+            <button id="btn-chip-swatch" class="chip-swatch-btn hidden" title="Change filament color">
+              <span id="chip-swatch" class="swatch-chip"></span>
+            </button>
+            <button id="btn-chip-filament" class="chip-fil-btn" title="Tap to focus / frame">
+              <span id="chip-dot" class="swatch-chip hidden"></span>
+              <span id="chip-name" class="chip-name">Part</span>
+            </button>
+            <span id="chip-sep" class="v3d-sep"></span>
+            <button id="btn-chip-hide" class="chip-act-btn" title="Hide (H)">Hide</button>
+            <button id="btn-chip-multi" class="chip-act-btn chip-multi-btn hidden" type="button" title="Multi-select parts (tap parts to add or remove)">+ Select</button>
+            <button id="btn-chip-dup" class="chip-ico-btn hidden" title="Duplicate part" aria-label="Duplicate">+</button>
+            <button id="btn-chip-more" class="chip-ico-btn hidden" title="Part actions" aria-label="More actions">⋯</button>
+            <button id="btn-chip-clear" class="chip-close-btn" title="Deselect / Dismiss (Esc)" aria-label="Deselect">×</button>
           </div>
         </div>
-        <div id="autoslice-pill" class="autoslice-pill hidden">
-          <button id="as-jump" class="as-lbl-btn" type="button" title="Jump to slicing plate">Slicing…</button>
-          <div class="as-track"><div class="as-fill" data-scale-fill="1"></div></div>
-          <span class="as-pct mono">0%</span>
-          <span id="as-q-badge" class="as-q-badge hidden">+0</span>
-          <button id="btn-autoslice-cancel" class="as-x" type="button" title="Cancel slice" aria-label="Cancel slice">×</button>
-        </div>
+
         <!-- Unified Clear In-Canvas Progress Card (shared by plate/model loading AND foreground slicing over the live 3D build plate!) -->
         <div id="canvas-progress" class="canvas-progress hidden" role="status" aria-live="polite">
           <div class="cp-card">
@@ -454,8 +461,7 @@
             </div>
           </div>
         </div>
-        <div id="gesture-pill" class="gesture-pill hidden"></div>
-        <div id="toast" class="toast hidden"></div>
+        <div id="toast" class="canvas-top-pill toast hidden"></div>
       </div>
 
       <!-- Floating Right-Side G-code Overlay Drawer (overlays stage so opening never resizes or shifts 3D camera!) -->

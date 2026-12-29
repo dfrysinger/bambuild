@@ -3219,25 +3219,28 @@ function syncMeshViewUi() {
   }
   const triStr = `${fmtTriCount(stats.totalTris)} tris`;
   const scope = stats.scopeLabel ? `<span class="ms-scope">${escHtml(stats.scopeLabel)}</span>` : '';
-  if (meshDisplayMode === 'wireframe') {
-    pill.innerHTML = `
-      <span class="ms-main"><strong>${triStr}</strong>${scope ? ` · ${scope}` : ''}</span>
-      <button type="button" class="ms-act" data-mv-quick="health">Health</button>
-      <button type="button" class="ms-x" data-mv-quick="solid" aria-label="Exit wireframe">×</button>
-    `;
-  } else {
-    const openTot = (stats.openEdges || 0) + (stats.nonManifoldEdges || 0);
-    pill.innerHTML = `
-      <span class="ms-main"><strong>${triStr}</strong>${scope ? ` · ${scope}` : ''}</span>
-      <span class="ms-items">
-        <span class="ms-tag" title="Tiny triangles &lt; 0.15 mm² (dense tessellation that can cause choppy curved walls)"><i class="ms-dot amber"></i>${stats.microFacetPct}% micro</span>
-        <span class="ms-tag" title="Needle / high-aspect-ratio triangles (&gt; 12:1)"><i class="ms-dot magenta"></i>${fmtTriCount(stats.sliverCount)} slivers</span>
-        <span class="ms-tag" title="Subtle 0.5°–8° ripples between adjacent faces that fracture flat walls"><i class="ms-dot cyan"></i>${fmtTriCount(stats.microCreaseEdges)} creases</span>
-        <span class="ms-tag ${openTot > 0 ? 'warn' : ''}" title="Open boundary or non-manifold edges"><i class="ms-dot red"></i>${fmtTriCount(openTot)} open</span>
-      </span>
-      <button type="button" class="ms-x" data-mv-quick="solid" aria-label="Exit mesh health">×</button>
-    `;
-  }
+  const isWire = meshDisplayMode === 'wireframe';
+  const openTot = (stats.openEdges || 0) + (stats.nonManifoldEdges || 0);
+  pill.classList.toggle('is-health', !isWire);
+  pill.innerHTML = `
+    <div class="mv-bar-head">
+      <div class="mv-seg" role="group" aria-label="Mesh display mode">
+        <button type="button" class="mv-seg-btn ${isWire ? 'active' : ''}" data-mv-quick="wireframe" aria-pressed="${isWire}">Wire</button>
+        <button type="button" class="mv-seg-btn ${!isWire ? 'active' : ''}" data-mv-quick="health" aria-pressed="${!isWire}">Health</button>
+      </div>
+      <div class="mv-bar-summary">
+        <strong class="mono">${triStr}</strong>${scope ? `<span class="ms-sep" aria-hidden="true">·</span>${scope}` : ''}
+      </div>
+      <button type="button" class="chip-close-btn" data-mv-quick="solid" aria-label="Exit ${isWire ? 'wireframe' : 'mesh health'}">×</button>
+    </div>
+    ${!isWire ? `
+    <div class="mv-bar-metrics">
+      <span class="ms-tag" title="Tiny triangles &lt; 0.15 mm² (dense tessellation that can cause choppy curved walls)"><i class="ms-dot amber"></i>${stats.microFacetPct}% micro</span>
+      <span class="ms-tag" title="Needle / high-aspect-ratio triangles (&gt; 12:1)"><i class="ms-dot magenta"></i>${fmtTriCount(stats.sliverCount)} slivers</span>
+      <span class="ms-tag" title="Subtle 0.5°–8° ripples between adjacent faces that fracture flat walls"><i class="ms-dot cyan"></i>${fmtTriCount(stats.microCreaseEdges)} creases</span>
+      <span class="ms-tag ${openTot > 0 ? 'warn' : ''}" title="Open boundary or non-manifold edges"><i class="ms-dot red"></i>${fmtTriCount(openTot)} open</span>
+    </div>` : ''}
+  `;
   pill.classList.remove('hidden');
   syncCanvasToolsIndicator();
 }
@@ -3250,7 +3253,7 @@ function setMeshDisplayMode(nextMode, { announce = true } = {}) {
   closeMeshViewMenu();
   setCanvasToolsOpen(false);
   syncMeshViewUi();
-  // Only toast when returning to Solid (for Wireframe / Mesh Health the top stats pill itself confirms the mode)
+  // Only toast when returning to Solid (for Wireframe / Mesh Health the bottom toolbar itself confirms the mode)
   if (announce && mode === 'solid') {
     toast('Mesh View: Solid', 1100);
   }

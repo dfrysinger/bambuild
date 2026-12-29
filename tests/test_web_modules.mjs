@@ -1659,4 +1659,50 @@ import {
   assert.ok(delBody.indexOf('renderPins()') > 0 && delBody.indexOf('renderPins()') < delBody.indexOf('await apiDelete'), 'deletePinById must optimistically renderPins() before awaiting apiDelete');
 }
 
+// 22. Unified Top Toast/Pill & Bottom Canvas Toolbar Design Patterns
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
+
+  // 22a. Top toast & all canvas top status pills use the shared .canvas-top-pill pattern
+  const topStackStart = html.indexOf('id="canvas-top-stack"');
+  const bottomDockStart = html.indexOf('id="canvas-bottom-dock"');
+  assert.ok(topStackStart > 0 && bottomDockStart > topStackStart, 'Expected #canvas-top-stack and #canvas-bottom-dock in index.html');
+  const topStackSlice = html.slice(topStackStart, bottomDockStart);
+  for (const id of ['viol-revisit-pill', 'autoslice-pill', 'z-rot-hud', 'gesture-pill']) {
+    const re = new RegExp(`id="${id}"[^>]*class="[^"]*canvas-top-pill`);
+    assert.ok(re.test(topStackSlice), `Top status pill #${id} must live in #canvas-top-stack and use .canvas-top-pill`);
+  }
+  assert.ok(/id="toast"[^>]*class="[^"]*canvas-top-pill/.test(html), '#toast must use .canvas-top-pill');
+
+  // 22b. All bottom canvas toolbars (including Mesh Health/Wireframe #mesh-stats-pill) live in #canvas-bottom-dock and share .canvas-bottom-bar
+  const bottomDockEnd = html.indexOf('id="canvas-progress"', bottomDockStart);
+  assert.ok(bottomDockEnd > bottomDockStart);
+  const bottomDockSlice = html.slice(bottomDockStart, bottomDockEnd);
+  for (const id of [
+    'save-error-bar',
+    'violation-bar',
+    'mesh-stats-pill',
+    'measure-bar',
+    'asm-steps-bar',
+    'asm-snap-bar',
+    'dup-dock',
+    'scale-dock',
+    'asm-pose-dock',
+    'print-bulk-chip',
+    'sel-float-chip',
+  ]) {
+    const re = new RegExp(`id="${id}"[^>]*class="[^"]*canvas-bottom-bar`);
+    assert.ok(re.test(bottomDockSlice), `Bottom toolbar #${id} must live in #canvas-bottom-dock and use .canvas-bottom-bar`);
+  }
+  assert.ok(!topStackSlice.includes('mesh-stats-pill'), '#mesh-stats-pill must be a bottom toolbar, not a top toast');
+
+  // 22c. Shared CSS design tokens and touch-action isolation exist
+  for (const tok of ['--top-pill-top:', '--top-pill-bg:', '--bottom-bar-b:', '--bottom-bar-bg:', '--bottom-bar-radius:']) {
+    assert.ok(css.includes(tok), `Expected shared CSS token ${tok}`);
+  }
+  assert.ok(css.includes('.canvas-bottom-bar, .canvas-top-pill'), 'Expected touch-action: none to cover .canvas-bottom-bar and .canvas-top-pill');
+}
+
 console.log('WEB_MODULES_TESTS_PASS');
