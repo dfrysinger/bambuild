@@ -346,6 +346,7 @@ export function createPrintUI(ctx) {
       const prId = resolvePrinterId();
       if (!prId) return;
       const data = await apiGet(`/api/printers/${encodeURIComponent(prId)}/status`);
+      if (prId !== resolvePrinterId()) return;
       if (data.status) livePrinterStatus = data.status;
       if (data.job !== undefined) activeJob = data.job;
       updateTopbarPrintBtn();
@@ -622,6 +623,7 @@ export function createPrintUI(ctx) {
 
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
   }
 
   let ctxReqSeq = 0;
@@ -1387,7 +1389,7 @@ export function createPrintUI(ctx) {
           </span>
           <span class="pd-model-sw-wrap"><span class="pd-sw-sm" style="background:${safeCssColor(m.model_hex, '#5a6578')}"></span></span>
           <span class="pd-name-mat"><span title="${esc(m.model_name)}">${esc(String(m.model_name || '').replace(/\([^()]*\.3mf\)\s*$/i, '').trim() || m.model_name)}</span><span class="pd-mat-tag">${esc(m.model_material)}</span></span>
-          <span class="pd-grams-col">${m.needed_g > 0 ? `${m.needed_g}g` : ''}</span>
+          <span class="pd-grams-col">${Number(m.needed_g) > 0 ? `${esc(m.needed_g)}g` : ''}</span>
           <span class="ui-chev-spacer"></span>
         </div>
         ${isOpen ? `
@@ -1431,7 +1433,7 @@ export function createPrintUI(ctx) {
             <span class="pd-sel-chk">${b.key === printCtx.bed_type ? '✓' : ''}</span>
             <img class="pd-hw-img-sm" src="/assets/${esc(b.asset)}" alt="" />
             <span class="pd-name-mat"><span class="pd-spool-nm">${esc(b.label)}</span></span>
-            <span class="pd-grams-col">${b.default_temp_c}°C</span>
+            <span class="pd-grams-col">${esc(b.default_temp_c)}°C</span>
           </button>
         `).join('')}
       </div>
@@ -2261,14 +2263,14 @@ export function createPrintUI(ctx) {
 
     el.innerHTML = `
       <div class="pd-head">
-        <h3>Starting Print · Plate ${j.plate_num || 1}</h3>
+        <h3>Starting Print · Plate ${Number(j.plate_num) || 1}</h3>
         <button class="pd-x" id="pd-close">×</button>
       </div>
       <div class="pd-pipe-card">
         <div class="pd-pipe-prog-track"><div class="pd-pipe-prog-fill" id="pd-pipe-fill"></div></div>
         <div class="pd-pipe-step">${ico(0)}<div><strong>${esc(j.printer_name || 'Printer')} Online &amp; AMS</strong><small>${stepIdx > 0 ? 'Verified' : esc(j.detail || 'Waking…')}</small></div></div>
         <div class="pd-pipe-step">${ico(1)}<div><strong>Slice &amp; Preflight</strong><small>${stepIdx > 1 ? 'Passed' : esc(j.verb)}</small></div></div>
-        ${j.preheat_enabled ? `<div class="pd-pipe-step">${ico(2)}<div><strong>${stepIdx === 2 ? esc(j.verb) : `Bed Preheat (${j.preheat_temp_c}°C · ${j.preheat_duration_min}m)`}</strong><small>${stepIdx === 2 ? esc(j.detail) : 'Chamber soak before start'}</small></div></div>` : ''}
+        ${j.preheat_enabled ? `<div class="pd-pipe-step">${ico(2)}<div><strong>${stepIdx === 2 ? esc(j.verb) : `Bed Preheat (${esc(j.preheat_temp_c)}°C · ${esc(j.preheat_duration_min)}m)`}</strong><small>${stepIdx === 2 ? esc(j.detail) : 'Chamber soak before start'}</small></div></div>` : ''}
         <div class="pd-pipe-step">${ico(3)}<div><strong>Send Print${j.video_mode && j.video_mode !== 'off' ? ' &amp; Video' : ''}</strong><small>Handled on host computer</small></div></div>
       </div>
       <div class="pd-safe-banner">
@@ -2443,6 +2445,8 @@ export function createPrintUI(ctx) {
     },
     onActivePrinterChanged(printer) {
       const nextId = printer?.id || printer?.selected_printer_id || getState()?.selected_printer_id || null;
+      if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
+      ctxReqSeq += 1;
       if (printCtx && nextId && printCtx.printer?.id !== nextId) {
         printCtx = null;
       }

@@ -52,6 +52,147 @@ function fmtEtaClock(remMin) {
   return eta.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
+export function computeDashboardTopoKey({
+  dash = null,
+  printerId = '',
+  pr = {},
+  st = null,
+  active = false,
+  paused = false,
+  multiPrinter = false,
+  hasActivePrint = false,
+  heroMode = 'camera',
+  camFullscreen = false,
+  camSwitching = false,
+  printerOff = false,
+  camAngles = [],
+  selectedCamId = '',
+  sliceColorMode = 'feature',
+  hasNozzleR = false,
+  chamberControllable = false,
+  maintOpen = false,
+  openTempOpt = null,
+  animateTempOpt = null,
+  jogStepMm = 1,
+  busyAction = null,
+  trays = [],
+  amsUnitsList = [],
+  amsSelectUnitKey = null,
+  amsBatchSelected = [],
+  manualPullSlots = null,
+  openDryUnitId = null,
+  dryDraft = {},
+  openDashOpt = null,
+  animateDashOpt = null,
+  autoPowerExpanded = false,
+  ap = {},
+  vid = {},
+  plugAvailable = false,
+  plugBtnMode = 'off',
+  clips = [],
+  amsEditState = null,
+  amsProfilesLoading = false,
+  amsProfiles = [],
+  confirmAction = null,
+  hasErr = false,
+  hms = [],
+  temps = {},
+} = {}) {
+  const stateBucket = !st
+    ? 'loading'
+    : (!st.connected
+      ? (st.plug_state === 'OFF' ? 'off' : 'offline')
+      : (active ? (paused ? 'paused' : 'printing') : (st.state === 'FINISH' ? 'finish' : (st.state === 'FAILED' ? 'failed' : 'idle'))));
+  const camIds = (Array.isArray(camAngles) ? camAngles : []).map((c) => c.id).join(',');
+  const amsDryKey = `${(Array.isArray(amsUnitsList) ? amsUnitsList : []).map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.can_bed_dry ? 1 : 0}|${st?.ams_dry_transport || ''}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
+  const amsStructureKey = `${amsDryKey}|${(Array.isArray(trays) ? trays : []).map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}:${t.in_hotend === true ? 1 : (t.in_hotend === false ? 0 : 'x')}`).join(',')}`;
+  const batchSelKey = `${amsSelectUnitKey || ''}:${[...(amsBatchSelected || [])].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
+  const dryUiKey = `${openDryUnitId ?? ''}:${dryDraft?.temp_c ?? ''}:${dryDraft?.duration_h ?? ''}:${dryDraft?.rotate_tray ? 1 : 0}`;
+  const errSig = hasErr ? `${Number(st?.print_error || 0)}:${(Array.isArray(hms) ? hms : []).map((e) => `${e.code || e.attr || ''}|${e.msg || e.error || ''}`).join(';')}` : '';
+  const bedMetaKey = `${dash?.active_3d?.bed_label || ''}|${dash?.active_3d?.bed_temp_mismatch ? `${dash.active_3d.gcode_bed_temp_c}:${Math.round(dash.active_3d.live_bed_target_c || 0)}` : '0'}`;
+  const clipsSig = (Array.isArray(clips) ? clips : []).slice(0, 6).map((c) => c.clip_id).join(',');
+  const amsEditKey = amsEditState
+    ? [
+      '1',
+      amsEditState.slot || '',
+      amsEditState.material || '',
+      amsEditState.color_hex || '',
+      amsEditState.profile_id || '',
+      amsEditState.profile_name || '',
+      amsEditState.is_rfid ? '1' : '0',
+      amsEditState.search || '',
+      amsProfilesLoading ? '1' : '0',
+      String(Array.isArray(amsProfiles) ? amsProfiles.length : Number(amsProfiles || 0)),
+    ].join(':')
+    : '0';
+  const nozNowNum = temps?.nozzle != null ? Number(temps.nozzle) : 0;
+  const coldExtrudeLocked = nozNowNum < 170;
+  const tempTargetsKey = [
+    Number(temps?.nozzle_target || 0) > 0 ? '1' : '0',
+    Number(temps?.nozzle_right_target || 0) > 0 ? '1' : '0',
+    Number(temps?.bed_target || 0) > 0 ? '1' : '0',
+    Number(temps?.chamber_target || 0) > 0 ? '1' : '0',
+    openTempOpt ? String(Number({
+      nozzle: temps?.nozzle_target,
+      nozzle_right: temps?.nozzle_right_target,
+      bed: temps?.bed_target,
+      chamber: temps?.chamber_target,
+    }[openTempOpt] || 0)) : '',
+  ].join(':');
+  return [
+    dash ? '1' : '0',
+    printerId || '',
+    pr?.name || '',
+    pr?.model || '',
+    multiPrinter ? '1' : '0',
+    stateBucket,
+    hasActivePrint ? '1' : '0',
+    heroMode || '',
+    camFullscreen ? '1' : '0',
+    camSwitching ? '1' : '0',
+    dash?.camera?.available ? '1' : '0',
+    printerOff ? '1' : '0',
+    camIds,
+    selectedCamId || '',
+    Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_gcode) ? '1' : '0',
+    Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_mesh) ? '1' : '0',
+    sliceColorMode,
+    vid?.recording ? '1' : '0',
+    vid?.rendering ? '1' : '0',
+    vid?.mode || '',
+    vid?.ffmpeg_available !== false ? '1' : '0',
+    hasNozzleR ? '1' : '0',
+    chamberControllable ? '1' : '0',
+    maintOpen ? '1' : '0',
+    openTempOpt || '',
+    animateTempOpt || '',
+    jogStepMm,
+    busyAction || '',
+    amsStructureKey,
+    batchSelKey,
+    dryUiKey,
+    openDashOpt || '',
+    animateDashOpt || '',
+    autoPowerExpanded ? '1' : '0',
+    ap?.enabled ? '1' : '0',
+    Number(ap?.delay_min || 60),
+    ap?.armed ? '1' : '0',
+    ap?.on_finish !== false ? '1' : '0',
+    ap?.on_dry !== false ? '1' : '0',
+    ap?.on_failure ? '1' : '0',
+    plugAvailable ? '1' : '0',
+    plugBtnMode,
+    clipsSig,
+    amsEditKey,
+    coldExtrudeLocked ? '1' : '0',
+    String(st?.active_slot || ''),
+    tempTargetsKey,
+    confirmAction ? confirmAction.action : '',
+    errSig,
+    bedMetaKey,
+  ].join('||');
+}
+
 export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
   let openSeq = 0;
@@ -60,8 +201,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let pollTimer = null;
   let powerMonitorTimer = null;
   let powerTransition = null; // null | { target: 'off'|'on', startedAt: number }
-  let snapTimer = null;
-  let camFrameTimer = null;
   let heroMode = 'camera'; // 'camera' | '3d_sliced' | '3d_model'
   let activeCamId = 'liveview';
   let camFullscreen = false;
@@ -97,8 +236,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let openDashOpt = null; // null | 'video' | 'auto_power'
   let animateDashOpt = null;
   let autoPowerExpanded = false;
-  let activeClipUrl = null;
-  let activeClipTitle = null;
   let amsEditState = null;
   let amsProfiles = [];
   let amsProfilesLoading = false;
@@ -232,14 +369,17 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   }
 
   async function ensureActive3DLoaded() {
+    const reqSeq = openSeq;
+    const reqPid = printerId;
     const a3 = dash?.active_3d;
     if (!a3 || !a3.available) return;
     if (heroMode === 'camera') return;
     const view = mountDash3D();
     if (!view) return;
+    const isStale = () => !isOpen || reqSeq !== openSeq || reqPid !== printerId || view._disposed;
     syncDash3DBed(view);
 
-    const targetSig = `${printerId || ''}|${a3.sig || ''}`;
+    const targetSig = `${reqPid || ''}|${a3.sig || ''}`;
     const needReload = loaded3dSig !== targetSig;
     if (needReload && !loading3d) {
       loading3d = true;
@@ -250,8 +390,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         // Load 3D mesh first (fast) if available
         if (a3.has_mesh && a3.mesh_url && a3.mesh_part_base) {
           const metaRes = await fetch(a3.mesh_url, { cache: 'no-store' });
+          if (isStale()) return;
           if (metaRes.ok) {
             const meta = await metaRes.json();
+            if (isStale()) return;
             const pr = dash?.printer;
             if (pr) {
               if (Array.isArray(pr.bed_mm) && pr.bed_mm.length >= 2) meta.bed_mm = pr.bed_mm;
@@ -264,6 +406,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               return r.arrayBuffer();
             };
             await view.loadAssembly(meta, null, null, fetchPart);
+            if (isStale()) return;
             syncDash3DBed(view);
             loaded3dHasMesh = true;
             if (heroMode === '3d_model') {
@@ -275,23 +418,28 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         // Load 3D sliced toolpaths if available
         if (a3.has_gcode && a3.slice_url) {
           const sRes = await fetch(a3.slice_url, { cache: 'no-store' });
+          if (isStale()) return;
           if (sRes.ok) {
             const sBuf = await sRes.arrayBuffer();
+            if (isStale()) return;
             syncDash3DBed(view);
             view.loadSlice3D(sBuf);
             loaded3dHasSlice = true;
           }
         }
+        if (isStale()) return;
         loaded3dSig = targetSig;
         view.fitCamera('iso', false);
       } catch (e) {
-        toast(`3D preview load error: ${e.message}`, 3000);
+        if (!isStale()) toast(`3D preview load error: ${e.message}`, 3000);
       } finally {
-        loading3d = false;
+        if (reqSeq === openSeq && reqPid === printerId) {
+          loading3d = false;
+        }
       }
     }
 
-    if (view) {
+    if (view && !isStale()) {
       syncDash3DBed(view);
       const mode = (heroMode === '3d_sliced' && loaded3dHasSlice) ? 'sliced' : 'model';
       view.setView3DMode(mode);
@@ -337,10 +485,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       v.setAttribute('muted', '');
       v.addEventListener('webkitendfullscreen', () => {
         camFullscreen = false;
+        disposeNativeFullscreenVideo();
       });
       const onFsChange = () => {
         const isFs = (document.fullscreenElement === v || document.webkitFullscreenElement === v);
         v.controls = isFs;
+        if (!isFs) disposeNativeFullscreenVideo();
       };
       v.addEventListener('fullscreenchange', onFsChange);
       v.addEventListener('webkitfullscreenchange', onFsChange);
@@ -381,8 +531,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       camAbort = null;
     }
     camStreamUrlActive = null;
+    disposeNativeFullscreenVideo();
     if (clearCanvas) {
-      disposeNativeFullscreenVideo();
       if (camCanvasEl) {
         const ctx = camCanvasEl.getContext('2d');
         if (ctx) ctx.clearRect(0, 0, camCanvasEl.width, camCanvasEl.height);
@@ -438,7 +588,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
     }
     if (drawn) {
-      ensureNativeFullscreenVideo();
       if (!camLoaded) {
         camLoaded = true;
         canvas.classList.add('loaded');
@@ -519,10 +668,21 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             $('db-cam-fallback')?.classList.remove('hidden');
           }
         }
+        if (ac.signal.aborted) break;
         const elapsed = performance.now() - t0;
         const delayMs = consecutiveErrs > 0 ? Math.min(2500, 600 * consecutiveErrs) : Math.max(180, 650 - elapsed);
         await new Promise((resolve) => {
-          camRetryTimer = setTimeout(() => { camRetryTimer = null; resolve(); }, delayMs);
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
+            ac.signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          if (ac.signal.aborted) { finish(); return; }
+          ac.signal.addEventListener('abort', finish, { once: true });
+          camRetryTimer = setTimeout(finish, delayMs);
         });
       }
       if (camAbort === ac) {
@@ -530,15 +690,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         camStreamUrlActive = null;
       }
     })();
-  }
-
-  function stopSnapPoll() {
-    if (snapTimer) { clearInterval(snapTimer); snapTimer = null; }
-  }
-
-  function startSnapPollIfNeeded() {
-    // Double-buffered fetch stream handles live frames directly without progressive flashes
-    stopSnapPoll();
   }
 
   // ==================== DATA POLLING & LIFECYCLE ====================
@@ -615,10 +766,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     }, 3000);
   }
 
-  function stopCamFrameWatch() {
-    if (camFrameTimer) { clearInterval(camFrameTimer); camFrameTimer = null; }
-  }
-
   // Reconnect double-buffered MJPEG camera cleanly when returning from iOS background / app switch
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -632,8 +779,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     stopPowerMonitor();
-    stopSnapPoll();
-    stopCamFrameWatch();
     stopCameraStream({ clearCanvas: false });
   }
 
@@ -642,9 +787,15 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (switchingPrinter) {
       dash = null;
       activeCamId = 'liveview';
+      if (dashView) {
+        try { dashView.dispose?.(); } catch (_) {}
+        dashView = null;
+      }
       loaded3dSig = null;
       loaded3dHasSlice = false;
       loaded3dHasMesh = false;
+      loading3d = false;
+      busyAction = null;
     }
     if (prId) printerId = prId;
     openSeq += 1;
@@ -659,10 +810,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     amsBatchSelected = new Set();
     manualPullSlots = null;
     camSwitching = false;
-    activeClipUrl = null;
-    activeClipTitle = null;
     amsEditState = null;
     amsProfilesLoading = false;
+    loading3d = false;
     stopCameraStream({ clearCanvas: true });
     powerTransition = null;
     stopPowerMonitor();
@@ -767,6 +917,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
   async function runControl(action, payload = {}, label = '') {
     if (busyAction) return;
+    const reqSeq = openSeq;
+    const reqPid = printerId;
     busyAction = action;
     confirmAction = null;
     if (action === 'plug') {
@@ -774,7 +926,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     }
     render();
     try {
-      const res = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/control`, { action, ...payload });
+      const res = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/control`, { action, ...payload });
+      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (label) toast(label, 2200);
       if (dash && res?.status) {
         dash.status = res.status;
@@ -784,36 +937,47 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
       await refreshDashboard({ silent: true });
     } catch (e) {
+      if (reqSeq !== openSeq || reqPid !== printerId) return;
       if (action === 'plug') {
         powerTransition = null;
         stopPowerMonitor();
       }
       toast(`${action} failed: ${e.message}`, 3500);
     } finally {
-      busyAction = null;
-      render();
+      if (reqSeq === openSeq && reqPid === printerId) {
+        busyAction = null;
+        render();
+      }
     }
   }
 
   async function updateAutoPower(patch, msg = '') {
+    const reqSeq = openSeq;
+    const reqPid = printerId;
     try {
-      const r = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/auto-power`, patch);
+      const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/auto-power`, patch);
+      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (dash && r.auto_power) dash.auto_power = r.auto_power;
       if (msg) toast(msg, 2200);
       render();
     } catch (e) {
+      if (reqSeq !== openSeq || reqPid !== printerId) return;
       toast(`Auto power-off error: ${e.message}`, 3500);
     }
   }
 
   async function updateVideoMode(mode) {
+    const reqSeq = openSeq;
+    const reqPid = printerId;
     try {
-      const r = await apiPost(`/api/printers/${encodeURIComponent(printerId)}/video/config`, { mode });
+      const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/video/config`, { mode });
+      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (dash && r.video) dash.video = r.video;
       const labels = { hifps: 'Recording all prints', hifps_fail: 'Recording failures only', off: 'Video recording off' };
       toast(labels[mode] || mode, 2000);
       render();
     } catch (e) {
+      if (reqSeq !== openSeq || reqPid !== printerId) return;
       toast(`Video config error: ${e.message}`, 3500);
     }
   }
@@ -971,68 +1135,52 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const plugAvailable = Boolean(pr.has_smart_plug || st?.plug_state);
     const plugBtnMode = powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off');
     const printerOff = Boolean(!st?.connected && st?.plug_state === 'OFF');
-    const stateBucket = !st
-      ? 'loading'
-      : (!st.connected
-        ? (st.plug_state === 'OFF' ? 'off' : 'offline')
-        : (active ? (paused ? 'paused' : 'printing') : (st.state === 'FINISH' ? 'finish' : (st.state === 'FAILED' ? 'failed' : 'idle'))));
-    const camIds = camAngles.map((c) => c.id).join(',');
-    const amsDryKey = `${amsUnitsList.map((u) => `${u.id}:${u.can_dry ? 1 : 0}:${u.dry_time > 0 ? fmtMinutes(u.dry_time) : 0}`).join(',')}|${st?.drying ? 1 : 0}|${st?.can_bed_dry ? 1 : 0}|${st?.ams_dry_transport || ''}|${st?.ams_cached ? 1 : 0}|${st?.ams_scanning ? 1 : 0}`;
-    const amsStructureKey = `${amsDryKey}|${trays.map((t) => `${t.slot}:${t.is_rfid ? 1 : 0}:${t.in_hotend === true ? 1 : (t.in_hotend === false ? 0 : 'x')}`).join(',')}`;
-    const batchSelKey = `${amsSelectUnitKey || ''}:${[...amsBatchSelected].sort().join(',')}:${(manualPullSlots || []).join(',')}`;
-    const dryUiKey = `${openDryUnitId ?? ''}:${dryDraft.temp_c}:${dryDraft.duration_h}:${dryDraft.rotate_tray ? 1 : 0}`;
-    const errSig = hasErr ? `${Number(st?.print_error || 0)}:${hms.map((e) => `${e.code || e.attr || ''}|${e.msg || e.error || ''}`).join(';')}` : '';
-    const bedMetaKey = `${dash?.active_3d?.bed_label || ''}|${dash?.active_3d?.bed_temp_mismatch ? `${dash.active_3d.gcode_bed_temp_c}:${Math.round(dash.active_3d.live_bed_target_c || 0)}` : '0'}`;
-    const clipsSig = clips.slice(0, 6).map((c) => c.clip_id).join(',');
-    const renderTopoKey = [
-      dash ? '1' : '0',
+    const renderTopoKey = computeDashboardTopoKey({
+      dash,
       printerId,
-      pr.name || '',
-      pr.model || '',
-      multiPrinter ? '1' : '0',
-      stateBucket,
-      hasActivePrint ? '1' : '0',
+      pr,
+      st,
+      active,
+      paused,
+      multiPrinter,
+      hasActivePrint,
       heroMode,
-      camFullscreen ? '1' : '0',
-      camSwitching ? '1' : '0',
-      dash?.camera?.available ? '1' : '0',
-      printerOff ? '1' : '0',
-      camIds,
-      selectedCameraEntry().id || '',
-      Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_gcode) ? '1' : '0',
-      Boolean(active && dash?.active_3d?.available && dash?.active_3d?.has_mesh) ? '1' : '0',
+      camFullscreen,
+      camSwitching,
+      printerOff,
+      camAngles,
+      selectedCamId: selectedCameraEntry().id || '',
       sliceColorMode,
-      vid.recording ? '1' : '0',
-      vid.rendering ? '1' : '0',
-      vid.mode || '',
-      vid.ffmpeg_available !== false ? '1' : '0',
-      hasNozzleR ? '1' : '0',
-      chamberControllable ? '1' : '0',
-      maintOpen ? '1' : '0',
-      openTempOpt || '',
-      animateTempOpt || '',
+      hasNozzleR,
+      chamberControllable,
+      maintOpen,
+      openTempOpt,
+      animateTempOpt,
       jogStepMm,
-      busyAction || '',
-      amsStructureKey,
-      batchSelKey,
-      dryUiKey,
-      openDashOpt || '',
-      animateDashOpt || '',
-      autoPowerExpanded ? '1' : '0',
-      ap.enabled ? '1' : '0',
-      Number(ap.delay_min || 60),
-      ap.armed ? '1' : '0',
-      ap.on_finish !== false ? '1' : '0',
-      ap.on_dry !== false ? '1' : '0',
-      ap.on_failure ? '1' : '0',
-      plugAvailable ? '1' : '0',
+      busyAction,
+      trays,
+      amsUnitsList,
+      amsSelectUnitKey,
+      amsBatchSelected,
+      manualPullSlots,
+      openDryUnitId,
+      dryDraft,
+      openDashOpt,
+      animateDashOpt,
+      autoPowerExpanded,
+      ap,
+      vid,
+      plugAvailable,
       plugBtnMode,
-      clipsSig,
-      amsEditState ? '1' : '0',
-      confirmAction ? confirmAction.action : '',
-      errSig,
-      bedMetaKey,
-    ].join('||');
+      clips,
+      amsEditState,
+      amsProfilesLoading,
+      amsProfiles,
+      confirmAction,
+      hasErr,
+      hms,
+      temps,
+    });
 
     const renderWifiMeterHtml = (wifiSignal) => {
       if (!wifiSignal) return '';
@@ -1142,6 +1290,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
       setText('temp-opt-bed', formatTempTileSummary(temps.bed, temps.bed_target));
       setText('temp-opt-chamber', formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }));
+      const liveNozNum = temps.nozzle != null ? Number(temps.nozzle) : 0;
+      const liveColdLocked = liveNozNum < 170;
+      setText('cold-note-txt', `Nozzle ${Math.round(liveNozNum)}°C — heat to ≥170°C to extrude or retract`);
+      el.querySelectorAll('[data-extrude]').forEach((btn) => {
+        btn.disabled = Boolean(active || busyAction || liveColdLocked);
+      });
       for (const ch of ['part', 'aux', 'chamber']) {
         const pctVal = Math.round(Number(fans[ch] || 0));
         setText(`fan-${ch}-pct`, `${pctVal}%`);
@@ -1271,13 +1425,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 ? `Active · ${fmtMinutes(unit.dry_time)} remaining · ${unit.temp != null ? `${Math.round(unit.temp)}°C` : ''}${unit.humidity_pct != null ? ` · ${Math.round(unit.humidity_pct)}% RH` : ''}`
                 : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}`}</small>
             </div>
-            <button type="button" class="db-dry-close" data-dry-toggle="${unit.id}" aria-label="Close dryer panel">✕</button>
+            <button type="button" class="db-dry-close" data-dry-toggle="${Number(unit.id)}" aria-label="Close dryer panel">✕</button>
           </div>
           <div class="pg-chips db-dry-presets">
             ${availPresets.map((p) => `
               <button type="button" class="pg-chip ${curTemp === Number(p.temp_c) && curHrs === Number(p.duration_h) ? 'on' : ''}"
-                      data-dry-preset="${p.temp_c}:${p.duration_h}">
-                ${esc(p.label)} ${p.temp_c}°·${p.duration_h}h
+                      data-dry-preset="${Number(p.temp_c)}:${Number(p.duration_h)}">
+                ${esc(p.label)} ${Number(p.temp_c)}°·${Number(p.duration_h)}h
               </button>
             `).join('')}
           </div>
@@ -1299,9 +1453,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           </div>
           <div class="db-dry-actions">
             ${isDryingNow ? `
-              <button type="button" class="db-btn db-btn-danger" data-dry-stop="${unit.id}" ${busyAction ? 'disabled' : ''}>Stop Drying</button>
+              <button type="button" class="db-btn db-btn-danger" data-dry-stop="${Number(unit.id)}" ${busyAction ? 'disabled' : ''}>Stop Drying</button>
             ` : ''}
-            <button type="button" class="db-btn db-btn-primary" data-dry-start="${unit.id}" ${busyAction || active ? 'disabled' : ''}>
+            <button type="button" class="db-btn db-btn-primary" data-dry-start="${Number(unit.id)}" ${busyAction || active ? 'disabled' : ''}>
               ${isDryingNow ? 'Update Dryer' : `Start Drying (${curTemp}°C · ${curHrs}h)`}
             </button>
           </div>
@@ -1326,8 +1480,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           <div class="pg-chips db-dry-presets">
             ${availPresets.map((p) => `
               <button type="button" class="pg-chip ${curTemp === Number(p.temp_c) && curHrs === Number(p.duration_h) ? 'on' : ''}"
-                      data-dry-preset="${p.temp_c}:${p.duration_h}">
-                ${esc(p.label)} ${p.temp_c}°·${p.duration_h}h
+                      data-dry-preset="${Number(p.temp_c)}:${Number(p.duration_h)}">
+                ${esc(p.label)} ${Number(p.temp_c)}°·${Number(p.duration_h)}h
               </button>
             `).join('')}
           </div>
@@ -1404,7 +1558,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               <div class="db-ams-unit-hdr-row">
                 <div class="db-ams-unit-hdr-left">
                   <span class="db-ams-unit-hdr">${esc(primaryUnit ? amsUnitLabel(primaryUnit) : grp.label)}</span>
-                  ${primaryUnit ? `<span class="db-ams-unit-meta" data-db-live="ams-unit-meta-${primaryUnit.id}">${esc(metaBits.join(' · '))}</span>` : ''}
+                  ${primaryUnit ? `<span class="db-ams-unit-meta" data-db-live="ams-unit-meta-${esc(primaryUnit.id)}">${esc(metaBits.join(' · '))}</span>` : ''}
                   ${grpIdx === 0 && st?.ams_cached ? '<span class="db-muted">Cached</span>' : ''}
                 </div>
                 <div class="db-ams-unit-acts">
@@ -1414,7 +1568,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                     const lbl = dryUnits.length > 1
                       ? `${du.id >= 128 ? `HT${du.id - 127}` : `U${du.id + 1}`} ${isDrying ? fmtMinutes(du.dry_time) : 'Dry'}`
                       : (isDrying ? `Drying · ${fmtMinutes(du.dry_time)}` : 'Dry');
-                    return `<button type="button" class="db-chip-act ${isDrying ? 'drying' : ''} ${isOpenDry ? 'open' : ''}" data-dry-toggle="${du.id}">${esc(lbl)}</button>`;
+                    return `<button type="button" class="db-chip-act ${isDrying ? 'drying' : ''} ${isOpenDry ? 'open' : ''}" data-dry-toggle="${Number(du.id)}">${esc(lbl)}</button>`;
                   }).join('') : ''}
                   ${st?.connected && !active && isRackGrp ? `
                     <button type="button" class="db-chip-act ${inThisBatch ? 'open' : ''}" data-batch-select="${esc(grp.key)}">${inThisBatch ? 'Done' : 'Select'}</button>
@@ -1579,7 +1733,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                     <div class="db-prog-stage">
                       <span data-db-live="prog-stage-lbl">${esc(sm.label)}</span>${dash?.active_3d?.bed_label
                         ? (dash.active_3d.bed_temp_mismatch
-                          ? ` · <span class="db-warn-txt">⚠ ${esc(dash.active_3d.bed_label)} (${dash.active_3d.gcode_bed_temp_c}°C ≠ ${Math.round(dash.active_3d.live_bed_target_c)}°C)</span>`
+                          ? ` · <span class="db-warn-txt">⚠ ${esc(dash.active_3d.bed_label)} (${esc(dash.active_3d.gcode_bed_temp_c)}°C ≠ ${Math.round(Number(dash.active_3d.live_bed_target_c) || 0)}°C)</span>`
                           : ` · ${esc(dash.active_3d.bed_label)}`)
                         : ''}<span data-db-live="prog-slot" class="${active && st?.active_slot ? '' : 'hidden'}">${active && st?.active_slot ? ` · Slot ${esc(st.active_slot)}` : ''}</span>
                     </div>
@@ -1764,7 +1918,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                   <!-- Temperatures (reuses shared row-expanding options_grid pattern + custom typed °C input) -->
                   <div class="db-maint-sec">
                     <div class="db-maint-subhdr">
-                      <span>Temperatures${(pr.capabilities?.nozzle_count || 1) > 2 ? ` · ${pr.capabilities.nozzle_count}-Tool Rack` : ''}</span>
+                      <span>Temperatures${(Number(pr.capabilities?.nozzle_count) || 1) > 2 ? ` · ${Number(pr.capabilities.nozzle_count)}-Tool Rack` : ''}</span>
                       ${st?.connected ? '<span class="db-sec-hint">Tap to set</span>' : ''}
                     </div>
                     ${renderOptionsGridHtml({
@@ -1820,7 +1974,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                       </div>
                       ${coldExtrudeLocked && !active ? `
                         <div class="db-cold-note">
-                          <span>Nozzle ${Math.round(nozNowNum)}°C — heat to ≥170°C to extrude or retract</span>
+                          <span data-db-live="cold-note-txt">Nozzle ${Math.round(nozNowNum)}°C — heat to ≥170°C to extrude or retract</span>
                           <button type="button" class="db-link-btn" data-set-temp="nozzle:220">Heat 220°C</button>
                         </div>
                       ` : ''}
@@ -1934,8 +2088,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   function wireEvents() {
     const el = root();
     if (!el) return;
-
-    stopCamFrameWatch();
 
     const slider = $('db-3d-layer-slider');
     if (slider) {
@@ -2281,32 +2433,37 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const cid = btn.dataset.clipId;
           close();
           onOpenHistory({ printerId, clipId: cid });
-          return;
         }
-        activeClipUrl = btn.dataset.clipUrl;
-        activeClipTitle = btn.dataset.clipTitle;
-        render();
       });
     });
 
     el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        const reqSeq = openSeq;
+        const reqPid = printerId;
         const slot = btn.dataset.dbEditSlot;
         const slotUp = String(slot || '').toUpperCase();
         const tr = (slotUp === 'EXT' && dash?.status?.ext_tray)
           ? dash.status.ext_tray
           : ((dash?.status?.trays || []).find((x) => String(x.slot || '').toUpperCase() === slotUp)
             || { slot, material: 'PLA', color_hex: '#5A6578', name: slot });
-        amsEditState = createAmsEditState(tr, slot);
+        const editRef = createAmsEditState(tr, slot);
+        amsEditState = editRef;
         amsProfilesLoading = true;
         render();
         try {
-          amsProfiles = await loadFilamentProfiles(amsEditState.material);
+          const loaded = await loadFilamentProfiles(editRef.material);
+          if (!isOpen || reqSeq !== openSeq || reqPid !== printerId || amsEditState !== editRef) return;
+          amsProfiles = loaded;
         } catch (err) {
-          toast(`Failed loading profiles: ${err.message}`, 2800);
+          if (reqSeq === openSeq && reqPid === printerId) {
+            toast(`Failed loading profiles: ${err.message}`, 2800);
+          }
         } finally {
-          amsProfilesLoading = false;
-          if (amsEditState) render();
+          if (reqSeq === openSeq && reqPid === printerId && amsEditState === editRef) {
+            amsProfilesLoading = false;
+            render();
+          }
         }
       });
     });
@@ -2404,10 +2561,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           updateAutoPower({ cancel_countdown: true }, 'Auto power-off countdown cancelled');
         } else if (a === 'toggle-ap-rules') {
           autoPowerExpanded = !autoPowerExpanded;
-          render();
-        } else if (a === 'close-clip') {
-          activeClipUrl = null;
-          activeClipTitle = null;
           render();
         } else if (a === 'cancel-confirm') {
           confirmAction = null;

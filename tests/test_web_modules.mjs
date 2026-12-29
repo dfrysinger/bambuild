@@ -736,10 +736,14 @@ import {
 {
   const repoWebDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
   const threeVendorUrl = pathToFileURL(path.join(repoWebDir, 'vendor', 'three.module.min.js')).href;
+  const gltfVendorUrl = pathToFileURL(path.join(repoWebDir, 'vendor', 'loaders', 'GLTFLoader.js')).href;
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === 'three') {
         return { url: threeVendorUrl, shortCircuit: true };
+      }
+      if (specifier === 'three/addons/loaders/GLTFLoader.js') {
+        return { url: gltfVendorUrl, shortCircuit: true };
       }
       return nextResolve(specifier, context);
     },
@@ -1820,6 +1824,284 @@ import {
     assert.equal(evCanvasWheel.defaultPrevented, false, 'Canvas wheel must pass through to viewport_input.js');
   } finally {
     globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+
+  // 23b. Slice S2: diagonal thumb-jitter scroll tolerance on single-axis scrollers & .db-subsheet containment
+  {
+    // Vertical-only scroller: diagonal dx=4, dy=3 (absX > absY) must still consume scroll when scrolling down in bounds
+    scrollBody.scrollTop = 0;
+    assert.equal(canAncestorConsumeScroll(row, null, 4, 3, styleOf), true, 'Vertical-only scroller must tolerate diagonal dx=4, dy=3 downward scroll');
+    assert.equal(canAncestorConsumeScroll(row, null, 4, -3, styleOf), false, 'Vertical-only scroller at top must still block diagonal upward overscroll');
+    assert.equal(canAncestorConsumeScroll(row, null, 10, 0, styleOf), false, 'Vertical-only scroller must still block pure horizontal swipe');
+
+    // Horizontal-only scroller: diagonal dx=3, dy=4 (absY > absX) must still consume scroll when scrolling right in bounds
+    tabsBar.scrollLeft = 0;
+    assert.equal(canAncestorConsumeScroll(tabBtn, null, 3, 4, styleOf), true, 'Horizontal-only scroller must tolerate diagonal dx=3, dy=4 rightward scroll');
+    assert.equal(canAncestorConsumeScroll(tabBtn, null, -3, 4, styleOf), false, 'Horizontal-only scroller at left edge must still block diagonal leftward overscroll');
+
+    // Nested .db-subsheet inside .db-scroll: overscroll at top of #db-ams-editor stops at .db-subsheet and never chains into .db-scroll
+    const dbScroll = makeNode({ overflowY: 'auto', scrollTop: 150, clientHeight: 500, scrollHeight: 1400 });
+    const dbSubsheet = makeNode({
+      parent: dbScroll,
+      matches: '.db-subsheet',
+      overflowY: 'auto',
+      scrollTop: 0,
+      clientHeight: 300,
+      scrollHeight: 600,
+    });
+    const amsRow = makeNode({ parent: dbSubsheet });
+    assert.equal(canAncestorConsumeScroll(amsRow, null, 0, -12, styleOf), false, 'Overscroll inside .db-subsheet must not chain into .db-scroll');
+    assert.equal(canAncestorConsumeScroll(amsRow, null, 0, 12, styleOf), true, 'In-bounds downward scroll inside .db-subsheet must be allowed');
+  }
+}
+
+// 24. Slice S2: computeDashboardTopoKey (AMS editor state, <170C cold-extrude threshold, active_slot, nozzle_target)
+{
+  const { computeDashboardTopoKey } = await import('../workspace/web/dashboard_ui.js');
+  const baseArgs = () => ({
+    dash: { printer: { name: 'P1S', model: 'P1S' }, status: { connected: true, state: 'IDLE', active_slot: 'A1' } },
+    printerId: 'p1s-default',
+    pr: { name: 'P1S', model: 'P1S' },
+    st: { connected: true, state: 'IDLE', active_slot: 'A1' },
+    active: false,
+    paused: false,
+    maintOpen: true,
+    temps: { nozzle: 25, nozzle_target: 0, bed: 24, bed_target: 0 },
+    amsEditState: null,
+    amsProfilesLoading: false,
+    amsProfiles: [],
+  });
+
+  // 24a. AMS slot editor loading -> loaded, material, color, profile_id, search changes must all change topo key
+  const kClosed = computeDashboardTopoKey(baseArgs());
+  const kLoading = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PLA', color_hex: '#112233', profile_id: '', profile_name: '', is_rfid: false, search: '' },
+    amsProfilesLoading: true,
+    amsProfiles: [],
+  });
+  const kLoaded = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PLA', color_hex: '#112233', profile_id: '', profile_name: '', is_rfid: false, search: '' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'p1' }, { id: 'p2' }],
+  });
+  const kMatChanged = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PETG', color_hex: '#112233', profile_id: '', profile_name: '', is_rfid: false, search: '' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'p1' }, { id: 'p2' }],
+  });
+  const kColorChanged = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PETG', color_hex: '#FF0000', profile_id: '', profile_name: '', is_rfid: false, search: '' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'p1' }, { id: 'p2' }],
+  });
+  const kProfChanged = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PETG', color_hex: '#FF0000', profile_id: 'p2', profile_name: 'Bambu PETG', is_rfid: false, search: '' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'p1' }, { id: 'p2' }],
+  });
+  const kSearchChanged = computeDashboardTopoKey({
+    ...baseArgs(),
+    amsEditState: { slot: 'A1', material: 'PETG', color_hex: '#FF0000', profile_id: 'p2', profile_name: 'Bambu PETG', is_rfid: false, search: 'matte' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'p1' }, { id: 'p2' }],
+  });
+  assert.notEqual(kClosed, kLoading);
+  assert.notEqual(kLoading, kLoaded, 'Finishing profile load must bust dashboard topo key');
+  assert.notEqual(kLoaded, kMatChanged, 'Changing AMS material chip must bust dashboard topo key');
+  assert.notEqual(kMatChanged, kColorChanged, 'Changing AMS swatch color must bust dashboard topo key');
+  assert.notEqual(kColorChanged, kProfChanged, 'Selecting AMS profile must bust dashboard topo key');
+  assert.notEqual(kProfChanged, kSearchChanged, 'Changing AMS search must bust dashboard topo key');
+
+  // 24b. Cold-extrude <170C threshold, active_slot, and nozzle_target > 0
+  const kCold25 = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 25, nozzle_target: 0 } });
+  const kCold169 = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 169.4, nozzle_target: 0 } });
+  const kHot170 = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 170, nozzle_target: 0 } });
+  const kHeating = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 25, nozzle_target: 220 } });
+  const kSlotB2 = computeDashboardTopoKey({ ...baseArgs(), st: { connected: true, state: 'IDLE', active_slot: 'B2' } });
+  assert.equal(kCold25, kCold169, 'Temperatures below 170C stay on fast incremental patch path');
+  assert.notEqual(kCold169, kHot170, 'Crossing 170C cold-extrude guard must change topo key');
+  assert.notEqual(kCold25, kHeating, 'Enabling nozzle target temp must change topo key');
+  assert.notEqual(kCold25, kSlotB2, 'Changing active_slot must change topo key');
+}
+
+// 25. Slice S2: sse_sync.js applyRemoteFocus invokes real printUI openDrawer / closeDrawer
+{
+  const { createSseSyncController } = await import('../workspace/web/sse_sync.js');
+  const calls = [];
+  const fakePrintUI = {
+    openDrawer: () => calls.push('print.openDrawer'),
+    closeDrawer: () => calls.push('print.closeDrawer'),
+  };
+  const fakeDashUI = { close: () => calls.push('dash.close'), open: () => calls.push('dash.open') };
+  const fakeHistUI = { close: () => calls.push('hist.close'), open: () => calls.push('hist.open') };
+  const fakeProjUI = { close: () => calls.push('proj.close'), open: () => calls.push('proj.open') };
+  const ctrl = createSseSyncController({
+    $: () => null,
+    getState: () => ({}),
+    getPlateSwitchPending: () => false,
+    getSliceMeta: () => null,
+    setSliceMeta: () => {},
+    getAsmMeta: () => null,
+    getPrintMeta: () => null,
+    asmView: {},
+    printView: {},
+    active3DView: () => ({}),
+    getScrubbers: () => ({}),
+    getFilamentStudio: () => ({}),
+    getPlatesUI: () => ({}),
+    getPrintUI: () => fakePrintUI,
+    getProjectDetailsUI: () => fakeProjUI,
+    getDashboardUI: () => fakeDashUI,
+    getHistoryUI: () => fakeHistUI,
+    setHudHidden: () => {},
+    closePinPopover: () => calls.push('pin.close'),
+    openPinPopover: () => {},
+    setRightPanelTab: () => {},
+    isMobileViewport: () => false,
+    setMobDrawer: () => {},
+    setPlateView: async () => {},
+    setSliceColorMode: () => {},
+    updateSliceLegend: () => {},
+    renderFindingList: () => {},
+    setSeamsVisible: () => {},
+    onLoaded: () => {},
+    onRemoteState: () => {},
+  });
+
+  await ctrl.applyRemoteFocus({ panel: 'print_dialog', seq: 1 }, {});
+  assert.deepEqual(calls, ['print.openDrawer'], 'panel: print_dialog must invoke printUI.openDrawer()');
+
+  calls.length = 0;
+  await ctrl.applyRemoteFocus({ panel: 'close', seq: 2 }, {});
+  assert.ok(calls.includes('print.closeDrawer'), 'panel: close must invoke printUI.closeDrawer()');
+  assert.ok(calls.includes('dash.close') && calls.includes('hist.close') && calls.includes('proj.close') && calls.includes('pin.close'));
+}
+
+// 26. Slice S2: settings_ui.js computeSettingsProjectSig changes when slicer_engine changes
+{
+  const sigBambu = computeSettingsProjectSig({
+    assembly_project_id: 'proj-eng',
+    selected_printer_id: 'p1s-default',
+    slicer_engine: 'bambu_studio',
+  });
+  const sigOrca = computeSettingsProjectSig({
+    assembly_project_id: 'proj-eng',
+    selected_printer_id: 'p1s-default',
+    slicer_engine: 'orcaslicer',
+  });
+  assert.notEqual(sigBambu, sigOrca, 'computeSettingsProjectSig must change when slicer_engine switches');
+}
+
+// 27. Slice S2: AssemblyView._disposeMaterial & dispose() free overlays, origMat, CanvasTextures, and _resetViewportNav
+{
+  const { AssemblyView } = await import('../workspace/web/assembly_view.js');
+  const disposed = [];
+  const track = (name, extra = {}) => ({
+    dispose() { disposed.push(name); },
+    ...extra,
+  });
+
+  // 27a. _disposeMaterial disposes map/alphaMap/emissiveMap, skips shared textures and envMap
+  const mat = track('mat', {
+    map: track('mapTex'),
+    alphaMap: track('alphaTex'),
+    emissiveMap: track('emissiveTex', { userData: { shared: true } }),
+    envMap: track('envTex'),
+  });
+  AssemblyView.prototype._disposeMaterial(mat);
+  assert.deepEqual(disposed, ['mapTex', 'alphaTex', 'mat']);
+
+  // 27b. dispose() calls _resetViewportNav before clearing it, and disposes wire/health overlays, origMat, & badge cache
+  disposed.length = 0;
+  let navResetCalled = false;
+  const fakeMeshMat = track('meshMat');
+  const fakeOrigMat = track('origMat', { map: track('origMap') });
+  const fakeView = {
+    _disposeMaterial: AssemblyView.prototype._disposeMaterial,
+    _disposeObject3D: AssemblyView.prototype._disposeObject3D,
+    _resetViewportNav() { navResetCalled = true; },
+    _measureDistBadgeCache: { text: '12.34 mm', tex: track('badgeTex'), aspect: 2.5 },
+    partMeshes: new Map([
+      ['p1', {
+        mesh: { geometry: track('meshGeo'), material: fakeMeshMat },
+        origMat: fakeOrigMat,
+        edgesGeo: track('edgesGeo'),
+        wireOverlay: { geometry: track('wireGeo') },
+        healthFaceOverlay: { geometry: track('healthFaceGeo') },
+        healthCreaseOverlay: { geometry: track('healthCreaseGeo') },
+        healthDefectOverlay: { geometry: track('healthDefectGeo') },
+      }],
+    ]),
+  };
+  AssemblyView.prototype.dispose.call(fakeView);
+  assert.equal(navResetCalled, true, 'dispose() must invoke _resetViewportNav() before nulling it');
+  assert.equal(fakeView._resetViewportNav, null);
+  assert.equal(fakeView._measureDistBadgeCache, null);
+  for (const name of ['wireGeo', 'healthFaceGeo', 'healthCreaseGeo', 'healthDefectGeo', 'meshGeo', 'meshMat', 'origMap', 'origMat', 'edgesGeo', 'badgeTex']) {
+    assert.ok(disposed.includes(name), `Expected dispose() to dispose ${name}, got: ${JSON.stringify(disposed)}`);
+  }
+
+  // 27c. _rebuildMeasureLine caches the formatted distance CanvasTexture when distMm.toFixed(2) is unchanged
+  const THREE = await import('three');
+  let canvasCreates = 0;
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      if (tag === 'canvas') canvasCreates += 1;
+      return {
+        width: 0,
+        height: 0,
+        getContext() {
+          return {
+            font: '',
+            measureText: (t) => ({ width: t.length * 16 }),
+            beginPath() {},
+            moveTo() {},
+            lineTo() {},
+            quadraticCurveTo() {},
+            closePath() {},
+            fill() {},
+            stroke() {},
+            fillText() {},
+          };
+        },
+      };
+    },
+  };
+  try {
+    const fakeMeasureView = {
+      _measureLineGroup: new THREE.Group(),
+      _measureState: {
+        A: { pointWorld: new THREE.Vector3(0, 0, 0), pointCad: [0, 0, 0], overModel: true },
+        B: { pointWorld: new THREE.Vector3(10, 0, 0), pointCad: [10, 0, 0], overModel: true },
+      },
+      _disposeGroupChildren: AssemblyView.prototype._disposeGroupChildren,
+      _rebuildMeasureLine: AssemblyView.prototype._rebuildMeasureLine,
+      _updateMeasureScales() {},
+    };
+    fakeMeasureView._rebuildMeasureLine();
+    assert.equal(canvasCreates, 1, 'First measure line build should create 1 distance badge canvas');
+    const firstTex = fakeMeasureView._measureDistBadgeCache.tex;
+    // Rebuild with identical distance (10.00 mm) at shifted world coords -> must reuse cached texture without creating a new canvas
+    fakeMeasureView._measureState.A.pointWorld.set(1, 0, 0);
+    fakeMeasureView._measureState.B.pointWorld.set(11, 0, 0);
+    fakeMeasureView._rebuildMeasureLine();
+    assert.equal(canvasCreates, 1, 'Unchanged formatted distance must reuse cached CanvasTexture');
+    assert.equal(fakeMeasureView._measureDistBadgeCache.tex, firstTex);
+    // Change distance -> creates a new CanvasTexture
+    fakeMeasureView._measureState.B.pointCad = [15.5, 0, 0];
+    fakeMeasureView._rebuildMeasureLine();
+    assert.equal(canvasCreates, 2, 'Changed formatted distance must recreate distance badge canvas');
+    assert.notEqual(fakeMeasureView._measureDistBadgeCache.tex, firstTex);
+    fakeMeasureView._measureDistBadgeCache.tex.dispose();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
   }
 }
 

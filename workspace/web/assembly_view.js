@@ -1796,13 +1796,16 @@ export class AssemblyView {
     this._modelBox = null;
     this._liveRotOrigin = null;
     for (const rec of this.partMeshes.values()) {
-      rec.wireOverlay?.geometry?.dispose();
-      rec.healthFaceOverlay?.geometry?.dispose();
-      rec.healthCreaseOverlay?.geometry?.dispose();
-      rec.healthDefectOverlay?.geometry?.dispose();
-      rec.mesh.geometry?.dispose();
-      rec.mesh.material?.dispose();
-      rec.edgesGeo?.dispose();
+      rec.wireOverlay?.geometry?.dispose?.();
+      rec.healthFaceOverlay?.geometry?.dispose?.();
+      rec.healthCreaseOverlay?.geometry?.dispose?.();
+      rec.healthDefectOverlay?.geometry?.dispose?.();
+      rec.mesh?.geometry?.dispose?.();
+      this._disposeMaterial(rec.mesh?.material);
+      if (rec.origMat && rec.origMat !== rec.mesh?.material) {
+        this._disposeMaterial(rec.origMat);
+      }
+      rec.edgesGeo?.dispose?.();
     }
     this.partMeshes.clear();
     this.modelRoot.clear();
@@ -2631,10 +2634,16 @@ export class AssemblyView {
 
   _disposeMaterial(mat) {
     if (!mat) return;
-    if (Array.isArray(mat)) {
-      for (const m of mat) m?.dispose?.();
-    } else {
-      mat.dispose?.();
+    const list = Array.isArray(mat) ? mat : [mat];
+    for (const m of list) {
+      if (!m) continue;
+      for (const tk of ['map', 'alphaMap', 'emissiveMap']) {
+        const tex = m[tk];
+        if (tex && !tex.userData?.shared && typeof tex.dispose === 'function') {
+          tex.dispose();
+        }
+      }
+      m.dispose?.();
     }
   }
 
@@ -4643,6 +4652,7 @@ export class AssemblyView {
       window.removeEventListener('blur', this._onWindowBlur);
       this._onWindowBlur = null;
     }
+    try { this._resetViewportNav?.(); } catch (_) {}
     this._resetViewportNav = null;
     for (const tk of ['_dragResRestoreTimer', '_singleTapTimer', '_longPressTimer', '_pivotHideTimer']) {
       if (this[tk]) {
@@ -4658,11 +4668,22 @@ export class AssemblyView {
     try { this.setPins?.([]); } catch (_) {}
     try {
       for (const rec of this.partMeshes.values()) {
+        rec.wireOverlay?.geometry?.dispose?.();
+        rec.healthFaceOverlay?.geometry?.dispose?.();
+        rec.healthCreaseOverlay?.geometry?.dispose?.();
+        rec.healthDefectOverlay?.geometry?.dispose?.();
         rec.mesh?.geometry?.dispose?.();
         this._disposeMaterial(rec.mesh?.material);
+        if (rec.origMat && rec.origMat !== rec.mesh?.material) {
+          this._disposeMaterial(rec.origMat);
+        }
         rec.edgesGeo?.dispose?.();
       }
       this.partMeshes.clear();
+    } catch (_) {}
+    try {
+      this._measureDistBadgeCache?.tex?.dispose?.();
+      this._measureDistBadgeCache = null;
     } catch (_) {}
     try {
       const sharedPinGeoSet = new Set(Object.values(this._pinGeos || {}).filter(Boolean));

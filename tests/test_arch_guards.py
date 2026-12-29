@@ -1494,6 +1494,87 @@ class ArchGuardsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cloud_lan.upload_ftps("127.0.0.1", "12345678", f, remote_name="x.3mf\r\nDELE y.3mf")
 
+    # ==================== GUARD 16: FRONTEND CONTROLLER OPTIONAL CALLS MATCH EXPORTS ====================
+
+    def test_guard16_frontend_controller_optional_calls_match_exports(self):
+        """Every optional-chained method call on frontend UI controllers (getPrintUI()?.X?.(,
+        printUI?.X?.(, dashboardUI?.X?.(, settingsUI?.X?.(, platesUI?.X?.(, etc.) must match an
+        actual exported method name returned by that controller's factory."""
+
+        def _extract_factory_return_methods(rel_js, factory_name):
+            full = os.path.join(WEB_DIR, rel_js)
+            with open(full, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            idx = clean.find(f"function {factory_name}")
+            self.assertGreaterEqual(idx, 0, f"{factory_name} not found in {rel_js}")
+            body = clean[idx:]
+            matches = list(re.finditer(r"\n  return \{([\s\S]*?)\n  \};", body))
+            self.assertTrue(matches, f"No top-level return object found in {rel_js}:{factory_name}")
+            block = matches[-1].group(1)
+            methods = set()
+            for line in block.splitlines():
+                m = re.match(r"^\s{4}(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[:,(]|$)", line)
+                if m:
+                    methods.add(m.group(1))
+            return methods
+
+        controller_specs = (
+            (("printUI", "getPrintUI()"), "print_ui.js", "createPrintUI"),
+            (("dashboardUI", "getDashboardUI()"), "dashboard_ui.js", "createDashboardUI"),
+            (("settingsUI",), "settings_ui.js", "createSettingsUI"),
+            (("platesUI", "getPlatesUI()"), "plates_ui.js", "createPlatesUI"),
+            (("asmTools",), "assembly_tools.js", "createAssemblyTools"),
+            (("pinCtrl",), "pin_controller.js", "createPinController"),
+            (("projectDetailsUI", "getProjectDetailsUI()"), "project_details.js", "createProjectDetailsModal"),
+            (("historyUI", "getHistoryUI()"), "history_ui.js", "createHistoryUI"),
+            (("subpartDrill",), "subpart_drill.js", "createSubpartDrillController"),
+            (("filamentStudio", "getFilamentStudio()"), "filament_studio.js", "createFilamentStudio"),
+        )
+
+        exported_by_alias = {}
+        for aliases, rel_js, factory_name in controller_specs:
+            methods = _extract_factory_return_methods(rel_js, factory_name)
+            self.assertTrue(methods, f"Expected exported methods from {rel_js}:{factory_name}")
+            for alias in aliases:
+                exported_by_alias[alias] = (rel_js, methods)
+
+        def _find_mismatches(src_text, rel_label):
+            bad = []
+            for alias, (mod_rel, methods) in exported_by_alias.items():
+                pat = re.compile(
+                    r"(?<![A-Za-z0-9_$.])"
+                    + re.escape(alias)
+                    + r"\?\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\?\.)?\("
+                )
+                for m in pat.finditer(src_text):
+                    meth = m.group(1)
+                    if meth not in methods:
+                        lineno = src_text[:m.start()].count("\n") + 1
+                        bad.append(
+                            f"{rel_label}:{lineno}: {alias}?.{meth}( not in {mod_rel} exports {sorted(methods)}"
+                        )
+            return bad
+
+        # Self-check: ensure synthetic phantom optional calls like getPrintUI()?.openPrintModal?.() are caught
+        self.assertTrue(
+            _find_mismatches("getPrintUI()?.openPrintModal?.(); getPrintUI()?.closeModal?.();", "<self-test>"),
+            "Guard 16 self-check failed to detect phantom optional calls",
+        )
+
+        violations = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            violations.extend(_find_mismatches(clean, rel))
+
+        self.assertEqual(
+            violations,
+            [],
+            "Frontend optional-chained controller calls do not match exported methods:\n"
+            + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

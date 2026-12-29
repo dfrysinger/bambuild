@@ -11,15 +11,16 @@ const touchScrollGuarded = new WeakSet();
 
 const DIRECT_GESTURE_SELECTOR = (
   'input[type="range"], .pl-grip, #v-layer-track, #prog-track, '
-  + '#viewcube-scene, #btn-hud-pin, .z-rot-handle, canvas, video'
+  + '#viewcube-scene, #btn-hud-pin, .z-rot-handle, .meas-probe-chip, #asm-hinge-handles, canvas, video'
 );
 const TEXT_INPUT_SELECTOR = (
   'input[type="text"], input[type="search"], input[type="number"], '
-  + 'input[type="email"], input[type="url"], input[type="password"]'
+  + 'input[type="email"], input[type="url"], input[type="password"], textarea'
 );
 const OVERLAY_ROOT_SELECTOR = (
   '#left-panel, #right-panel, #gcode-panel, #topbar, '
   + '.op-modal, .print-drawer, .printer-dashboard, .print-history, .proj-lb, '
+  + '.db-subsheet, .db-confirm-scrim, .db-confirm-card, '
   + '.fil-popover, .pin-popover, .color-menu-pop, .part-ctx-menu, .plates-gear-pop, '
   + '.canvas-bottom-bar, .canvas-tools-pill, [role="dialog"], [role="menu"]'
 );
@@ -52,6 +53,20 @@ export function canAncestorConsumeScroll(
   const absY = Math.abs(scrollDeltaY);
   const hasDir = absX > 0 || absY > 0;
   const preferY = absY >= absX;
+  const canConsumeY = (el, maxY) => {
+    if (absY <= 0) return false;
+    const top = el.scrollTop || 0;
+    if (scrollDeltaY < 0 && top > 0.5) return true;
+    if (scrollDeltaY > 0 && top < maxY - 1) return true;
+    return false;
+  };
+  const canConsumeX = (el, maxX) => {
+    if (absX <= 0) return false;
+    const left = el.scrollLeft || 0;
+    if (scrollDeltaX < 0 && left > 0.5) return true;
+    if (scrollDeltaX > 0 && left < maxX - 1) return true;
+    return false;
+  };
 
   while (cur && cur !== docBody && cur !== docEl) {
     if (cur.nodeType === 1) {
@@ -67,14 +82,14 @@ export function canAncestorConsumeScroll(
         if (canY || canX) return true;
       } else if (preferY) {
         if (canY) {
-          const top = cur.scrollTop || 0;
-          if (scrollDeltaY < 0 && top > 0.5) return true;
-          if (scrollDeltaY > 0 && top < maxY - 1) return true;
+          if (canConsumeY(cur, maxY)) return true;
+        } else if (canX && canConsumeX(cur, maxX)) {
+          return true;
         }
       } else if (canX) {
-        const left = cur.scrollLeft || 0;
-        if (scrollDeltaX < 0 && left > 0.5) return true;
-        if (scrollDeltaX > 0 && left < maxX - 1) return true;
+        if (canConsumeX(cur, maxX)) return true;
+      } else if (canY && canConsumeY(cur, maxY)) {
+        return true;
       }
     }
     if (cur === boundaryEl) break;

@@ -47,6 +47,7 @@ function formatPlateHeading(plateNum, name) {
 export function computeSettingsProjectSig(st) {
   if (!st) return '';
   const pr = st.selected_printer_id || '';
+  const eng = st.slicer_engine || '';
   let base = '';
   if (st.assembly_project_id) {
     base = `proj:${st.assembly_project_id}`;
@@ -56,7 +57,7 @@ export function computeSettingsProjectSig(st) {
     else if (st.project_name) base = `name:${st.project_name}`;
     else if (st.active_plate_id) base = `pl:${st.active_plate_id}`;
   }
-  return base ? `${base}|pr:${pr}` : '';
+  return base ? `${base}|pr:${pr}|eng:${eng}` : '';
 }
 
 export function createSerializedWriteQueue(executeFn, { mergeMeta = null } = {}) {
@@ -1783,25 +1784,35 @@ export function createSettingsUI({
       engSel.onchange = async () => {
         const nextEng = engSel.value;
         engSel.disabled = true;
-        try {
-          const res = await apiPost('/api/slicer/engine', { engine_id: nextEng });
-          if (res?.state) {
-            recordHandledStateRev(res.state);
-            suppressWorkspaceRefresh = true;
-            try {
-              onStateUpdated?.(res.state);
-            } finally {
-              suppressWorkspaceRefresh = false;
+        await writeQueue.runExclusive(async () => {
+          batchPreModInfo.clear();
+          const scrollSnap = captureScrollState(host);
+          inFlightCommits += 1;
+          try {
+            const res = await apiPost('/api/slicer/engine', { engine_id: nextEng });
+            if (res?.state) {
+              recordHandledStateRev(res.state);
+              suppressWorkspaceRefresh = true;
+              try {
+                onStateUpdated?.(res.state);
+              } finally {
+                suppressWorkspaceRefresh = false;
+              }
             }
+            pendingExternalForceSchema = false;
+            pendingExternalRefresh = false;
+            await refresh({ forceSchema: true, scrollSnap });
+            const nm = res?.slicer_engine?.name || nextEng;
+            const vr = res?.slicer_engine?.version ? ` ${res.slicer_engine.version}` : '';
+            toast(`Slicer switched to ${nm}${vr}`, 1800);
+          } catch (err) {
+            toast(`Failed to switch slicer: ${err.message}`, 2400);
+            await refresh({ forceSchema: true });
+          } finally {
+            inFlightCommits = Math.max(0, inFlightCommits - 1);
+            flushPendingExternalRefresh();
           }
-          await refresh({ forceSchema: true, scrollSnap: captureScrollState(host) });
-          const nm = res?.slicer_engine?.name || nextEng;
-          const vr = res?.slicer_engine?.version ? ` ${res.slicer_engine.version}` : '';
-          toast(`Slicer switched to ${nm}${vr}`, 1800);
-        } catch (err) {
-          toast(`Failed to switch slicer: ${err.message}`, 2400);
-          await refresh({ forceSchema: true });
-        }
+        });
       };
     }
 

@@ -1677,6 +1677,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   #left-panel * { touch-action: pan-y; }
   #left-panel .pl-grip { touch-action: none; }
+  #left-panel input[type="range"] { touch-action: pan-x; }
   #left-panel .panel-group { flex: none; min-height: auto; }
   #left-panel .section,
   #left-panel #print-sidebar .plates-section,

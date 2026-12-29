@@ -133,7 +133,7 @@ export function createSseSyncController({
         getProjectDetailsUI()?.close?.();
         getDashboardUI()?.close?.();
         getHistoryUI()?.close?.();
-        getPrintUI()?.closeModal?.();
+        getPrintUI()?.closeDrawer?.();
         closePinPopover();
       } else if (pnl === 'project_details') {
         getProjectDetailsUI()?.open?.(st?.assembly_project_id || null);
@@ -142,7 +142,7 @@ export function createSseSyncController({
       } else if (pnl === 'history') {
         getHistoryUI()?.open?.();
       } else if (pnl === 'print_dialog') {
-        getPrintUI()?.openPrintModal?.();
+        getPrintUI()?.openDrawer?.();
       } else if (pnl === 'settings') {
         setRightPanelTab('settings');
         if (isMobileViewport()) setMobDrawer('right');

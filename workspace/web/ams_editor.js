@@ -52,7 +52,7 @@ export function renderAmsTrayListHtml(trays, { backLabel = '‹ AMS Spools', sho
           <span class="pd-sw" style="background:${safeCssColor(t.color_hex, '#2a3140')}"></span>
           <div class="pd-tray-info">
             <div class="pd-tray-top"><span class="pd-spool-nm">${esc(amsSpoolLabel(t, t.slot))}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
-            <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${t.remain_g}g` : ''}</div>
+            <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${esc(t.remain_g)}g` : ''}</div>
           </div>
           <button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}" type="button">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>
         </div>
@@ -82,7 +82,7 @@ function renderProfileRowsHtml(list, selectedProfileId) {
     <button class="pd-lib-row ${p.id === selectedProfileId ? 'on' : ''}" data-prof-id="${esc(p.id)}" type="button">
       <div style="flex:1;min-width:0;text-align:left">
         <strong>${esc(p.name)}</strong>
-        <small>${p.source === 'user' ? 'User' : 'System'} · ${p.nozzle_temp || '—'}° / ${p.bed_temp || '—'}°C</small>
+        <small>${p.source === 'user' ? 'User' : 'System'} · ${esc(p.nozzle_temp || '—')}° / ${esc(p.bed_temp || '—')}°C</small>
       </div>
       ${p.id === selectedProfileId ? '<span style="color:var(--accent);font-weight:800">✓</span>' : ''}
     </button>
@@ -126,7 +126,7 @@ export function renderAmsSlotEditorHtml(editState, profiles, {
         <span class="pd-sw" id="ed-preview-sw" style="background:${safeCssColor(editState.color_hex, '#5A6578')}"></span>
         <div style="min-width:0">
           <strong>${esc(editState.profile_name || selProf?.name || 'Select Profile')}</strong>
-          <span>${selProf ? `${selProf.nozzle_temp || '—'}°C nozzle · ${selProf.bed_temp || '—'}°C bed${selProf.max_volumetric_speed ? ` · ${selProf.max_volumetric_speed} mm³/s` : ''}` : (loading ? 'Loading filament profiles…' : 'Choose a filament profile below')}</span>
+          <span>${selProf ? `${esc(selProf.nozzle_temp || '—')}°C nozzle · ${esc(selProf.bed_temp || '—')}°C bed${selProf.max_volumetric_speed ? ` · ${esc(selProf.max_volumetric_speed)} mm³/s` : ''}` : (loading ? 'Loading filament profiles…' : 'Choose a filament profile below')}</span>
         </div>
       </div>
       ${editState.is_rfid ? '<span class="pd-rfid">RFID Override</span>' : ''}

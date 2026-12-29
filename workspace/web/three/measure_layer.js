@@ -268,7 +268,7 @@ export const measureLayerMethods = {
       ch.traverse((o) => {
         if (o.geometry) o.geometry.dispose();
         if (o.material) {
-          if (o.material.map) o.material.map.dispose();
+          if (o.material.map && !o.material.map.userData?.shared) o.material.map.dispose();
           o.material.dispose();
         }
       });
@@ -374,19 +374,27 @@ export const measureLayerMethods = {
     lineBack.renderOrder = 993;
     this._measureLineGroup.add(lineBack);
 
-    // Floating 3D distance badge at midpoint
+    // Floating 3D distance badge at midpoint (reuse cached CanvasTexture when formatted text is unchanged)
     const dx = (b.pointCad?.[0] ?? 0) - (a.pointCad?.[0] ?? 0);
     const dy = (b.pointCad?.[1] ?? 0) - (a.pointCad?.[1] ?? 0);
     const dz = (b.pointCad?.[2] ?? 0) - (a.pointCad?.[2] ?? 0);
     const distMm = Math.hypot(dx, dy, dz);
     const mid = pA.clone().add(pB).multiplyScalar(0.5);
-    const { tex, aspect } = _makeDistLabelTexture(`${distMm.toFixed(2)} mm`);
+    const labelText = `${distMm.toFixed(2)} mm`;
+    let badgeEntry = this._measureDistBadgeCache;
+    if (!badgeEntry || badgeEntry.text !== labelText || !badgeEntry.tex) {
+      badgeEntry?.tex?.dispose?.();
+      const created = _makeDistLabelTexture(labelText);
+      created.tex.userData = { ...(created.tex.userData || {}), shared: true };
+      badgeEntry = { text: labelText, tex: created.tex, aspect: created.aspect };
+      this._measureDistBadgeCache = badgeEntry;
+    }
     const badge = new THREE.Sprite(
-      new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false })
+      new THREE.SpriteMaterial({ map: badgeEntry.tex, transparent: true, depthTest: false, depthWrite: false })
     );
     badge.position.copy(mid);
     badge.userData.isMeasureDistBadge = true;
-    badge.userData.aspect = aspect;
+    badge.userData.aspect = badgeEntry.aspect;
     badge.renderOrder = 999;
     this._measureLineGroup.add(badge);
     this._updateMeasureScales();
@@ -469,6 +477,8 @@ export const measureLayerMethods = {
     if (this._measureProbes?.B) this._measureProbes.B.visible = false;
     this._disposeGroupChildren(this._measureLineGroup);
     this._disposeGroupChildren(this._measureGuideGroup);
+    this._measureDistBadgeCache?.tex?.dispose?.();
+    this._measureDistBadgeCache = null;
     this.markDirty(2);
   },
 
