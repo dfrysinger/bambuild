@@ -1702,8 +1702,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
   }
   #right-panel {
     right: calc(8px + var(--safe-r)); transform: translateX(110%);
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
+    overflow: hidden;
     touch-action: pan-y;
   }
   #right-panel * { touch-action: pan-y; }
@@ -4918,7 +4917,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   border-color: rgba(61, 165, 255, 0.34);
   color: var(--text);
 }
-.rp-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; }
+.rp-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .rp-settings-pane { overflow: hidden; min-width: 0; width: 100%; }
 .ss-host { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; width: 100%; height: 100%; }
 .ss-sticky-top {
@@ -5042,6 +5041,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 }
 .ss-scroll-body {
   flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: 8px 10px 16px; display: flex; flex-direction: column; gap: 10px;
 }
 .ss-empty { padding: 22px 10px; text-align: center; font-size: 12px; }
@@ -5283,3 +5283,13 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   background: rgba(10, 14, 22, 0.85); color: var(--text); font-size: 12px; line-height: 1.45;
 }
 .ss-code-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
+
+/* Universal scroll-chaining containment across all panels, menus, popovers, drawers, and modals */
+#left-panel, #right-panel, #gcode-panel,
+.rp-pane, .ss-scroll-body, .scroll-list, .filament-group-list,
+.pop-body, .pin-comments, .op-body, .proj-det-body, .proj-det-gallery,
+.gcode-list, .print-drawer, .printer-dashboard, .print-history,
+.op-modal, .fil-popover, .pin-popover, .color-menu-pop, .part-ctx-menu,
+.plates-gear-pop, .ss-code-textarea, [role="dialog"], [role="menu"] {
+  overscroll-behavior: contain;
+}

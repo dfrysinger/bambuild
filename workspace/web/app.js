@@ -2867,24 +2867,8 @@ $('mob-scrim').onclick = () => setMobDrawer(null);
 // Unified mobile Safari / iOS PWA touch-scroll isolation: prevent drags inside HUD drawers,
 // overlays, scrims, and floating bars from leaking into the WebGL canvas or document scroll
 // even when drawer content does not overflow, while preserving native scrolling when it does.
-for (const id of [
-  'left-panel',
-  'right-panel',
-  'gcode-panel',
-  'print-drawer',
-  'printer-dashboard',
-  'print-history',
-  'open-project-modal',
-  'project-details-modal',
-  'mob-scrim',
-  'print-drawer-scrim',
-  'printer-dashboard-scrim',
-  'print-history-scrim',
-  'open-project-scrim',
-  'project-details-scrim',
-]) {
-  installTouchScrollGuard($(id));
-}
+// Single universal UI overlay scroll, wheel, and pinch shield across all panels,
+// menus, popovers, toolbars, drawers, modals, and scrims (never leaks into 3D canvas).
 installTouchScrollGuard(document);
 async function triggerUndo(isRedo = false) {
   if (!isRedo && asmTools?.hasActivePosePreview?.()) {

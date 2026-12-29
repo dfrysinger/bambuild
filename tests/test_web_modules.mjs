@@ -64,6 +64,10 @@ import {
 } from '../workspace/web/three/mesh_subparts.js';
 import { sanitizeRichHtml } from '../workspace/web/project_details.js';
 import {
+  canAncestorConsumeScroll,
+  installTouchScrollGuard,
+} from '../workspace/web/ui_motion.js';
+import {
   amsUnitLabel,
   amsUnitsForGroup,
   batchSlotEligibility,
@@ -1703,6 +1707,120 @@ import {
     assert.ok(css.includes(tok), `Expected shared CSS token ${tok}`);
   }
   assert.ok(css.includes('.canvas-bottom-bar, .canvas-top-pill'), 'Expected touch-action: none to cover .canvas-bottom-bar and .canvas-top-pill');
+}
+
+// 23. Universal UI Overlay Scroll, Wheel & Gesture Shield (ui_motion.js)
+{
+  const makeNode = (opts = {}) => ({
+    nodeType: 1,
+    parentElement: opts.parent || null,
+    scrollTop: opts.scrollTop ?? 0,
+    scrollLeft: opts.scrollLeft ?? 0,
+    scrollHeight: opts.scrollHeight ?? 200,
+    clientHeight: opts.clientHeight ?? 200,
+    scrollWidth: opts.scrollWidth ?? 200,
+    clientWidth: opts.clientWidth ?? 200,
+    _style: { overflowY: opts.overflowY || 'visible', overflowX: opts.overflowX || 'visible' },
+    _matches: opts.matches || '',
+    _closest: opts.closest || '',
+    matches(sel) { return Boolean(this._matches && sel.includes(this._matches)); },
+    closest(sel) { return this._closest && sel.includes(this._closest) ? this : null; },
+  });
+  const styleOf = (el) => el._style;
+
+  // Nested DOM: rightPanel -> settingsPane -> scrollBody -> row
+  const rightPanel = makeNode({ matches: '#right-panel', overflowY: 'hidden' });
+  const settingsPane = makeNode({ parent: rightPanel, overflowY: 'hidden' });
+  const scrollBody = makeNode({
+    parent: settingsPane,
+    overflowY: 'auto',
+    scrollTop: 0,
+    clientHeight: 500,
+    scrollHeight: 1400,
+  });
+  const row = makeNode({ parent: scrollBody });
+
+  // At top (scrollTop=0): scrolling UP past top (scrollDeltaY < 0) MUST be blocked
+  assert.equal(canAncestorConsumeScroll(row, null, 0, -10, styleOf), false, 'Overscroll past top must not chain to canvas/document');
+  // At top (scrollTop=0): scrolling DOWN into list (scrollDeltaY > 0) MUST be allowed
+  assert.equal(canAncestorConsumeScroll(row, null, 0, 10, styleOf), true, 'Scrolling down from top must be allowed');
+  // Mid-list: both UP and DOWN allowed
+  scrollBody.scrollTop = 300;
+  assert.equal(canAncestorConsumeScroll(row, null, 0, -10, styleOf), true);
+  assert.equal(canAncestorConsumeScroll(row, null, 0, 10, styleOf), true);
+  // At bottom (scrollTop=900, 900+500=1400): scrolling DOWN past bottom blocked, UP allowed
+  scrollBody.scrollTop = 900;
+  assert.equal(canAncestorConsumeScroll(row, null, 0, 10, styleOf), false, 'Overscroll past bottom must be blocked');
+  assert.equal(canAncestorConsumeScroll(row, null, 0, -10, styleOf), true);
+
+  // Non-scrollable sticky header inside rightPanel: both directions blocked
+  const stickyHead = makeNode({ parent: settingsPane, overflowY: 'visible' });
+  assert.equal(canAncestorConsumeScroll(stickyHead, null, 0, -10, styleOf), false);
+  assert.equal(canAncestorConsumeScroll(stickyHead, null, 0, 10, styleOf), false);
+
+  // Popover inside a scrollable panel: overscroll at top of popover MUST NOT chain into panel behind it
+  const bgPanel = makeNode({ overflowY: 'auto', scrollTop: 120, clientHeight: 400, scrollHeight: 1200 });
+  const pop = makeNode({ parent: bgPanel, matches: '.plates-gear-pop', overflowY: 'auto', scrollTop: 0, clientHeight: 150, scrollHeight: 300 });
+  const popItem = makeNode({ parent: pop });
+  assert.equal(canAncestorConsumeScroll(popItem, null, 0, -12, styleOf), false, 'Popover overscroll must stop at popover root');
+  assert.equal(canAncestorConsumeScroll(popItem, null, 0, 12, styleOf), true);
+
+  // Horizontal tab bar: allowed within scrollWidth bounds, blocked past left/right edges
+  const tabsBar = makeNode({ parent: settingsPane, overflowX: 'auto', scrollLeft: 0, clientWidth: 260, scrollWidth: 620 });
+  const tabBtn = makeNode({ parent: tabsBar });
+  assert.equal(canAncestorConsumeScroll(tabBtn, null, -15, 0, styleOf), false, 'Horizontal overscroll past left edge blocked');
+  assert.equal(canAncestorConsumeScroll(tabBtn, null, 15, 0, styleOf), true, 'Horizontal scroll right allowed');
+  tabsBar.scrollLeft = 360;
+  assert.equal(canAncestorConsumeScroll(tabBtn, null, 15, 0, styleOf), false, 'Horizontal overscroll past right edge blocked');
+
+  // Event-level installTouchScrollGuard test: touchstart -> pull down at top (blocked) -> reverse pull up (allowed) + wheel + canvas pass-through
+  const listeners = new Map();
+  const fakeDoc = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = styleOf;
+  try {
+    installTouchScrollGuard(fakeDoc);
+    const dispatch = (type, ev) => {
+      for (const fn of (listeners.get(type) || [])) fn(ev);
+      return ev;
+    };
+    const mkEv = (target, extra = {}) => ({
+      target,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+      ...extra,
+    });
+
+    scrollBody.scrollTop = 0;
+    dispatch('touchstart', mkEv(row, { touches: [{ clientX: 100, clientY: 200 }] }));
+    // Finger drags DOWN (+12px) at scrollTop=0 -> overscroll past top -> MUST preventDefault
+    const evTopOverscroll = dispatch('touchmove', mkEv(row, { touches: [{ clientX: 100, clientY: 212 }] }));
+    assert.equal(evTopOverscroll.defaultPrevented, true, 'Pulling down at top of slicer settings must preventDefault');
+    // Same gesture reverses UP (-20px) without lifting finger -> scrolling down into list -> MUST allow
+    const evReverseDown = dispatch('touchmove', mkEv(row, { touches: [{ clientX: 100, clientY: 192 }] }));
+    assert.equal(evReverseDown.defaultPrevented, false, 'Reversing upward mid-drag must smoothly resume native scrolling');
+    // 2-finger pinch on overlay -> MUST preventDefault
+    const evPinch = dispatch('touchmove', mkEv(row, { touches: [{ clientX: 100, clientY: 190 }, { clientX: 140, clientY: 220 }] }));
+    assert.equal(evPinch.defaultPrevented, true, 'Two-finger gesture on UI overlay must be blocked');
+    // Desktop wheel past top (deltaY = -24 at scrollTop=0) -> MUST preventDefault
+    const evWheelTop = dispatch('wheel', mkEv(row, { deltaX: 0, deltaY: -24 }));
+    assert.equal(evWheelTop.defaultPrevented, true, 'Wheel overscroll past top must be blocked');
+    // Desktop wheel down into list (deltaY = +24 at scrollTop=0) -> MUST allow
+    const evWheelDown = dispatch('wheel', mkEv(row, { deltaX: 0, deltaY: 24 }));
+    assert.equal(evWheelDown.defaultPrevented, false, 'Wheel scroll down inside list must be allowed');
+    // 3D canvas element -> MUST NOT be intercepted by overlay shield
+    const fakeCanvas = makeNode({ closest: 'canvas' });
+    const evCanvasWheel = dispatch('wheel', mkEv(fakeCanvas, { deltaX: 0, deltaY: -24 }));
+    assert.equal(evCanvasWheel.defaultPrevented, false, 'Canvas wheel must pass through to viewport_input.js');
+  } finally {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
 }
 
 console.log('WEB_MODULES_TESTS_PASS');
