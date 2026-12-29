@@ -87,13 +87,45 @@ def _find_enclosing_app_bundle(path_str, allowed_roots=None):
         if cur.lower().endswith(".app"):
             if any(_is_within_root(cur, r) and cur != r for r in roots):
                 macos_dir = os.path.join(cur, "Contents", "MacOS")
-                if _path_strictly_inside_dir(real_p, macos_dir):
+                if _path_strictly_inside_dir(macos_dir, cur) and _path_strictly_inside_dir(real_p, macos_dir):
                     return cur
             return None
         parent = os.path.dirname(cur)
         if parent == cur:
             return None
         cur = parent
+
+
+def _is_valid_custom_bundle_binary(app_path, binary_path):
+    """Return True iff app_path is an allowed .app bundle, Contents/MacOS stays inside it, and binary is inside Contents/MacOS."""
+    if not app_path or not binary_path:
+        return False
+    if not is_allowed_slicer_app_path(app_path):
+        return False
+    resolved_app = os.path.realpath(os.path.abspath(os.path.expanduser(str(app_path).strip())))
+    macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
+    if not _path_strictly_inside_dir(macos_dir, resolved_app):
+        return False
+    if not _path_strictly_inside_dir(binary_path, macos_dir):
+        return False
+    real_bin = os.path.realpath(os.path.abspath(os.path.expanduser(str(binary_path).strip())))
+    return os.path.isfile(real_bin) and os.access(real_bin, os.X_OK)
+
+
+def resolve_engine_binary(engine):
+    """Return validated executable binary path for a slicer engine record, or '' if missing/disallowed."""
+    if not isinstance(engine, dict):
+        return ""
+    cli_bin = str(engine.get("binary") or "").strip()
+    if not cli_bin:
+        return ""
+    if engine.get("custom"):
+        if not _is_valid_custom_bundle_binary(engine.get("app_path"), cli_bin):
+            return ""
+        return os.path.realpath(os.path.abspath(os.path.expanduser(cli_bin)))
+    if not (os.path.isfile(cli_bin) and os.access(cli_bin, os.X_OK)):
+        return ""
+    return cli_bin
 
 
 def is_allowed_slicer_app_path(app_path):
@@ -158,6 +190,8 @@ def _infer_binary(app_path=None, binary=None, family="bambu", plist_exe=None):
         return ""
     ap = os.path.abspath(os.path.expanduser(str(app_path).strip()))
     macos_dir = os.path.join(ap, "Contents", "MacOS")
+    if not _path_strictly_inside_dir(macos_dir, ap):
+        return ""
     cands = []
     if plist_exe and _is_safe_exe_basename(plist_exe):
         cand = os.path.join(macos_dir, plist_exe.strip())
@@ -239,7 +273,11 @@ def _build_engine_record(spec, *, builtin=False, discovered=False):
         "com.orcaslicer.OrcaSlicer" if family == "orca" else "com.bambulab.bambu-studio"
     )
     name = str(spec.get("name") or name_pl or eid).strip()
-    available = bool(binary and os.path.isfile(binary) and os.access(binary, os.X_OK))
+    is_custom = not builtin and not discovered
+    if is_custom:
+        available = _is_valid_custom_bundle_binary(app_path, binary)
+    else:
+        available = bool(binary and os.path.isfile(binary) and os.access(binary, os.X_OK))
     return {
         "id": eid,
         "name": name,
@@ -253,7 +291,7 @@ def _build_engine_record(spec, *, builtin=False, discovered=False):
         "available": available,
         "builtin": bool(builtin),
         "discovered": bool(discovered),
-        "custom": not builtin and not discovered,
+        "custom": is_custom,
     }
 
 
@@ -385,8 +423,10 @@ def list_slicer_engines(include_unavailable=False):
     for spec in custom_specs:
         rec = _build_engine_record(spec, builtin=False, discovered=False)
         if rec:
-            # Preserve builtin flag if a custom entry overrides notes/path of a builtin ID
+            # Never allow a tampered/invalid custom spec to override a built-in engine ID
             if rec["id"] in by_id and by_id[rec["id"]].get("builtin"):
+                if not rec["available"]:
+                    continue
                 rec["builtin"] = True
             _put(rec)
 
@@ -467,9 +507,12 @@ def upsert_slicer_engine(spec):
     if not resolved_app or not os.path.isdir(resolved_app):
         raise ValueError("slicer bundle not found in allowed Applications directory")
 
+    macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
+    if not _path_strictly_inside_dir(macos_dir, resolved_app):
+        raise ValueError("invalid Contents/MacOS directory in slicer bundle")
+
     _, bid_pl, exe_pl, _ = _read_plist_meta(resolved_app)
     if exe_pl is not None:
-        macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
         if not _is_safe_exe_basename(exe_pl) or not _path_strictly_inside_dir(
             os.path.join(macos_dir, exe_pl.strip()), macos_dir
         ):
@@ -491,10 +534,10 @@ def upsert_slicer_engine(spec):
         raise ValueError("invalid slicer engine specification")
     if not is_valid_bundle_id(rec.get("bundle_id")):
         raise ValueError("invalid slicer bundle_id")
-    macos_dir = os.path.join(resolved_app, "Contents", "MacOS")
     if (
         not rec["available"]
         or not rec.get("binary")
+        or not _path_strictly_inside_dir(macos_dir, resolved_app)
         or not _path_strictly_inside_dir(rec["binary"], macos_dir)
         or not os.access(rec["binary"], os.X_OK)
     ):

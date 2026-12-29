@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -51,7 +52,7 @@ def _sanitize_3mf_project_cfg_for_orca(path):
     """Patch Metadata/project_settings.config inside a staged .3mf when slicing with OrcaSlicer."""
     if not path or not os.path.isfile(path) or not str(path).lower().endswith(".3mf"):
         return
-    tmp = path + ".orca.tmp"
+    tmp = None
     try:
         with zipfile.ZipFile(path, "r") as zin:
             if "Metadata/project_settings.config" not in zin.namelist():
@@ -61,6 +62,7 @@ def _sanitize_3mf_project_cfg_for_orca(path):
             fixed = _sanitize_config_for_orca(cfg)
             if fixed is cfg:
                 return
+            tmp = "%s.%d.%d.%s.orca.tmp" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
                     if info.filename == "Metadata/project_settings.config":
@@ -72,7 +74,7 @@ def _sanitize_3mf_project_cfg_for_orca(path):
         _LOG.warning("failed to sanitize 3MF project_settings.config for OrcaSlicer (%s): %s", path, exc)
     finally:
         try:
-            if os.path.exists(tmp):
+            if tmp and os.path.exists(tmp):
                 os.remove(tmp)
         except OSError:
             pass
@@ -117,9 +119,9 @@ def _resolve_slice_engine(slicer_engine=None):
         eng = slicer_engines.get_slicer_engine(slicer_engine)
     except ValueError as exc:
         raise SlicerError(str(exc), exit_code=64)
-    cli_bin = eng.get("binary") or ""
-    if not cli_bin or not os.path.isfile(cli_bin):
-        raise SlicerError("Slicer engine %r CLI binary not found at %s" % (eng["id"], cli_bin), exit_code=3)
+    cli_bin = slicer_engines.resolve_engine_binary(eng)
+    if not cli_bin:
+        raise SlicerError("Slicer engine %r CLI binary not found or disallowed at %s" % (eng["id"], eng.get("binary") or ""), exit_code=3)
     return eng, cli_bin
 
 
@@ -1490,6 +1492,14 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
     orig_colors = []
 
     eff_model = printer_model or "P1S"
+    bambu_sys_dir = _bambu_system_profile_dir()
+    if (
+        bambu_sys_dir
+        and sys_dir != bambu_sys_dir
+        and resolve_machine_preset_for_model(eff_model, sys_dir=sys_dir) == (None, None)
+        and resolve_machine_preset_for_model(eff_model, sys_dir=bambu_sys_dir) != (None, None)
+    ):
+        sys_dir = bambu_sys_dir
     mach_pair = None
     proc_pair = None
     fil_pair = None

@@ -155,6 +155,7 @@ export function bindAmsSlotEditorEvents(el, {
   printerId,
   editState,
   profiles,
+  onMaterialChange,
   onProfilesLoaded,
   onRender,
   onBack,
@@ -187,11 +188,17 @@ export function bindAmsSlotEditorEvents(el, {
 
   el.querySelectorAll('#ed-mat-chips [data-mat]').forEach((b) => {
     b.onclick = async () => {
-      editState.material = b.dataset.mat;
+      const reqMat = b.dataset.mat;
+      editState.material = reqMat;
+      if (typeof onMaterialChange === 'function') {
+        onMaterialChange(reqMat);
+        return;
+      }
       onRender?.();
       try {
-        const nextProfiles = await loadFilamentProfiles(editState.material);
-        onProfilesLoaded?.(nextProfiles);
+        const nextProfiles = await loadFilamentProfiles(reqMat);
+        if (editState.material !== reqMat) return;
+        onProfilesLoaded?.(nextProfiles, reqMat);
         onRender?.();
       } catch (err) {
         toast?.(`Failed loading profiles: ${err.message}`, 2800);

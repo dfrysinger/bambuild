@@ -936,3 +936,106 @@ def test_dual_nozzle_m104_t0_when_right_nozzle_active(tmp_path):
             await printer.stop()
 
     asyncio.run(_exercise())
+
+
+def test_r1_send_print_no_false_confirm_on_already_running_same_name_and_6000_multi_viewer(tmp_path):
+    """(1) send_print rejects unrelated temp delta from already-RUNNING same-name job; (2) 2 concurrent :6000 viewers + snapshot never deadlock."""
+    from unittest import mock
+    from cloud import lan_printer as cloud_lan
+
+    # 1. send_print with ack=None when printer was ALREADY RUNNING the same subtask_name
+    gfile = tmp_path / "benchy.gcode.3mf"
+    gfile.write_bytes(b"PK\x03\x04fake")
+    cli = cloud_lan.BambuLanClient("127.0.0.1", "01P00A000000099", "12345678")
+    cli._connected = True
+    cli._status_seq = 10
+    cli._raw_print = {
+        "gcode_state": "RUNNING",
+        "subtask_name": "benchy",
+        "gcode_file": "benchy.gcode.3mf",
+        "mc_percent": 42,
+    }
+
+    def _emit_temp_delta(payload, **kw):
+        with cli._lock:
+            cli._raw_print["nozzle_temper"] = 219.5
+            cli._status_seq += 1
+        return None
+
+    with mock.patch.object(cloud_lan, "upload_ftps", return_value={"remote_name": "benchy.gcode.3mf", "bytes": 10}), \
+         mock.patch.object(cli, "_publish", side_effect=_emit_temp_delta):
+        try:
+            cli.send_print(str(gfile))
+            assert False, "send_print must NOT false-confirm on already-RUNNING same-name job delta"
+        except cloud_lan.LanPrinterError as exc:
+            assert "No print acknowledgement" in str(exc)
+
+    # Fresh transition from IDLE -> PREPARE with ack=None DOES confirm
+    cli._raw_print = {"gcode_state": "IDLE", "subtask_name": "", "gcode_file": ""}
+
+    def _emit_fresh_start(payload, **kw):
+        with cli._lock:
+            cli._raw_print.update({"gcode_state": "PREPARE", "subtask_name": "benchy", "total_layer_num": 120})
+            cli._status_seq += 1
+        return None
+
+    with mock.patch.object(cloud_lan, "upload_ftps", return_value={"remote_name": "benchy.gcode.3mf", "bytes": 10}), \
+         mock.patch.object(cli, "_publish", side_effect=_emit_fresh_start):
+        ok_res = cli.send_print(str(gfile))
+        assert ok_res["ok"] is True and ok_res["state"] == "PREPARE" and ok_res["layers"] == 120
+
+    # 2. Two concurrent :6000 MJPEG stream viewers + snapshot share the single leader cleanly
+    st = vp.VirtualPrinterState(model="P1S", ams_preset="ams_1", access_code="44556677")
+    _, crt, key = vp.ensure_sim_certs(tmp_path / "certs2", st.serial)
+
+    async def _multi_6000():
+        printer = vp.VirtualBambuPrinter(
+            st, crt, key, bind_ip="127.0.0.1",
+            mqtt_port=None, bind_plain_port=None, bind_tls_port=None, ftps_port=None,
+            camera_tls_port=0, camera_fps=15.0, enable_ssdp=False,
+        )
+        await printer.start()
+        pr_cfg = {
+            "id": "p1s-cam-multi", "name": "P1S Multi", "model": "P1S",
+            "ip": "127.0.0.1", "serial": st.serial, "access_code": "44556677",
+            "camera_port": printer.actual_ports["camera_tls"], "gateway_url": "", "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr_cfg])
+        try:
+            def _exercise_concurrent():
+                import threading
+                g1 = pm.iter_camera_mjpeg_frames(pr_cfg, cam="liveview", timeout=3.0)
+                viewer2_frames = []
+                snap_holder = []
+                try:
+                    # Leader consumes first frame so stream is active
+                    assert next(g1).startswith(b"\xff\xd8")
+
+                    def _viewer2():
+                        g2 = pm.iter_camera_mjpeg_frames(pr_cfg, cam="liveview", timeout=2.0)
+                        try:
+                            viewer2_frames.append(next(g2))
+                            viewer2_frames.append(next(g2))
+                        finally:
+                            g2.close()
+
+                    t2 = threading.Thread(target=_viewer2, daemon=True)
+                    t2.start()
+                    # Pump leader frames while viewer 2 + snapshot run concurrently
+                    for _ in range(5):
+                        assert next(g1).startswith(b"\xff\xd8")
+                    snap_jpg, _ = pm.fetch_camera_snapshot(pr_cfg, timeout=2.0, cam="liveview")
+                    snap_holder.append(snap_jpg)
+                    t2.join(timeout=3.0)
+                finally:
+                    g1.close()
+                assert len(viewer2_frames) == 2 and all(f.startswith(b"\xff\xd8") for f in viewer2_frames)
+                assert snap_holder and snap_holder[0] and snap_holder[0].startswith(b"\xff\xd8")
+                assert not pm._active_tls_streams
+
+            await asyncio.to_thread(_exercise_concurrent)
+        finally:
+            pm.close()
+            await printer.stop()
+
+    asyncio.run(_multi_6000())

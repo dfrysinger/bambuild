@@ -2105,4 +2105,43 @@ import {
   }
 }
 
+// 28. Round 1 Dual-Review frontend regressions (print_ui pendingRetryTimer, dashboard ctrlSeq / amsProfilesRev / iOS FS)
+{
+  const { computeDashboardTopoKey } = await import('../workspace/web/dashboard_ui.js');
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+
+  // 28a. computeDashboardTopoKey changes when amsProfilesRev increments even with equal-length profile arrays
+  const baseArgs = {
+    dash: { camera: { available: true } },
+    printerId: 'p1s',
+    pr: { name: 'P1S', model: 'P1S' },
+    st: { connected: true, state: 'IDLE' },
+    amsEditState: { slot: 'A1', material: 'PETG', color_hex: '#FFFFFF', profile_id: 'p1', profile_name: 'P1', is_rfid: false, search: '' },
+    amsProfilesLoading: false,
+    amsProfiles: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+    amsProfilesRev: 1,
+  };
+  const tk1 = computeDashboardTopoKey(baseArgs);
+  const tk2 = computeDashboardTopoKey({ ...baseArgs, amsProfilesRev: 2 });
+  assert.notEqual(tk1, tk2, 'computeDashboardTopoKey must change when amsProfilesRev increments (even for equal-length lists)');
+
+  // 28b. print_ui.js: stopPolling() does NOT clear pendingRetryTimer; closeDrawer() and onActivePrinterChanged() do
+  const printUiSrc = fs.readFileSync(path.join(webDir, 'print_ui.js'), 'utf8');
+  const stopPollMatch = printUiSrc.match(/function stopPolling\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(stopPollMatch, 'stopPolling() must exist in print_ui.js');
+  assert.doesNotMatch(stopPollMatch[1], /pendingRetryTimer/, 'stopPolling() must not cancel pendingRetryTimer');
+  const closeDrawerMatch = printUiSrc.match(/function closeDrawer\(\)\s*\{([\s\S]*?)\n  \}/);
+  assert.ok(closeDrawerMatch && /clearTimeout\(pendingRetryTimer\)/.test(closeDrawerMatch[1]), 'closeDrawer() must clear pendingRetryTimer');
+
+  // 28c. dashboard_ui.js: independent ctrlSeq in runControl, shared amsProfReqSeq, and iOS readyState < 1 fullscreen guard
+  const dashSrc = fs.readFileSync(path.join(webDir, 'dashboard_ui.js'), 'utf8');
+  assert.match(dashSrc, /const myCtrlSeq = \+\+ctrlSeq;/);
+  assert.match(dashSrc, /if \(myCtrlSeq === ctrlSeq && reqPid === printerId\)/);
+  assert.match(dashSrc, /const req = \+\+amsProfReqSeq;/);
+  assert.match(dashSrc, /req !== amsProfReqSeq[\s\S]*amsEditState !== editRef[\s\S]*editRef\.material !== reqMat/);
+  assert.match(dashSrc, /vid\.readyState >= 1/);
+  assert.match(dashSrc, /addEventListener\('loadedmetadata'/);
+  assert.match(dashSrc, /querySelectorAll\('\[data-cam-fs\]'\)/);
+}
+
 console.log('WEB_MODULES_TESTS_PASS');

@@ -269,7 +269,7 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
                 with mock.patch.object(hub, "_lookup_disk_slice_cache", side_effect=_check_unlocked), \
                      mock.patch.object(hub.orchestrator, "cancel_slice", wraps=hub.orchestrator.cancel_slice) as m_cancel:
                     hub.set_slicer_engine("orca-session-fork")
-                    m_cancel.assert_called_with(cancel_all=True)
+                    m_cancel.assert_called_with(cancel_all=True, preserve_print_jobs=True)
 
                 self.assertTrue(lock_free_observed and all(lock_free_observed), "disk cache lookup must run outside hub.lock")
                 self.assertIsNone(pl["_lint_report"])
@@ -292,7 +292,7 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
                 hub2.slice_summaries[(pl2["file"], pl2["plate_num"])] = {"time_s": 55}
                 with mock.patch.object(hub2.orchestrator, "cancel_slice", wraps=hub2.orchestrator.cancel_slice) as m_cancel2:
                     rem = hub2.remove_slicer_engine("orca-session-fork")
-                    m_cancel2.assert_called_with(cancel_all=True)
+                    m_cancel2.assert_called_with(cancel_all=True, preserve_print_jobs=True)
                 self.assertEqual(rem["active_engine_id"], slicer_engines.DEFAULT_ENGINE_ID)
                 self.assertIsNone(pl2["_lint_report"])
                 self.assertEqual(pl2["_layer_cache"], {})
@@ -422,14 +422,125 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         with open(reg_p, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), corrupt_body, "corrupt slicers.json must not be silently overwritten")
 
-        # Verify _sanitize_3mf_project_cfg_for_orca cleans up .orca.tmp on failure
+        # Verify _sanitize_3mf_project_cfg_for_orca cleans up its unique tmp on failure AND never deletes pre-existing .orca.tmp
         from unittest import mock
         bad_3mf = os.path.join(self._tmp.name, "fail_orca.3mf")
+        sibling_tmp = bad_3mf + ".orca.tmp"
+        with open(sibling_tmp, "w", encoding="utf-8") as fh:
+            fh.write("KEEP-ME")
         with zipfile.ZipFile(bad_3mf, "w") as zf:
             zf.writestr("Metadata/project_settings.config", json.dumps({"tree_support_wall_count": "-1"}))
         with mock.patch("os.replace", side_effect=OSError("disk full")):
             gui_slicer._sanitize_3mf_project_cfg_for_orca(bad_3mf)
-        self.assertFalse(os.path.exists(bad_3mf + ".orca.tmp"), ".orca.tmp must be cleaned up in finally:")
+        self.assertTrue(os.path.exists(sibling_tmp), "pre-existing sibling .orca.tmp must never be deleted")
+        # Also verify clean (no-op) 3MF leaves pre-existing sibling .orca.tmp untouched
+        clean_3mf = os.path.join(self._tmp.name, "clean_orca.3mf")
+        clean_sibling = clean_3mf + ".orca.tmp"
+        with open(clean_sibling, "w", encoding="utf-8") as fh:
+            fh.write("KEEP-CLEAN")
+        with zipfile.ZipFile(clean_3mf, "w") as zf:
+            zf.writestr("Metadata/project_settings.config", json.dumps({"tree_support_wall_count": "0"}))
+        gui_slicer._sanitize_3mf_project_cfg_for_orca(clean_3mf)
+        self.assertTrue(os.path.exists(clean_sibling))
+        # No stray unique .orca.tmp files left behind
+        leftovers = [f for f in os.listdir(self._tmp.name) if f.endswith(".orca.tmp") and f not in ("fail_orca.3mf.orca.tmp", "clean_orca.3mf.orca.tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_r1_orca_unconfigured_3mf_falls_back_to_bambu_dir_for_h2c(self):
+        from unittest import mock
+
+        orca_dir = os.path.join(self._tmp.name, "orca_bbl")
+        bambu_dir = os.path.join(self._tmp.name, "bambu_bbl")
+        for d in (orca_dir, bambu_dir):
+            os.makedirs(os.path.join(d, "machine"), exist_ok=True)
+            os.makedirs(os.path.join(d, "process"), exist_ok=True)
+            os.makedirs(os.path.join(d, "filament"), exist_ok=True)
+
+        src_3mf = os.path.join(self._tmp.name, "bare.3mf")
+        with zipfile.ZipFile(src_3mf, "w") as zf:
+            zf.writestr("3D/3dmodel.model", "<model><resources/></model>")
+
+        out_dir = os.path.join(self._tmp.name, "out_h2c")
+        os.makedirs(out_dir, exist_ok=True)
+
+        def _fake_mach(model, sys_dir=None):
+            if sys_dir == bambu_dir and model == "H2C":
+                return ("Bambu Lab H2C 0.4 nozzle", os.path.join(bambu_dir, "machine", "h2c.json"))
+            if model == "P1S":
+                return ("Bambu Lab P1S 0.4 nozzle", os.path.join(sys_dir, "machine", "p1s.json"))
+            return (None, None)
+
+        def _fake_proc(model, sys_dir=None):
+            return ("0.20mm Standard @BBL %s" % model, os.path.join(sys_dir, "process", "%s.json" % model))
+
+        def _fake_fil(model, material="PLA", sys_dir=None):
+            return ("Bambu PLA Basic @BBL %s" % model, os.path.join(sys_dir, "filament", "%s.json" % model))
+
+        seen_sys_dirs = []
+
+        def _fake_build(sdir, cfg, mname, pname, fname, default_bed_type=None):
+            seen_sys_dirs.append((sdir, mname))
+            return {"printer_settings_id": mname, "print_settings_id": pname, "filament_settings_id": [fname]}, []
+
+        with mock.patch.object(gui_slicer, "_engine_system_profile_dir", return_value=orca_dir), \
+             mock.patch.object(gui_slicer, "_bambu_system_profile_dir", return_value=bambu_dir), \
+             mock.patch.object(gui_slicer, "resolve_machine_preset_for_model", side_effect=_fake_mach), \
+             mock.patch.object(gui_slicer, "resolve_process_preset_for_model", side_effect=_fake_proc), \
+             mock.patch.object(gui_slicer, "resolve_filament_preset_for_model", side_effect=_fake_fil), \
+             mock.patch.object(gui_slicer, "_build_promoted_project_settings", side_effect=_fake_build), \
+             mock.patch.object(gui_slicer, "_write_flattened_bambu_preset", return_value=None):
+            gui_slicer._default_cli_presets_for_unconfigured_3mf(
+                src_3mf, out_dir, printer_model="H2C", slicer_engine="orca_slicer",
+            )
+        self.assertEqual(seen_sys_dirs, [(bambu_dir, "Bambu Lab H2C 0.4 nozzle")])
+
+    def test_r1_cancel_slice_preserve_print_jobs_protects_submitted_print(self):
+        import threading
+        from workspace import print_pipeline
+
+        class _StubPM:
+            def __init__(self):
+                self.printers = [{"id": "p1", "name": "P1S", "model": "P1S", "bed_mm": [256.0, 256.0], "capabilities": {}}]
+                self.by_id = {"p1": self.printers[0]}
+
+            def get(self, pid):
+                return self.by_id[pid]
+
+            def get_status(self, pr, include_plug=True):
+                return {"connected": True, "busy": False, "drying": False, "ams_online": True, "state": "IDLE",
+                        "trays": [{"slot": "A1", "material": "PLA", "raw_live_material": "PLA"}]}
+
+        started = threading.Event()
+        release = threading.Event()
+        slice_cancelled = {"val": False}
+
+        def _slow_runner(req, cb):
+            started.set()
+            release.wait(timeout=5.0)
+            if req.get("cancel_event") and req["cancel_event"].is_set():
+                slice_cancelled["val"] = True
+                raise RuntimeError("cancelled")
+            return {"file": "", "summary": {}}
+
+        orch = print_pipeline.PrintOrchestrator(_StubPM(), slice_runner=_slow_runner)
+        pinned = print_pipeline.build_slice_key("sig-p", 1, "Textured PEI Plate", False, (), (), printer_model="P1S")
+        preview_key = print_pipeline.build_slice_key("sig-prev", 2, "Textured PEI Plate", False, (), (), printer_model="P1S")
+        with orch.lock:
+            orch.jobs["p1"] = {"job_id": "j1", "state": "slicing"}
+            orch._print_job_slice_keys["j1"] = pinned
+
+        orch.start_slice({"plate_id": "pl1", "plate_num": 1, "slice_key": pinned}, priority=True)
+        self.assertTrue(started.wait(timeout=2.0))
+        orch.start_slice({"plate_id": "pl2", "plate_num": 2, "slice_key": preview_key}, priority=False)
+
+        res = orch.cancel_slice(cancel_all=True, preserve_print_jobs=True)
+        self.assertIn("pl2", res["cancelled"])
+        self.assertNotIn("pl1", res["cancelled"])
+        self.assertFalse(orch._slice_running["cancel_event"].is_set())
+        release.set()
+        if orch._slice_worker:
+            orch._slice_worker.join(timeout=2.0)
+        self.assertFalse(slice_cancelled["val"])
 
 
 class DryingGcodeTest(unittest.TestCase):
@@ -663,6 +774,48 @@ class DryingGcodeTest(unittest.TestCase):
             st_noser = mgr.get_status(mgr.get("p1s-noserial"), include_plug=False)
             self.assertEqual(st_noser["ams_units"][0]["ams_type_name"], "ams")
             self.assertFalse(st_noser["ams_units"][0]["can_dry"])
+
+    def test_r1_bed_dry_stop_refuses_to_cancel_real_print_during_ams_drying(self):
+        from unittest import mock
+        from workspace import printers
+
+        pr = {
+            **printers.default_printer_config(),
+            "id": "p1s-dry-guard",
+            "model": "P1S",
+            "ip": "127.0.0.1",
+            "serial": "01P00A000000002",
+            "access_code": "12345678",
+            "gateway_url": "",
+            "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr], ams_cache_path=os.path.join(self._tmp.name, "ams-dg.json"))
+        stop_mock = mock.MagicMock(return_value={"ok": True})
+        pm.control_print = stop_mock
+
+        # Real print active + AMS drying active simultaneously -> MUST refuse to stop print!
+        pm.get_status = lambda p, include_plug=False: {
+            "connected": True,
+            "busy": True,
+            "state": "RUNNING",
+            "drying": True,
+            "subtask_name": "real_customer_print",
+        }
+        with self.assertRaises(printers.PrinterBusyError):
+            pm.bed_dry(pr, start=False)
+        stop_mock.assert_not_called()
+
+        # Genuine bed-drying job subtask -> allowed to stop
+        pm.get_status = lambda p, include_plug=False: {
+            "connected": True,
+            "busy": True,
+            "state": "RUNNING",
+            "drying": False,
+            "subtask_name": "dry_bed_55C_6h",
+        }
+        res = pm.bed_dry(pr, start=False)
+        self.assertTrue(res["ok"])
+        stop_mock.assert_called_once_with(pr, "stop")
 
 
 if __name__ == "__main__":

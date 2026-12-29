@@ -621,10 +621,11 @@ class PrinterManager:
         self._refresh_lock = threading.Lock()
         self._refreshing = set()     # printer_ids with an in-flight background status refresh
         self._cam_cache = {}         # (printer_id, cam) -> (unix_ts, jpeg_bytes, stamp)
+        self._cam_frame_seq = {}     # (printer_id, cam) -> monotonic int frame sequence
         self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
         self._cam_locks_guard = threading.Lock()
         self._cam_stream_cond = threading.Condition(self._cam_locks_guard)
-        self._active_tls_streams = {}  # (printer_id, cam) -> active MJPEG stream count
+        self._active_tls_streams = {}  # (printer_id, cam) -> bool (True while leader stream holds :6000)
         self._cam_workers = {}       # (printer_id, cam) -> _CameraStreamWorker (on-demand lingering RTSPS)
         self._cam_workers_guard = threading.Lock()
         self._lan_clients = {}       # printer_id -> (conn_key, BambuLanClient)
@@ -888,6 +889,8 @@ class PrinterManager:
                     self._cam_locks.pop(k, None)
                 for k in [k for k in self._cam_cache if k[0] == pid]:
                     self._cam_cache.pop(k, None)
+                for k in [k for k in self._cam_frame_seq if k[0] == pid]:
+                    self._cam_frame_seq.pop(k, None)
                 for k in [k for k in self._active_tls_streams if k[0] == pid]:
                     self._active_tls_streams.pop(k, None)
             with self._lan_clients_guard:
@@ -1742,8 +1745,6 @@ class PrinterManager:
     def _is_active_bed_drying_job(st):
         if not isinstance(st, dict):
             return False
-        if st.get("drying"):
-            return True
         sub = str(st.get("subtask_name") or "").strip().lower()
         return any(tok in sub for tok in ("dry_bed", "bed_dry", "bed dry", "filament drying", "filament_drying"))
 
@@ -1834,31 +1835,61 @@ class PrinterManager:
                 yield jpg
             return
         if stype == "bambu_tls_jpeg":
-            with self._camera_lock(cache_key[0], cid):
-                with self._cam_stream_cond:
-                    self._active_tls_streams[cache_key] = self._active_tls_streams.get(cache_key, 0) + 1
-                gen = None
-                try:
-                    gen = cloud_camera.open_camera_frames(src, timeout=timeout)
-                    for jpg in gen:
-                        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        with self._cam_stream_cond:
-                            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-                            self._cam_stream_cond.notify_all()
-                        yield jpg
-                finally:
-                    if gen is not None:
-                        try:
-                            gen.close()
-                        except Exception:
-                            pass
+            is_leader = False
+            with self._cam_stream_cond:
+                if not self._active_tls_streams.get(cache_key):
+                    self._active_tls_streams[cache_key] = True
+                    is_leader = True
+            if not is_leader:
+                last_seq = 0
+                wait_s = max(0.5, float(timeout))
+                while True:
+                    deadline = time.monotonic() + wait_s
+                    jpg = None
                     with self._cam_stream_cond:
-                        rem = self._active_tls_streams.get(cache_key, 1) - 1
-                        if rem <= 0:
-                            self._active_tls_streams.pop(cache_key, None)
-                        else:
-                            self._active_tls_streams[cache_key] = rem
+                        while True:
+                            cur_seq = self._cam_frame_seq.get(cache_key, 0)
+                            cached = self._cam_cache.get(cache_key)
+                            if cached and cached[1] and cur_seq > last_seq:
+                                last_seq = cur_seq
+                                jpg = cached[1]
+                                break
+                            if not self._active_tls_streams.get(cache_key):
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._cam_stream_cond.wait(timeout=min(rem, 0.25))
+                    if not jpg:
+                        break
+                    yield jpg
+                return
+            cam_lock = self._camera_lock(cache_key[0], cid)
+            if not cam_lock.acquire(timeout=max(0.5, float(timeout))):
+                with self._cam_stream_cond:
+                    self._active_tls_streams.pop(cache_key, None)
+                    self._cam_stream_cond.notify_all()
+                return
+            gen = None
+            try:
+                gen = cloud_camera.open_camera_frames(src, timeout=timeout)
+                for jpg in gen:
+                    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    with self._cam_stream_cond:
+                        self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+                        self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
                         self._cam_stream_cond.notify_all()
+                    yield jpg
+            finally:
+                if gen is not None:
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+                with self._cam_stream_cond:
+                    self._active_tls_streams.pop(cache_key, None)
+                    self._cam_stream_cond.notify_all()
+                cam_lock.release()
             return
         for jpg in cloud_camera.open_camera_frames(src, timeout=timeout):
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1905,19 +1936,46 @@ class PrinterManager:
         cached = self._cam_cache.get(cache_key)
         if cached and (now - cached[0]) < 1.5 and cached[1]:
             return cached[1], cached[2]
-        # If an MJPEG stream is actively holding single-client :6000, read from its cached frames instead of colliding
+        # If an MJPEG stream is actively holding single-client :6000, wait on its fresh cached frames instead of blocking untimed on _camera_lock
         if src["type"] == "bambu_tls_jpeg":
             deadline = time.monotonic() + max(0.2, float(timeout))
-            with self._cam_stream_cond:
-                while self._active_tls_streams.get(cache_key, 0) > 0:
-                    cached = self._cam_cache.get(cache_key)
-                    if cached and (time.time() - cached[0]) < 8.0 and cached[1]:
-                        return cached[1], cached[2]
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        return None, None
-                    self._cam_stream_cond.wait(timeout=min(rem, 0.25))
-        with self._camera_lock(cache_key[0], cid):
+            cam_lock = self._camera_lock(cache_key[0], cid)
+            while True:
+                with self._cam_stream_cond:
+                    while self._active_tls_streams.get(cache_key):
+                        cached = self._cam_cache.get(cache_key)
+                        if cached and (time.time() - cached[0]) < 8.0 and cached[1]:
+                            return cached[1], cached[2]
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            return None, None
+                        self._cam_stream_cond.wait(timeout=min(rem, 0.25))
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None, None
+                if cam_lock.acquire(timeout=min(rem, 0.25)):
+                    break
+            try:
+                cached = self._cam_cache.get(cache_key)
+                if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
+                    return cached[1], cached[2]
+                try:
+                    jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
+                    if jpg:
+                        with self._cam_stream_cond:
+                            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+                            self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
+                            self._cam_stream_cond.notify_all()
+                        return jpg, stamp
+                except Exception:
+                    pass
+            finally:
+                cam_lock.release()
+            return None, None
+        cam_lock = self._camera_lock(cache_key[0], cid)
+        if not cam_lock.acquire(timeout=max(0.2, float(timeout))):
+            return None, None
+        try:
             cached = self._cam_cache.get(cache_key)
             if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
                 return cached[1], cached[2]
@@ -1928,6 +1986,8 @@ class PrinterManager:
                     return jpg, stamp
             except Exception:
                 pass
+        finally:
+            cam_lock.release()
         return None, None
 
     def fetch_archive_source(self, printer, archive_id, cache_dir):

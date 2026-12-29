@@ -358,25 +358,25 @@ def watch():
             sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
             log("connected; subscribed; full report requested")
             state["connected"], backoff = True, 5
-            last_push = last_ping = time.time()
+            last_push = last_ping = time.monotonic()
             ping_sent_at = None
-            last_write = 0
+            last_write = None
             dirty = False
             sock.settimeout(1.0)
             while True:
-                now = time.time()
-                if ping_sent_at is not None and (now - ping_sent_at) >= PING_TIMEOUT_S:
+                now_mono = time.monotonic()
+                if ping_sent_at is not None and (now_mono - ping_sent_at) >= PING_TIMEOUT_S:
                     raise ConnectionError("MQTT PINGRESP timeout")
-                if now - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now, last_push):
+                if now_mono - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now_mono, last_push):
                     sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
-                    last_push = now
-                if ping_sent_at is None and now - last_ping > KEEPALIVE_S / 2:
+                    last_push = now_mono
+                if ping_sent_at is None and now_mono - last_ping > KEEPALIVE_S / 2:
                     sock.sendall(PINGREQ)
-                    last_ping = now
-                    ping_sent_at = now
-                if dirty and now - last_write >= 1.0:
+                    last_ping = now_mono
+                    ping_sent_at = now_mono
+                if dirty and (last_write is None or now_mono - last_write >= 1.0):
                     write_status(state)
-                    last_write = now
+                    last_write = now_mono
                     dirty = False
                 try:
                     typ, flags, body = reader.read_packet(sock)
@@ -397,9 +397,10 @@ def watch():
                     merge(state["print"], p)
                     state["at"] = time.time()
                     dirty = True
-                    if state["at"] - last_write >= 1.0 or any(k in p for k in URGENT_KEYS):
+                    now_write = time.monotonic()
+                    if last_write is None or now_write - last_write >= 1.0 or any(k in p for k in URGENT_KEYS):
                         write_status(state)
-                        last_write = state["at"]
+                        last_write = now_write
                         dirty = False
         except (OSError, ConnectionError, ssl.SSLError) as e:
             write_status({"connected": False, "device_id": dev, "error": str(e)[:200], "at": time.time()})

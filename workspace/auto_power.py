@@ -158,7 +158,8 @@ class PrinterPowerWatcher:
     def step(self, read_status_fn, read_plug_fn, read_queue_fn, power_off_fn,
              clip_ready_fn=None, now=None):
         """Advance state machine by one poll tick without holding state locks across network I/O."""
-        now = self.clock() if now is None else now
+        explicit_now = now is not None
+        now = self.clock() if not explicit_now else now
         try:
             s = read_status_fn()
         except Exception:
@@ -277,6 +278,11 @@ class PrinterPowerWatcher:
 
         with self._lock:
             if self.armed is not armed_ref or not self.policy.get("enabled"):
+                return
+            now_final = now if explicit_now else self.clock()
+            delay_s = max(0.0, float(self.policy.get("delay_min", 60)) * 60.0)
+            if (now_final - armed_ref["since"]) < delay_s:
+                armed_ref["hold_reason"] = None
                 return
             cool_c = float(self.policy.get("cool_nozzle_c", 50))
             safe_final, hold_final = is_printer_thermally_safe(

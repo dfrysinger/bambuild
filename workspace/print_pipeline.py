@@ -155,6 +155,7 @@ class PrintOrchestrator:
         self._powering_off = set()    # printer_ids mid plug-off (blocks start_print without holding self.lock across I/O)
         self.wake_started_at = {}     # printer_id -> monotonic timestamp when wake/plug-on began
         self.jobs = {}                # printer_id -> current job dict
+        self._print_job_slice_keys = {}  # job_id -> pinned slice_key for active submitted print jobs
         self._cancel_events = {}      # job_id -> threading.Event
         self._workers = {}            # printer_id -> threading.Thread
         self._slice_cache = collections.OrderedDict()  # slice_key -> slice_result_dict (LRU bounded)
@@ -332,6 +333,8 @@ class PrintOrchestrator:
                     job["updated_at"] = now_wall
                     self.jobs[pid] = job
                     self._cancel_events[job["job_id"]] = cancel_ev
+                    if slice_req.get("slice_key") is not None:
+                        self._print_job_slice_keys[job["job_id"]] = slice_req["slice_key"]
                     recovered.append(job)
                 to_resume.append((pr, job["job_id"], slice_req, mapping, cancel_ev, st == "sending"))
                 continue
@@ -669,12 +672,23 @@ class PrintOrchestrator:
                     self._bump_queue_rev_locked()
                 self._emit_slice_queue()
 
-    def _cancel_jobs_for_scope_locked(self, scope_key, keep_key=None):
+    def _active_print_slice_keys_locked(self):
+        """Return set of pinned slice_keys currently waited on by active non-terminal print jobs."""
+        keys = set()
+        for job in self.jobs.values():
+            if str(job.get("state") or "") in NON_TERMINAL_STATES:
+                sk = self._print_job_slice_keys.get(job.get("job_id"))
+                if sk is not None:
+                    keys.add(sk)
+        return keys
+
+    def _cancel_jobs_for_scope_locked(self, scope_key, keep_key=None, protected_keys=None):
         """Cancel any queued or running job for `scope_key` whose slice_key != keep_key."""
+        protected = protected_keys if protected_keys is not None else self._active_print_slice_keys_locked()
         changed = False
         kept_queue = []
         for qj in self._slice_queue:
-            if qj["scope_key"] == scope_key and qj["slice_key"] != keep_key:
+            if qj["scope_key"] == scope_key and qj["slice_key"] != keep_key and qj["slice_key"] not in protected:
                 qj["cancel_event"].set()
                 qj["state"] = "cancelled"
                 if self._slice_inflight.get(qj["slice_key"]) is qj:
@@ -688,6 +702,7 @@ class PrintOrchestrator:
             self._slice_running is not None
             and self._slice_running["scope_key"] == scope_key
             and self._slice_running["slice_key"] != keep_key
+            and self._slice_running["slice_key"] not in protected
         ):
             self._slice_running["cancel_event"].set()
             changed = True
@@ -793,30 +808,39 @@ class PrintOrchestrator:
         res_out["queue"] = self.get_slice_queue_state()
         return res_out
 
-    def cancel_slice(self, plate_id=None, cancel_all=False):
-        """Cancel the running/queued slice for `plate_id` (or active running job if None), terminating CLI."""
+    def cancel_slice(self, plate_id=None, cancel_all=False, preserve_print_jobs=False):
+        """Cancel the running/queued slice for `plate_id` (or active running job if None), terminating CLI.
+
+        When `preserve_print_jobs=True`, slices waited on by active non-terminal print jobs are
+        preserved so workspace preview changes (e.g. switching slicer engine) never abort a submitted print.
+        """
         cancelled = []
         with self.lock:
+            protected = self._active_print_slice_keys_locked() if preserve_print_jobs else set()
             if cancel_all:
-                if self._slice_running is not None:
+                if self._slice_running is not None and self._slice_running["slice_key"] not in protected:
                     self._slice_running["cancel_event"].set()
                     cancelled.append(self._slice_running.get("plate_id") or self._slice_running.get("scope_key"))
+                kept_queue = []
                 for qj in self._slice_queue:
+                    if qj["slice_key"] in protected:
+                        kept_queue.append(qj)
+                        continue
                     qj["cancel_event"].set()
                     qj["state"] = "cancelled"
                     if self._slice_inflight.get(qj["slice_key"]) is qj:
                         self._slice_inflight.pop(qj["slice_key"], None)
                     qj["done_event"].set()
                     cancelled.append(qj.get("plate_id") or qj.get("scope_key"))
-                self._slice_queue = []
+                self._slice_queue = kept_queue
             elif plate_id is None:
-                if self._slice_running is not None:
+                if self._slice_running is not None and self._slice_running["slice_key"] not in protected:
                     self._slice_running["cancel_event"].set()
                     cancelled.append(self._slice_running.get("plate_id") or self._slice_running.get("scope_key"))
             else:
-                if self._cancel_jobs_for_scope_locked(plate_id, keep_key=None):
+                if self._cancel_jobs_for_scope_locked(plate_id, keep_key=None, protected_keys=protected):
                     cancelled.append(plate_id)
-                if self._active_slice_keys.get(plate_id):
+                if self._active_slice_keys.get(plate_id) not in protected:
                     self._active_slice_keys.pop(plate_id, None)
             if cancelled:
                 self._bump_queue_rev_locked()
@@ -881,6 +905,8 @@ class PrintOrchestrator:
                 return None
             job.update(updates)
             job["updated_at"] = time.time()
+            if str(job.get("state") or "") not in NON_TERMINAL_STATES:
+                self._print_job_slice_keys.pop(job.get("job_id"), None)
             snap = dict(job)
         self._persist()
         self._emit_job(snap)
@@ -1060,6 +1086,7 @@ class PrintOrchestrator:
                 raise ValueError("printer %s already has an active print job" % pr["name"])
             self.jobs[pr["id"]] = job
             self._cancel_events[job_id] = cancel_ev
+            self._print_job_slice_keys[job_id] = pinned_key
         try:
             self._persist()
         except Exception:
@@ -1071,6 +1098,7 @@ class PrintOrchestrator:
                     else:
                         self.jobs.pop(pr["id"], None)
                 self._cancel_events.pop(job_id, None)
+                self._print_job_slice_keys.pop(job_id, None)
             raise
 
         self._emit_job(job)

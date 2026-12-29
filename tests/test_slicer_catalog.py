@@ -1386,6 +1386,89 @@ class SlicerCatalogTest(unittest.TestCase):
                 else:
                     os.environ["BAMBUILD_ALLOWED_SLICER_ROOTS"] = old_roots
 
+    def test_r1_probed_defaults_exclude_project_state_and_reset_preserves_unresolved_filament_machine(self):
+        from unittest import mock
+        from workspace import plate_ops
+
+        # 1. get_engine_probed_process_defaults must exclude project-state keys
+        fake_probed = {
+            "curr_bed_type": "Textured PEI Plate",
+            "flush_volumes_matrix": "0,280,280,0",
+            "flush_multiplier": "1",
+            "print_sequence": "by layer",
+            "timelapse_type": "0",
+            "zaa_enabled": "0",
+            "conformal_infill": "0",
+        }
+        with mock.patch.object(slicer_catalog, "_probe_engine_config_keys", return_value=fake_probed):
+            filtered = slicer_catalog.get_engine_probed_process_defaults("bambu_studio")
+        for excluded in ("curr_bed_type", "flush_volumes_matrix", "flush_multiplier", "print_sequence", "timelapse_type"):
+            self.assertNotIn(excluded, filtered)
+        self.assertEqual(filtered.get("zaa_enabled"), "0")
+        self.assertEqual(filtered.get("conformal_infill"), "0")
+
+        # 2. apply_process_preset(keep_overrides=False) must NOT clobber curr_bed_type or flush_volumes_matrix
+        #    even if a caller passes raw probed values in schema_defaults, and reset must preserve unresolved filament/machine keys
+        with tempfile.TemporaryDirectory(prefix="bam_r1_cfg_") as td:
+            src_3mf = os.path.join(td, "r1.3mf")
+            init_cfg = {
+                "print_settings_id": "0.20mm Standard @BBL X1C",
+                "printer_settings_id": "Unknown Custom Printer",
+                "filament_settings_id": ["Unknown Custom Filament"],
+                "curr_bed_type": "High Temp Plate",
+                "flush_volumes_matrix": ["0", "140", "140", "0"],
+                "wall_loops": "4",
+                "zaa_enabled": "1",
+                "additional_cooling_fan_speed": ["80"],
+                "filament_flow_ratio": ["0.95"],
+                "layer_change_gcode": "; custom layer gcode",
+                "different_settings_to_system": [
+                    "wall_loops;zaa_enabled",
+                    "additional_cooling_fan_speed;filament_flow_ratio",
+                    "layer_change_gcode",
+                ],
+            }
+            with zipfile.ZipFile(src_3mf, "w") as zf:
+                zf.writestr("Metadata/project_settings.config", json.dumps(init_cfg))
+                zf.writestr("Metadata/model_settings.config", "<config><plate><metadata key='plater_id' value='1'/></plate></config>")
+                zf.writestr("3D/3dmodel.model", "<model><resources/></model>")
+
+            sess = plate_ops.PlateWorkingSession(src_3mf, work_root=os.path.join(td, "work"))
+            sess.apply_process_preset(
+                "0.20mm Standard @BBL X1C",
+                {"wall_loops": "2"},
+                keep_overrides=False,
+                defer_disk=True,
+                schema_defaults=fake_probed,
+            )
+            _, _, _, _, cfg1 = sess._read_xml_state()
+            self.assertEqual(cfg1["curr_bed_type"], "High Temp Plate")
+            self.assertEqual(cfg1["flush_volumes_matrix"], ["0", "140", "140", "0"])
+            self.assertEqual(cfg1["zaa_enabled"], "0")
+            self.assertEqual(cfg1["wall_loops"], "2")
+
+            # Resetting unresolved filament/machine keys must NOT delete them and MUST preserve diff markers!
+            sess.update_slicer_settings(
+                {
+                    "additional_cooling_fan_speed": None,
+                    "filament_flow_ratio": None,
+                    "layer_change_gcode": None,
+                },
+                preset_defaults={"wall_loops": "2"},
+                filament_defaults=[],
+                machine_defaults={},
+                schema_defaults={},
+                defer_disk=True,
+            )
+            _, _, _, _, cfg2 = sess._read_xml_state()
+            self.assertEqual(cfg2.get("additional_cooling_fan_speed"), ["80"])
+            self.assertEqual(cfg2.get("filament_flow_ratio"), ["0.95"])
+            self.assertEqual(cfg2.get("layer_change_gcode"), "; custom layer gcode")
+            diffs = cfg2.get("different_settings_to_system") or []
+            self.assertIn("additional_cooling_fan_speed", diffs[1])
+            self.assertIn("filament_flow_ratio", diffs[1])
+            self.assertIn("layer_change_gcode", diffs[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

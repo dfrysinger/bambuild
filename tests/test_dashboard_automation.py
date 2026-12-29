@@ -469,6 +469,23 @@ def test_auto_power_tick_printer_non_blocking_get_state_and_cancel():
         release_final.set()
         th2.join(timeout=2.0)
         assert not power_off_calls, "power_off fired despite cancel_countdown during final check"
+
+        # 3. Increasing delay_min while final reads are in flight defers shutdown properly
+        entered_final.clear()
+        release_final.clear()
+        ap.configure("p1", {"enabled": True, "delay_min": 1})
+        w._arm("finish", "Print finished", time.monotonic() - 75.0, "PartB")
+        pm.phase = "final_block"
+        pm.status_calls = 0
+        th3 = threading.Thread(target=ap.tick_printer, args=(pm.printers[0],), daemon=True)
+        th3.start()
+        assert entered_final.wait(timeout=2.0)
+
+        ap.configure("p1", {"delay_min": 10})
+        release_final.set()
+        th3.join(timeout=2.0)
+        assert not power_off_calls, "power_off fired despite increased delay_min during final check"
+        assert ap.get_state("p1")["armed"] is True, "watcher should remain armed with extended delay"
     print("PASS test_auto_power_tick_printer_non_blocking_get_state_and_cancel")
 
 

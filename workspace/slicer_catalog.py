@@ -228,8 +228,17 @@ def get_engine_probed_process_defaults(slicer_engine=None, allow_subprocess=Fals
         if f.get("key") and f.get("tab") in ("filament", "printer")
     }
     out = {}
+    probe_excluded = _ALWAYS_SUPPORTED_KEYS | frozenset({
+        "flush_volumes_vector",
+        "printable_area",
+        "printable_height",
+        "bed_exclude_area",
+        "extruder_colour",
+        "extruder_offset",
+        "different_settings_to_system",
+    })
     for k, v in probed.items():
-        if k in _SKIP_EXTRA_KEYS or k in PROTECTED_HARDWARE_KEYS or k in non_proc_keys:
+        if k in _SKIP_EXTRA_KEYS or k in PROTECTED_HARDWARE_KEYS or k in non_proc_keys or k in probe_excluded:
             continue
         if (k.startswith(("filament_", "nozzle_temperature", "bed_temperature", "fan_", "chamber_temperature",
                           "machine_", "retract", "z_hop", "nozzle_", "deretract", "wipe"))

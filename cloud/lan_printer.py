@@ -858,6 +858,11 @@ class BambuLanClient:
         }
         with self._lock:
             pre_status_seq = self._status_seq
+            pre_raw = self._raw_print or {}
+            pre_state = str(pre_raw.get("gcode_state") or "").upper()
+            pre_subtask = str(pre_raw.get("subtask_name") or "").strip()
+            pre_file = os.path.basename(str(pre_raw.get("gcode_file") or pre_raw.get("file") or "").strip())
+            pre_mc_pct = pre_raw.get("mc_percent")
         ack = self._publish(
             cmd_payload,
             expect_cmd="project_file",
@@ -877,9 +882,20 @@ class BambuLanClient:
                     gstate = str(raw_p.get("gcode_state") or "").upper()
                     cur_sub = str(raw_p.get("subtask_name") or "").strip()
                     cur_file = os.path.basename(str(raw_p.get("gcode_file") or raw_p.get("file") or "").strip())
-                    if gstate in ("PREPARE", "RUNNING") and (cur_sub == subtask or cur_file == remote_name):
+                    fresh_transition = (
+                        pre_state not in ("PREPARE", "RUNNING")
+                        or (bool(cur_sub) and cur_sub != pre_subtask)
+                        or (bool(cur_file) and cur_file != pre_file)
+                        or (gstate == "PREPARE" and pre_state == "RUNNING")
+                    )
+                    if (
+                        gstate in ("PREPARE", "RUNNING")
+                        and (cur_sub == subtask or cur_file == remote_name)
+                        and fresh_transition
+                    ):
                         confirmed_state = gstate
                         confirmed_layers = _opt_int(raw_p.get("total_layer_num"))
+                        _ = pre_mc_pct
             if confirmed_state is None:
                 raise LanPrinterError("No print acknowledgement from printer")
             return {

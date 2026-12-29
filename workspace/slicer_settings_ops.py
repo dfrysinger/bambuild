@@ -5,10 +5,42 @@ Extracted from `workspace/plate_ops.py` so `PlateWorkingSession` stays focused o
 Plate -> Object -> Part cascade, fail-closed write validation, `different_settings_to_system`
 diff maintenance, and process preset switching) live in one cohesive, acyclic module.
 """
+import json
 import math
+import os
 
 from bambu_core import printer_specs, threemf
 from bambu_core.bambu_profiles import BED_TYPES, PROTECTED_HARDWARE_KEYS, _SKIP_EXTRA_KEYS
+
+_SCHEMA_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "slicer_schema.json")
+_SCHEMA_TAB_KEYS_CACHE = None
+
+
+def _schema_tab_keys():
+    """Return (filament_keys, printer_keys, process_keys) frozensets from base slicer_schema.json."""
+    global _SCHEMA_TAB_KEYS_CACHE
+    if _SCHEMA_TAB_KEYS_CACHE is not None:
+        return _SCHEMA_TAB_KEYS_CACHE
+    fil_k, prn_k, proc_k = set(), set(), set()
+    try:
+        if os.path.isfile(_SCHEMA_PATH):
+            with open(_SCHEMA_PATH, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            for f in doc.get("fields") or ():
+                k = f.get("key")
+                tab = f.get("tab")
+                if not k:
+                    continue
+                if tab == "filament":
+                    fil_k.add(k)
+                elif tab == "printer":
+                    prn_k.add(k)
+                else:
+                    proc_k.add(k)
+    except Exception:
+        pass
+    _SCHEMA_TAB_KEYS_CACHE = (frozenset(fil_k), frozenset(prn_k), frozenset(proc_k))
+    return _SCHEMA_TAB_KEYS_CACHE
 
 _CORE_PROCESS_FALLBACK_KEYS = frozenset({
     "curr_bed_type",
@@ -282,7 +314,10 @@ def get_effective_slicer_state(
     pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
     fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
     mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
-    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
+    sdefs = {
+        k: v for k, v in (schema_defaults.items() if isinstance(schema_defaults, dict) else ())
+        if k not in _CORE_PROCESS_FALLBACK_KEYS
+    }
 
     # Build filament slot descriptors for per-filament & flush matrix editors
     fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
@@ -412,6 +447,11 @@ def _classify_project_key(ks, pdefs, fil_key_set, mdefs):
         return "filament"
     if ks in mdefs:
         return "machine"
+    schema_fil, schema_prn, _ = _schema_tab_keys()
+    if ks in schema_fil:
+        return "filament"
+    if ks in schema_prn:
+        return "machine"
     if (ks.startswith("filament_") or ks.startswith("nozzle_temperature")
             or _is_bed_temp_key(ks)
             or ks.startswith("fan_") or ks.startswith("chamber_temperature")):
@@ -495,7 +535,10 @@ def update_slicer_settings(
     pdefs = dict(preset_defaults) if isinstance(preset_defaults, dict) else {}
     fdefs = [dict(d) if isinstance(d, dict) else {} for d in (filament_defaults or ())]
     mdefs = dict(machine_defaults) if isinstance(machine_defaults, dict) else {}
-    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
+    sdefs = {
+        k: v for k, v in (schema_defaults.items() if isinstance(schema_defaults, dict) else ())
+        if k not in _CORE_PROCESS_FALLBACK_KEYS
+    }
     fids = cfg.get("filament_settings_id") if isinstance(cfg.get("filament_settings_id"), list) else []
     fcols = cfg.get("filament_colour") if isinstance(cfg.get("filament_colour"), list) else []
     n_fils = max(len(fids), len(fcols), len(fdefs))
@@ -517,6 +560,7 @@ def update_slicer_settings(
     mach_slot = len(diff_sets) - 1
 
     updated_keys = []
+    schema_fil, schema_prn, schema_proc = _schema_tab_keys()
     for k, v in settings.items():
         ks = str(k).strip()
         if not ks:
@@ -526,21 +570,30 @@ def update_slicer_settings(
         if v is None:
             preserve_diff_slots = set()
             # Reset restores true preset default (or C++-probed schema default / clean removal for C++-only process keys)
-            # and NEVER deletes core filament/machine keys.
+            # and NEVER deletes filament/machine keys or core process keys when presets are unresolved.
             if cat == "process" and ks in pdefs:
                 dv = pdefs[ks]
                 if isinstance(existing, list) and existing and not isinstance(dv, list):
                     cfg[ks] = [str(dv)] * len(existing)
                 else:
                     cfg[ks] = list(dv) if isinstance(dv, list) else dv
-            elif cat == "process" and ks in sdefs:
+            elif cat == "process" and ks in sdefs and ks not in _CORE_PROCESS_FALLBACK_KEYS:
                 dv = sdefs[ks]
-                if isinstance(existing, list) and existing and not isinstance(dv, list):
-                    cfg[ks] = [str(dv)] * len(existing)
+                if isinstance(existing, list) and not isinstance(dv, list):
+                    # Never broadcast a scalar/comma-joined probe string across an existing list
+                    preserve_diff_slots.add(0)
                 else:
                     cfg[ks] = list(dv) if isinstance(dv, list) else dv
-            elif cat == "process" and (bool(pdefs) or ks not in _CORE_PROCESS_FALLBACK_KEYS):
+            elif (
+                cat == "process"
+                and ks not in schema_fil
+                and ks not in schema_prn
+                and ks not in _CORE_PROCESS_FALLBACK_KEYS
+                and (bool(pdefs) or ks not in schema_proc)
+            ):
                 cfg.pop(ks, None)
+            elif cat == "process":
+                preserve_diff_slots.add(0)
             elif cat == "filament" and ks in fil_key_set:
                 restored = []
                 slot_count = max(n_fils, len(fdefs), 1)
@@ -577,6 +630,11 @@ def update_slicer_settings(
                                 restored.append(str(existing[-1]))
                 if restored:
                     cfg[ks] = restored
+            elif cat == "filament":
+                preserve_diff_slots.add(0)
+                for idx in range(max(n_fils, len(fdefs), 1)):
+                    if (1 + idx) < len(diff_sets):
+                        preserve_diff_slots.add(1 + idx)
             elif cat == "machine" and ks in mdefs:
                 dv = mdefs[ks]
                 if isinstance(dv, list):
@@ -590,6 +648,9 @@ def update_slicer_settings(
                         cfg[ks] = list(dv)
                 else:
                     cfg[ks] = dv
+            elif cat == "machine":
+                preserve_diff_slots.add(0)
+                preserve_diff_slots.add(mach_slot)
             for di, ds in enumerate(diff_sets):
                 if di not in preserve_diff_slots:
                     ds.discard(ks)
@@ -669,7 +730,10 @@ def apply_process_preset(
         raise ValueError("preset_name and non-empty resolved_defaults are required")
     _, _, _, ms_root, cfg = session._read_xml_state()
     cfg = dict(cfg) if isinstance(cfg, dict) else {}
-    sdefs = dict(schema_defaults) if isinstance(schema_defaults, dict) else {}
+    sdefs = {
+        k: v for k, v in (schema_defaults.items() if isinstance(schema_defaults, dict) else ())
+        if k not in _CORE_PROCESS_FALLBACK_KEYS
+    }
     plate_nums = (
         [int(threemf.get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
         if ms_root is not None else []
@@ -697,15 +761,16 @@ def apply_process_preset(
         # that are absent from JSON presets so Cancel / fresh preset switch never leaves them stuck active.
         extra_proc_keys = set(prev_proc_diffs) | {k for k in sdefs if k in cfg}
         for k in sorted(extra_proc_keys):
-            if k in resolved_defaults or k in _SKIP_EXTRA_KEYS or k in PROTECTED_MACHINE_KEYS:
+            if k in resolved_defaults or k in _SKIP_EXTRA_KEYS or k in PROTECTED_MACHINE_KEYS or k in _CORE_PROCESS_FALLBACK_KEYS:
                 continue
             if _classify_project_key(k, resolved_defaults, set(), {}) != "process":
                 continue
             if k in sdefs:
                 dv = sdefs[k]
                 existing = cfg.get(k)
-                if not isinstance(dv, list) and isinstance(existing, list) and existing:
-                    cfg[k] = [_coerce_scalar_str(dv)] * len(existing)
+                if isinstance(existing, list) and not isinstance(dv, list):
+                    # Never broadcast a scalar/comma-joined probe string across an existing list
+                    continue
                 elif isinstance(dv, list):
                     cfg[k] = list(dv)
                 else:

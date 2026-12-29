@@ -590,6 +590,7 @@ export function createPrintUI(ctx) {
     confirmRemovePrinterId = null;
     openAmsDropdownKey = null;
     openOptPop = null;
+    if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
     closeSheet($('print-drawer'), $('print-drawer-scrim'));
     const el = $('print-drawer');
     if (el) { el._renderedView = null; el._renderedHtml = null; }
@@ -623,7 +624,6 @@ export function createPrintUI(ctx) {
 
   function stopPolling() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
   }
 
   let ctxReqSeq = 0;

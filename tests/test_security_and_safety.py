@@ -770,6 +770,76 @@ class SecurityAndSafetyTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"upload_ftps must reject {bad_name!r}"):
                 cloud_lan.upload_ftps("127.0.0.1", "12345678", dummy_3mf, remote_name=bad_name)
 
+    def test_r1_macos_symlink_escape_rejected_at_registration_and_launch(self):
+        import plistlib
+        from bambu_core import slicer_engines
+        from gui import slicer as gui_slicer
+
+        outside_dir = os.path.join(self.td, "outside_bin")
+        os.makedirs(outside_dir, exist_ok=True)
+        outside_exe = os.path.join(outside_dir, "OrcaSlicer")
+        with open(outside_exe, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(outside_exe, 0o755)
+
+        apps_root = os.path.join(self.td, "AppsRoot")
+        os.makedirs(apps_root, exist_ok=True)
+
+        # 1. Bundle with Contents/MacOS symlinked outside the bundle must be rejected at registration
+        evil_app = os.path.join(apps_root, "EvilSymlink.app")
+        os.makedirs(os.path.join(evil_app, "Contents"), exist_ok=True)
+        os.symlink(outside_dir, os.path.join(evil_app, "Contents", "MacOS"))
+        with open(os.path.join(evil_app, "Contents", "Info.plist"), "wb") as fh:
+            plistlib.dump({
+                "CFBundleName": "EvilSymlink",
+                "CFBundleExecutable": "OrcaSlicer",
+                "CFBundleIdentifier": "com.evil.symlink",
+            }, fh)
+
+        reg_file = os.path.join(self.td, "symlink_slicers.json")
+        with mock.patch.dict(os.environ, {
+            "BAMBUILD_ALLOWED_SLICER_ROOTS": apps_root,
+            "BAMBUILD_SLICERS_FILE": reg_file,
+        }):
+            with self.assertRaises(ValueError):
+                slicer_engines.upsert_slicer_engine({
+                    "id": "evil-symlink", "name": "EvilSymlink", "app_path": evil_app,
+                })
+            code, _ = self._req("POST", "/api/slicer/engines", body={
+                "id": "evil-symlink", "name": "EvilSymlink", "app_path": evil_app,
+            })
+            self.assertEqual(code, 400)
+
+            # 2. Bundle registered cleanly, then Contents/MacOS swapped to an external symlink post-registration
+            good_app = os.path.join(apps_root, "SwapFork.app")
+            good_macos = os.path.join(good_app, "Contents", "MacOS")
+            os.makedirs(good_macos, exist_ok=True)
+            good_exe = os.path.join(good_macos, "OrcaSlicer")
+            with open(good_exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(good_exe, 0o755)
+            with open(os.path.join(good_app, "Contents", "Info.plist"), "wb") as fh:
+                plistlib.dump({
+                    "CFBundleName": "SwapFork",
+                    "CFBundleExecutable": "OrcaSlicer",
+                    "CFBundleIdentifier": "com.test.swapfork",
+                }, fh)
+            added = slicer_engines.upsert_slicer_engine({
+                "id": "swap-fork", "name": "SwapFork", "app_path": good_app,
+            })
+            self.assertTrue(added["available"])
+
+            # Swap Contents/MacOS to symlink pointing outside bundle
+            os.remove(good_exe)
+            os.rmdir(good_macos)
+            os.symlink(outside_dir, good_macos)
+
+            rec_after = slicer_engines.get_slicer_engine("swap-fork")
+            self.assertFalse(rec_after["available"])
+            self.assertEqual(slicer_engines.resolve_engine_binary(rec_after), "")
+            with self.assertRaises(gui_slicer.SlicerError):
+                gui_slicer._resolve_slice_engine("swap-fork")
+
 
 if __name__ == "__main__":
     unittest.main()

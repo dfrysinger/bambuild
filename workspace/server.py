@@ -2768,8 +2768,8 @@ class WorkspaceHub:
             if not changed:
                 return self.snapshot_state()
 
-        # Cancel in-flight slices and look up disk cache OUTSIDE self.lock
-        self.orchestrator.cancel_slice(cancel_all=True)
+        # Cancel in-flight preview slices (preserving active print jobs) and look up disk cache OUTSIDE self.lock
+        self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
         disk_hits = {}
         for pid, skey in keys_to_lookup:
             try:

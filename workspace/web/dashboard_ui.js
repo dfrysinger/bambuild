@@ -93,6 +93,7 @@ export function computeDashboardTopoKey({
   amsEditState = null,
   amsProfilesLoading = false,
   amsProfiles = [],
+  amsProfilesRev = 0,
   confirmAction = null,
   hasErr = false,
   hms = [],
@@ -123,6 +124,7 @@ export function computeDashboardTopoKey({
       amsEditState.search || '',
       amsProfilesLoading ? '1' : '0',
       String(Array.isArray(amsProfiles) ? amsProfiles.length : Number(amsProfiles || 0)),
+      String(Number(amsProfilesRev || 0)),
     ].join(':')
     : '0';
   const nozNowNum = temps?.nozzle != null ? Number(temps.nozzle) : 0;
@@ -196,6 +198,7 @@ export function computeDashboardTopoKey({
 export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
   let openSeq = 0;
+  let ctrlSeq = 0;
   let printerId = 'p1s-default';
   let dash = null;
   let pollTimer = null;
@@ -238,6 +241,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let autoPowerExpanded = false;
   let amsEditState = null;
   let amsProfiles = [];
+  let amsProfilesRev = 0;
+  let amsProfReqSeq = 0;
   let amsProfilesLoading = false;
   let renderedTopoKey = null;
 
@@ -795,6 +800,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       loaded3dHasSlice = false;
       loaded3dHasMesh = false;
       loading3d = false;
+      ctrlSeq += 1;
       busyAction = null;
     }
     if (prId) printerId = prId;
@@ -811,6 +817,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     manualPullSlots = null;
     camSwitching = false;
     amsEditState = null;
+    amsProfReqSeq += 1;
     amsProfilesLoading = false;
     loading3d = false;
     stopCameraStream({ clearCanvas: true });
@@ -858,11 +865,35 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const vid = ensureNativeFullscreenVideo();
     // 1. iOS Safari native AVPlayerViewController fullscreen (hides Safari chrome, adds pinch-to-zoom, swipe-dismiss & PiP!)
     if (vid && typeof vid.webkitEnterFullscreen === 'function') {
-      try {
-        vid.play().catch(() => {});
-        vid.webkitEnterFullscreen();
+      const tryWebkitFs = () => {
+        try {
+          vid.webkitEnterFullscreen();
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+      try { vid.play().catch(() => {}); } catch (_) {}
+      if (vid.readyState >= 1) {
+        if (tryWebkitFs()) return;
+      } else {
+        // iOS Safari throws InvalidStateError if webkitEnterFullscreen() runs before HAVE_METADATA (readyState >= 1)
+        let entered = false;
+        const onMeta = () => {
+          if (entered) return;
+          entered = true;
+          if (!tryWebkitFs()) {
+            camFullscreen = true;
+            camFsChromeHidden = false;
+            render();
+          }
+        };
+        vid.addEventListener('loadedmetadata', onMeta, { once: true });
+        setTimeout(() => {
+          if (!entered && vid.readyState >= 1) onMeta();
+        }, 400);
         return;
-      } catch (_) {}
+      }
     }
     // 2. Desktop / Android standard Fullscreen API directly on the live <video> element (zero browser chrome)
     if (vid && typeof vid.requestFullscreen === 'function') {
@@ -915,10 +946,49 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
   // ==================== ACTIONS ====================
 
+  async function loadAmsEditorProfiles(editRef, reqMat) {
+    const reqSeq = openSeq;
+    const reqPid = printerId;
+    const req = ++amsProfReqSeq;
+    amsProfilesLoading = true;
+    render();
+    try {
+      const loaded = await loadFilamentProfiles(reqMat);
+      if (
+        !isOpen
+        || reqSeq !== openSeq
+        || reqPid !== printerId
+        || req !== amsProfReqSeq
+        || amsEditState !== editRef
+        || editRef.material !== reqMat
+      ) {
+        return;
+      }
+      amsProfiles = loaded;
+      amsProfilesRev += 1;
+    } catch (err) {
+      if (reqSeq === openSeq && reqPid === printerId && req === amsProfReqSeq && amsEditState === editRef) {
+        toast(`Failed loading profiles: ${err.message}`, 2800);
+      }
+    } finally {
+      if (
+        reqSeq === openSeq
+        && reqPid === printerId
+        && req === amsProfReqSeq
+        && amsEditState === editRef
+        && editRef.material === reqMat
+      ) {
+        amsProfilesLoading = false;
+        render();
+      }
+    }
+  }
+
   async function runControl(action, payload = {}, label = '') {
     if (busyAction) return;
     const reqSeq = openSeq;
     const reqPid = printerId;
+    const myCtrlSeq = ++ctrlSeq;
     busyAction = action;
     confirmAction = null;
     if (action === 'plug') {
@@ -944,9 +1014,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
       toast(`${action} failed: ${e.message}`, 3500);
     } finally {
-      if (reqSeq === openSeq && reqPid === printerId) {
+      if (myCtrlSeq === ctrlSeq && reqPid === printerId) {
         busyAction = null;
-        render();
+        if (isOpen) render();
       }
     }
   }
@@ -1040,7 +1110,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               </div>
             ` : ''}
             ${cam.available && !printerOff ? `
-              <button class="db-cam-fs-btn" data-act="cam-fullscreen" title="Fullscreen video" aria-label="Fullscreen video">
+              <button class="db-cam-fs-btn" data-act="cam-fullscreen" data-cam-fs="1" title="Fullscreen video" aria-label="Fullscreen video">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
               </button>
             ` : ''}
@@ -1176,6 +1246,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       amsEditState,
       amsProfilesLoading,
       amsProfiles,
+      amsProfilesRev,
       confirmAction,
       hasErr,
       hms,
@@ -2438,9 +2509,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     });
 
     el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const reqSeq = openSeq;
-        const reqPid = printerId;
+      btn.addEventListener('click', () => {
         const slot = btn.dataset.dbEditSlot;
         const slotUp = String(slot || '').toUpperCase();
         const tr = (slotUp === 'EXT' && dash?.status?.ext_tray)
@@ -2449,29 +2518,17 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             || { slot, material: 'PLA', color_hex: '#5A6578', name: slot });
         const editRef = createAmsEditState(tr, slot);
         amsEditState = editRef;
-        amsProfilesLoading = true;
-        render();
-        try {
-          const loaded = await loadFilamentProfiles(editRef.material);
-          if (!isOpen || reqSeq !== openSeq || reqPid !== printerId || amsEditState !== editRef) return;
-          amsProfiles = loaded;
-        } catch (err) {
-          if (reqSeq === openSeq && reqPid === printerId) {
-            toast(`Failed loading profiles: ${err.message}`, 2800);
-          }
-        } finally {
-          if (reqSeq === openSeq && reqPid === printerId && amsEditState === editRef) {
-            amsProfilesLoading = false;
-            render();
-          }
-        }
+        loadAmsEditorProfiles(editRef, editRef.material);
       });
     });
 
     const amsEditorEl = el.querySelector('#db-ams-editor');
     if (amsEditorEl && amsEditState) {
+      const editRef = amsEditState;
       const closeAmsEditor = () => {
         amsEditState = null;
+        amsProfReqSeq += 1;
+        amsProfilesLoading = false;
         render();
       };
       el.querySelector('#db-ams-scrim')?.addEventListener('click', (e) => {
@@ -2479,9 +2536,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       });
       bindAmsSlotEditorEvents(amsEditorEl, {
         printerId,
-        editState: amsEditState,
+        editState: editRef,
         profiles: amsProfiles,
-        onProfilesLoaded: (next) => { amsProfiles = next; },
+        onMaterialChange: (reqMat) => loadAmsEditorProfiles(editRef, reqMat),
+        onProfilesLoaded: (next) => { amsProfiles = next; amsProfilesRev += 1; },
         onRender: () => render(),
         onBack: closeAmsEditor,
         onClose: closeAmsEditor,
@@ -2504,6 +2562,18 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         toast,
       });
     }
+
+    el.querySelectorAll('[data-cam-fs]').forEach((btn) => {
+      btn.addEventListener('pointerdown', () => {
+        const camAngles = Array.isArray(dash?.camera?.cameras) ? dash.camera.cameras : [];
+        const host = root();
+        const hasNativeDivFullscreen = Boolean(
+          host && typeof host.requestFullscreen === 'function' && document.fullscreenEnabled !== false
+        );
+        if (camAngles.length > 1 && hasNativeDivFullscreen) return;
+        ensureNativeFullscreenVideo();
+      }, { passive: true });
+    });
 
     el.querySelectorAll('[data-act]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2578,7 +2648,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   if (sc) sc.addEventListener('click', () => close());
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && isOpen) {
-      if (amsEditState) { amsEditState = null; render(); }
+      if (amsEditState) { amsEditState = null; amsProfReqSeq += 1; amsProfilesLoading = false; render(); }
       else if (camFullscreen) exitCamFullscreen();
       else close();
     }
