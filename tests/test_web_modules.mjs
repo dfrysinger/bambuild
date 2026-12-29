@@ -59,6 +59,7 @@ import {
   pickSubRegionAtTri,
   buildUniqueWireEdges,
   analyzeMeshHealth,
+  getMeshSnapFeatures,
   MESH_HEALTH_CLASS,
 } from '../workspace/web/three/mesh_subparts.js';
 import { sanitizeRichHtml } from '../workspace/web/project_details.js';
@@ -1536,6 +1537,53 @@ import {
   assert.equal(dh.microCreasePositions.length, 6);
   assert.equal(dh.stats.openEdges, 10, '4 open triangles sharing 1 interior edge have 10 open boundary edges');
   assert.equal(dh.defectEdgePositions.length, 60);
+
+  // 20. three/mesh_subparts.js — getMeshSnapFeatures (corners, collinear-merged edges, midpoints, circular holes)
+  const cubeSnap = getMeshSnapFeatures(cubeGeo);
+  assert.equal(cubeSnap.corners.length, 8, '10x10x10 cube must expose exactly 8 true corners');
+  assert.equal(cubeSnap.edges.length, 12, '10x10x10 cube must expose 12 sharp CAD edges (excluding 6 flat diagonals)');
+  assert.equal(cubeSnap.circles.length, 0);
+  for (const e of cubeSnap.edges) {
+    assert.ok(Math.abs(e.len - 10) < 1e-4, `Expected 10mm cube edge, got ${e.len}`);
+  }
+
+  // 20b. Split collinear edge on a flat plate (20x10 rectangle split at x=10 along y=0): must merge into one 20mm edge, 4 corners (not 5!)
+  const splitRectGeo = makeGeom([
+    [[0, 0, 0], [10, 0, 0], [0, 0, 10]],
+    [[10, 0, 0], [20, 0, 0], [20, 0, 10]],
+    [[10, 0, 0], [20, 0, 10], [0, 0, 10]],
+  ]);
+  const splitSnap = getMeshSnapFeatures(splitRectGeo);
+  assert.equal(splitSnap.corners.length, 4, 'Collinear mid-edge split vertex must NOT create a bogus 5th corner');
+  assert.equal(splitSnap.edges.length, 4, 'Split collinear boundary edges must merge into 4 logical rectangle edges');
+  const longEdges = splitSnap.edges.filter((e) => Math.abs(e.len - 20) < 1e-4);
+  assert.equal(longEdges.length, 2, 'Both 20mm edges must be merged cleanly');
+  assert.ok(longEdges.some((e) => Math.abs(e.mid[0] - 10) < 1e-4 && Math.abs(e.mid[2]) < 1e-4), 'Merged 20mm edge midpoint must sit at x=10');
+
+  // 20c. 24-segment cylinder (R=6mm, H=10mm): must detect top & bottom circular rims with radius ~6mm and center (0, 0/10, 0)
+  const cylTris = [];
+  const segs = 24;
+  const R = 6;
+  const H = 10;
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const x0 = Math.cos(a0) * R, z0 = Math.sin(a0) * R;
+    const x1 = Math.cos(a1) * R, z1 = Math.sin(a1) * R;
+    // Side quad
+    cylTris.push([[x0, 0, z0], [x1, 0, z1], [x1, H, z1]]);
+    cylTris.push([[x0, 0, z0], [x1, H, z1], [x0, H, z0]]);
+    // Top cap
+    cylTris.push([[0, H, 0], [x1, H, z1], [x0, H, z0]]);
+    // Bottom cap
+    cylTris.push([[0, 0, 0], [x0, 0, z0], [x1, 0, z1]]);
+  }
+  const cylSnap = getMeshSnapFeatures(makeGeom(cylTris));
+  assert.equal(cylSnap.circles.length, 2, 'Cylinder must detect 2 circular rims (top & bottom)');
+  for (const c of cylSnap.circles) {
+    assert.ok(Math.abs(c.radius - 6) < 0.05, `Expected circle radius 6mm, got ${c.radius}`);
+    assert.ok(Math.abs(c.center[0]) < 0.05 && Math.abs(c.center[2]) < 0.05, `Circle center X/Z must be ~0, got ${c.center}`);
+  }
 }
 
 console.log('WEB_MODULES_TESTS_PASS');

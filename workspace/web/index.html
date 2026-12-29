@@ -160,35 +160,46 @@
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
 
-        <!-- Floating Canvas Tools (Draggable Pin + Backdrop + Measure + Steps) anchored cleanly at top-left of canvas -->
-        <div id="canvas-top-left-hud" class="canvas-tools-pill hidden">
+        <!-- Floating Canvas Tools (Vertical Rail: Pin + Collapsible Tools Tray) anchored cleanly at top-left -->
+        <div id="canvas-top-left-hud" class="canvas-tools-pill canvas-tools-vert hidden">
           <button id="btn-hud-pin" class="tb-icon-btn" title="Drag onto model to drop a pin (or right-click on desktop)" aria-label="Drop pin">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 21s-6.5-5.6-6.5-11A6.5 6.5 0 1 1 18.5 10c0 5.4-6.5 11-6.5 11z"/>
               <circle cx="12" cy="10" r="2.3"/>
             </svg>
           </button>
-          <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
-          <button id="btn-hud-mesh" class="tb-icon-btn hidden" title="Mesh View: Solid / Wireframe / Mesh Health" aria-label="Mesh display mode">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/>
-              <line x1="12" y1="2" x2="12" y2="22"/>
-              <line x1="3" y1="7" x2="21" y2="17"/>
-              <line x1="21" y1="7" x2="3" y2="17"/>
-            </svg>
-          </button>
-          <button id="btn-hud-measure" class="tb-icon-btn hidden" title="Measure distance & angle (M)" aria-label="Measure">
+          <button id="btn-hud-tools" class="tb-icon-btn canvas-tools-toggle" title="Canvas tools (Backdrop, Mesh View, Measure)" aria-label="Canvas tools" aria-expanded="false" aria-controls="canvas-tools-tray">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/>
-              <path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/>
+              <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+              <polyline points="2 12 12 17 22 12"/>
+              <polyline points="2 17 12 22 22 17"/>
             </svg>
+            <span id="hud-tools-dot" class="hud-tools-dot hidden" aria-hidden="true"></span>
           </button>
-          <button id="btn-hud-steps" class="tb-icon-btn hidden" title="Step-by-step Assembly Guide" aria-label="Assembly steps">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
-              <circle cx="3.5" cy="6" r="1" fill="currentColor"/><circle cx="3.5" cy="12" r="1" fill="currentColor"/><circle cx="3.5" cy="18" r="1" fill="currentColor"/>
-            </svg>
-          </button>
+          <div id="canvas-tools-tray" class="canvas-tools-tray hidden">
+            <div class="canvas-tools-sep" aria-hidden="true"></div>
+            <button id="btn-hud-backdrop" class="tb-icon-btn" title="Backdrop: Studio Neutral (click to cycle)" aria-label="Cycle backdrop">◐</button>
+            <button id="btn-hud-mesh" class="tb-icon-btn hidden" title="Mesh View: Solid / Wireframe / Mesh Health" aria-label="Mesh display mode">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/>
+                <line x1="12" y1="2" x2="12" y2="22"/>
+                <line x1="3" y1="7" x2="21" y2="17"/>
+                <line x1="21" y1="7" x2="3" y2="17"/>
+              </svg>
+            </button>
+            <button id="btn-hud-measure" class="tb-icon-btn hidden" title="Measure distance & angle (M)" aria-label="Measure">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.4 2.4 0 0 1 0-3.4l2.6-2.6a2.4 2.4 0 0 1 3.4 0Z"/>
+                <path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/>
+              </svg>
+            </button>
+            <button id="btn-hud-steps" class="tb-icon-btn hidden" title="Step-by-step Assembly Guide" aria-label="Assembly steps">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+                <circle cx="3.5" cy="6" r="1" fill="currentColor"/><circle cx="3.5" cy="12" r="1" fill="currentColor"/><circle cx="3.5" cy="18" r="1" fill="currentColor"/>
+              </svg>
+            </button>
+          </div>
         </div>
 
         <!-- Floating Undo / Redo Pill anchored cleanly at top-right of canvas (Model & Assembly views) -->
@@ -613,10 +624,14 @@
     </div>
   </div>
 
-  <!-- Lightweight Drag Crosshair (shown over empty air) + Clean Text Label while placing a 3D Pin -->
+  <!-- Lightweight Drag Crosshair (shown over empty air) + Clean Text Label while placing a 3D Pin or Measure Probe -->
   <div id="pin-drop-crosshair" class="pin-drop-crosshair hidden"></div>
   <div id="pin-drag-ghost" class="pin-drag-ghost hidden">
     <span id="pin-drag-label">Drop on model</span>
+  </div>
+  <div id="measure-drag-pill" class="measure-drag-pill hidden">
+    <span id="measure-drag-badge" class="mdp-badge">A</span>
+    <span id="measure-drag-text">Aim on model</span>
   </div>
 
   <!-- Full-Window File Drag & Drop Overlay -->

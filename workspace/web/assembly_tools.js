@@ -24,7 +24,7 @@ export function createAssemblyTools(opts) {
     onOpenColorPicker, onJumpToPlate,
     renderContextChip, onRenderAssemblyPanels, onRenderPrintSelectionUI,
     enqueueAsmEdit, onSnapChanged, getDrilledObjKey, isMultiSelectMode, isSubPartMode,
-    onCanvasModeChange, onCanvasModeExit,
+    onCanvasModeChange, onCanvasModeExit, onHudToolStateChange,
   } = opts;
 
   // Universal 3-Axis Rotate / Lay Flat / Z-Lift Gizmo state (works in Assembly & Print Model views!)
@@ -49,8 +49,10 @@ export function createAssemblyTools(opts) {
 
   // Tier 2B: Universal Measure state (works in both Assembly & Print Model views)
   let measureOpen = false;
+  let measureSnap = true;
   let measureA = null;
   let measureB = null;
+  let measureDrag = null; // { slot: 'A'|'B', prevHit, lastSnapKey, lastHit, isTouch }
 
   // Tier 3: Assembly Steps walkthrough state
   let stepsOpen = false;
@@ -150,6 +152,7 @@ export function createAssemblyTools(opts) {
       sBtn.classList.toggle('hidden', !(inAsm && nParts > 1));
       sBtn.classList.toggle('active', stepsOpen);
     }
+    onHudToolStateChange?.();
   }
 
   function closeAllModes({ keep = null } = {}) {
@@ -1243,6 +1246,43 @@ export function createAssemblyTools(opts) {
 
   // ==================== TIER 2B: UNIVERSAL 3D MEASURE TOOL ====================
 
+  function hideMeasureDragPill() {
+    $('measure-drag-pill')?.classList.add('hidden');
+  }
+
+  function updateMeasureDragPill(slot, hit, clientX, pickY) {
+    const pill = $('measure-drag-pill');
+    const badge = $('measure-drag-badge');
+    const txt = $('measure-drag-text');
+    if (!pill || !badge || !txt) return;
+    badge.textContent = slot;
+    pill.classList.toggle('probe-b', slot === 'B');
+    const onModel = Boolean(hit && hit.overModel !== false);
+    const snapped = Boolean(onModel && hit.snapKind && hit.snapKind !== 'surface');
+    pill.classList.toggle('snapped', snapped);
+
+    let label = onModel ? (hit.snapLabel || 'Surface') : 'Aim on model';
+    const other = slot === 'A' ? measureB : measureA;
+    if (onModel && other?.pointCad && hit.pointCad) {
+      const dist = Math.hypot(
+        hit.pointCad[0] - other.pointCad[0],
+        hit.pointCad[1] - other.pointCad[1],
+        hit.pointCad[2] - other.pointCad[2]
+      );
+      label = `${label} · ${dist.toFixed(2)} mm`;
+    }
+    txt.textContent = label;
+    const anchorX = Math.max(60, Math.min(window.innerWidth - 60, hit?.headScreenX ?? clientX));
+    const anchorY = Math.max(46, Math.min(pickY - 58, (hit?.headScreenY ?? pickY) - 18));
+    pill.style.transform = `translate3d(${anchorX}px, ${anchorY}px, 0) translate(-50%, -100%)`;
+    pill.classList.remove('hidden');
+  }
+
+  function syncMeasureViewProbes(draggingSlot = null) {
+    const view = activeView();
+    view.setMeasureProbes(measureA, measureB, { draggingSlot });
+  }
+
   function toggleMeasureMode() {
     if (measureOpen) {
       closeMeasureMode();
@@ -1253,6 +1293,10 @@ export function createAssemblyTools(opts) {
       measureOpen = true;
       measureA = null;
       measureB = null;
+      measureDrag = null;
+      asmView.clearMeasureProbes?.();
+      printView.clearMeasureProbes?.();
+      onHudToolStateChange?.({ collapseTray: true });
       syncHudToolButtons();
       renderMeasureBar();
     }
@@ -1263,6 +1307,10 @@ export function createAssemblyTools(opts) {
     measureOpen = false;
     measureA = null;
     measureB = null;
+    measureDrag = null;
+    hideMeasureDragPill();
+    asmView.clearMeasureProbes?.();
+    printView.clearMeasureProbes?.();
     asmView.clearToolOverlay();
     printView.clearToolOverlay();
     $('measure-bar')?.classList.add('hidden');
@@ -1270,65 +1318,193 @@ export function createAssemblyTools(opts) {
     syncHudToolButtons();
   }
 
-  function handleMeasurePick(hit) {
-    if (!hit) {
-      toast('Tap on a part surface to place measurement point', 1500);
+  function handleMeasureDragStart(slot, clientX, pickY, isTouch = false) {
+    if (!measureOpen || (slot !== 'A' && slot !== 'B')) return;
+    const prevHit = slot === 'A' ? measureA : measureB;
+    measureDrag = { slot, prevHit, lastSnapKey: '', lastHit: null, isTouch };
+    handleMeasureDragMove(slot, clientX, pickY, isTouch);
+  }
+
+  function handleMeasureDragMove(slot, clientX, pickY, isTouch = false) {
+    if (!measureOpen || !measureDrag || measureDrag.slot !== slot) return;
+    const view = activeView();
+    const hit = view.previewMeasureProbeAtClient(slot, clientX, pickY, { snap: measureSnap, isTouch });
+    measureDrag.lastHit = hit;
+    if (hit && hit.overModel !== false) {
+      if (slot === 'A') measureA = hit;
+      else measureB = hit;
+      const snapKey = hit.snapKind !== 'surface'
+        ? `${hit.snapKind}:${hit.pointCad?.[0]}:${hit.pointCad?.[1]}:${hit.pointCad?.[2]}`
+        : '';
+      if (snapKey && snapKey !== measureDrag.lastSnapKey) {
+        if (isTouch && navigator.vibrate) navigator.vibrate(8);
+      }
+      measureDrag.lastSnapKey = snapKey;
+    }
+    updateMeasureDragPill(slot, hit, clientX, pickY);
+    renderMeasureBar({ dragging: true });
+  }
+
+  function handleMeasureDragEnd(slot, clientX, pickY, isTouch = false, cancelled = false) {
+    if (!measureDrag || measureDrag.slot !== slot) {
+      hideMeasureDragPill();
       return;
     }
+    const { prevHit, lastHit } = measureDrag;
+    measureDrag = null;
+    hideMeasureDragPill();
     const view = activeView();
-    if (!measureA || (measureA && measureB)) {
-      measureA = hit;
-      measureB = null;
-      view.setToolOverlay({ points: [{ world: hit.pointWorld, color: 0x38bdf8 }] });
+    view.setMeasureSnapGuide?.(null);
+
+    if (cancelled) {
+      if (slot === 'A') measureA = prevHit;
+      else measureB = prevHit;
     } else {
-      measureB = hit;
-      view.setToolOverlay({
-        points: [
-          { world: measureA.pointWorld, color: 0x38bdf8 },
-          { world: measureB.pointWorld, color: 0xfbbf24 },
-        ],
-        line: { a: measureA.pointWorld, b: measureB.pointWorld, color: 0xfbbf24 },
-      });
+      const finalHit = (lastHit && lastHit.overModel !== false)
+        ? lastHit
+        : view.pickMeasurePointAt(clientX, pickY, { snap: measureSnap, isTouch });
+      if (finalHit && finalHit.overModel !== false) {
+        if (slot === 'A') measureA = finalHit;
+        else measureB = finalHit;
+      } else {
+        if (slot === 'A') measureA = prevHit;
+        else measureB = prevHit;
+      }
     }
+    syncMeasureViewProbes(null);
     renderMeasureBar();
   }
 
-  function renderMeasureBar() {
+  function handleMeasurePick(clientX, clientY, isTouch = false) {
+    const view = activeView();
+    const hit = view.pickMeasurePointAt(clientX, clientY, { snap: measureSnap, isTouch });
+    if (!hit) {
+      toast('Tap on a part or drag probe A / B onto the model', 1600);
+      return;
+    }
+    if (!measureA) {
+      measureA = hit;
+      syncMeasureViewProbes(null);
+      if (isTouch && navigator.vibrate) navigator.vibrate(10);
+      renderMeasureBar();
+    } else if (!measureB) {
+      measureB = hit;
+      syncMeasureViewProbes(null);
+      if (isTouch && navigator.vibrate) navigator.vibrate(10);
+      renderMeasureBar();
+    } else {
+      toast('Drag probe A or B to adjust, or tap Clear', 1500);
+    }
+  }
+
+  function bindMeasureChipDrag(el, slot) {
+    if (!el) return;
+    let chipDrag = null;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !measureOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const isTouch = e.pointerType === 'touch';
+      chipDrag = { x0: e.clientX, y0: e.clientY, isTouch, offsetY: isTouch ? 78 : 0, active: false };
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!chipDrag) return;
+      const pickY = Math.max(56, e.clientY - chipDrag.offsetY);
+      if (!chipDrag.active) {
+        if (Math.hypot(e.clientX - chipDrag.x0, e.clientY - chipDrag.y0) < 4) return;
+        chipDrag.active = true;
+        el.classList.add('dragging');
+        if (chipDrag.isTouch && navigator.vibrate) navigator.vibrate(12);
+        handleMeasureDragStart(slot, e.clientX, pickY, chipDrag.isTouch);
+        return;
+      }
+      handleMeasureDragMove(slot, e.clientX, pickY, chipDrag.isTouch);
+    });
+    const finish = (e, cancelled) => {
+      if (!chipDrag) return;
+      const { active, offsetY, isTouch } = chipDrag;
+      chipDrag = null;
+      el.classList.remove('dragging');
+      try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (!active) {
+        toast(`Drag ${slot} onto any edge, corner, or hole`, 1600);
+        return;
+      }
+      const pickY = Math.max(56, e.clientY - offsetY);
+      handleMeasureDragEnd(slot, e.clientX, pickY, isTouch, cancelled);
+    };
+    el.addEventListener('pointerup', (e) => finish(e, false));
+    el.addEventListener('pointercancel', (e) => finish(e, true));
+  }
+
+  function renderMeasureBar({ dragging = false } = {}) {
     const bar = $('measure-bar');
     if (!bar || !measureOpen) return;
-    let bodyHtml = '<span class="muted">Tap point A on any part surface</span>';
+    let bodyHtml = '<span class="muted">Tap model or drag A / B probes</span>';
     if (measureA && !measureB) {
-      bodyHtml = `<span class="muted">Point A set (${measureA.partName}) · Tap point B</span>`;
-    } else if (measureA && measureB) {
+      const sA = measureA.snapLabel || 'Surface';
+      bodyHtml = `<span class="muted">A on ${escapeHtml(sA)} · Tap or drag B</span>`;
+    } else if (!measureA && measureB) {
+      const sB = measureB.snapLabel || 'Surface';
+      bodyHtml = `<span class="muted">B on ${escapeHtml(sB)} · Tap or drag A</span>`;
+    } else if (measureA && measureB && measureA.pointCad && measureB.pointCad) {
       const dx = measureB.pointCad[0] - measureA.pointCad[0];
       const dy = measureB.pointCad[1] - measureA.pointCad[1];
       const dz = measureB.pointCad[2] - measureA.pointCad[2];
       const dist = Math.hypot(dx, dy, dz);
-      const nA = new THREE.Vector3(...measureA.normalCad).normalize();
-      const nB = new THREE.Vector3(...measureB.normalCad).normalize();
+      const nA = new THREE.Vector3(...(measureA.normalCad || [0, 0, 1])).normalize();
+      const nB = new THREE.Vector3(...(measureB.normalCad || [0, 0, 1])).normalize();
       const angDeg = THREE.MathUtils.radToDeg(Math.acos(Math.max(-1, Math.min(1, nA.dot(nB)))));
+      const sA = measureA.snapLabel || 'Surface';
+      const sB = measureB.snapLabel || 'Surface';
       bodyHtml = `
         <strong class="mono meas-dist">${dist.toFixed(2)} mm</strong>
         <span class="mono muted meas-deltas">ΔX ${Math.abs(dx).toFixed(1)} · ΔY ${Math.abs(dy).toFixed(1)} · ΔZ ${Math.abs(dz).toFixed(1)} · ∠ ${angDeg.toFixed(1)}°</span>
+        <span class="meas-snap-kinds">${escapeHtml(sA)} → ${escapeHtml(sB)}</span>
       `;
     }
+
+    // While actively dragging a probe chip from the bar, update only the readout text so pointer capture isn't broken!
+    if (dragging) {
+      const ro = bar.querySelector('.meas-readout');
+      if (ro) {
+        ro.innerHTML = bodyHtml;
+        return;
+      }
+    }
+
     bar.innerHTML = `
       <div class="meas-main">
-        <span class="meas-tag">Measure</span>
+        <div class="meas-probes">
+          <button type="button" class="meas-probe-chip probe-a ${measureA ? 'placed' : ''}" id="meas-chip-a" title="Drag probe A onto an edge, corner, or hole"><i class="mp-ring"></i>A</button>
+          <button type="button" class="meas-probe-chip probe-b ${measureB ? 'placed' : ''}" id="meas-chip-b" title="Drag probe B onto an edge, corner, or hole"><i class="mp-ring"></i>B</button>
+        </div>
         <div class="meas-readout">${bodyHtml}</div>
         <div class="meas-acts">
-          ${measureA ? `<button class="pbc-btn" id="meas-clear" type="button">Clear</button>` : ''}
+          <button class="meas-snap-btn ${measureSnap ? 'active' : ''}" id="meas-snap" type="button" title="Snap to corners, edges, midpoints & hole centers">Snap</button>
+          ${(measureA || measureB) ? `<button class="pbc-btn" id="meas-clear" type="button">Clear</button>` : ''}
           <button class="chip-close-btn" id="meas-close" type="button" aria-label="Close">×</button>
         </div>
       </div>
     `;
     bar.classList.remove('hidden');
+    bindMeasureChipDrag(bar.querySelector('#meas-chip-a'), 'A');
+    bindMeasureChipDrag(bar.querySelector('#meas-chip-b'), 'B');
+    const snBtn = bar.querySelector('#meas-snap');
+    if (snBtn) {
+      snBtn.onclick = () => {
+        measureSnap = !measureSnap;
+        renderMeasureBar();
+        toast(measureSnap ? 'Edge & corner snap: On' : 'Edge & corner snap: Off', 1200);
+      };
+    }
     const cl = bar.querySelector('#meas-clear');
     if (cl) {
       cl.onclick = () => {
         measureA = null;
         measureB = null;
-        activeView().clearToolOverlay();
+        activeView().clearMeasureProbes?.();
         renderMeasureBar();
       };
     }
@@ -1437,16 +1613,16 @@ export function createAssemblyTools(opts) {
 
   // ==================== SHARED SURFACE PICK DISPATCH ====================
 
-  function handleSurfacePick(clientX, clientY) {
+  function handleSurfacePick(clientX, clientY, isTouch = false) {
     if (!isPickModeActive()) return false;
     const view = activeView();
+    if (measureOpen) {
+      handleMeasurePick(clientX, clientY, isTouch);
+      return true;
+    }
     const hit = view.pickSurfaceAt(clientX, clientY);
     if (poseDockOpen && poseLayFlatPick) {
       handleLayFlatPick(hit);
-      return true;
-    }
-    if (measureOpen) {
-      handleMeasurePick(hit);
       return true;
     }
     if (snapMode && getState()?.world === 'assembly') {
@@ -1463,6 +1639,7 @@ export function createAssemblyTools(opts) {
     });
     $('btn-hud-steps')?.addEventListener('click', (e) => {
       e.stopPropagation();
+      onHudToolStateChange?.({ collapseTray: true });
       toggleStepsMode();
     });
   }
@@ -1486,6 +1663,9 @@ export function createAssemblyTools(opts) {
     isSnapModeOpen: () => Boolean(snapMode),
     updateSnapRotHandle,
     isMeasureOpen: () => measureOpen,
+    handleMeasureDragStart,
+    handleMeasureDragMove,
+    handleMeasureDragEnd,
     isStepsOpen: () => stepsOpen,
     openContextMenu,
     openSubPartContextMenu,

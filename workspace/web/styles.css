@@ -769,6 +769,39 @@ body.hud-hidden .canvas-hud {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
   user-select: none;
 }
+.canvas-tools-vert {
+  flex-direction: column;
+  align-items: center;
+}
+.canvas-tools-tray {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.canvas-tools-tray.hidden { display: none; }
+.canvas-tools-sep {
+  width: 22px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 2px 0;
+}
+.canvas-tools-toggle { position: relative; }
+.canvas-tools-toggle.expanded {
+  background: rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+}
+.hud-tools-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.85);
+  pointer-events: none;
+}
 .canvas-tools-right {
   left: auto;
   right: calc(12px + var(--safe-r));
@@ -789,7 +822,7 @@ body.hud-hidden .canvas-hud {
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--z-canvas-tools);
-  max-width: calc(100% - 170px);
+  max-width: calc(100% - 124px);
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
@@ -829,14 +862,21 @@ body.hud-hidden .canvas-hud {
 }
 .ms-x:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
 body.hud-hidden .mesh-stats-pill { display: none; }
+body:has(#mesh-stats-pill:not(.hidden)) .toast {
+  top: calc(var(--hud-top) + 60px);
+}
 @media (max-width: 640px) {
+  .canvas-tools-right {
+    flex-direction: column;
+  }
   .mesh-stats-pill {
-    top: 58px;
-    max-width: calc(100% - 24px);
+    top: 12px;
+    max-width: calc(100% - 122px);
     padding: 5px 9px;
-    gap: 5px 8px;
+    gap: 4px 7px;
     font-size: 11px;
   }
+  .ms-scope { max-width: 96px; }
 }
 
 /* Right-Edge Minimal Vertical Layer Slider (aligned cleanly with top-right corner) */
@@ -3133,22 +3173,74 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .measure-bar {
   position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
   z-index: var(--z-canvas-dock);
-  width: min(460px, calc(100% - 24px));
-  padding: 8px 12px; border-radius: 13px;
+  width: min(490px, calc(100% - 24px));
+  padding: 8px 10px; border-radius: 13px;
   background: rgba(18, 22, 30, 0.92); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.15);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.54);
 }
+@media (max-width: 900px) {
+  .measure-bar {
+    bottom: calc(var(--mob-bottom-hud-h) + 8px);
+    width: min(480px, calc(100vw - 16px - var(--safe-l) - var(--safe-r)));
+  }
+  body.hud-hidden .measure-bar {
+    bottom: calc(14px + var(--safe-b));
+  }
+}
 .meas-main, .steps-main { display: flex; align-items: center; gap: 8px; }
-.meas-tag {
-  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
-  color: #79c4ff; background: rgba(61, 165, 255, 0.16);
-  border: 1px solid rgba(61, 165, 255, 0.3); border-radius: 6px; padding: 2px 6px; flex: none;
+.meas-probes { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.meas-probe-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 8px; border-radius: 9px;
+  font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em;
+  cursor: grab; touch-action: none; user-select: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06); color: #e2e8f0;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+.meas-probe-chip:active, .meas-probe-chip.dragging { cursor: grabbing; transform: scale(0.95); }
+.meas-probe-chip.probe-a { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.12); }
+.meas-probe-chip.probe-a.placed { background: rgba(56, 189, 248, 0.24); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.72); }
+.meas-probe-chip.probe-b { border-color: rgba(251, 191, 36, 0.45); color: #fcd34d; background: rgba(251, 191, 36, 0.12); }
+.meas-probe-chip.probe-b.placed { background: rgba(251, 191, 36, 0.24); color: #fef3c7; border-color: rgba(251, 191, 36, 0.72); }
+.meas-probe-chip .mp-ring {
+  width: 9px; height: 9px; border-radius: 2px; transform: rotate(45deg);
+  border: 1.8px solid currentColor; display: inline-block; flex: none;
+}
+.meas-snap-btn {
+  padding: 4px 7px; border-radius: 8px; font-size: 11px; font-weight: 600;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--muted); cursor: pointer; flex: none;
+}
+.meas-snap-btn.active {
+  background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.48); color: #bae6fd;
 }
 .meas-readout, .steps-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.meas-dist { font-size: 13.5px; color: var(--text); }
-.meas-deltas { font-size: 10.5px; }
+.meas-dist { font-size: 13.5px; color: var(--text); white-space: nowrap; }
+.meas-deltas { font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meas-snap-kinds { font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meas-acts { display: flex; align-items: center; gap: 5px; flex: none; }
+.measure-drag-pill {
+  position: fixed; top: 0; left: 0; z-index: var(--z-toast);
+  pointer-events: none; user-select: none;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 999px;
+  background: rgba(14, 18, 26, 0.94); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.56);
+  color: #f8fafc; font-size: 12px; font-weight: 600; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.measure-drag-pill.hidden { display: none; }
+.measure-drag-pill.snapped { border-color: rgba(56, 189, 248, 0.7); }
+.measure-drag-pill.probe-b.snapped { border-color: rgba(251, 191, 36, 0.75); }
+.mdp-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 5px;
+  font-size: 11px; font-weight: 800; color: #0b1220; background: #38bdf8;
+}
+.measure-drag-pill.probe-b .mdp-badge { background: #fbbf24; }
 .steps-copy strong { font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps-copy span { font-size: 11px; }
 

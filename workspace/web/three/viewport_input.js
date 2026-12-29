@@ -127,6 +127,9 @@ export function bindViewportInput() {
       this.clearMovingPin();
       this.clearPinPreview();
     }
+    if (this._nav?.mode === 'measure_drag') {
+      this.cb.onMeasureDragEnd?.(this._nav.slot, this._nav.x, this._nav.pickY ?? this._nav.y, this._nav.isTouch, true);
+    }
     rollbackActiveDrag(this._nav);
     this.clearDragSnapGuides?.();
     this._touches.clear();
@@ -170,6 +173,28 @@ export function bindViewportInput() {
     const info = this.previewPinAtClient(sx, pickY, true);
     this._nav.lastInfo = info;
     setGestureBadge('Move Pin — drag & release');
+  };
+
+  const startMeasureDrag = (slot, pointerId, isTouch, sx, sy) => {
+    if (!slot) return;
+    clearLongPress();
+    clearSingleTap();
+    if (isTouch && navigator.vibrate) navigator.vibrate(12);
+    this._hidePivotDot();
+    const offsetY = isTouch ? 78 : 0;
+    const pickY = Math.max(56, sy - offsetY);
+    this._nav = {
+      mode: 'measure_drag',
+      pointerId,
+      isTouch,
+      slot,
+      offsetY,
+      x0: sx, y0: sy,
+      x: sx, y: sy,
+      pickY,
+      moved: true,
+    };
+    this.cb.onMeasureDragStart?.(slot, sx, pickY, isTouch);
   };
 
   const collectRigidDragIds = (selSet) => {
@@ -535,12 +560,12 @@ export function bindViewportInput() {
         clearSingleTap();
         this._singleTapTimer = setTimeout(() => {
           this._singleTapTimer = null;
-          this.cb.onSurfacePick(cx, cy);
+          this.cb.onSurfacePick(cx, cy, true);
         }, 260);
         return;
       }
-      if (this.cb.onSurfacePick(cx, cy)) return;
-    } else if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy)) {
+      if (this.cb.onSurfacePick(cx, cy, false)) return;
+    } else if (this.cb.onSurfacePick && this.cb.onSurfacePick(cx, cy, isTouch)) {
       return;
     }
 
@@ -770,6 +795,15 @@ export function bindViewportInput() {
         return;
       }
 
+      // Measure mode: touching an existing 3D caliper probe A or B grabs it immediately with +78px finger offset!
+      if (this.cb.isMeasureActive?.() && this.hitMeasureProbeAtClient) {
+        const mSlot = this.hitMeasureProbeAtClient(e.clientX, e.clientY, 36);
+        if (mSlot) {
+          startMeasureDrag(mSlot, e.pointerId, true, e.clientX, e.clientY);
+          return;
+        }
+      }
+
       // Tap-and-hold an existing 3D pin to pick it up and reposition it
       const touchPinHit = this.cb.onMovePin ? this._hitPinAtClient(e.clientX, e.clientY, 28) : null;
       if (touchPinHit) {
@@ -852,6 +886,16 @@ export function bindViewportInput() {
         moved: false,
       };
       return;
+    }
+
+    // Desktop mouse: grabbing an existing 3D caliper probe A or B repositions it immediately
+    if (e.button === 0 && !e.shiftKey && this.cb.isMeasureActive?.() && this.hitMeasureProbeAtClient) {
+      const mSlot = this.hitMeasureProbeAtClient(e.clientX, e.clientY, 24);
+      if (mSlot) {
+        startMeasureDrag(mSlot, e.pointerId, false, e.clientX, e.clientY);
+        try { dom.setPointerCapture(e.pointerId); } catch (_) {}
+        return;
+      }
     }
 
     // Desktop mouse: Press-and-hold an existing 3D pin to reposition it
@@ -979,6 +1023,14 @@ export function bindViewportInput() {
     }
 
     if (nav.pointerId !== e.pointerId) return;
+
+    if (nav.mode === 'measure_drag') {
+      nav.x = e.clientX;
+      nav.y = e.clientY;
+      nav.pickY = Math.max(56, e.clientY - (nav.offsetY || 0));
+      this.cb.onMeasureDragMove?.(nav.slot, nav.x, nav.pickY, nav.isTouch);
+      return;
+    }
 
     if (nav.mode === 'pin_drag') {
       nav.x = e.clientX;
@@ -1296,6 +1348,11 @@ export function bindViewportInput() {
     this._nav = null;
     this._hidePivotDot();
     setGestureBadge('');
+
+    if (nav.mode === 'measure_drag') {
+      this.cb.onMeasureDragEnd?.(nav.slot, nav.x, nav.pickY ?? nav.y, nav.isTouch, cancelled);
+      return;
+    }
 
     if (nav.mode === 'pin_drag') {
       const restoreOrigPin = () => {

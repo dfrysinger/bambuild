@@ -9,6 +9,7 @@ import { expandRigidObjectIds, translateCameraTargetRigid } from './shared/utils
 import { cadToWorld, worldToCad, cadQuatToThree } from './shared/cad_coords.js';
 import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry.js';
 import { pinLayerMethods } from './three/pin_layer.js';
+import { measureLayerMethods } from './three/measure_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
 import { bindViewportInput } from './three/viewport_input.js';
 import { createBambuBuildPlate } from './three/bambu_plate.js';
@@ -1082,6 +1083,7 @@ export class AssemblyView {
     this._lastCamFov = this.camera.fov;
     this._updateUnderPlateLighting();
     this._updatePinScales();
+    this._updateMeasureScales?.();
     this._updateSeamScale();
     if (this.slice3d?.sliceCutUniforms?.uProjScaleY && this.renderer?.domElement && this.camera) {
       const hPx = Math.max(1, this.renderer.domElement.height);
@@ -4681,6 +4683,7 @@ export class AssemblyView {
         this.primeTowerGroup,
         this.toolOverlayGroup,
         this.dragSnapGroup,
+        this._measureGroup,
       ]) {
         this._disposeObject3D(obj, { disposeGeos: true, skipGeos: sharedPinGeoSet });
       }
@@ -4709,4 +4712,4 @@ export class AssemblyView {
   }
 }
 
-Object.assign(AssemblyView.prototype, pinLayerMethods, sliceEngineMethods);
+Object.assign(AssemblyView.prototype, pinLayerMethods, measureLayerMethods, sliceEngineMethods);

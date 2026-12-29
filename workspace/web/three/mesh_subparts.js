@@ -228,6 +228,7 @@ export function getMeshTopology(geom) {
 
   const topo = {
     nTris,
+    uniqueVerts,
     triV,
     triArea,
     fNorm,
@@ -676,4 +677,372 @@ export function analyzeMeshHealth(geom, {
   };
   if (isDefault) _healthCache.set(geom, result);
   return result;
+}
+
+const _snapFeatCache = new WeakMap();
+
+function _fitCoplanarCircle(pts, vPos) {
+  const n = pts.length;
+  if (n < 6) return null;
+  // Compute centroid
+  let mx = 0, my = 0, mz = 0;
+  for (let i = 0; i < n; i++) {
+    const o = pts[i] * 3;
+    mx += vPos[o]; my += vPos[o + 1]; mz += vPos[o + 2];
+  }
+  mx /= n; my /= n; mz /= n;
+
+  // Newell plane normal from loop / arc around centroid
+  let nx = 0, ny = 0, nz = 0;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i] * 3;
+    const b = pts[(i + 1) % n] * 3;
+    const ax = vPos[a] - mx, ay = vPos[a + 1] - my, az = vPos[a + 2] - mz;
+    const bx = vPos[b] - mx, by = vPos[b + 1] - my, bz = vPos[b + 2] - mz;
+    nx += ay * bz - az * by;
+    ny += az * bx - ax * bz;
+    nz += ax * by - ay * bx;
+  }
+  const nLen = Math.hypot(nx, ny, nz);
+  if (nLen < 1e-6) return null;
+  nx /= nLen; ny /= nLen; nz /= nLen;
+
+  // Orthonormal 2D basis (u, v) on the plane
+  let ux, uy, uz;
+  if (Math.abs(ny) < 0.9) {
+    ux = nz; uy = 0; uz = -nx;
+  } else {
+    ux = 1; uy = 0; uz = 0;
+    const d = ux * nx + uy * ny + uz * nz;
+    ux -= d * nx; uy -= d * ny; uz -= d * nz;
+  }
+  const uLen = Math.hypot(ux, uy, uz);
+  if (uLen < 1e-8) return null;
+  ux /= uLen; uy /= uLen; uz /= uLen;
+  const vx = ny * uz - nz * uy;
+  const vy = nz * ux - nx * uz;
+  const vz = nx * uy - ny * ux;
+
+  // Project onto 2D plane and check planarity
+  const px = new Float64Array(n);
+  const py = new Float64Array(n);
+  let maxPlaneDev = 0;
+  for (let i = 0; i < n; i++) {
+    const o = pts[i] * 3;
+    const dx = vPos[o] - mx, dy = vPos[o + 1] - my, dz = vPos[o + 2] - mz;
+    const pDev = Math.abs(dx * nx + dy * ny + dz * nz);
+    if (pDev > maxPlaneDev) maxPlaneDev = pDev;
+    px[i] = dx * ux + dy * uy + dz * uz;
+    py[i] = dx * vx + dy * vy + dz * vz;
+  }
+  if (maxPlaneDev > 0.16) return null;
+
+  // Kasa algebraic 2D circle fit around shifted mean (already near 0)
+  let suu = 0, suv = 0, svv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+  for (let i = 0; i < n; i++) {
+    const x = px[i], y = py[i];
+    const x2 = x * x, y2 = y * y;
+    suu += x2; suv += x * y; svv += y2;
+    suuu += x2 * x; svvv += y2 * y;
+    suvv += x * y2; svuu += y * x2;
+  }
+  const det = suu * svv - suv * suv;
+  if (Math.abs(det) < 1e-8) return null;
+  const b1 = 0.5 * (suuu + suvv);
+  const b2 = 0.5 * (svvv + svuu);
+  const uc = (b1 * svv - b2 * suv) / det;
+  const vc = (suu * b2 - suv * b1) / det;
+
+  let rSum = 0;
+  const radii = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const r = Math.hypot(px[i] - uc, py[i] - vc);
+    radii[i] = r;
+    rSum += r;
+  }
+  const radius = rSum / n;
+  if (!Number.isFinite(radius) || radius < 0.4 || radius > 250) return null;
+
+  let sqErr = 0;
+  for (let i = 0; i < n; i++) {
+    const dr = radii[i] - radius;
+    sqErr += dr * dr;
+  }
+  const rms = Math.sqrt(sqErr / n);
+  if (rms > Math.max(0.12, radius * 0.035)) return null;
+
+  // Verify angular coverage >= 120 deg (so straight-ish arcs aren't mistaken for circles)
+  let totalSweep = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const a0 = Math.atan2(py[i] - vc, px[i] - uc);
+    const a1 = Math.atan2(py[i + 1] - vc, px[i + 1] - uc);
+    let da = a1 - a0;
+    while (da > Math.PI) da -= Math.PI * 2;
+    while (da < -Math.PI) da += Math.PI * 2;
+    totalSweep += da;
+  }
+  if (Math.abs(totalSweep) < (115 * Math.PI) / 180) return null;
+
+  const cx = mx + uc * ux + vc * vx;
+  const cy = my + uc * uy + vc * vy;
+  const cz = mz + uc * uz + vc * vz;
+  const rimPts = new Float32Array((n + 1) * 3);
+  for (let i = 0; i < n; i++) {
+    const o = pts[i] * 3;
+    rimPts[i * 3] = vPos[o];
+    rimPts[i * 3 + 1] = vPos[o + 1];
+    rimPts[i * 3 + 2] = vPos[o + 2];
+  }
+  const o0 = pts[0] * 3;
+  rimPts[n * 3] = vPos[o0];
+  rimPts[n * 3 + 1] = vPos[o0 + 1];
+  rimPts[n * 3 + 2] = vPos[o0 + 2];
+
+  return {
+    center: [cx, cy, cz],
+    radius,
+    diameter: radius * 2,
+    normal: [nx, ny, nz],
+    rimPts,
+  };
+}
+
+/**
+ * Extract CAD-meaningful snap features (merged straight edges, true corners, edge midpoints,
+ * and circular hole/arc centers) from a BufferGeometry. Cached via WeakMap on default options.
+ */
+export function getMeshSnapFeatures(geom, opts = {}) {
+  const creaseDeg = opts.creaseDeg ?? 22;
+  const collinearDeg = opts.collinearDeg ?? 3.5;
+  const cornerTurnDeg = opts.cornerTurnDeg ?? 24;
+  const isDefault = creaseDeg === 22 && collinearDeg === 3.5 && cornerTurnDeg === 24;
+  if (isDefault && geom && _snapFeatCache.has(geom)) return _snapFeatCache.get(geom);
+
+  if (!geom?.attributes?.position) {
+    return { edges: [], corners: [], circles: [] };
+  }
+  const topo = getMeshTopology(geom);
+  if (!topo) return { edges: [], corners: [], circles: [] };
+
+  const arr = geom.attributes.position.array;
+  const { nTris, triV, fNorm, uniqueVerts } = topo;
+
+  // Welded vertex average positions
+  const vPos = new Float32Array(uniqueVerts * 3);
+  const vCnt = new Uint32Array(uniqueVerts);
+  for (let i = 0; i < nTris * 3; i++) {
+    const vi = triV[i];
+    vPos[vi * 3] += arr[i * 3];
+    vPos[vi * 3 + 1] += arr[i * 3 + 1];
+    vPos[vi * 3 + 2] += arr[i * 3 + 2];
+    vCnt[vi] += 1;
+  }
+  for (let v = 0; v < uniqueVerts; v++) {
+    const c = vCnt[v] || 1;
+    vPos[v * 3] /= c;
+    vPos[v * 3 + 1] /= c;
+    vPos[v * 3 + 2] /= c;
+  }
+
+  // Gather unique welded edges and retain sharp crease + boundary edges
+  const cosCrease = Math.cos((creaseDeg * Math.PI) / 180);
+  const edgeMap = new Map();
+  for (let t = 0; t < nTris; t++) {
+    const v0 = triV[t * 3];
+    const v1 = triV[t * 3 + 1];
+    const v2 = triV[t * 3 + 2];
+    const pairs = [[v0, v1], [v1, v2], [v2, v0]];
+    for (let k = 0; k < 3; k++) {
+      const a = pairs[k][0], b = pairs[k][1];
+      if (a === b) continue;
+      const lo = a < b ? a : b;
+      const hi = a < b ? b : a;
+      const ek = lo * 33554432 + hi;
+      let rec = edgeMap.get(ek);
+      if (!rec) {
+        edgeMap.set(ek, { a: lo, b: hi, t0: t, t1: -1, count: 1 });
+      } else {
+        if (rec.count === 1) rec.t1 = t;
+        rec.count += 1;
+      }
+    }
+  }
+
+  const rawEdges = [];
+  const fAdj = new Map(); // vid -> array of rawEdge indices
+  const addAdj = (v, ei) => {
+    let list = fAdj.get(v);
+    if (!list) { list = []; fAdj.set(v, list); }
+    list.push(ei);
+  };
+
+  for (const rec of edgeMap.values()) {
+    let isFeature = rec.count !== 2;
+    let nx = fNorm[rec.t0 * 3], ny = fNorm[rec.t0 * 3 + 1], nz = fNorm[rec.t0 * 3 + 2];
+    if (!isFeature && rec.t1 >= 0) {
+      const n1x = fNorm[rec.t1 * 3], n1y = fNorm[rec.t1 * 3 + 1], n1z = fNorm[rec.t1 * 3 + 2];
+      const dot = nx * n1x + ny * n1y + nz * n1z;
+      if (dot < cosCrease) {
+        isFeature = true;
+        nx += n1x; ny += n1y; nz += n1z;
+        const nl = Math.hypot(nx, ny, nz);
+        if (nl > 1e-6) { nx /= nl; ny /= nl; nz /= nl; }
+      }
+    }
+    if (!isFeature) continue;
+    const dx = vPos[rec.b * 3] - vPos[rec.a * 3];
+    const dy = vPos[rec.b * 3 + 1] - vPos[rec.a * 3 + 1];
+    const dz = vPos[rec.b * 3 + 2] - vPos[rec.a * 3 + 2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-4) continue;
+    const ei = rawEdges.length;
+    rawEdges.push({
+      a: rec.a, b: rec.b,
+      dx: dx / len, dy: dy / len, dz: dz / len, len,
+      nx, ny, nz,
+    });
+    addAdj(rec.a, ei);
+    addAdj(rec.b, ei);
+  }
+
+  // Classify each feature vertex: collinear pass-through, curved pass-through, or true corner
+  const cosCollinear = Math.cos((collinearDeg * Math.PI) / 180);
+  const cosCornerTurn = Math.cos((cornerTurnDeg * Math.PI) / 180);
+  const vertKind = new Map(); // vid -> 0 (collinear) | 1 (smooth curve) | 2 (corner)
+
+  const dirOutFrom = (ei, v) => {
+    const e = rawEdges[ei];
+    const s = e.a === v ? 1 : -1;
+    return [e.dx * s, e.dy * s, e.dz * s];
+  };
+
+  for (const [v, list] of fAdj.entries()) {
+    if (list.length !== 2) {
+      vertKind.set(v, 2);
+      continue;
+    }
+    const u0 = dirOutFrom(list[0], v);
+    const u1 = dirOutFrom(list[1], v);
+    // Straight continuation means u0 and u1 point in opposite directions (dot ≈ -1)
+    const straightDot = -(u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2]);
+    if (straightDot >= cosCollinear) vertKind.set(v, 0);
+    else if (straightDot >= cosCornerTurn) vertKind.set(v, 1);
+    else vertKind.set(v, 2);
+  }
+
+  // 1. Merge collinear feature-edge chains into logical straight CAD edges
+  const visitedCollinear = new Uint8Array(rawEdges.length);
+  const edges = [];
+
+  for (let ei = 0; ei < rawEdges.length; ei++) {
+    if (visitedCollinear[ei]) continue;
+    visitedCollinear[ei] = 1;
+    const e0 = rawEdges[ei];
+
+    // Extend backwards from e0.a and forwards from e0.b across collinear (kind === 0) vertices
+    const extend = (startV, startEdge) => {
+      let curV = startV;
+      let curE = startEdge;
+      let nxSum = rawEdges[curE].nx, nySum = rawEdges[curE].ny, nzSum = rawEdges[curE].nz;
+      let nCount = 1;
+      while (vertKind.get(curV) === 0) {
+        const inc = fAdj.get(curV);
+        const nextE = inc[0] === curE ? inc[1] : inc[0];
+        if (visitedCollinear[nextE]) break;
+        visitedCollinear[nextE] = 1;
+        nxSum += rawEdges[nextE].nx;
+        nySum += rawEdges[nextE].ny;
+        nzSum += rawEdges[nextE].nz;
+        nCount += 1;
+        curV = rawEdges[nextE].a === curV ? rawEdges[nextE].b : rawEdges[nextE].a;
+        curE = nextE;
+      }
+      return { endV: curV, nxSum, nySum, nzSum, nCount };
+    };
+
+    const back = extend(e0.a, ei);
+    const fwd = extend(e0.b, ei);
+    const va = back.endV;
+    const vb = fwd.endV;
+    if (va === vb) continue;
+    const ax = vPos[va * 3], ay = vPos[va * 3 + 1], az = vPos[va * 3 + 2];
+    const bx = vPos[vb * 3], by = vPos[vb * 3 + 1], bz = vPos[vb * 3 + 2];
+    const len = Math.hypot(bx - ax, by - ay, bz - az);
+    if (len < 0.05) continue;
+    let nx = back.nxSum + fwd.nxSum - e0.nx;
+    let ny = back.nySum + fwd.nySum - e0.ny;
+    let nz = back.nzSum + fwd.nzSum - e0.nz;
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl > 1e-6) { nx /= nl; ny /= nl; nz /= nl; }
+    else { nx = 0; ny = 1; nz = 0; }
+    edges.push({
+      a: [ax, ay, az],
+      b: [bx, by, bz],
+      mid: [(ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5],
+      len,
+      normal: [nx, ny, nz],
+    });
+  }
+
+  // 2. Collect true corners (kind === 2)
+  const corners = [];
+  for (const [v, kind] of vertKind.entries()) {
+    if (kind !== 2) continue;
+    const inc = fAdj.get(v) || [];
+    let nx = 0, ny = 0, nz = 0;
+    for (let i = 0; i < inc.length; i++) {
+      const e = rawEdges[inc[i]];
+      nx += e.nx; ny += e.ny; nz += e.nz;
+    }
+    const nl = Math.hypot(nx, ny, nz);
+    if (nl > 1e-6) { nx /= nl; ny /= nl; nz /= nl; }
+    else { nx = 0; ny = 1; nz = 0; }
+    corners.push({
+      p: [vPos[v * 3], vPos[v * 3 + 1], vPos[v * 3 + 2]],
+      normal: [nx, ny, nz],
+    });
+  }
+
+  // 3. Detect circular holes / arcs from smooth curved chains (kind === 1)
+  const visitedCurve = new Uint8Array(rawEdges.length);
+  const circles = [];
+  for (let ei = 0; ei < rawEdges.length; ei++) {
+    if (visitedCurve[ei]) continue;
+    const e0 = rawEdges[ei];
+    const ka = vertKind.get(e0.a);
+    const kb = vertKind.get(e0.b);
+    if (ka !== 1 && kb !== 1) continue;
+
+    // Walk smooth-curve chain in both directions
+    visitedCurve[ei] = 1;
+    const walkSmooth = (startV, startE) => {
+      const seq = [];
+      let curV = startV;
+      let curE = startE;
+      while (vertKind.get(curV) === 1 && seq.length < 256) {
+        const inc = fAdj.get(curV);
+        const nextE = inc[0] === curE ? inc[1] : inc[0];
+        if (visitedCurve[nextE]) break;
+        visitedCurve[nextE] = 1;
+        const nextV = rawEdges[nextE].a === curV ? rawEdges[nextE].b : rawEdges[nextE].a;
+        seq.push(nextV);
+        curV = nextV;
+        curE = nextE;
+      }
+      return seq;
+    };
+    const leftSeq = walkSmooth(e0.a, ei).reverse();
+    const rightSeq = walkSmooth(e0.b, ei);
+    const chain = [...leftSeq, e0.a, e0.b, ...rightSeq];
+    // Deduplicate closing vertex if closed loop
+    if (chain.length > 2 && chain[0] === chain[chain.length - 1]) chain.pop();
+    if (chain.length >= 6 && chain.length <= 256) {
+      const circ = _fitCoplanarCircle(chain, vPos);
+      if (circ) circles.push(circ);
+    }
+  }
+
+  const out = { edges, corners, circles };
+  if (isDefault) _snapFeatCache.set(geom, out);
+  return out;
 }

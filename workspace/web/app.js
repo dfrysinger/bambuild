@@ -572,8 +572,12 @@ const asmView = new AssemblyView($('assembly-host'), {
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('assembly'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  isMeasureActive: () => Boolean(asmTools?.isMeasureOpen?.()),
   isMultiSelectMode: () => multiSelectMode,
-  onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
+  onSurfacePick: (cx, cy, isTouch) => Boolean(asmTools?.handleSurfacePick?.(cx, cy, isTouch)),
+  onMeasureDragStart: (slot, cx, py, isTouch) => asmTools?.handleMeasureDragStart?.(slot, cx, py, isTouch),
+  onMeasureDragMove: (slot, cx, py, isTouch) => asmTools?.handleMeasureDragMove?.(slot, cx, py, isTouch),
+  onMeasureDragEnd: (slot, cx, py, isTouch, cancelled) => asmTools?.handleMeasureDragEnd?.(slot, cx, py, isTouch, cancelled),
 }, { meshBaseUrl: '/api/assembly/mesh', buildPlateMode: false });
 
 let platesUI = null;
@@ -633,6 +637,7 @@ const printView = new AssemblyView($('print-host'), {
   onGestureMode: (lbl) => showGesturePill(lbl),
   getVisibleInsets: () => visibleCanvasInsets('print'),
   isPickModeActive: () => Boolean(asmTools?.isPickModeActive?.()),
+  isMeasureActive: () => Boolean(asmTools?.isMeasureOpen?.()),
   isMultiSelectMode: () => multiSelectMode,
   isSubPartMode: () => Boolean(subpartDrill?.isActive?.()),
   onDoubleTapPart: (cx, cy) => subpartDrill.enterSubPartAt(cx, cy, 'print'),
@@ -643,7 +648,10 @@ const printView = new AssemblyView($('print-host'), {
   onGizmoDragEnd: (axis) => asmTools?.handleGizmoDragEnd?.(axis),
   onGizmoDragCancel: (axis) => asmTools?.handleGizmoDragCancel?.(axis),
   onGizmoEmptyTap: () => asmTools?.commitPoseAndClose?.(),
-  onSurfacePick: (cx, cy) => Boolean(asmTools?.handleSurfacePick?.(cx, cy)),
+  onSurfacePick: (cx, cy, isTouch) => Boolean(asmTools?.handleSurfacePick?.(cx, cy, isTouch)),
+  onMeasureDragStart: (slot, cx, py, isTouch) => asmTools?.handleMeasureDragStart?.(slot, cx, py, isTouch),
+  onMeasureDragMove: (slot, cx, py, isTouch) => asmTools?.handleMeasureDragMove?.(slot, cx, py, isTouch),
+  onMeasureDragEnd: (slot, cx, py, isTouch, cancelled) => asmTools?.handleMeasureDragEnd?.(slot, cx, py, isTouch, cancelled),
   canTouchJumpSlice: () => !hudHidden && scrubbers.getActiveLayerSegMax() > 0,
   onPickSliceMove: async (mv) => {
     if (mv.layerIdx !== scrubbers.getActiveLayerIdx()) {
@@ -3132,8 +3140,39 @@ $('btn-hud-backdrop').onclick = () => {
   toast(`Backdrop: ${b.label}`, 1200);
 };
 
-// ==================== MESH VIEW (SOLID / WIREFRAME / MESH HEALTH) ====================
+// ==================== CANVAS TOOLS COLLAPSIBLE TRAY + MESH VIEW ====================
+let canvasToolsOpen = false;
 let meshDisplayMode = 'solid'; // 'solid' | 'wireframe' | 'health'
+
+function setCanvasToolsOpen(open) {
+  canvasToolsOpen = Boolean(open);
+  const tray = $('canvas-tools-tray');
+  const toggle = $('btn-hud-tools');
+  if (tray) tray.classList.toggle('hidden', !canvasToolsOpen);
+  if (toggle) {
+    toggle.classList.toggle('expanded', canvasToolsOpen);
+    toggle.setAttribute('aria-expanded', String(canvasToolsOpen));
+  }
+  if (!canvasToolsOpen) closeMeshViewMenu();
+}
+
+function syncCanvasToolsIndicator() {
+  const dot = $('hud-tools-dot');
+  const toggle = $('btn-hud-tools');
+  const anyActive = Boolean(
+    meshDisplayMode !== 'solid'
+    || asmTools?.isMeasureOpen?.()
+    || asmTools?.isStepsOpen?.()
+  );
+  if (dot) dot.classList.toggle('hidden', !anyActive);
+  if (toggle) toggle.classList.toggle('active', anyActive && !canvasToolsOpen);
+}
+
+$('btn-hud-tools')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setCanvasToolsOpen(!canvasToolsOpen);
+  syncCanvasToolsIndicator();
+});
 
 function fmtTriCount(n) {
   const v = Math.max(0, Math.round(Number(n) || 0));
@@ -3168,12 +3207,14 @@ function syncMeshViewUi() {
   if (!pill) return;
   if (!canShow || meshDisplayMode === 'solid') {
     pill.classList.add('hidden');
+    syncCanvasToolsIndicator();
     return;
   }
   const view = inAsm ? asmView : printView;
   const stats = view?.getMeshDisplayStats?.();
   if (!stats || !stats.partCount) {
     pill.classList.add('hidden');
+    syncCanvasToolsIndicator();
     return;
   }
   const triStr = `${fmtTriCount(stats.totalTris)} tris`;
@@ -3198,6 +3239,7 @@ function syncMeshViewUi() {
     `;
   }
   pill.classList.remove('hidden');
+  syncCanvasToolsIndicator();
 }
 
 function setMeshDisplayMode(nextMode, { announce = true } = {}) {
@@ -3206,10 +3248,11 @@ function setMeshDisplayMode(nextMode, { announce = true } = {}) {
   asmView.setMeshDisplayMode(mode);
   printView.setMeshDisplayMode(mode);
   closeMeshViewMenu();
+  setCanvasToolsOpen(false);
   syncMeshViewUi();
-  if (announce) {
-    const lbl = mode === 'wireframe' ? 'Wireframe' : (mode === 'health' ? 'Mesh Health' : 'Solid');
-    toast(`Mesh View: ${lbl}`, 1300);
+  // Only toast when returning to Solid (for Wireframe / Mesh Health the top stats pill itself confirms the mode)
+  if (announce && mode === 'solid') {
+    toast('Mesh View: Solid', 1100);
   }
 }
 
@@ -3222,8 +3265,11 @@ $('btn-hud-mesh')?.addEventListener('click', (e) => {
   pop.classList.toggle('hidden', !opening);
   if (opening) {
     const r = $('btn-hud-mesh').getBoundingClientRect();
-    pop.style.left = `${Math.max(10, Math.round(r.left))}px`;
-    pop.style.top = `${Math.round(r.bottom + 8)}px`;
+    const popW = pop.offsetWidth || 214;
+    const left = Math.min(window.innerWidth - popW - 10, Math.round(r.right + 8));
+    const top = Math.min(window.innerHeight - 160, Math.max(12, Math.round(r.top)));
+    pop.style.left = `${Math.max(10, left)}px`;
+    pop.style.top = `${top}px`;
     pop.style.transform = 'none';
   }
 });
@@ -3242,12 +3288,25 @@ $('mesh-stats-pill')?.addEventListener('click', (e) => {
 
 document.addEventListener('pointerdown', (e) => {
   const pop = $('mesh-view-pop');
-  if (!pop || pop.classList.contains('hidden')) return;
-  if (pop.contains(e.target) || $('btn-hud-mesh')?.contains(e.target)) return;
-  closeMeshViewMenu();
+  const hud = $('canvas-top-left-hud');
+  if (pop && !pop.classList.contains('hidden')) {
+    if (!pop.contains(e.target) && !$('btn-hud-mesh')?.contains(e.target)) {
+      closeMeshViewMenu();
+    }
+  }
+  if (canvasToolsOpen && hud && !hud.contains(e.target) && (!pop || !pop.contains(e.target))) {
+    setCanvasToolsOpen(false);
+    syncCanvasToolsIndicator();
+  }
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeMeshViewMenu();
+  if (e.key === 'Escape') {
+    closeMeshViewMenu();
+    if (canvasToolsOpen) {
+      setCanvasToolsOpen(false);
+      syncCanvasToolsIndicator();
+    }
+  }
 });
 
 filamentStudio.bindEvents();
@@ -3277,6 +3336,10 @@ asmTools = createAssemblyTools({
   isSubPartMode: () => subpartDrill.isActive(),
   onCanvasModeChange: (mode) => setCanvasMode(mode),
   onCanvasModeExit: (mode) => exitCanvasMode(mode),
+  onHudToolStateChange: ({ collapseTray = false } = {}) => {
+    if (collapseTray) setCanvasToolsOpen(false);
+    syncCanvasToolsIndicator();
+  },
   onOpenColorPicker: (ids, anchorEl) => {
     const first = filamentStudio.describePartFilament(ids[0], 'assembly');
     const allSame = ids.every((id) => filamentStudio.describePartFilament(id, 'assembly').key === first.key);
@@ -3666,6 +3729,10 @@ platesUI = createPlatesUI({
   isSubPartMode: () => subpartDrill.isActive(),
   onCanvasModeChange: (mode) => setCanvasMode(mode),
   onCanvasModeExit: (mode) => exitCanvasMode(mode),
+  onHudToolStateChange: ({ collapseTray = false } = {}) => {
+    if (collapseTray) setCanvasToolsOpen(false);
+    syncCanvasToolsIndicator();
+  },
   describePartFilament: (pid, world) => filamentStudio.describePartFilament(pid, world),
   onOpenColorPicker: (ids, anchorEl, opts = {}) => {
     if (!ids || !ids.length) return;
