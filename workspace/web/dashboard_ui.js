@@ -54,6 +54,7 @@ function fmtEtaClock(remMin) {
 
 export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
+  let openSeq = 0;
   let printerId = 'p1s-default';
   let dash = null;
   let pollTimer = null;
@@ -391,14 +392,14 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     }
   }
 
-  async function paintJpegBlob(blob) {
-    if (!isOpen || heroMode !== 'camera') return false;
+  async function paintJpegBlob(blob, signal = null) {
+    if (!isOpen || heroMode !== 'camera' || signal?.aborted) return false;
     const canvas = ensureCamCanvas();
     let drawn = false;
     if (typeof createImageBitmap === 'function') {
       try {
         const bmp = await createImageBitmap(blob);
-        if (!isOpen || heroMode !== 'camera') {
+        if (!isOpen || heroMode !== 'camera' || signal?.aborted) {
           bmp.close();
           return false;
         }
@@ -416,13 +417,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         drawn = false;
       }
     }
-    if (!drawn) {
+    if (!drawn && !signal?.aborted) {
       const objUrl = URL.createObjectURL(blob);
       try {
         const img = new Image();
         img.src = objUrl;
         await img.decode();
-        if (!isOpen || heroMode !== 'camera') return false;
+        if (!isOpen || heroMode !== 'camera' || signal?.aborted) return false;
         if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
           canvas.width = img.naturalWidth;
           canvas.height = img.naturalHeight;
@@ -506,8 +507,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const blob = await resp.blob();
           if (ac.signal.aborted) break;
           if (blob.size > 512 && (!stamp || stamp !== camLastStamp || !camLoaded)) {
-            const ok = await paintJpegBlob(blob);
-            if (ok && stamp) camLastStamp = stamp;
+            const ok = await paintJpegBlob(blob, ac.signal);
+            if (ok && stamp && !ac.signal.aborted) camLastStamp = stamp;
           }
           consecutiveErrs = 0;
         } catch (_) {
@@ -585,8 +586,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   }
 
   async function refreshDashboard({ silent = false } = {}) {
+    const reqPid = printerId;
+    const reqSeq = openSeq;
     try {
-      const data = await apiGet(`/api/printers/${encodeURIComponent(printerId)}/dashboard`);
+      const data = await apiGet(`/api/printers/${encodeURIComponent(reqPid)}/dashboard`);
+      if (!isOpen || reqPid !== printerId || reqSeq !== openSeq) return;
       dash = data;
       settlePowerTransitionIfReady(data?.status);
       onStatusChange?.(data?.status);
@@ -598,6 +602,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         if (heroMode === '3d_sliced' && loaded3dHasSlice) sync3DToLiveProgress();
       }
     } catch (e) {
+      if (reqPid !== printerId || reqSeq !== openSeq) return;
       if (!silent) toast(`Dashboard error: ${e.message}`, 3000);
     }
   }
@@ -633,12 +638,17 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   }
 
   async function open(prId = null) {
-    if (prId && prId !== printerId) {
+    const switchingPrinter = Boolean(prId && prId !== printerId);
+    if (switchingPrinter) {
+      dash = null;
+      activeCamId = 'liveview';
       loaded3dSig = null;
       loaded3dHasSlice = false;
       loaded3dHasMesh = false;
     }
     if (prId) printerId = prId;
+    openSeq += 1;
+    const thisSeq = openSeq;
     isOpen = true;
     confirmAction = null;
     maintOpen = false;
@@ -663,7 +673,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     render();
     openSheet(root(), scrim());
     await refreshDashboard();
-    startCameraStream(true);
+    if (!isOpen || thisSeq !== openSeq) return;
+    if (!camAbort) startCameraStream(false);
     startPolling();
   }
 
