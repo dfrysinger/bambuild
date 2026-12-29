@@ -74,27 +74,25 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
         if _is_within_root(canon, denied, case_insensitive=True):
             raise HostPathDeniedError("access denied for sensitive path")
 
-    in_temp = any(_is_within_root(canon, r) for r in temp_roots)
-    if not in_temp:
-        base_l = os.path.basename(canon).casefold()
-        if base_l == ".env" or base_l.startswith(".env."):
-            raise HostPathDeniedError("access denied for sensitive file")
-        cfg_root = os.path.realpath(os.path.join(home, ".config"))
-        if _is_within_root(canon, cfg_root, case_insensitive=True):
-            if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
-                raise HostPathDeniedError("access denied for sensitive credential file")
-        if purpose == "write":
-            # Block writes to persistence/config/shell dotfiles in $HOME outside temp dirs
-            write_denied_dirs = (
-                os.path.realpath(os.path.join(home, "Library", "LaunchAgents")),
-                os.path.realpath(os.path.join(home, ".bambuild")),
-                os.path.realpath(os.path.join(home, ".config")),
-            )
-            for wd in write_denied_dirs:
-                if _is_within_root(canon, wd, case_insensitive=True):
-                    raise HostPathDeniedError("write access denied for protected configuration path")
-            if os.path.dirname(canon) == home and base_l.startswith("."):
-                raise HostPathDeniedError("write access denied for home dotfile")
+    base_l = os.path.basename(canon).casefold()
+    if base_l == ".env" or base_l.startswith(".env."):
+        raise HostPathDeniedError("access denied for sensitive file")
+    cfg_root = os.path.realpath(os.path.join(home, ".config"))
+    if _is_within_root(canon, cfg_root, case_insensitive=True):
+        if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
+            raise HostPathDeniedError("access denied for sensitive credential file")
+    if purpose == "write":
+        # Block writes to persistence/config/shell dotfiles in $HOME even when $HOME is under /tmp
+        write_denied_dirs = (
+            os.path.realpath(os.path.join(home, "Library", "LaunchAgents")),
+            os.path.realpath(os.path.join(home, ".bambuild")),
+            os.path.realpath(os.path.join(home, ".config")),
+        )
+        for wd in write_denied_dirs:
+            if _is_within_root(canon, wd, case_insensitive=True):
+                raise HostPathDeniedError("write access denied for protected configuration path")
+        if os.path.dirname(canon).casefold() == home.casefold() and base_l.startswith("."):
+            raise HostPathDeniedError("write access denied for home dotfile")
 
     roots = [home] + list(temp_roots)
     env_roots = os.environ.get("BAM_ALLOWED_ROOTS") or ""

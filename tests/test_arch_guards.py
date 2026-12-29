@@ -1319,6 +1319,81 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(violations),
         )
 
+    # ==================== GUARD 13: CI & TEST RUNNER COVERAGE PARITY ====================
+
+    def test_guard13_ci_and_runner_execute_mixed_test_files(self):
+        """CI must invoke bin/run-tests (never bare unittest discover), and bin/run-tests must run both
+        top-level test_* functions and unittest.TestCase subclasses in mixed test modules."""
+        import importlib.machinery
+        import importlib.util
+
+        ci_path = os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml")
+        with open(ci_path, "r", encoding="utf-8") as fh:
+            ci_text = fh.read()
+        self.assertIn("bin/run-tests", ci_text, "ci.yml must execute bin/run-tests")
+        self.assertNotIn("unittest discover", ci_text, "ci.yml must not use bare unittest discover")
+
+        runner_path = os.path.join(REPO_ROOT, "bin", "run-tests")
+        loader = importlib.machinery.SourceFileLoader("bambuild_run_tests_guard13", runner_path)
+        spec = importlib.util.spec_from_loader("bambuild_run_tests_guard13", loader)
+        runner = importlib.util.module_from_spec(spec)
+        loader.exec_module(runner)
+
+        plan_rels = [rel for rel, _ in runner._build_plan(sys.executable)]
+        self.assertIn("tests/test_printers_matrix.py", plan_rels)
+
+        matrix_path = os.path.join(REPO_ROOT, "tests", "test_printers_matrix.py")
+        _mod, fns, suite = runner._discover_pytest_style_file(matrix_path)
+        self.assertGreaterEqual(len(fns), 5, f"Expected >=5 top-level test_* functions in test_printers_matrix.py, got {len(fns)}")
+        self.assertGreaterEqual(
+            suite.countTestCases(),
+            24,
+            f"Expected >=24 unittest.TestCase methods in test_printers_matrix.py, got {suite.countTestCases()}",
+        )
+
+        # Runtime self-check: mixed file executes BOTH top-level functions and TestCase methods, and fails loudly on TestCase failure
+        with tempfile.TemporaryDirectory(prefix="bam_guard13_") as td:
+            marker = os.path.join(td, "ran.txt")
+            pass_file = os.path.join(td, "test_mixed_pass.py")
+            with open(pass_file, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import unittest\n"
+                    f"MARKER = {marker!r}\n"
+                    "def test_fn():\n"
+                    "    open(MARKER, 'a').write('fn\\n')\n"
+                    "class MixedTC(unittest.TestCase):\n"
+                    "    def test_tc(self):\n"
+                    "        open(MARKER, 'a').write('tc\\n')\n"
+                )
+            proc_ok = subprocess.run(
+                [sys.executable, runner_path, "--run-pytest-file", pass_file],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+            with open(marker, "r", encoding="utf-8") as fh:
+                ran = fh.read().splitlines()
+            self.assertEqual(ran, ["fn", "tc"], f"Expected both top-level fn and TestCase to run, got {ran}")
+
+            fail_file = os.path.join(td, "test_mixed_fail.py")
+            with open(fail_file, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import unittest\n"
+                    "def test_fn():\n"
+                    "    assert True\n"
+                    "class FailTC(unittest.TestCase):\n"
+                    "    def test_boom(self):\n"
+                    "        self.fail('intentional guard13 failure')\n"
+                )
+            proc_fail = subprocess.run(
+                [sys.executable, runner_path, "--run-pytest-file", fail_file],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_fail.returncode, 0, "Failing unittest.TestCase method must fail --run-pytest-file")
+
 
 if __name__ == "__main__":
     unittest.main()

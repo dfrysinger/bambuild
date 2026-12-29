@@ -27,11 +27,7 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Run Python unit tests and architecture guards
-        run: python -m unittest discover -s tests -p "test_*.py" -v
-
-      - name: Run Node web module tests
-        run: node --test tests/test_web_modules.mjs tests/test_progress_bar.mjs
-
-      - name: Run public repository hygiene check
-        run: python tests/check_public_hygiene.py --self-test
+      - name: Run full offline test suite
+        env:
+          BAM_SKIP_LIVE_CLI: "1"
+        run: python bin/run-tests

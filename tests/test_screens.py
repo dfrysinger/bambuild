@@ -117,28 +117,32 @@ def check_ams_low_contrast_fallback():
 
 def main():
     fails = 0
-    for name, want in CASES.items():
-        got = flat(reader(name).read())
-        bad = {k: (v, got.get(k)) for k, v in want.items() if got.get(k) != v}
-        print("%s %-28s %s" % ("FAIL" if bad else "PASS", name, bad or ""))
-        fails += bool(bad)
-    for name, want in BUTTONS.items():
-        d = reader(name)
-        got = {b: d._button_enabled(b) for b in want}
-        bad = {k: (v, got[k]) for k, v in want.items() if got[k] != v}
-        print("%s %-28s buttons %s" % ("FAIL" if bad else "PASS", name, bad or got))
-        fails += bool(bad)
-    for name, want in TABS.items():
-        d = reader(name)
-        got = tabs.read(d.im, d.words)["selected"]
-        print("%s %-28s tab %s" % ("FAIL" if got != want else "PASS", name, got))
-        fails += got != want
-    for name, want in AMS.items():
-        got = [x["exists"] for x in reader(name).read_ams()["slots"]]
-        print("%s %-28s ams %s" % ("FAIL" if got != want else "PASS", name, got))
-        fails += got != want
+    if screen_status.Vision is not None:
+        for name, want in CASES.items():
+            got = flat(reader(name).read())
+            bad = {k: (v, got.get(k)) for k, v in want.items() if got.get(k) != v}
+            print("%s %-28s %s" % ("FAIL" if bad else "PASS", name, bad or ""))
+            fails += bool(bad)
+        for name, want in BUTTONS.items():
+            d = reader(name)
+            got = {b: d._button_enabled(b) for b in want}
+            bad = {k: (v, got[k]) for k, v in want.items() if got[k] != v}
+            print("%s %-28s buttons %s" % ("FAIL" if bad else "PASS", name, bad or got))
+            fails += bool(bad)
+        for name, want in TABS.items():
+            d = reader(name)
+            got = tabs.read(d.im, d.words)["selected"]
+            print("%s %-28s tab %s" % ("FAIL" if got != want else "PASS", name, got))
+            fails += got != want
+        for name, want in AMS.items():
+            got = [x["exists"] for x in reader(name).read_ams()["slots"]]
+            print("%s %-28s ams %s" % ("FAIL" if got != want else "PASS", name, got))
+            fails += got != want
+    else:
+        print("SKIP Vision OCR screen cases (macOS Vision framework unavailable)")
     fails += check_find_plus_button()
-    fails += check_ams_low_contrast_fallback()
+    if screen_status.Vision is not None:
+        fails += check_ams_low_contrast_fallback()
     sys.exit(1 if fails else 0)
 
 

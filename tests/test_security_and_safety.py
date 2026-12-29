@@ -337,6 +337,22 @@ class SecurityAndSafetyTest(unittest.TestCase):
         tmp_ok = http_routes.validate_host_path(os.path.join(tempfile.gettempdir(), "out.png"), purpose="write")
         self.assertTrue(tmp_ok.endswith("out.png"))
 
+        # Even when $HOME itself lives under /tmp (CI / isolated sandboxes), $HOME denylists take precedence
+        tmp_home = os.path.join(self.td, "fake_home")
+        os.makedirs(tmp_home, exist_ok=True)
+        with mock.patch.dict(os.environ, {"HOME": tmp_home}):
+            for bad_write in (
+                os.path.join(tmp_home, ".zshrc"),
+                os.path.join(tmp_home, ".env"),
+                os.path.join(tmp_home, "Library", "LaunchAgents", "com.evil.plist"),
+                os.path.join(tmp_home, ".bambuild", "printers.json"),
+                os.path.join(tmp_home, ".config", "something.json"),
+            ):
+                with self.assertRaises(http_routes.HostPathDeniedError, msg=f"tmp HOME write should be denied for {bad_write}"):
+                    http_routes.validate_host_path(bad_write, purpose="write")
+            ok_proj = http_routes.validate_host_path(os.path.join(tmp_home, "model.3mf"), purpose="write")
+            self.assertTrue(ok_proj.endswith("model.3mf"))
+
     # ---------- 5. Slicer Settings Write Validation ----------
 
     def test_update_slicer_settings_rejects_structural_machine_bed_and_unsafe_temps(self):

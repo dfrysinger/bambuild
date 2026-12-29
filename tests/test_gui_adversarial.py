@@ -28,6 +28,9 @@ def _font(size=18):
 
 def test_read_ams_20_color_adversarial_sweep():
     """Repaint slot A1 across 20 worst-case filament colors with OCR text obscured; `exists` must stay True."""
+    if screen_status.Vision is None:
+        print("SKIP test_read_ams_20_color_adversarial_sweep (macOS Vision framework unavailable)")
+        return
     base_im = Image.open(os.path.join(HERE, "screens", "dark-idle.png")).convert("RGB")
     d0 = device.Device.__new__(device.Device)
     d0.im = base_im
@@ -89,39 +92,46 @@ def test_read_ams_dynamic_9_slot_h3c_plus_ht():
     d.im = im
     d.words = words
     d.refresh = lambda: None
-    res = d.read_ams()
+    if screen_status.Vision is None:
+        screen_status._CACHE[id(im)] = words
+    try:
+        res = d.read_ams()
+    finally:
+        if screen_status.Vision is None:
+            screen_status._CACHE.pop(id(im), None)
     assert [s["slot"] for s in res["slots"]] == labels
     assert [s["exists"] for s in res["slots"]] == [lbl != "A7" for lbl in labels]
 
 
 def test_printjob_dynamic_popup_and_9_color_strip():
     """printjob discovers multi-AMS / 9-slot popup entries and multi-row filament chips via OCR."""
-    # 1. Synthetic filament mapping popup with A1..A9, B1..B4, HT1, Ext
-    pop = Image.new("RGB", (460, 260), (42, 42, 46))
-    draw = ImageDraw.Draw(pop)
-    f = _font(22)
-    grid = [
-        ("A1", 40, 30), ("A5", 130, 30), ("A9", 220, 30), ("B2", 310, 30),
-        ("D4", 40, 110), ("HT1", 130, 110), ("Ext", 240, 110),
-    ]
-    for lbl, x, y in grid:
-        draw.rectangle((x - 10, y - 6, x + 64, y + 32), fill=(62, 62, 68))
-        draw.text((x + 6, y + 2), lbl, fill=(242, 242, 246), font=f)
+    if screen_status.Vision is not None:
+        # 1. Synthetic filament mapping popup with A1..A9, B1..B4, HT1, Ext
+        pop = Image.new("RGB", (460, 260), (42, 42, 46))
+        draw = ImageDraw.Draw(pop)
+        f = _font(22)
+        grid = [
+            ("A1", 40, 30), ("A5", 130, 30), ("A9", 220, 30), ("B2", 310, 30),
+            ("D4", 40, 110), ("HT1", 130, 110), ("Ext", 240, 110),
+        ]
+        for lbl, x, y in grid:
+            draw.rectangle((x - 10, y - 6, x + 64, y + 32), fill=(62, 62, 68))
+            draw.text((x + 6, y + 2), lbl, fill=(242, 242, 246), font=f)
 
-    for lbl, x, y in grid:
-        xy = printjob._find_popup_slot_in_image(pop, lbl)
-        assert xy is not None, f"Failed to locate slot {lbl} in mapping popup"
-        assert abs(xy[0] - (x + 22)) < 40 and abs(xy[1] - (y + 12)) < 30, f"Off-target {lbl}: {xy}"
+        for lbl, x, y in grid:
+            xy = printjob._find_popup_slot_in_image(pop, lbl)
+            assert xy is not None, f"Failed to locate slot {lbl} in mapping popup"
+            assert abs(xy[0] - (x + 22)) < 40 and abs(xy[1] - (y + 12)) < 30, f"Off-target {lbl}: {xy}"
 
-    # 2. Multi-row 7-color Send print job filament strip (P3C/H3C)
-    dlg = Image.new("RGB", (700, 692), (38, 38, 42))
-    dd = ImageDraw.Draw(dlg)
-    strip_slots = [("A1", 60, 396), ("A3", 160, 396), ("A5", 260, 396), ("A7", 360, 396),
-                   ("A9", 60, 444), ("HT1", 160, 444), ("Ext", 260, 444)]
-    for lbl, x, y in strip_slots:
-        dd.text((x, y), lbl, fill=(240, 240, 244), font=_font(20))
-    chips = printjob._read_filament_chips(dlg)
-    assert [c[1] for c in chips] == [lbl for lbl, _, _ in strip_slots]
+        # 2. Multi-row 7-color Send print job filament strip (P3C/H3C)
+        dlg = Image.new("RGB", (700, 692), (38, 38, 42))
+        dd = ImageDraw.Draw(dlg)
+        strip_slots = [("A1", 60, 396), ("A3", 160, 396), ("A5", 260, 396), ("A7", 360, 396),
+                       ("A9", 60, 444), ("HT1", 160, 444), ("Ext", 260, 444)]
+        for lbl, x, y in strip_slots:
+            dd.text((x, y), lbl, fill=(240, 240, 244), font=_font(20))
+        chips = printjob._read_filament_chips(dlg)
+        assert [c[1] for c in chips] == [lbl for lbl, _, _ in strip_slots]
 
     # 3. Validation accepts generalized slots and rejects bogus ones
     assert printjob.normalize_slot_label("a9") == "A9"

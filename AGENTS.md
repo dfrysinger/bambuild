@@ -5,7 +5,7 @@ Keep this repository **simple, modular, zero-build, and SSOT-driven**. Do not in
 ## Quick Verification Commands
 
 - **Fast pre-commit check (~3s):** `python3 tests/test_arch_guards.py && python3 tests/check_public_hygiene.py`
-- **Full offline test suite (~50s, 23 suites):** `./bin/run-tests` (set `BAM_SKIP_LIVE_CLI=1` on hosts without Bambu Studio installed)
+- **Full offline test suite (~50s, all offline Python, Node, and hygiene suites):** `./bin/run-tests` (set `BAM_SKIP_LIVE_CLI=1` on hosts without Bambu Studio installed)
 - **Live Playwright Chromium E2E (mobile + desktop):**
   ```sh
   PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs PYTHON_BIN=~/venvs/bsgui/bin/python node tests/e2e_phase1.mjs

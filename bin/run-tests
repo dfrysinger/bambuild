@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unittest
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
@@ -71,21 +72,30 @@ class _MonkeyPatch:
                 os.environ[name] = old
 
 
-def _run_pytest_style_file(path):
-    """Run top-level test_* functions in a pytest-style test module using stdlib only."""
+def _discover_pytest_style_file(path):
+    """Load a test module and discover both top-level test_* functions and unittest.TestCase tests."""
     if REPO not in sys.path:
         sys.path.insert(0, REPO)
     mod_name = "_bam_test_" + os.path.splitext(os.path.basename(path))[0]
     spec = importlib.util.spec_from_file_location(mod_name, path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
 
     fns = [
         (name, obj) for name, obj in mod.__dict__.items()
         if name.startswith("test_") and inspect.isfunction(obj) and obj.__module__ == mod.__name__
     ]
-    if not fns:
-        print(f"No test_* functions found in {path}", file=sys.stderr)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+    return mod, fns, suite
+
+
+def _run_pytest_style_file(path):
+    """Run top-level test_* functions and unittest.TestCase tests in a module using stdlib only."""
+    _mod, fns, suite = _discover_pytest_style_file(path)
+    tc_count = suite.countTestCases()
+    if not fns and tc_count == 0:
+        print(f"No test_* functions or unittest.TestCase tests found in {path}", file=sys.stderr)
         return 1
 
     for name, fn in fns:
@@ -111,11 +121,16 @@ def _run_pytest_style_file(path):
             mp.undo()
             if td is not None:
                 td.cleanup()
+
+    if tc_count > 0:
+        res = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)
+        if not res.wasSuccessful() or res.testsRun == 0:
+            return 1
     return 0
 
 
 def _pick_python():
-    env_py = os.environ.get("BAM_TEST_PYTHON")
+    env_py = os.environ.get("BAM_TEST_PYTHON") or os.environ.get("BAMBUILD_TEST_PYTHON")
     if env_py:
         return env_py
     try:
