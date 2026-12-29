@@ -3238,24 +3238,20 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   padding: 8px 10px;
 }
 .meas-main, .steps-main { display: flex; align-items: center; gap: 8px; }
-.meas-probes { display: inline-flex; align-items: center; gap: 5px; flex: none; }
 .meas-probe-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 4px 8px; border-radius: 9px;
-  font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border-radius: 9px; flex: none;
   cursor: grab; touch-action: none; user-select: none;
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(255, 255, 255, 0.06); color: #e2e8f0;
   transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
-.meas-probe-chip:active, .meas-probe-chip.dragging { cursor: grabbing; transform: scale(0.95); }
-.meas-probe-chip.probe-a { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.12); }
-.meas-probe-chip.probe-a.placed { background: rgba(56, 189, 248, 0.24); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.72); }
-.meas-probe-chip.probe-b { border-color: rgba(251, 191, 36, 0.45); color: #fcd34d; background: rgba(251, 191, 36, 0.12); }
-.meas-probe-chip.probe-b.placed { background: rgba(251, 191, 36, 0.24); color: #fef3c7; border-color: rgba(251, 191, 36, 0.72); }
+.meas-probe-chip:active, .meas-probe-chip.dragging { cursor: grabbing; transform: scale(0.94); }
+.meas-probe-chip.probe-a { border-color: rgba(56, 189, 248, 0.55); color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+.meas-probe-chip.probe-b { border-color: rgba(251, 191, 36, 0.55); color: #fbbf24; background: rgba(251, 191, 36, 0.14); }
 .meas-probe-chip .mp-ring {
-  width: 9px; height: 9px; border-radius: 2px; transform: rotate(45deg);
-  border: 1.8px solid currentColor; display: inline-block; flex: none;
+  width: 11px; height: 11px; border-radius: 2.5px; transform: rotate(45deg);
+  border: 2px solid currentColor; display: inline-block; flex: none;
 }
 .meas-snap-btn {
   padding: 4px 7px; border-radius: 8px; font-size: 11px; font-weight: 600;
@@ -3284,12 +3280,15 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .measure-drag-pill.hidden { display: none; }
 .measure-drag-pill.snapped { border-color: rgba(56, 189, 248, 0.7); }
 .measure-drag-pill.probe-b.snapped { border-color: rgba(251, 191, 36, 0.75); }
-.mdp-badge {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px; border-radius: 5px;
-  font-size: 11px; font-weight: 800; color: #0b1220; background: #38bdf8;
+.mdp-dot {
+  width: 9px; height: 9px; border-radius: 2px; transform: rotate(45deg); flex: none;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
 }
-.measure-drag-pill.probe-b .mdp-badge { background: #fbbf24; }
+.measure-drag-pill.probe-b .mdp-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.65);
+}
 .steps-copy strong { font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps-copy span { font-size: 11px; }
 

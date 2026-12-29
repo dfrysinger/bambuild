@@ -14,7 +14,7 @@ const PROBE_COLORS = {
   B: 0xfbbf24,
 };
 
-function _makeCapLabelTexture(letter, hexColor) {
+function _makeCapDiscTexture(hexColor) {
   const size = 128;
   const cvs = document.createElement('canvas');
   cvs.width = size;
@@ -30,17 +30,16 @@ function _makeCapLabelTexture(letter, hexColor) {
 
   // Crisp colored reticle ring
   ctx.beginPath();
-  ctx.arc(size / 2, size / 2, size * 0.39, 0, Math.PI * 2);
+  ctx.arc(size / 2, size / 2, size * 0.37, 0, Math.PI * 2);
   ctx.strokeStyle = hexColor;
-  ctx.lineWidth = 7;
+  ctx.lineWidth = 8;
   ctx.stroke();
 
-  // Bold letter
-  ctx.fillStyle = '#f8fafc';
-  ctx.font = '800 58px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(letter, size / 2, size / 2 + 2);
+  // Clean center jewel dot (color-coded, no redundant letter)
+  ctx.beginPath();
+  ctx.arc(size / 2, size / 2, size * 0.14, 0, Math.PI * 2);
+  ctx.fillStyle = hexColor;
+  ctx.fill();
 
   const tex = new THREE.CanvasTexture(cvs);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -214,13 +213,13 @@ export const measureLayerMethods = {
     const bezel = new THREE.Mesh(bezelGeo, darkMat);
     bezel.renderOrder = 992;
 
-    // Always-readable etched A / B sprite cap sitting neatly centered on the puck
-    const capTex = _makeCapLabelTexture(slot, cssHex);
+    // Clean color-coded bezel cap sitting neatly centered on the puck
+    const capTex = _makeCapDiscTexture(cssHex);
     const capSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({ map: capTex, transparent: true, depthTest: false, depthWrite: false })
     );
     capSprite.position.set(0, 5.5, 0);
-    capSprite.scale.set(2.55, 2.55, 1);
+    capSprite.scale.set(2.35, 2.35, 1);
     capSprite.renderOrder = 998;
 
     // Occluded X-ray silhouette when probe is behind geometry

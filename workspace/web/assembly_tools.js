@@ -1259,10 +1259,8 @@ export function createAssemblyTools(opts) {
 
   function updateMeasureDragPill(slot, hit, clientX, pickY) {
     const pill = $('measure-drag-pill');
-    const badge = $('measure-drag-badge');
     const txt = $('measure-drag-text');
-    if (!pill || !badge || !txt) return;
-    badge.textContent = slot;
+    if (!pill || !txt) return;
     pill.classList.toggle('probe-b', slot === 'B');
     const onModel = Boolean(hit && hit.overModel !== false);
     const snapped = Boolean(onModel && hit.snapKind && hit.snapKind !== 'surface');
@@ -1388,7 +1386,7 @@ export function createAssemblyTools(opts) {
     const otherHit = (!measureA && measureB) ? measureB : (measureA && !measureB ? measureA : null);
     const hit = view.pickMeasurePointAt(clientX, clientY, { snap: measureSnap, isTouch, otherHit });
     if (!hit) {
-      toast('Tap on a part or drag probe A / B onto the model', 1600);
+      toast('Tap on a part or drag the probe onto the model', 1600);
       return;
     }
     if (!measureA) {
@@ -1402,7 +1400,7 @@ export function createAssemblyTools(opts) {
       if (isTouch && navigator.vibrate) navigator.vibrate(10);
       renderMeasureBar();
     } else {
-      toast('Drag probe A or B to adjust, or tap Clear', 1500);
+      toast('Drag either probe to adjust, or tap Clear', 1500);
     }
   }
 
@@ -1471,7 +1469,7 @@ export function createAssemblyTools(opts) {
       el.classList.remove('dragging');
       try { el.releasePointerCapture(e.pointerId); } catch (_) {}
       if (!d.active) {
-        toast(`Drag ${slot} onto any edge, corner, or hole`, 1600);
+        toast('Drag onto any edge, corner, or hole', 1600);
         return;
       }
       const pickY = Math.max(56, e.clientY - liftY);
@@ -1484,13 +1482,13 @@ export function createAssemblyTools(opts) {
   function renderMeasureBar({ dragging = false } = {}) {
     const bar = $('measure-bar');
     if (!bar || !measureOpen) return;
-    let bodyHtml = '<span class="muted">Tap model or drag A / B probes</span>';
+    let bodyHtml = '<span class="muted">Tap model or drag probe</span>';
     if (measureA && !measureB) {
       const sA = measureA.snapLabel || 'Surface';
-      bodyHtml = `<span class="muted">A on ${escapeHtml(sA)} · Tap or drag B</span>`;
+      bodyHtml = `<span class="muted">${escapeHtml(sA)} · Tap or drag 2nd point</span>`;
     } else if (!measureA && measureB) {
       const sB = measureB.snapLabel || 'Surface';
-      bodyHtml = `<span class="muted">B on ${escapeHtml(sB)} · Tap or drag A</span>`;
+      bodyHtml = `<span class="muted">${escapeHtml(sB)} · Tap or drag 2nd point</span>`;
     } else if (measureA && measureB && measureA.pointCad && measureB.pointCad) {
       const dx = measureB.pointCad[0] - measureA.pointCad[0];
       const dy = measureB.pointCad[1] - measureA.pointCad[1];
@@ -1517,12 +1515,14 @@ export function createAssemblyTools(opts) {
       }
     }
 
+    const nextSlot = !measureA ? 'A' : (!measureB ? 'B' : null);
+    const probeHandleHtml = nextSlot ? `
+      <button type="button" class="meas-probe-chip ${nextSlot === 'A' ? 'probe-a' : 'probe-b'}" id="meas-chip-drop" title="Drag onto an edge, corner, or hole" aria-label="Drag measurement probe"><i class="mp-ring"></i></button>
+    ` : '';
+
     bar.innerHTML = `
       <div class="meas-main">
-        <div class="meas-probes">
-          <button type="button" class="meas-probe-chip probe-a ${measureA ? 'placed' : ''}" id="meas-chip-a" title="Drag probe A onto an edge, corner, or hole"><i class="mp-ring"></i>A</button>
-          <button type="button" class="meas-probe-chip probe-b ${measureB ? 'placed' : ''}" id="meas-chip-b" title="Drag probe B onto an edge, corner, or hole"><i class="mp-ring"></i>B</button>
-        </div>
+        ${probeHandleHtml}
         <div class="meas-readout">${bodyHtml}</div>
         <div class="meas-acts">
           <button class="meas-snap-btn ${measureSnap ? 'active' : ''}" id="meas-snap" type="button" title="Snap to corners, edges, midpoints & hole centers">Snap</button>
@@ -1532,8 +1532,7 @@ export function createAssemblyTools(opts) {
       </div>
     `;
     bar.classList.remove('hidden');
-    bindMeasureChipDrag(bar.querySelector('#meas-chip-a'), 'A');
-    bindMeasureChipDrag(bar.querySelector('#meas-chip-b'), 'B');
+    if (nextSlot) bindMeasureChipDrag(bar.querySelector('#meas-chip-drop'), nextSlot);
     const snBtn = bar.querySelector('#meas-snap');
     if (snBtn) {
       snBtn.onclick = () => {
