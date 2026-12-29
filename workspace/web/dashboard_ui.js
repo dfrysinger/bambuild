@@ -879,9 +879,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       } else {
         // iOS Safari throws InvalidStateError if webkitEnterFullscreen() runs before HAVE_METADATA (readyState >= 1)
         let entered = false;
+        const fsSeq = openSeq;
         const onMeta = () => {
           if (entered) return;
           entered = true;
+          vid.removeEventListener('loadedmetadata', onMeta);
+          if (!isOpen || fsSeq !== openSeq) return;
           if (!tryWebkitFs()) {
             camFullscreen = true;
             camFsChromeHidden = false;
@@ -890,7 +893,17 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         };
         vid.addEventListener('loadedmetadata', onMeta, { once: true });
         setTimeout(() => {
-          if (!entered && vid.readyState >= 1) onMeta();
+          if (entered) return;
+          vid.removeEventListener('loadedmetadata', onMeta);
+          if (!isOpen || fsSeq !== openSeq) return;
+          if (vid.readyState >= 1) {
+            onMeta();
+            return;
+          }
+          entered = true;
+          camFullscreen = true;
+          camFsChromeHidden = false;
+          render();
         }, 400);
         return;
       }

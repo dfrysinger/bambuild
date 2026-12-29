@@ -4973,8 +4973,16 @@ class WorkspaceHub:
                     if plate_id else None
                 ) or next((x for x in self.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
                 scope_key = (pl["id"] if pl is not None else plate_id) or plate_num
+                cur_engine = str(self.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID)
+                req_engine = slicer_engines.DEFAULT_ENGINE_ID
+                if isinstance(req_key, (tuple, list)):
+                    for item in req_key:
+                        if isinstance(item, str) and item.startswith("eng:"):
+                            req_engine = item[4:] or slicer_engines.DEFAULT_ENGINE_ID
+                            break
                 still_current = (
                     (not req_sig or cur_sig == req_sig)
+                    and cur_engine == req_engine
                     and self.orchestrator.is_active_slice_key(scope_key, req_key, fallback_scope=plate_num)
                 )
                 if not still_current:

@@ -884,8 +884,8 @@ class BambuLanClient:
                     cur_file = os.path.basename(str(raw_p.get("gcode_file") or raw_p.get("file") or "").strip())
                     fresh_transition = (
                         pre_state not in ("PREPARE", "RUNNING")
-                        or (bool(cur_sub) and cur_sub != pre_subtask)
-                        or (bool(cur_file) and cur_file != pre_file)
+                        or (bool(pre_subtask) and bool(cur_sub) and cur_sub != pre_subtask)
+                        or (bool(pre_file) and bool(cur_file) and cur_file != pre_file)
                         or (gstate == "PREPARE" and pre_state == "RUNNING")
                     )
                     if (

@@ -62,7 +62,12 @@ def _sanitize_3mf_project_cfg_for_orca(path):
             fixed = _sanitize_config_for_orca(cfg)
             if fixed is cfg:
                 return
-            tmp = "%s.%d.%d.%s.orca.tmp" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+            fd, tmp = tempfile.mkstemp(
+                prefix=".bambuild-orca-",
+                suffix=".tmp",
+                dir=os.path.dirname(os.path.abspath(path)),
+            )
+            os.close(fd)
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
                     if info.filename == "Metadata/project_settings.config":
