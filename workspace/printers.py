@@ -61,6 +61,7 @@ from bambu_core.printer_specs import (  # noqa: F401
 from workspace import filaments
 from cloud import camera as cloud_camera
 from cloud import lan_printer as cloud_lan
+from cloud import status_store as cloud_status_store
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
@@ -1039,6 +1040,26 @@ class PrinterManager:
         ams_scanning = reconciled["ams_scanning"]
         plug_state = reconciled["plug_state"]
         ams_units_raw = (live or {}).get("ams") or []
+        if printer.get("gateway_url") and ams_units_raw and any(u.get("info") is None for u in ams_units_raw if isinstance(u, dict)):
+            try:
+                raw_cloud = cloud_status_store.read_raw_status()
+                raw_ams = (((raw_cloud or {}).get("print") or {}).get("ams") or {}).get("ams") or []
+                info_by_id = {}
+                for ru in raw_ams:
+                    if isinstance(ru, dict) and ru.get("info") is not None:
+                        try:
+                            info_by_id[int(ru.get("id"))] = ru.get("info")
+                        except (TypeError, ValueError):
+                            pass
+                if info_by_id:
+                    ams_units_raw = [
+                        ({**u, "info": info_by_id[int(u.get("id") or 0)]}
+                         if isinstance(u, dict) and u.get("info") is None and int(u.get("id") or 0) in info_by_id
+                         else u)
+                        for u in ams_units_raw
+                    ]
+            except Exception:
+                pass
         ams_units = []
         for u in ams_units_raw:
             atype = parse_ams_type(u)
@@ -1129,10 +1150,7 @@ class PrinterManager:
             "total_layers": (live or {}).get("total_layers") if connected else None,
             "busy": busy,
             "drying": drying,
-            "ams_dry_transport": (
-                "lan_mqtt" if self._is_direct_lan(printer)
-                else ("gcode_print" if printer.get("bsgui_url") else "none")
-            ),
+            "ams_dry_transport": "lan_mqtt" if self._is_direct_lan(printer) else "unsupported",
             "can_bed_dry": bool(
                 drying_gcode.supports_bed_drying(printer.get("model"))
                 and (self._is_direct_lan(printer) or printer.get("bsgui_url"))
@@ -1538,12 +1556,7 @@ class PrinterManager:
         """Generate a minimal zero-extrusion drying `.gcode.3mf` and dispatch via LAN or bsgui."""
         dry_dir = os.path.join(tempfile.gettempdir(), "bambuild-drying")
         os.makedirs(dry_dir, exist_ok=True)
-        fname = "bambuild_%s_%s_%dC_%dh.gcode.3mf" % (
-            re.sub(r"[^a-zA-Z0-9_-]+", "_", str(printer.get("id") or "printer")),
-            mode,
-            int(round(float(temp_c or 0))),
-            int(round(float(duration_h or 0))),
-        )
+        fname = "dry_%s.gcode.3mf" % ("bed" if mode == "bed_dry" else "ams")
         out_path = os.path.join(dry_dir, fname)
         pkg = drying_gcode.build_drying_3mf(
             out_path,
@@ -1570,65 +1583,33 @@ class PrinterManager:
 
     def ams_dry(self, printer, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, dry_run=False):
         st = self._require_not_busy(printer, "AMS drying")
+        if not self._is_direct_lan(printer):
+            raise AdapterError("AMS remote drying requires direct LAN MQTT connection (start from printer screen on Cloud P1S/X1C)")
         uid = int(ams_id)
         unit = next((u for u in (st.get("ams_units") or ()) if int(u.get("id", -1)) == uid), None)
-        if self._is_direct_lan(printer):
-            if unit is None:
-                raise ValueError("AMS unit %d not found on printer" % uid)
-            max_c = int(unit.get("max_dry_temp_c") or 0)
-            if max_c <= 0:
-                raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
-            eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
-            eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
-            eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
-            if dry_run:
-                return {
-                    "ok": True, "method": "lan_mqtt", "dry_run": True,
-                    "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur,
-                }
-            try:
-                data = self._get_lan_client(printer).ams_drying(
-                    uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
-                )
-                return {
-                    "ok": True, "method": "lan_mqtt",
-                    "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data,
-                }
-            except cloud_lan.LanPrinterError as e:
-                raise AdapterError("AMS drying failed: %s" % e)
-
-        if not printer.get("bsgui_url"):
-            raise AdapterError("AMS drying requires direct LAN connection or bsgui_url for G-code fallback")
-        if unit is not None:
-            max_c = int(unit.get("max_dry_temp_c") or 0)
-            if max_c <= 0:
-                raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
-        else:
-            max_c = 65
+        if unit is None:
+            raise ValueError("AMS unit %d not found on printer" % uid)
+        max_c = int(unit.get("max_dry_temp_c") or 0)
+        if max_c <= 0:
+            raise ValueError("AMS unit %d (%s) does not support active drying" % (uid, unit.get("ams_type_name") or "ams"))
         eff_temp = max(45, min(max_c, int(round(float(temp_c or 55))))) if start else 0
         eff_dur = max(1, min(48, int(round(float(duration_h or 8))))) if start else 0
-        pkg, resp = self._dispatch_drying_3mf(
-            printer,
-            mode="ams_gcode",
-            temp_c=eff_temp,
-            duration_h=eff_dur,
-            start=bool(start),
-            ams_id=uid,
-            max_temp_c=max_c,
-            dry_run=dry_run,
-        )
-        return {
-            "ok": True,
-            "method": "gcode_print",
-            "experimental_gcode": True,
-            "dry_run": bool(dry_run),
-            "ams_id": uid,
-            "drying": bool(start),
-            "temp_c": pkg["temp_c"],
-            "duration_h": pkg["duration_h"],
-            "gcode_file": pkg["file"],
-            "response": resp,
-        }
+        eff_rot = bool(rotate_tray and unit.get("rotates_tray")) if start else False
+        if dry_run:
+            return {
+                "ok": True, "method": "lan_mqtt", "dry_run": True,
+                "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur,
+            }
+        try:
+            data = self._get_lan_client(printer).ams_drying(
+                uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
+            )
+            return {
+                "ok": True, "method": "lan_mqtt",
+                "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data,
+            }
+        except cloud_lan.LanPrinterError as e:
+            raise AdapterError("AMS drying failed: %s" % e)
 
     def bed_dry(self, printer, start=True, temp_c=55, duration_h=6, fan_pct=40, dry_run=False):
         """Start or stop enclosed heatbed filament drying via a minimal zero-extrusion `.gcode.3mf`."""

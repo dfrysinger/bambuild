@@ -289,7 +289,7 @@ def normalize_printer_model(model):
     """Normalize a Bambu printer model string, preset name, or model_id into a canonical PRINTER_SPECS key."""
     if not model:
         return ""
-    s = str(model).strip().upper()
+    s = re.sub(r"^[^A-Z0-9]+", "", str(model).strip().upper())
     s = re.sub(r"^BAMBU\s+LABS?\s+", "", s)
     s = re.sub(r"\s+\d+(?:\.\d+)?\s+NOZZLE.*$", "", s)
     s = re.sub(r"[^A-Z0-9_-]+", "_", s).strip("_")

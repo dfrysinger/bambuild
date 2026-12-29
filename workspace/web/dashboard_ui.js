@@ -1259,7 +1259,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const renderDryerPanelHtml = (unit) => {
       const maxC = Number(unit.max_dry_temp_c || 65);
       const isDryingNow = Number(unit.dry_time || 0) > 0;
-      const viaGcode = st?.ams_dry_transport === 'gcode_print';
       const curTemp = Math.max(45, Math.min(maxC, Number(dryDraft.temp_c || 55)));
       const curHrs = Math.max(1, Math.min(48, Number(dryDraft.duration_h || 8)));
       const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
@@ -1270,7 +1269,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               <strong>${esc(amsUnitLabel(unit))} Dryer</strong>
               <small>${isDryingNow
                 ? `Active · ${fmtMinutes(unit.dry_time)} remaining · ${unit.temp != null ? `${Math.round(unit.temp)}°C` : ''}${unit.humidity_pct != null ? ` · ${Math.round(unit.humidity_pct)}% RH` : ''}`
-                : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}${viaGcode ? ' · via post-print G-code' : ''}`}</small>
+                : `Up to ${maxC}°C${unit.humidity_pct != null ? ` · Currently ${Math.round(unit.humidity_pct)}% RH` : ''}`}</small>
             </div>
             <button type="button" class="db-dry-close" data-dry-toggle="${unit.id}" aria-label="Close dryer panel">✕</button>
           </div>
@@ -1398,7 +1397,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const metaBits = [];
           if (primaryUnit?.temp != null) metaBits.push(`${Math.round(primaryUnit.temp)}°C`);
           if (primaryUnit?.humidity_pct != null) metaBits.push(`${Math.round(primaryUnit.humidity_pct)}% RH`);
-          const dryUnits = matchedUnits.filter((u) => u.can_dry);
+          const dryUnits = st?.ams_dry_transport === 'lan_mqtt' ? matchedUnits.filter((u) => u.can_dry) : [];
           const openDryUnit = dryUnits.find((u) => Number(u.id) === Number(openDryUnitId)) || null;
           return `
             <div class="db-ams-unit">
@@ -1644,7 +1643,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 </div>
               ` : ''}
               ${amsUnitsHtml}
-              ${st?.connected && !active && st?.can_bed_dry && !amsUnitsList.some((u) => u.can_dry) ? `
+              ${st?.connected && !active && st?.can_bed_dry && (st?.ams_dry_transport !== 'lan_mqtt' || !amsUnitsList.some((u) => u.can_dry)) ? `
                 <div class="db-ams-unit db-divider-top">
                   <div class="db-ams-unit-hdr-row">
                     <div class="db-ams-unit-hdr-left">

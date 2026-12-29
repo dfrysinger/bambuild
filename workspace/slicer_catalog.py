@@ -6,11 +6,14 @@ SSOT architecture:
   - Printer capability bounds: `bambu_core.printer_specs.PRINTER_MODEL_CAPABILITIES` (SSOT)
   - Bed types: `bambu_core.bambu_profiles.BED_TYPES` (SSOT)
 """
+import hashlib
 import json
 import os
 import plistlib
 import re
+import tempfile
 import threading
+import zipfile
 
 from bambu_core import bambu_profiles, printer_specs, slicer_engines
 from bambu_core.bambu_profiles import (  # noqa: F401
@@ -55,7 +58,172 @@ _ALWAYS_SUPPORTED_KEYS = frozenset({
 _LOCK = threading.Lock()
 _BASE_SCHEMA_CACHE = None
 _BUNDLE_CACHE = {}  # cache_key -> bundle_info
+_ENGINE_PROBE_CACHE = {}  # (binary, mtime) -> {key: sample_str}
 _PRESET_INDEX_CACHE = bambu_profiles._PRESET_INDEX_CACHE
+
+# Curated rich metadata for C++-defined OrcaSlicer / fork settings not emitted in BBL/*.json.
+# Only surfaced when the active slicer engine's binary/probe confirms support for the key.
+_CURATED_ENGINE_FIELDS = [
+    {
+        "key": "zaa_enabled",
+        "label": "Z contouring",
+        "tab": "quality",
+        "group": "Z contouring",
+        "tier": "standard",
+        "type": "bool",
+        "scopes": ["project", "object"],
+        "default": "0",
+        "tooltip": "Z-axis anti-aliasing (OrcaSlicer 2.4+): contours shallow sloped top surfaces using micro-Z adjustments to smooth out stair-stepping.",
+    },
+    {
+        "key": "zaa_min_z",
+        "label": "Minimum Z height",
+        "tab": "quality",
+        "group": "Z contouring",
+        "tier": "standard",
+        "type": "float",
+        "unit": "mm",
+        "min": 0.01,
+        "max": 0.4,
+        "step": 0.01,
+        "scopes": ["project", "object"],
+        "default": "0.05",
+        "depends_on": {"zaa_enabled": "1"},
+        "tooltip": "Minimum local contoured layer height allowed when Z contouring is active.",
+    },
+    {
+        "key": "zaa_minimize_perimeter_height",
+        "label": "Minimize wall height angle",
+        "tab": "quality",
+        "group": "Z contouring",
+        "tier": "standard",
+        "type": "float",
+        "unit": "°",
+        "min": 0,
+        "max": 90,
+        "step": 1,
+        "scopes": ["project", "object"],
+        "default": "35",
+        "depends_on": {"zaa_enabled": "1"},
+        "tooltip": "Maximum slope angle (degrees) where Z contouring reduces outer wall height to blend shallow slopes smoothly.",
+    },
+    {
+        "key": "zaa_dont_alternate_fill_direction",
+        "label": "Don't alternate fill direction",
+        "tab": "quality",
+        "group": "Z contouring",
+        "tier": "advanced",
+        "type": "bool",
+        "scopes": ["project", "object"],
+        "default": "0",
+        "depends_on": {"zaa_enabled": "1"},
+        "tooltip": "Keep top surface infill direction consistent across Z-contoured layers for a more uniform sheen.",
+    },
+]
+_CURATED_BY_KEY = {f["key"]: f for f in _CURATED_ENGINE_FIELDS}
+
+
+def _engine_probe_cache_dir():
+    st_dir = os.environ.get("BAM_STATE_DIR")
+    if st_dir:
+        return os.path.join(st_dir, "slicer-keys")
+    return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "slicer-keys")
+
+
+def _probe_engine_config_keys(engine):
+    """Discover all C++ PrintConfigDef keys & defaults supported by a non-default slicer binary.
+
+    Runs a 1-time tiny 10mm cube headless slice (~0.7s) and caches the parsed CONFIG_BLOCK
+    on disk keyed by (binary_path, mtime) so OrcaSlicer and any future custom forks automatically
+    expose their C++-defined settings (such as Z contouring `zaa_*` or Fine Layers).
+    """
+    if not engine or engine.get("id") == slicer_engines.DEFAULT_ENGINE_ID:
+        return {}
+    bin_p = engine.get("binary") or ""
+    if not bin_p or not os.path.isfile(bin_p):
+        return {}
+    try:
+        mt = int(os.path.getmtime(bin_p))
+        sz = int(os.path.getsize(bin_p))
+    except OSError:
+        return {}
+    # Tiny shell-script mocks in unit tests (< 4 KB) are not real slicer binaries
+    if sz < 4096:
+        return {}
+    ck = (os.path.abspath(bin_p), mt, sz)
+    with _LOCK:
+        hit = _ENGINE_PROBE_CACHE.get(ck)
+        if hit is not None:
+            return hit
+
+    cdir = _engine_probe_cache_dir()
+    h = hashlib.sha256(("%s|%d|%d" % ck).encode("utf-8")).hexdigest()[:20]
+    cpath = os.path.join(cdir, "%s.json" % h)
+    if os.path.isfile(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                with _LOCK:
+                    _ENGINE_PROBE_CACHE[ck] = data
+                return data
+        except Exception:
+            pass
+
+    probed = {}
+    try:
+        from gui import slicer as gui_slicer
+        with tempfile.TemporaryDirectory(prefix="bam-probe-") as td:
+            stl = os.path.join(td, "probe.stl")
+            with open(stl, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "solid c\n"
+                    "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 10 10 0\nendloop\nendfacet\n"
+                    "facet normal 0 0 -1\nouter loop\nvertex 0 0 0\nvertex 10 10 0\nvertex 0 10 0\nendloop\nendfacet\n"
+                    "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 10 10 10\nvertex 10 0 10\nendloop\nendfacet\n"
+                    "facet normal 0 0 1\nouter loop\nvertex 0 0 10\nvertex 0 10 10\nvertex 10 10 10\nendloop\nendfacet\n"
+                    "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 10 0 10\nvertex 10 0 0\nendloop\nendfacet\n"
+                    "facet normal 0 -1 0\nouter loop\nvertex 0 0 0\nvertex 0 0 10\nvertex 10 0 10\nendloop\nendfacet\n"
+                    "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 0\nvertex 10 10 10\nendloop\nendfacet\n"
+                    "facet normal 0 1 0\nouter loop\nvertex 0 10 0\nvertex 10 10 10\nvertex 0 10 10\nendloop\nendfacet\n"
+                    "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 0\nvertex 0 10 10\nendloop\nendfacet\n"
+                    "facet normal -1 0 0\nouter loop\nvertex 0 0 0\nvertex 0 10 10\nvertex 0 0 10\nendloop\nendfacet\n"
+                    "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 0 10\nvertex 10 10 10\nendloop\nendfacet\n"
+                    "facet normal 1 0 0\nouter loop\nvertex 10 0 0\nvertex 10 10 10\nvertex 10 10 0\nendloop\nendfacet\n"
+                    "endsolid c\n"
+                )
+            out_3mf = os.path.join(td, "probe.gcode.3mf")
+            gui_slicer.slice_file(
+                stl, plate=1, out_path=out_3mf, expected_bed_type="Textured PEI Plate",
+                printer_model="P1S", slicer_engine=engine["id"], timeout=30,
+            )
+            with zipfile.ZipFile(out_3mf, "r") as zf:
+                gc = zf.read("Metadata/plate_1.gcode").decode("utf-8", errors="ignore")
+            in_cb = False
+            for line in gc.splitlines():
+                if line.startswith("; CONFIG_BLOCK_START"):
+                    in_cb = True
+                    continue
+                if line.startswith("; CONFIG_BLOCK_END"):
+                    break
+                if in_cb:
+                    m = re.match(r"^;\s*([a-z][a-z0-9_]*)\s*=\s*(.*)$", line)
+                    if m:
+                        probed[m.group(1)] = m.group(2).strip()
+        if probed:
+            try:
+                os.makedirs(cdir, exist_ok=True)
+                tmp = cpath + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(probed, fh, separators=(",", ":"))
+                os.replace(tmp, cpath)
+            except OSError:
+                pass
+    except Exception:
+        probed = {}
+    with _LOCK:
+        _ENGINE_PROBE_CACHE[ck] = probed
+    return probed
 
 
 def load_base_schema():
@@ -402,7 +570,18 @@ def reconcile_schema(
             profiles_dir = eng.get("profiles_dir")
     bundle = scan_installed_studio(app_path=eff_app_path, profiles_dir=profiles_dir)
     installed = bool(bundle.get("installed"))
-    supported = bundle.get("supported_keys") or set()
+    supported = set(bundle.get("supported_keys") or set())
+    key_samples = dict(bundle.get("key_samples") or {})
+    key_cats = dict(bundle.get("key_cats") or {})
+    probed_keys = _probe_engine_config_keys(eng) if (eng and eng.get("id") != slicer_engines.DEFAULT_ENGINE_ID) else {}
+    if probed_keys:
+        for pk, pv in probed_keys.items():
+            if pk in _SKIP_EXTRA_KEYS:
+                continue
+            supported.add(pk)
+            if pk not in key_samples:
+                key_samples[pk] = pv
+                key_cats[pk] = "process"
 
     model_u = printer_specs.normalize_printer_model(printer_model) or "P1S"
     caps = printer_specs.PRINTER_MODEL_CAPABILITIES.get(model_u) or printer_specs.PRINTER_MODEL_CAPABILITIES.get("P1S") or {}
@@ -435,13 +614,29 @@ def reconcile_schema(
         seen_keys.add(k)
         fields_out.append(f)
 
-    # Forward-compatibility: auto-surface brand-new keys from a newer BS install or opened .3mf
+    # Curated OrcaSlicer / fork C++ settings (e.g. Z contouring `zaa_*`) when supported by active engine
+    for raw_cf in _CURATED_ENGINE_FIELDS:
+        k = raw_cf["key"]
+        if k in seen_keys:
+            continue
+        if k not in supported and not (isinstance(extra_project_cfg, dict) and k in extra_project_cfg):
+            continue
+        scopes = list(raw_cf.get("scopes") or ["project"])
+        if scope and scope not in scopes:
+            continue
+        f = _apply_thermal_and_bed_bounds(dict(raw_cf), bed_opts, max_noz_c, max_bed_c, max_ch_c)
+        if k in help_media_keys:
+            f["help_media"] = "/api/slicer/help-media/%s" % k
+        seen_keys.add(k)
+        fields_out.append(f)
+
+    # Forward-compatibility: auto-surface brand-new keys from a newer BS/Orca/fork install or opened .3mf
     if not scope or scope == "project":
         extra_sources = []
         if installed:
             for k in sorted(supported):
                 if k not in seen_keys and k not in _SKIP_EXTRA_KEYS:
-                    extra_sources.append((k, bundle["key_samples"].get(k), bundle["key_cats"].get(k, "process")))
+                    extra_sources.append((k, key_samples.get(k), key_cats.get(k, "process")))
         if isinstance(extra_project_cfg, dict):
             for k in sorted(extra_project_cfg.keys()):
                 if k not in seen_keys and k not in _SKIP_EXTRA_KEYS:

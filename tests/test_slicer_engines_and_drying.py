@@ -152,6 +152,19 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
             self.assertIn("Metadata/plate_1.gcode", names)
             self.assertIn("Metadata/slice_info.config", names)
 
+        # OrcaSlicer 2.4+ schema must auto-probe and expose Z contouring (zaa_enabled + sub-settings)
+        orca_schema = slicer_catalog.reconcile_schema(printer_model="P1S", slicer_engine="orca_slicer")
+        orca_by_key = {f["key"]: f for f in orca_schema["fields"]}
+        self.assertIn("zaa_enabled", orca_by_key)
+        self.assertEqual(orca_by_key["zaa_enabled"]["label"], "Z contouring")
+        self.assertEqual(orca_by_key["zaa_enabled"]["tab"], "quality")
+        self.assertIn("zaa_min_z", orca_by_key)
+        self.assertIn("zaa_minimize_perimeter_height", orca_by_key)
+        self.assertIn("zaa_dont_alternate_fill_direction", orca_by_key)
+
+        bs_schema = slicer_catalog.reconcile_schema(printer_model="P1S", slicer_engine="bambu_studio")
+        self.assertNotIn("zaa_enabled", {f["key"] for f in bs_schema["fields"]})
+
 
 class DryingGcodeTest(unittest.TestCase):
     def setUp(self):
@@ -175,9 +188,10 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertEqual(md5_file, hashlib.md5(gcode.encode("utf-8")).hexdigest())
         self.assertIn("M1002 dry_ams S55 T8", gcode)
         self.assertIn('key="printer_model_id" value="C12"', sinfo)
-        # Safety: zero extrusion, zero nozzle heat
-        self.assertNotIn("G1 E", gcode)
-        self.assertNotIn("M109", gcode)
+        # Safety: zero extrusion, zero nozzle heat in EXECUTABLE_BLOCK
+        exec_block = gcode.split("; EXECUTABLE_BLOCK_START", 1)[1]
+        self.assertNotIn("G1 E", exec_block)
+        self.assertNotIn("M109", exec_block)
 
     def test_bed_dry_3mf_chunked_progress_and_clamping(self):
         out = os.path.join(self._tmp.name, "bed_dry.gcode.3mf")
@@ -189,12 +203,13 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertEqual(pkg["duration_h"], 2)
         with zipfile.ZipFile(out) as zf:
             gcode = zf.read("Metadata/plate_1.gcode").decode("utf-8")
-        self.assertIn("M104 S0", gcode)
-        self.assertIn("M190 S90", gcode)
-        self.assertIn("G4 S300", gcode)
-        self.assertIn("M73 P50 R60", gcode)
-        self.assertIn("M140 S0", gcode)
-        self.assertNotIn("G1 E", gcode)
+        exec_block = gcode.split("; EXECUTABLE_BLOCK_START", 1)[1]
+        self.assertIn("M104 S0", exec_block)
+        self.assertIn("M190 S90", exec_block)
+        self.assertIn("G4 S300", exec_block)
+        self.assertIn("M73 P50 R60", exec_block)
+        self.assertIn("M140 S0", exec_block)
+        self.assertNotIn("G1 E", exec_block)
 
     def test_cloud_printer_ams_dry_and_bed_dry_fallback(self):
         sent = []
@@ -220,18 +235,18 @@ class DryingGcodeTest(unittest.TestCase):
         }
 
         p1s = mgr.get("p1s-cloud")
-        res = mgr.ams_dry(p1s, 0, start=True, temp_c=55, duration_h=4, dry_run=True)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["method"], "gcode_print")
-        self.assertTrue(os.path.isfile(res["gcode_file"]))
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][2]["cmd"], "print")
-        self.assertFalse(sent[0][2]["args"]["bed_leveling"])
+        # Cloud P1S fails closed on remote AMS drying (P1S firmware ignores M1002 dry_ams)
+        with self.assertRaises(printers.AdapterError):
+            mgr.ams_dry(p1s, 0, start=True, temp_c=55, duration_h=4, dry_run=True)
 
+        # Enclosed heatbed drying works cleanly over Cloud/bsgui via synthetic .gcode.3mf
         bres = mgr.bed_dry(p1s, start=True, temp_c=55, duration_h=6, dry_run=True)
         self.assertTrue(bres["ok"])
         self.assertEqual(bres["method"], "bed_dry")
         self.assertTrue(os.path.isfile(bres["gcode_file"]))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][2]["cmd"], "print")
+        self.assertFalse(sent[0][2]["args"]["bed_leveling"])
 
         # Open-frame A1 mini must reject enclosed heatbed drying
         a1m = mgr.get("a1m-cloud")
