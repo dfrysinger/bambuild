@@ -1043,7 +1043,12 @@ class PrinterManager:
         if printer.get("gateway_url") and ams_units_raw and any(u.get("info") is None for u in ams_units_raw if isinstance(u, dict)):
             try:
                 raw_cloud = cloud_status_store.read_raw_status()
-                raw_ams = (((raw_cloud or {}).get("print") or {}).get("ams") or {}).get("ams") or []
+                cloud_dev = str((raw_cloud or {}).get("device_id") or "").strip()
+                pr_serial = str(printer.get("serial") or "").strip()
+                # Only enrich from local cloud-status.json when it matches this printer (same serial or primary printer_num=1)
+                same_dev = (bool(cloud_dev and pr_serial and cloud_dev == pr_serial)
+                            or (not pr_serial and int(printer.get("printer_num") or 1) == 1))
+                raw_ams = ((((raw_cloud or {}).get("print") or {}).get("ams") or {}).get("ams") or []) if same_dev else []
                 info_by_id = {}
                 for ru in raw_ams:
                     if isinstance(ru, dict) and ru.get("info") is not None:

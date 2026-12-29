@@ -211,6 +211,17 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertIn("M140 S0", exec_block)
         self.assertNotIn("G1 E", exec_block)
 
+        # Multi-nozzle H2D must emit dual-nozzle metadata and 350x320 bed geometry dynamically
+        out_h2d = os.path.join(self._tmp.name, "bed_dry_h2d.gcode.3mf")
+        pkg_h2d = drying_gcode.build_drying_3mf(out_h2d, mode="bed_dry", printer_model="H2D", temp_c=65, duration_h=4)
+        self.assertEqual(pkg_h2d["printer_model_id"], "O1D")
+        with zipfile.ZipFile(out_h2d) as zf:
+            si_h2d = zf.read("Metadata/slice_info.config").decode("utf-8")
+            pj_h2d = json.loads(zf.read("Metadata/plate_1.json").decode("utf-8"))
+        self.assertIn('key="nozzle_diameters" value="0.4,0.4"', si_h2d)
+        self.assertIn('key="extruder_type" value="0 0"', si_h2d)
+        self.assertEqual(pj_h2d["bbox_all"], [174.0, 159.0, 176.0, 161.0])
+
     def test_cloud_printer_ams_dry_and_bed_dry_fallback(self):
         sent = []
 

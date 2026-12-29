@@ -36,26 +36,47 @@ def _solid_png_bytes(width=16, height=16, rgb=(24, 38, 62)):
     )
 
 
-def _minimal_project_settings(model_u):
-    """Build a valid BambuStudio project_settings.config dict for the target printer model."""
+def _installed_studio_version():
+    """Read installed Bambu Studio version from Info.plist if present, else fallback."""
+    ap = os.environ.get("BSGUI_APP") or bambu_profiles.DEFAULT_APP_PATH
+    plist_p = os.path.join(ap, "Contents", "Info.plist") if ap else ""
+    if plist_p and os.path.isfile(plist_p):
+        try:
+            import plistlib
+            with open(plist_p, "rb") as fh:
+                pl = plistlib.load(fh)
+            v = str(pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or "").strip()
+            if v:
+                return v
+        except Exception:
+            pass
+    return "02.09.02.65"
+
+
+def _minimal_project_settings(model_u, studio_ver="02.09.02.65"):
+    """Build a valid BambuStudio project_settings.config dict for any supported printer model."""
+    caps = printer_specs.printer_capabilities_for_model(model_u)
+    bed_w, bed_d = [int(round(float(x))) for x in (caps.get("bed_mm") or [256, 256])[:2]]
+    max_z = int(round(float(caps.get("max_z_mm") or 250)))
+    n_noz = max(1, int(caps.get("nozzle_count") or 1))
     mach_name = printer_specs.slicer_machine_name_for_model(model_u) or "Bambu Lab P1S"
     mach_preset = "%s 0.4 nozzle" % mach_name
     proc_tag = printer_specs.process_preset_tag_for_model(model_u) or "X1C"
     proc_preset = "0.20mm Standard @BBL %s" % proc_tag
     cfg = {
         "from": "project",
-        "version": "02.09.02.65",
+        "version": studio_ver,
         "printer_model": mach_name,
         "printer_settings_id": mach_preset,
         "print_settings_id": proc_preset,
         "printer_variant": "0.4",
         "curr_bed_type": "Textured PEI Plate",
-        "nozzle_diameter": ["0.4"],
+        "nozzle_diameter": ["0.4"] * n_noz,
         "filament_colour": ["#38BDF8"],
         "filament_type": ["PLA"],
         "filament_settings_id": ["Generic PLA"],
-        "printable_area": ["0x0", "256x0", "256x256", "0x256"],
-        "printable_height": "250",
+        "printable_area": ["0x0", "%dx0" % bed_w, "%dx%d" % (bed_w, bed_d), "0x%d" % bed_d],
+        "printable_height": str(max_z),
         "layer_height": "0.2",
         "initial_layer_print_height": "0.2",
         "outer_wall_line_width": "0.42",
@@ -76,7 +97,7 @@ def _minimal_project_settings(model_u):
                 if fk not in cfg:
                     cfg[fk] = fv
         cfg["from"] = "project"
-        cfg["version"] = "02.09.02.65"
+        cfg["version"] = studio_ver
         cfg["printer_model"] = mach_name
         cfg["printer_settings_id"] = mach_preset
         cfg["print_settings_id"] = proc_preset
@@ -254,9 +275,14 @@ def build_drying_3mf(
     else:
         raise ValueError("unsupported drying mode: %r (expected 'ams_gcode' or 'bed_dry')" % (mode,))
 
-    proj_cfg = _minimal_project_settings(model_u)
+    studio_ver = _installed_studio_version()
+    proj_cfg = _minimal_project_settings(model_u, studio_ver=studio_ver)
+    bed_w, bed_d = [float(x) for x in (caps.get("bed_mm") or [256.0, 256.0])[:2]]
+    n_noz = max(1, int(caps.get("nozzle_count") or 1))
+    ext_types_str = " ".join(["0"] * n_noz)
+    noz_diams_str = ",".join(["0.4"] * n_noz)
 
-    gcode_full = _insert_config_block(gcode, proj_cfg)
+    gcode_full = _insert_config_block(gcode.replace("; BambuStudio 02.09.02.65", "; BambuStudio %s" % studio_ver, 1), proj_cfg)
     gcode_bytes = gcode_full.encode("utf-8")
     gcode_md5 = hashlib.md5(gcode_bytes).hexdigest()
     est_s = int(meta["estimated_seconds"])
@@ -297,7 +323,7 @@ def build_drying_3mf(
         'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
         'xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" '
         'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n'
-        ' <metadata name="Application">BambuStudio-02.09.02.65</metadata>\n'
+        ' <metadata name="Application">BambuStudio-%s</metadata>\n'
         ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n'
         ' <metadata name="Thumbnail_Middle">/Metadata/plate_1.png</metadata>\n'
         ' <metadata name="Thumbnail_Small">/Metadata/plate_1_small.png</metadata>\n'
@@ -306,7 +332,7 @@ def build_drying_3mf(
         ' </resources>\n'
         ' <build/>\n'
         '</model>\n'
-    ) % plate_name
+    ) % (studio_ver, plate_name)
     model_settings = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<config>\n'
@@ -330,14 +356,14 @@ def build_drying_3mf(
         '<config>\n'
         '  <header>\n'
         '    <header_item key="X-BBL-Client-Type" value="slicer"/>\n'
-        '    <header_item key="X-BBL-Client-Version" value="02.09.02.65"/>\n'
+        '    <header_item key="X-BBL-Client-Version" value="%s"/>\n'
         '  </header>\n'
         '  <plate>\n'
         '    <metadata key="index" value="1"/>\n'
-        '    <metadata key="extruder_type" value="0"/>\n'
-        '    <metadata key="nozzle_volume_type" value="0"/>\n'
+        '    <metadata key="extruder_type" value="%s"/>\n'
+        '    <metadata key="nozzle_volume_type" value="%s"/>\n'
         '    <metadata key="printer_model_id" value="%s"/>\n'
-        '    <metadata key="nozzle_diameters" value="0.4"/>\n'
+        '    <metadata key="nozzle_diameters" value="%s"/>\n'
         '    <metadata key="timelapse_type" value="0"/>\n'
         '    <metadata key="prediction" value="%d"/>\n'
         '    <metadata key="weight" value="0.01"/>\n'
@@ -361,9 +387,10 @@ def build_drying_3mf(
         '    </layer_filament_lists>\n'
         '  </plate>\n'
         '</config>\n'
-    ) % (model_id, est_s, plate_name)
+    ) % (studio_ver, ext_types_str, ext_types_str, model_id, noz_diams_str, est_s, plate_name)
+    cx, cy = bed_w * 0.5, bed_d * 0.5
     plate_json = json.dumps({
-        "bbox_all": [127.0, 127.0, 129.0, 129.0],
+        "bbox_all": [cx - 1.0, cy - 1.0, cx + 1.0, cy + 1.0],
         "bbox_objects": [],
         "bed_type": "textured_plate",
         "filament_colors": ["#38BDF8"],
