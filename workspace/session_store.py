@@ -3,15 +3,18 @@
 Extracted from `workspace/server.py` as module-level functions operating on a
 `WorkspaceHub` instance (`hub`) without importing `workspace.server`.
 """
+import copy
 import json
 import os
 import threading
 import time
+import uuid
 
 from bambu_core import slicer_engines
 from workspace import assembly, http_routes, plate_ops
 
 HostPathDeniedError = http_routes.HostPathDeniedError
+_SAVE_IO_LOCK = threading.Lock()
 
 
 def schedule_save_session(hub, immediate=False):
@@ -32,13 +35,15 @@ def schedule_save_session(hub, immediate=False):
 
 
 def save_session(hub, strict=False):
-    path = hub._persist_path
-    if not path or hub._restoring:
+    if not hub._persist_path or hub._restoring:
         return
     with hub.lock:
+        path = hub._persist_path
+        if not path or hub._restoring:
+            return
         hub._capture_active_plate_view_locked()
         active_pl = next((x for x in hub.plates if x["id"] == hub.state.get("active_plate_id")), None)
-        data = {
+        data = copy.deepcopy({
             "assembly_file": hub._explicit_assembly_file,
             "plates": [
                 {
@@ -81,14 +86,28 @@ def save_session(hub, strict=False):
             "manual_ams_picks": hub._manual_ams_picks,
             "slicer_engine": hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID,
             "orchestrator": hub.orchestrator.export_persisted_state(),
-        }
+        })
+        save_seq = int(getattr(hub, "_save_seq", 0)) + 1
+        hub._save_seq = save_seq
+    io_lock = getattr(hub, "_save_io_lock", None) or _SAVE_IO_LOCK
+    tmp = None
+    with io_lock:
+        if save_seq < int(getattr(hub, "_last_saved_seq", 0)):
+            return
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-            tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+            tmp = "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, separators=(",", ":"))
             os.replace(tmp, path)
+            tmp = None
+            hub._last_saved_seq = save_seq
         except Exception:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
             if strict:
                 raise
 

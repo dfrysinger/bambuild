@@ -40,22 +40,22 @@ from sim import fake_camera
 
 # Simulator hardware identity extras merged over bambu_core.printer_specs.PRINTER_SPECS (SSOT).
 _SIM_MODEL_EXTRAS = {
-    "P1S": {"model_id": "C12", "product_name": "P1S", "serial_prefix": "01P", "default_ams": "ams_1"},
-    "P1P": {"model_id": "C11", "product_name": "P1P", "serial_prefix": "01S", "default_ams": "none"},
-    "P2S": {"model_id": "N7", "product_name": "P2S", "serial_prefix": "01P", "default_ams": "ams_2pro"},
-    "X1": {"model_id": "BL-P002", "product_name": "X1", "serial_prefix": "00M", "default_ams": "ams_1"},
-    "X1C": {"model_id": "BL-P001", "product_name": "X1 Carbon", "serial_prefix": "00M", "default_ams": "ams_1"},
-    "X1E": {"model_id": "C13", "product_name": "X1E", "serial_prefix": "03W", "default_ams": "ams_1"},
-    "X2D": {"model_id": "N6", "product_name": "X2D", "serial_prefix": "00M", "default_ams": "ams_2pro"},
-    "A1": {"model_id": "N2S", "product_name": "A1", "serial_prefix": "039", "default_ams": "ams_lite"},
-    "A1_MINI": {"model_id": "N1", "product_name": "A1 mini", "serial_prefix": "030", "default_ams": "ams_lite"},
-    "A2L": {"model_id": "N9", "product_name": "A2L", "serial_prefix": "039", "default_ams": "ams_lite"},
-    "H2S": {"model_id": "O1S", "product_name": "H2S", "serial_prefix": "093", "default_ams": "ams_2pro"},
-    "H2D": {"model_id": "O1D", "product_name": "H2D", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
-    "H2D_PRO": {"model_id": "O1E", "product_name": "H2D Pro", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
-    "H2C": {"model_id": "O1C2", "product_name": "H2C", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
-    "P3C": {"model_id": "N11", "product_name": "P3C", "serial_prefix": "331", "default_ams": "ams_3p"},
-    "H3C": {"model_id": "N10", "product_name": "H3C", "serial_prefix": "330", "default_ams": "ams_3h"},
+    "P1S": {"product_name": "P1S", "serial_prefix": "01P", "default_ams": "ams_1"},
+    "P1P": {"product_name": "P1P", "serial_prefix": "01S", "default_ams": "none"},
+    "P2S": {"product_name": "P2S", "serial_prefix": "01P", "default_ams": "ams_2pro"},
+    "X1": {"product_name": "X1", "serial_prefix": "00M", "default_ams": "ams_1"},
+    "X1C": {"product_name": "X1 Carbon", "serial_prefix": "00M", "default_ams": "ams_1"},
+    "X1E": {"product_name": "X1E", "serial_prefix": "03W", "default_ams": "ams_1"},
+    "X2D": {"product_name": "X2D", "serial_prefix": "00M", "default_ams": "ams_2pro"},
+    "A1": {"product_name": "A1", "serial_prefix": "039", "default_ams": "ams_lite"},
+    "A1_MINI": {"product_name": "A1 mini", "serial_prefix": "030", "default_ams": "ams_lite"},
+    "A2L": {"product_name": "A2L", "serial_prefix": "039", "default_ams": "ams_lite"},
+    "H2S": {"product_name": "H2S", "serial_prefix": "093", "default_ams": "ams_2pro"},
+    "H2D": {"product_name": "H2D", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
+    "H2D_PRO": {"product_name": "H2D Pro", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
+    "H2C": {"product_name": "H2C", "serial_prefix": "094", "default_ams": "ams_2pro_ht"},
+    "P3C": {"product_name": "P3C", "serial_prefix": "331", "default_ams": "ams_3p"},
+    "H3C": {"product_name": "H3C", "serial_prefix": "330", "default_ams": "ams_3h"},
 }
 
 
@@ -64,13 +64,13 @@ def _build_model_specs():
     out = {}
     for key, core in printer_specs.PRINTER_SPECS.items():
         extra = _SIM_MODEL_EXTRAS.get(key, {
-            "model_id": key,
             "product_name": key,
             "serial_prefix": "01P",
             "default_ams": "ams_1" if core.get("default_ams_slots", 0) > 0 else "none",
         })
         out[key] = {
             **extra,
+            "model_id": printer_specs.printer_model_id_for_model(key),
             "bed_mm": [int(core["bed_mm"][0]), int(core["bed_mm"][1])],
             "max_z_mm": int(core["max_z_mm"]),
             "max_nozzle_c": int(core["max_nozzle_temp_c"]),
@@ -401,6 +401,7 @@ class VirtualPrinterState:
                     self.chamber_temper = round(32.0 + idx * 9.0, 1)
                 self.fans = {"part": 0.0, "aux": 0.0, "chamber": 20.0}
                 self.active_slot = slots[0]
+                self.tray_now = str(printer_specs.slot_to_gateway_index(self.active_slot, ams_units=self.ams_units))
                 self.plug_power_w = 480.0
             elif idx < total_steps:
                 frac = (idx - 2) / float(max(1, total_steps - 2))
@@ -426,6 +427,7 @@ class VirtualPrinterState:
                     self.chamber_temper = round(34.0 + frac * 6.0, 1)
                 self.fans = {"part": 80.0 if self.layer_num > 2 else 0.0, "aux": 40.0, "chamber": 50.0}
                 self.active_slot = slots[(idx // 2) % len(slots)]
+                self.tray_now = str(printer_specs.slot_to_gateway_index(self.active_slot, ams_units=self.ams_units))
                 self.plug_power_w = 185.0
             else:
                 self.gcode_state = "FINISH"

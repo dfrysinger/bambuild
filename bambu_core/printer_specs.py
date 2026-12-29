@@ -7,6 +7,7 @@ import re
 
 DEFAULT_BED_MM = (256.0, 256.0)
 DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
+BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 
 
 def resolve_exclude_mm(val, default=DEFAULT_EXCLUDE_MM):

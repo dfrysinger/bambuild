@@ -23,10 +23,12 @@ import urllib.error
 import urllib.request
 import uuid
 
+from bambu_core.printer_specs import BUSY_STATES
 from workspace.auto_power import _load_automation_store, update_automation_store
 
 DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bambuild/videos")
-ACTIVE_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED"})
+# Intentionally excludes SLICING (no printable frames yet) while deriving from canonical BUSY_STATES.
+ACTIVE_STATES = BUSY_STATES - {"SLICING"}
 VALID_MODES = frozenset({"hifps", "hifps_fail", "off"})
 _FRAME_RE = re.compile(r"^f_(\d+)\.jpg$")
 

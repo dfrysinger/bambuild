@@ -18,9 +18,9 @@ import os
 import threading
 import time
 
+from bambu_core.printer_specs import BUSY_STATES
 from workspace.printers import DirectPlugAdapter, _http_json, is_printer_thermally_safe  # noqa: F401 (re-exported for backwards compat)
 
-BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
 TERMINAL_QUEUE = frozenset({"completed", "cancelled", "failed", "skipped"})
 USER_CANCEL_HMS = "0500400E"

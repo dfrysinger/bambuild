@@ -18,10 +18,17 @@ import math
 import os
 import re
 import sys
+import threading
 import urllib.error
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+
+_REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+from bambu_core.printer_specs import DEFAULT_EXCLUDE_MM
 
 try:
     from . import bambu_cloud, status_store
@@ -58,7 +65,7 @@ BED_TYPE_ALIASES = {
 }
 
 P1S_BED_MM = 256.0
-CUTTER_ZONE = (0.0, 0.0, 20.0, 30.0)
+CUTTER_ZONE = DEFAULT_EXCLUDE_MM
 PRIME_TOWER_ZONE = (160.0, 195.0, 256.0, 256.0)
 
 
@@ -828,27 +835,34 @@ def remix_plate(src_3mf, out_3mf, picks, plate_name="Custom Plate", bed_type=Non
             cfg["wipe_tower_y"] = [wy_str]
 
         os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
-        tmp = dst + ".tmp"
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
-            for item in zin.infolist():
-                fn = item.filename
-                if fn.startswith("3D/Objects/") and fn not in needed_model_paths:
-                    continue
-                if fn.startswith(("Metadata/plate_", "Metadata/top_", "Metadata/pick_")):
-                    continue
-                if fn in ("Metadata/slice_info.config", "Metadata/filament_sequence.json", "Metadata/layer_config_ranges.xml"):
-                    continue
-                if fn == "3D/3dmodel.model":
-                    zout.writestr(fn, ET.tostring(root_m, encoding="utf-8", xml_declaration=True))
-                elif fn == "3D/_rels/3dmodel.model.rels":
-                    zout.writestr(fn, rels_xml)
-                elif fn == "Metadata/model_settings.config":
-                    zout.writestr(fn, ET.tostring(ms_root, encoding="utf-8", xml_declaration=True))
-                elif fn == "Metadata/project_settings.config":
-                    zout.writestr(fn, json.dumps(cfg, indent=4))
-                else:
-                    zout.writestr(fn, zin.read(fn))
-        os.replace(tmp, dst)
+        tmp = "%s.tmp.%d.%d.%s" % (dst, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+        try:
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    fn = item.filename
+                    if fn.startswith("3D/Objects/") and fn not in needed_model_paths:
+                        continue
+                    if fn.startswith(("Metadata/plate_", "Metadata/top_", "Metadata/pick_")):
+                        continue
+                    if fn in ("Metadata/slice_info.config", "Metadata/filament_sequence.json", "Metadata/layer_config_ranges.xml"):
+                        continue
+                    if fn == "3D/3dmodel.model":
+                        zout.writestr(fn, ET.tostring(root_m, encoding="utf-8", xml_declaration=True))
+                    elif fn == "3D/_rels/3dmodel.model.rels":
+                        zout.writestr(fn, rels_xml)
+                    elif fn == "Metadata/model_settings.config":
+                        zout.writestr(fn, ET.tostring(ms_root, encoding="utf-8", xml_declaration=True))
+                    elif fn == "Metadata/project_settings.config":
+                        zout.writestr(fn, json.dumps(cfg, indent=4))
+                    else:
+                        zout.writestr(fn, zin.read(fn))
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     return {
         "ok": True,

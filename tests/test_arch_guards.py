@@ -990,7 +990,8 @@ class ArchGuardsTest(unittest.TestCase):
 
         destructive_re = re.compile(
             r"\b(?:delete|revert|stop|plug|cycle_plug|start|reset|"
-            r"temp_nozzle|temp_bed|temp_chamber|delete_parts|delete_aux)\b",
+            r"temp_nozzle|temp_bed|temp_chamber|delete_parts|delete_aux|"
+            r"extrude|home|jog|ams_dry|bed_dry|slicer_add|slicer_remove)\b",
             re.I,
         )
 
@@ -1573,6 +1574,177 @@ class ArchGuardsTest(unittest.TestCase):
             [],
             "Frontend optional-chained controller calls do not match exported methods:\n"
             + "\n".join(violations),
+        )
+
+    # ==================== GUARD 17: SSOT CONSTANTS, UNIQUE TEMPFILES & LOCK-FREE SESSION I/O ====================
+
+    def test_guard17_ssot_constants_tempfiles_and_lock_free_session_io(self):
+        from bambu_core import printer_specs
+        from cloud import makerworld as cloud_mw
+        from gui import cloud as gui_cloud, printjob as gui_printjob
+        from sim import virtual_printer as vp
+        from workspace import auto_power as ws_auto_power, printers as ws_printers, video_recorder as ws_video
+
+        # 17a. Zero fixed `path + ".tmp"` (without PID/TID/UUID) in bambu_core/, cloud/, workspace/
+        def _find_fixed_tmp_violations(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            lines = src_text.splitlines()
+            uniq_re = re.compile(r"\b(?:getpid|get_ident|uuid4|uuid|mkstemp|NamedTemporaryFile|tmp_tag)\b")
+            bad = []
+            for node in ast.walk(tree):
+                lineno = getattr(node, "lineno", 0)
+                line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                # Pattern 1: expr + ".tmp" (e.g. dst + ".tmp")
+                if (
+                    isinstance(node, ast.BinOp)
+                    and isinstance(node.op, ast.Add)
+                    and isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, str)
+                    and node.right.value.endswith(".tmp")
+                ):
+                    if not uniq_re.search(ast.unparse(node)) and not uniq_re.search(line_txt):
+                        bad.append(f"{rel_label}:{lineno}: fixed tempfile concatenation: {line_txt.strip()}")
+                # Pattern 2: f"{dst}.tmp" with no unique token
+                elif isinstance(node, ast.JoinedStr):
+                    vals = node.values
+                    if (
+                        vals
+                        and isinstance(vals[-1], ast.Constant)
+                        and isinstance(vals[-1].value, str)
+                        and vals[-1].value.endswith(".tmp")
+                    ):
+                        expr_src = ast.unparse(node)
+                        if not uniq_re.search(expr_src) and not uniq_re.search(line_txt):
+                            bad.append(f"{rel_label}:{lineno}: fixed f-string tempfile: {line_txt.strip()}")
+                # Pattern 3: "%s.tmp" % dst with no unique token
+                elif (
+                    isinstance(node, ast.BinOp)
+                    and isinstance(node.op, ast.Mod)
+                    and isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and node.left.value.endswith(".tmp")
+                ):
+                    expr_src = ast.unparse(node)
+                    if not uniq_re.search(expr_src) and not uniq_re.search(line_txt):
+                        bad.append(f"{rel_label}:{lineno}: fixed %-formatted tempfile: {line_txt.strip()}")
+            return bad
+
+        # Self-check: ensure synthetic fixed tempfiles are caught
+        self.assertTrue(_find_fixed_tmp_violations('tmp = dst + ".tmp"\n', "<self-test>"))
+        self.assertTrue(_find_fixed_tmp_violations('tmp = f"{dst}.tmp"\n', "<self-test>"))
+        self.assertTrue(_find_fixed_tmp_violations('tmp = "%s.tmp" % dst\n', "<self-test>"))
+
+        tmp_violations = []
+        for root_name in ("bambu_core", "cloud", "workspace"):
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        tmp_violations.extend(_find_fixed_tmp_violations(fh.read(), rel))
+        self.assertEqual(
+            tmp_violations,
+            [],
+            "Fixed `.tmp` paths without PID/TID/UUID found:\n" + "\n".join(tmp_violations),
+        )
+
+        # 17b. SSOT alignment for CUTTER_ZONE, BUSY_STATES, rack slots, and simulator model_id/tray_now
+        self.assertEqual(
+            cloud_mw.CUTTER_ZONE,
+            printer_specs.DEFAULT_EXCLUDE_MM,
+            "cloud/makerworld.py CUTTER_ZONE must match bambu_core.printer_specs.DEFAULT_EXCLUDE_MM",
+        )
+        self.assertIs(ws_printers.BUSY_STATES, printer_specs.BUSY_STATES)
+        self.assertIs(ws_auto_power.BUSY_STATES, printer_specs.BUSY_STATES)
+        self.assertIs(gui_cloud.BUSY_STATES, printer_specs.BUSY_STATES)
+        self.assertEqual(ws_video.ACTIVE_STATES, printer_specs.BUSY_STATES - {"SLICING"})
+
+        self.assertEqual(
+            vp.MODEL_SPECS["H2C"]["model_id"],
+            printer_specs.printer_model_id_for_model("H2C"),
+            "sim/virtual_printer.py H2C model_id must match bambu_core.printer_specs",
+        )
+        for mkey, spec in vp.MODEL_SPECS.items():
+            self.assertEqual(spec["model_id"], printer_specs.printer_model_id_for_model(mkey), mkey)
+
+        sim_st = vp.VirtualPrinterState(model="P1S")
+        sim_st.step_simulated_print(step_idx=1, total_steps=10)
+        self.assertEqual(sim_st.active_slot, "A1")
+        self.assertEqual(sim_st.tray_now, "0")
+        sim_st.step_simulated_print(step_idx=4, total_steps=10)
+        self.assertEqual(
+            printer_specs.format_tray_now(sim_st.tray_now, ams_units=sim_st.ams_units),
+            sim_st.active_slot,
+        )
+
+        for rslot in ("r1", "R5", "R9"):
+            self.assertEqual(gui_printjob.normalize_slot_label(rslot), rslot.upper())
+            self.assertIsNotNone(gui_printjob._SLOT_CHIP_RE.match(rslot))
+
+        # 17c. AST check: workspace/session_store.py must NOT call json.dump or os.replace inside `with hub.lock:`
+        def _is_lock_ctx(expr):
+            return (
+                isinstance(expr, ast.Attribute)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id in ("hub", "self")
+                and expr.attr == "lock"
+            )
+
+        def _find_calls_under_lock(rel_path, forbidden_calls, target_func=None):
+            full_path = os.path.join(REPO_ROOT, rel_path)
+            with open(full_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=rel_path)
+            hits = []
+
+            def _visit(node, func_name="<module>", lock_lines=()):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_name = node.name
+                    lock_lines = ()
+                if isinstance(node, ast.With):
+                    if any(_is_lock_ctx(item.context_expr) for item in node.items):
+                        lock_lines = lock_lines + (node.lineno,)
+                if isinstance(node, ast.Call) and lock_lines:
+                    if target_func is None or func_name == target_func:
+                        if (
+                            isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and (node.func.value.id, node.func.attr) in forbidden_calls
+                        ):
+                            hits.append(
+                                f"{rel_path}:{node.lineno} in {func_name} calls "
+                                f"{node.func.value.id}.{node.func.attr} inside lock (line {lock_lines[-1]})"
+                            )
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, func_name, lock_lines)
+
+            _visit(tree)
+            return hits
+
+        session_io_hits = _find_calls_under_lock(
+            "workspace/session_store.py",
+            {("json", "dump"), ("os", "replace")},
+        )
+        self.assertEqual(
+            session_io_hits,
+            [],
+            "workspace/session_store.py must NOT run json.dump/os.replace inside `with hub.lock:`:\n"
+            + "\n".join(session_io_hits),
+        )
+
+        thumb_io_hits = _find_calls_under_lock(
+            "workspace/server.py",
+            {("assembly", "read_3mf_entry")},
+            target_func="plate_thumb",
+        )
+        self.assertEqual(
+            thumb_io_hits,
+            [],
+            "workspace/server.py plate_thumb must NOT call assembly.read_3mf_entry inside `with self.lock:`:\n"
+            + "\n".join(thumb_io_hits),
         )
 
 

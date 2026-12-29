@@ -9,9 +9,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 
 from PIL import Image
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in sys.path:
+    sys.path.insert(0, _REPO)
+from bambu_core import printer_specs
 
 if __package__:
     from . import bsapp, cloud, device, evidence, screen_status, slicer
@@ -28,24 +34,22 @@ else:
 SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
         "bed_leveling": {"on": (615, 564), "off": (658, 564)},
         "send": (631, 648), "chip0": (80, 410)}
-# Legacy fallback popup positions for 1x 4-slot AMS; dynamic OCR lookup handles A1..D4, A1..A9, HT1..HT8, Ext.
+# Legacy fallback popup positions for 1x 4-slot AMS; dynamic OCR lookup handles A1..D4, A1..A9, R1..R9, HT1..HT8, Ext.
 MAP_POPUP = {"A1": (50, 100), "A2": (113, 100), "A3": (166, 100), "A4": (225, 100), "Ext": (47, 180)}
-_SLOT_CHIP_RE = re.compile(r"\s*(HT[\s-]?[1-8]|[A-D][1-9]|Ext)\b", re.I)
+_SLOT_CHIP_RE = re.compile(r"\s*(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4]|Ext)\b", re.I)
 _PRINTER_MODEL_RE = re.compile(r"\b(Bambu\s+Labs?\s+(?:A1\s*mini|A1|A2L|P1P|P1S|P2S|P3C|X1\s*Carbon|X1E|X1C|X1|X2D|H2S|H2D(?:\s*Pro)?|H2C|H3C)|P1S|P1P|P2S|P3C|X1C|X1E|H2D|H2C|H2S|H3C|A1\s*mini|A1)\b", re.I)
 APP = bsapp.APP_PATH
 
 
 def normalize_slot_label(slot):
-    """Validate and canonicalize an AMS mapping slot (A1..A9, B1..D4, HT1..HT8, Ext)."""
-    s = str(slot or "").strip()
-    su = s.upper()
-    if su == "EXT":
-        return "Ext"
-    if re.fullmatch(r"HT[1-8]", su):
-        return su
-    if re.fullmatch(r"A[1-9]", su) or re.fullmatch(r"[B-D][1-4]", su):
-        return su
-    raise bsapp.GuiError("mapping entries must be A1..A9, B1..D4, HT1..HT8, or Ext (got %r)" % slot, exit_code=64)
+    """Validate and canonicalize an AMS mapping slot (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext)."""
+    try:
+        return printer_specs.normalize_bsgui_slot(slot)
+    except ValueError:
+        raise bsapp.GuiError(
+            "mapping entries must be A1..A9, B1..D4, R1..R9, HT1..HT8, or Ext (got %r)" % slot,
+            exit_code=64,
+        )
 
 
 def _find_popup_slot_in_image(im, slot):

@@ -19,10 +19,11 @@ except ImportError:
         sys.path.append(_cloud_dir)
     import status_store  # noqa: E402
 
+from bambu_core.printer_specs import BUSY_STATES
+
 _DEFAULT_STATUS_FILE = status_store.status_file()
 STATUS_FILE = _DEFAULT_STATUS_FILE
 FRESH_S = status_store.DEFAULT_FRESH_S           # bambu_cloud.py asks for a full report every 300 s
-BUSY_STATES = ("RUNNING", "PAUSE", "PREPARE", "SLICING")
 IDLE_STATES = ("IDLE", "FINISH", "FAILED")
 
 _num = status_store.num

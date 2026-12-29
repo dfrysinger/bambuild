@@ -177,6 +177,9 @@ class WorkspaceHub:
         self.auto_power = auto_power.AutoPowerManager(self.printer_mgr, video_mgr=self.video_mgr)
         self._active_3d_cache = {}      # (sig, plate_num) -> {"mesh": ..., "mesh_meta": ..., "slice3d": ...}
         self._active_3d_lock = threading.Lock()
+        self._save_io_lock = threading.Lock()
+        self._save_seq = 0
+        self._last_saved_seq = 0
         self.orchestrator = print_pipeline.PrintOrchestrator(
             self.printer_mgr,
             slice_runner=self._execute_slice_request,
@@ -1610,25 +1613,26 @@ class WorkspaceHub:
             pl = next((x for x in self.plates if x["id"] == plate_id), None)
             if not pl:
                 return None
-            if pl.get("object_count") == 0:
-                return plate_thumbs.render_empty_plate_thumb_png()
+            empty_plate = pl.get("object_count") == 0
             fpath = pl["file"]
             pnum = pl["plate_num"]
             tfile = pl.get("thumb_file")
             cached = pl.get("_generated_thumb")
-            pl_sess = self._session_for_file_locked(fpath)
-            # For working copies edited by BamBuild (not unsliced raw Bambu Studio .gcode.3mf),
-            # regenerate if we haven't rendered an isometric 3D thumb yet!
-            is_working = os.path.basename(fpath) == "working.3mf"
-            if tfile and not (pl_sess and pl_sess.is_dirty()):
-                raw = assembly.read_3mf_entry(fpath, tfile)
-                # Serve immediately if non-working, already iso3d_v2, or a native transparent RGBA 3D thumbnail
-                # (old flat-2D and v1 shadow-blob thumbnails were opaque RGB color_type=2 at PNG byte 25).
-                is_rgba_png = bool(raw and len(raw) > 26 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[25] == 6)
-                if raw and (not is_working or b"iso3d_v2" in raw[:512] or is_rgba_png):
-                    return raw
-            if cached:
-                return cached
+            pl_sess = None if empty_plate else self._session_for_file_locked(fpath)
+        if empty_plate:
+            return plate_thumbs.render_empty_plate_thumb_png()
+        # For working copies edited by BamBuild (not unsliced raw Bambu Studio .gcode.3mf),
+        # regenerate if we haven't rendered an isometric 3D thumb yet!
+        is_working = os.path.basename(fpath) == "working.3mf"
+        if tfile and not (pl_sess and pl_sess.is_dirty()):
+            raw = assembly.read_3mf_entry(fpath, tfile)
+            # Serve immediately if non-working, already iso3d_v2, or a native transparent RGBA 3D thumbnail
+            # (old flat-2D and v1 shadow-blob thumbnails were opaque RGB color_type=2 at PNG byte 25).
+            is_rgba_png = bool(raw and len(raw) > 26 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[25] == 6)
+            if raw and (not is_working or b"iso3d_v2" in raw[:512] or is_rgba_png):
+                return raw
+        if cached:
+            return cached
         if pl_sess and pl_sess.is_dirty():
             pl_sess.flush_to_disk(wait=True)
         # Render crisp zoomed-in isometric 3D thumbnail outside self.lock
@@ -5578,10 +5582,11 @@ class WorkspaceHub:
             }
         enc_pid_cam = urllib.parse.quote(pid, safe="")
         cam_ids = printers.printer_cameras(pr, status)
+        cam_labels = printers.camera_labels_for_printer(pr, status)
         cam_list = [
             {
                 "id": cid,
-                "label": printers.CAMERA_LABELS.get(cid, cid.title()),
+                "label": cam_labels.get(cid) or cid.title(),
                 "snapshot_url": (f"/api/printers/{enc_pid_cam}/camera/snapshot"
                                  + (f"?cam={cid}" if cid != "liveview" else "")),
                 "stream_url": (f"/api/printers/{enc_pid_cam}/camera/stream"

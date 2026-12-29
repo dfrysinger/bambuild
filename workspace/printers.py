@@ -26,6 +26,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     AMS_DRYING_ROTATES_TRAY,
     AMS_HT_UNIT_IDS,
     AMS_TYPE_NAMES,
+    BUSY_STATES,
     CAMERA_LABELS,
     CANONICAL_AMS_SLOTS,
     PRINTER_MODEL_CAPABILITIES,
@@ -67,7 +68,6 @@ from cloud import status_store as cloud_status_store
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
 _SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 STAGE_NAMES = {
@@ -699,7 +699,6 @@ class PrinterManager:
         """Return a sanitized UI-facing printer dict (NEVER includes access_code or camera credentials)."""
         caps = dict(p.get("capabilities") or {})
         caps["host_video_capture"] = bool(p.get("video_mode_file"))
-        plug_backend = str(p.get("plug_backend") or "").strip().lower()
         return {
             "id": p["id"],
             "name": p["name"],
@@ -720,6 +719,8 @@ class PrinterManager:
             "camera_labels": camera_labels_for_printer(p),
             "capabilities": caps,
         }
+
+    public_printer = _public_printer
 
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""

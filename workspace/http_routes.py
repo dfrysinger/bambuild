@@ -1067,27 +1067,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/printers/overview":
             pr_list = []
-            for pr in hub.printer_mgr.printers:
+            with hub.printer_mgr._config_lock:
+                pr_snap = list(hub.printer_mgr.printers)
+            for pr in pr_snap:
                 st = hub.printer_mgr.get_status(pr, include_plug=True)
-                plug_backend = str(pr.get("plug_backend") or "").strip().lower()
-                pr_list.append({
-                    "id": pr["id"],
-                    "name": pr["name"],
-                    "model": pr.get("model") or "P1S",
-                    "asset": pr.get("asset") or "printer-p1s.png",
-                    "bed_mm": [float(x) for x in (pr.get("bed_mm") or [256.0, 256.0])],
-                    "max_z_mm": float(
-                        pr.get("max_z_mm")
-                        or printers.printer_capabilities_for_model(pr.get("model")).get("max_z_mm")
-                        or 250.0
-                    ),
-                    "camera_protocol": pr.get("camera_protocol") or printers.camera_protocol_for_model(pr.get("model")),
-                    "has_smart_plug": bool(
-                        pr.get("smart_plug_id") is not None
-                        or pr.get("smart_plug")
-                        or plug_backend in ("shelly_gen2", "shelly_gen1")
-                    ),
-                    "has_access_code": bool(str(pr.get("access_code") or "").strip()),
+                entry = hub.printer_mgr.public_printer(pr)
+                entry.update({
                     "connected": bool(st.get("connected")),
                     "state": st.get("state") or "UNKNOWN",
                     "stage_label": st.get("stage_label") or "",
@@ -1097,6 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
                     "plug_state": st.get("plug_state") or "UNKNOWN",
                     "subtask_name": st.get("subtask_name") or "",
                 })
+                pr_list.append(entry)
             hist_count = len(hub.video_mgr.list_history(limit=200))
             has_active_job = hub.orchestrator.has_active_job()
             self._send_json(200, {
