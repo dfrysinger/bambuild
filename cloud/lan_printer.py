@@ -26,7 +26,9 @@ DEFAULT_MQTT_PORT = 8883
 DEFAULT_FTPS_PORT = 990
 KEEPALIVE_S = 60
 PING_EVERY_S = 25.0
+PING_TIMEOUT_S = 15.0
 PUSHALL_EVERY_S = 60.0
+SEND_PRINT_ACK_TIMEOUT_S = 10.0
 
 
 class LanPrinterError(RuntimeError):
@@ -69,9 +71,17 @@ class _ImplicitFTP_TLS(ftplib.FTP_TLS):
             self.source_address = source_address
         self.af = socket.AF_INET
         raw_sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
-        self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
-        self.file = self.sock.makefile("r", encoding=self.encoding)
-        self.welcome = self.getresp()
+        try:
+            self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
+            self.file = self.sock.makefile("r", encoding=self.encoding)
+            self.welcome = self.getresp()
+        except Exception:
+            try:
+                (self.sock or raw_sock).close()
+            except OSError:
+                pass
+            self.sock = None
+            raise
         return self.welcome
 
     def ntransfercmd(self, cmd, rest=None):
@@ -81,7 +91,20 @@ class _ImplicitFTP_TLS(ftplib.FTP_TLS):
             try:
                 conn = self.context.wrap_socket(conn, server_hostname=self.host, session=sess)
             except (ssl.SSLError, TypeError):
-                conn = self.context.wrap_socket(conn, server_hostname=self.host)
+                try:
+                    conn = self.context.wrap_socket(conn, server_hostname=self.host)
+                except Exception:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    raise
+            except Exception:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
         return conn, size
 
 
@@ -363,12 +386,20 @@ class BambuLanClient:
             sock = None
             try:
                 raw = socket.create_connection((self.host, self.mqtt_port), timeout=5.0)
-                ctx = _make_lan_ssl_context()
-                sock = ctx.wrap_socket(raw, server_hostname=self.host)
+                try:
+                    ctx = _make_lan_ssl_context()
+                    sock = ctx.wrap_socket(raw, server_hostname=self.host)
+                except Exception:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    raise
                 sock.settimeout(5.0)
+                reader = bambu_cloud.MqttPacketReader()
                 cid = "bambuild-%d-%d" % (os.getpid(), id(self) % 100000)
                 sock.sendall(bambu_cloud.pkt_connect(cid, "bblp", self.access_code, keepalive=KEEPALIVE_S))
-                typ, _, body = bambu_cloud.read_packet(sock)
+                typ, _, body = reader.read_packet(sock)
                 if typ != 2 or len(body) < 2 or body[1] != 0:
                     rc = body[1] if typ == 2 and len(body) > 1 else None
                     err = LanAuthError("LAN MQTT auth rejected (rc=%s)" % rc) if rc in (4, 5) else LanPrinterError(
@@ -397,22 +428,33 @@ class BambuLanClient:
                     sock.sendall(bambu_cloud.pkt_publish(request_topic, pushall_bytes))
 
                 backoff = 0.5
-                last_ping = last_push = time.monotonic()
+                now_init = time.monotonic()
+                last_ping = last_push = last_rx_at = now_init
+                ping_sent_at = None
                 sock.settimeout(0.5)
 
                 while not self._stop.is_set():
                     now_m = time.monotonic()
-                    if now_m - last_ping >= PING_EVERY_S:
+                    if ping_sent_at is not None and (now_m - ping_sent_at) >= PING_TIMEOUT_S:
+                        raise ConnectionError("LAN MQTT PINGRESP timeout (%.1fs)" % (now_m - ping_sent_at))
+                    if (now_m - last_rx_at) >= (KEEPALIVE_S + PING_TIMEOUT_S):
+                        raise ConnectionError("LAN MQTT keepalive silence timeout (%.1fs)" % (now_m - last_rx_at))
+                    if ping_sent_at is None and (now_m - last_ping) >= PING_EVERY_S:
                         with self._send_lock:
                             sock.sendall(bambu_cloud.PINGREQ)
                         last_ping = now_m
+                        ping_sent_at = now_m
                     if now_m - last_push >= PUSHALL_EVERY_S:
                         with self._send_lock:
                             sock.sendall(bambu_cloud.pkt_publish(request_topic, pushall_bytes))
                         last_push = now_m
                     try:
-                        typ, flags, body = bambu_cloud.read_packet(sock)
+                        typ, flags, body = reader.read_packet(sock)
                     except socket.timeout:
+                        continue
+                    last_rx_at = time.monotonic()
+                    if typ == 13:  # PINGRESP
+                        ping_sent_at = None
                         continue
                     if typ != 3:
                         continue
@@ -563,7 +605,12 @@ class BambuLanClient:
 
     def set_nozzle_temp(self, target_c, nozzle=None):
         t = int(target_c)
-        prefix = "M104 T1 S%d\n" % t if nozzle == "right" else "M104 S%d\n" % t
+        if nozzle == "right":
+            prefix = "M104 T1 S%d\n" % t
+        elif nozzle == "left":
+            prefix = "M104 T0 S%d\n" % t
+        else:
+            prefix = "M104 S%d\n" % t
         seq = self._next_seq()
         self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": prefix}})
         return {"ok": True, "target": t}
@@ -809,10 +856,43 @@ class BambuLanClient:
                 "ams_mapping": mapping,
             }
         }
-        ack = self._publish(cmd_payload, expect_cmd="project_file", expect_seq=seq, wait_cmd_s=10.0)
+        with self._lock:
+            pre_status_seq = self._status_seq
+        ack = self._publish(
+            cmd_payload,
+            expect_cmd="project_file",
+            expect_seq=seq,
+            wait_cmd_s=SEND_PRINT_ACK_TIMEOUT_S,
+        )
         if isinstance(ack, dict) and str(ack.get("result") or "").upper() == "FAILED":
             reason = ack.get("reason") or ("err_code=%s" % ack.get("err_code"))
             raise LanPrinterError("Printer rejected print job: %s" % reason)
+
+        if ack is None:
+            confirmed_state = None
+            confirmed_layers = None
+            with self._lock:
+                if self._connected and self._status_seq > pre_status_seq:
+                    raw_p = self._raw_print
+                    gstate = str(raw_p.get("gcode_state") or "").upper()
+                    cur_sub = str(raw_p.get("subtask_name") or "").strip()
+                    cur_file = os.path.basename(str(raw_p.get("gcode_file") or raw_p.get("file") or "").strip())
+                    if gstate in ("PREPARE", "RUNNING") and (cur_sub == subtask or cur_file == remote_name):
+                        confirmed_state = gstate
+                        confirmed_layers = _opt_int(raw_p.get("total_layer_num"))
+            if confirmed_state is None:
+                raise LanPrinterError("No print acknowledgement from printer")
+            return {
+                "ok": True,
+                "sent": True,
+                "dry_run": False,
+                "job": subtask,
+                "remote_name": up["remote_name"],
+                "bytes": up["bytes"],
+                "state": confirmed_state,
+                "layers": confirmed_layers,
+                "ack": None,
+            }
 
         return {
             "ok": True,
@@ -821,7 +901,7 @@ class BambuLanClient:
             "job": subtask,
             "remote_name": up["remote_name"],
             "bytes": up["bytes"],
-            "state": (ack or {}).get("gcode_state") or "PREPARE",
-            "layers": (ack or {}).get("total_layer_num"),
+            "state": ack.get("gcode_state") or "PREPARE",
+            "layers": ack.get("total_layer_num"),
             "ack": ack,
         }

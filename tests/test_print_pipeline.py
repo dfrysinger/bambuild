@@ -995,6 +995,45 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertTrue(all(q["queue_boot_id"] == boot_id for q in emitted_queues))
         self.assertEqual(emitted_revs, sorted(emitted_revs))
 
+    def test_shelly_direct_plug_wake_printer(self):
+        """wake_printer() wakes direct Shelly Gen2/Gen1 smart plugs even when smart_plug_id is None."""
+        shelly_pr = {
+            "id": "p1s-shelly",
+            "name": "P1S Shelly",
+            "model": "P1S",
+            "gateway_url": "",
+            "bsgui_url": "",
+            "smart_plug_id": None,
+            "plug_backend": "shelly_gen2",
+            "plug_host": "192.168.1.50",
+            "capabilities": {"ams": True, "preheat_soak": True, "max_bed_temp_c": 110},
+        }
+        pm = printers.PrinterManager(
+            printers=[shelly_pr],
+            ams_cache_path=os.path.join(self.td.name, "ams_shelly.json"),
+        )
+        self.assertTrue(pm.has_smart_plug(shelly_pr))
+        orch = print_pipeline.PrintOrchestrator(
+            pm,
+            lambda req, cb: {"file": self.sliced_path, "summary": {"blocking_errors": [], "warnings": []}},
+            clock=self.clock.now,
+            sleeper=self.clock.sleep,
+        )
+        set_calls = []
+        with mock.patch.object(
+            printers.DirectPlugAdapter, "status",
+            return_value={"state": "OFF", "power_w": 0.0, "reachable": True},
+        ), mock.patch.object(
+            printers.DirectPlugAdapter, "set_power",
+            side_effect=lambda pr, on: (set_calls.append((pr["id"], on)), {"ok": True, "action": "on" if on else "off"})[1],
+        ):
+            res = orch.wake_printer("p1s-shelly")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["woke"])
+        self.assertTrue(res["owned_wake"])
+        self.assertEqual(set_calls, [("p1s-shelly", True)])
+        self.assertIn("p1s-shelly", orch.owned_wake_printers)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

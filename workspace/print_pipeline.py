@@ -362,7 +362,15 @@ class PrintOrchestrator:
             with self.lock:
                 self.wake_started_at.pop(pr["id"], None)
             return {"ok": True, "already_online": True, "owned_wake": pr["id"] in self.owned_wake_printers, "status": st}
-        if st.get("plug_state") == "OFF" and pr.get("smart_plug_id") is not None:
+        has_plug = (
+            self.pm.has_smart_plug(pr)
+            if hasattr(self.pm, "has_smart_plug")
+            else (
+                pr.get("smart_plug_id") is not None
+                or str(pr.get("plug_backend") or "").strip().lower() in ("shelly_gen2", "shelly_gen1")
+            )
+        )
+        if st.get("plug_state") == "OFF" and has_plug:
             self.pm.set_plug(pr, True)
             with self.lock:
                 self.owned_wake_printers.add(pr["id"])

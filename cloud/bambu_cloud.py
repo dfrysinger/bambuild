@@ -11,7 +11,7 @@ the one message published is the documented full-status request. Actions stay on
 
 Never prints the token, the user id or the printer serial.
 """
-import getpass, json, os, socket, ssl, struct, sys, time, urllib.error, urllib.request
+import getpass, json, os, socket, ssl, struct, sys, threading, time, urllib.error, urllib.request, uuid
 
 try:
     from . import status_store
@@ -73,14 +73,26 @@ def api(method, path, body=None, token=None, base=API):
             return e.code, {"error": raw[:200].decode("utf-8", "replace")}, e.headers
 
 
+def _unique_tmp(path):
+    return "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+
+
 def save_token(d):
     path = _token_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(d, f)
-    os.replace(tmp, path)
+    tmp = _unique_tmp(path)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def load_token():
@@ -153,34 +165,99 @@ def pkt_publish(topic, payload):
 
 
 PINGREQ = bytes([0xC0, 0])
+MAX_MQTT_PACKET_BYTES = 4 * 1024 * 1024
+PING_TIMEOUT_S = 15.0
 
 
-def read_packet(sock):
-    """(type, flags, body) — blocks; raises on EOF."""
+class MqttFramingError(ConnectionError):
+    """Raised on malformed MQTT 3.1.1 varint or oversized packet payload."""
+
+
+class MqttPacketReader:
+    """Incremental MQTT 3.1.1 packet reader that preserves partial bytes across socket.timeout."""
+
+    def __init__(self, max_packet_bytes=MAX_MQTT_PACKET_BYTES):
+        self.max_packet_bytes = int(max_packet_bytes)
+        self._buf = bytearray()
+
+    def clear(self):
+        self._buf.clear()
+
+    def _try_pop(self):
+        buf = self._buf
+        if len(buf) < 2:
+            return None
+        h = buf[0]
+        mult = 1
+        n = 0
+        idx = 1
+        while True:
+            if idx >= len(buf):
+                return None
+            b = buf[idx]
+            idx += 1
+            n += (b & 0x7F) * mult
+            if n > self.max_packet_bytes:
+                raise MqttFramingError("MQTT packet payload %d exceeds limit %d" % (n, self.max_packet_bytes))
+            if not (b & 0x80):
+                break
+            if idx >= 5:
+                raise MqttFramingError("MQTT remaining length exceeds 4 bytes")
+            mult *= 128
+        total = idx + n
+        if len(buf) < total:
+            return None
+        body = bytes(buf[idx:total])
+        del buf[:total]
+        return h >> 4, h & 0x0F, body
+
+    def read_packet(self, sock, recv_size=65536):
+        """Return next (type, flags, body); preserves partial bytes across socket.timeout."""
+        while True:
+            pkt = self._try_pop()
+            if pkt is not None:
+                return pkt
+            chunk = sock.recv(recv_size)
+            if not chunk:
+                raise ConnectionError("broker closed the connection")
+            self._buf.extend(chunk)
+
+
+def read_packet(sock, max_packet_bytes=MAX_MQTT_PACKET_BYTES):
+    """(type, flags, body) — blocks; raises on EOF or framing violation."""
     h = _recv(sock, 1)[0]
-    mult, n = 1, 0
+    mult, n, count = 1, 0, 0
     while True:
         b = _recv(sock, 1)[0]
+        count += 1
         n += (b & 0x7F) * mult
-        mult *= 128
-        if not b & 0x80:
+        if n > max_packet_bytes:
+            raise MqttFramingError("MQTT packet payload %d exceeds limit %d" % (n, max_packet_bytes))
+        if not (b & 0x80):
             break
+        if count >= 4:
+            raise MqttFramingError("MQTT remaining length exceeds 4 bytes")
+        mult *= 128
     return h >> 4, h & 0x0F, _recv(sock, n) if n else b""
 
 
 def _recv(sock, n):
-    buf = b""
+    buf = bytearray()
     while len(buf) < n:
         c = sock.recv(n - len(buf))
         if not c:
             raise ConnectionError("broker closed the connection")
-        buf += c
-    return buf
+        buf.extend(c)
+    return bytes(buf)
 
 
 def parse_publish(flags, body):
+    if len(body) < 2:
+        raise MqttFramingError("MQTT PUBLISH body truncated")
     tl = struct.unpack("!H", body[:2])[0]
-    topic = body[2:2 + tl].decode()
+    if 2 + tl > len(body):
+        raise MqttFramingError("MQTT PUBLISH topic length %d exceeds body %d" % (tl, len(body)))
+    topic = body[2:2 + tl].decode("utf-8", "replace")
     i = 2 + tl + (2 if (flags >> 1) & 3 else 0)
     return topic, body[i:]
 
@@ -220,10 +297,18 @@ def consume_pushall_trigger(now, last_push, trigger_file=None, min_gap=PUSHALL_M
 def write_status(state):
     path = _status_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    tmp = _unique_tmp(path)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def watch():
@@ -236,20 +321,37 @@ def watch():
             log("no token at %s; run: bambu_cloud.py login" % _token_path())
             time.sleep(300)
             continue
-        state = {"connected": False, "print": {}, "at": time.time(), "token_expires_at": t.get("expires_at")}
+        dev = t.get("dev_id")
+        state = {
+            "connected": False,
+            "device_id": dev,
+            "print": {},
+            "at": time.time(),
+            "token_expires_at": t.get("expires_at"),
+        }
+        sock = None
         try:
-            sock = socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=30)
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=MQTT_HOST)
+            raw = socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=30)
+            try:
+                sock = ssl.create_default_context().wrap_socket(raw, server_hostname=MQTT_HOST)
+            except Exception:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+                raise
+            reader = MqttPacketReader()
             sock.sendall(pkt_connect("bpstatus-%d" % os.getpid(), "u_%s" % t["uid"], t["access_token"]))
-            typ, _, body = read_packet(sock)
+            typ, _, body = reader.read_packet(sock)
             if typ != 2 or len(body) < 2 or body[1] != 0:
                 rc = body[1] if typ == 2 and len(body) > 1 else None
                 why = {4: "bad user name or password (token expired? run login)", 5: "not authorised"}.get(rc, rc)
-                write_status({"connected": False, "error": "broker refused: %s" % why, "at": time.time()})
+                write_status({"connected": False, "device_id": dev, "error": "broker refused: %s" % why, "at": time.time()})
                 log("broker refused connection:", why)
                 time.sleep(600 if rc in (4, 5) else backoff)
                 continue
             dev = t["dev_id"]
+            state["device_id"] = dev
             sock.sendall(pkt_subscribe(1, "device/%s/report" % dev))
             pushall = json.dumps({"pushing": {"sequence_id": "0", "command": "pushall", "version": 1,
                                               "push_target": 1}}).encode()
@@ -257,24 +359,31 @@ def watch():
             log("connected; subscribed; full report requested")
             state["connected"], backoff = True, 5
             last_push = last_ping = time.time()
+            ping_sent_at = None
             last_write = 0
             dirty = False
             sock.settimeout(1.0)
             while True:
                 now = time.time()
+                if ping_sent_at is not None and (now - ping_sent_at) >= PING_TIMEOUT_S:
+                    raise ConnectionError("MQTT PINGRESP timeout")
                 if now - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now, last_push):
                     sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
                     last_push = now
-                if now - last_ping > KEEPALIVE_S / 2:
+                if ping_sent_at is None and now - last_ping > KEEPALIVE_S / 2:
                     sock.sendall(PINGREQ)
                     last_ping = now
+                    ping_sent_at = now
                 if dirty and now - last_write >= 1.0:
                     write_status(state)
                     last_write = now
                     dirty = False
                 try:
-                    typ, flags, body = read_packet(sock)
+                    typ, flags, body = reader.read_packet(sock)
                 except socket.timeout:
+                    continue
+                if typ == 13:
+                    ping_sent_at = None
                     continue
                 if typ != 3:
                     continue
@@ -293,10 +402,16 @@ def watch():
                         last_write = state["at"]
                         dirty = False
         except (OSError, ConnectionError, ssl.SSLError) as e:
-            write_status({"connected": False, "error": str(e)[:200], "at": time.time()})
+            write_status({"connected": False, "device_id": dev, "error": str(e)[:200], "at": time.time()})
             log("connection lost:", e, "; retrying in %ds" % backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 300)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
 def check():

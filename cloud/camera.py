@@ -23,9 +23,11 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 try:
     from . import bambu_cloud, status_store
@@ -138,7 +140,7 @@ def _iter_mjpeg_frames(stream, chunk_size=65536, max_frame_bytes=5_000_000):
                 yield jpg
 
 
-def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=True):
+def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=True, on_proc=None):
     """Yield JPEG frames from any RTSP/RTSPS URL via ffmpeg (`-rtsp_transport tcp`)."""
     clean_url = validate_camera_url(url)
     scheme = urllib.parse.urlsplit(clean_url).scheme.lower()
@@ -167,6 +169,8 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
         "pipe:1",
     ])
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if on_proc is not None:
+        on_proc(proc)
     yielded = 0
     try:
         for jpg in _iter_mjpeg_frames(proc.stdout):
@@ -180,6 +184,11 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
                 raise AuthDropped("RTSP(S) authentication failed: %s" % (err_safe or "exit %d" % rc))
             raise ConnectionError("RTSP(S) stream ended (%s)" % (err_safe or "exit %d" % rc))
     finally:
+        if on_proc is not None:
+            try:
+                on_proc(None)
+            except Exception:
+                pass
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -199,13 +208,15 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
 
 
 def rtsps_frames(ip=None, code=None, cam="liveview", port=RTSPS_PORT, timeout=15,
-                 refresh_code=False, dev_id=None, ffmpeg_bin=None):
+                 refresh_code=False, dev_id=None, ffmpeg_bin=None, on_proc=None):
     """Yield JPEG frames over Bambu RTSPS :322 via ffmpeg, redacting credentials in all errors."""
     host = ip or printer_ip()
     secret = code if code is not None else access_code(refresh_code, dev_id=dev_id)
     url = build_rtsps_url(host, secret, port=port, cam=cam)
     # Bambu LAN printers serve :322 with a self-signed/private-CA cert (matching tls_jpeg_frames)
-    yield from rtsp_url_frames(url, timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=secret, verify_tls=False)
+    yield from rtsp_url_frames(
+        url, timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=secret, verify_tls=False, on_proc=on_proc,
+    )
 
 
 def http_snapshot(url, headers=None, timeout=5.0):
@@ -310,7 +321,16 @@ def tls_jpeg_frames(ip=None, code=None, port=PORT, timeout=15, refresh_code=Fals
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE          # the printer's certificate is self-signed
-    with ctx.wrap_socket(raw, server_hostname=host) as s:
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        wrapped = ctx.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        try:
+            raw.close()
+        except OSError:
+            pass
+        raise
+    with wrapped as s:
         secret = code if code is not None else access_code(refresh_code, dev_id=dev_id)
         s.sendall(auth_packet(secret))
         first = True
@@ -466,7 +486,7 @@ def resolve_camera_source(printer, cam=None):
     return None
 
 
-def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None):
+def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None, on_proc=None):
     """Yield JPEG frames from any normalized source descriptor returned by `resolve_camera_source`."""
     if not isinstance(source, dict):
         raise ValueError("camera source descriptor required")
@@ -490,10 +510,11 @@ def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None
             refresh_code=refresh_code,
             dev_id=source.get("dev_id"),
             ffmpeg_bin=ffmpeg_bin,
+            on_proc=on_proc,
         )
     elif stype == "rtsp":
         yield from rtsp_url_frames(
-            source["url"], timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=source.get("secret"),
+            source["url"], timeout=timeout, ffmpeg_bin=ffmpeg_bin, secret=source.get("secret"), on_proc=on_proc,
         )
     elif stype == "http_mjpeg":
         yield from http_mjpeg_frames(
@@ -539,20 +560,33 @@ def _demand(camera_dir=None):
         return False
 
 
+def _unique_tmp(path):
+    return "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+
+
 def _state(camera_dir=None, **kw):
     cdir = camera_dir or CAMERA_DIR
     kw["t"] = time.time()
-    tmp = os.path.join(cdir, ".printer-state.tmp")
-    with open(tmp, "w") as f:
-        json.dump(kw, f)
-    os.replace(tmp, os.path.join(cdir, "printer-state.json"))
+    dest = os.path.join(cdir, "printer-state.json")
+    tmp = _unique_tmp(os.path.join(cdir, ".printer-state"))
+    try:
+        with open(tmp, "w") as f:
+            json.dump(kw, f)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def watch(source=None, camera_dir=None):
     source = source or frames
     cdir = camera_dir or CAMERA_DIR
     os.makedirs(cdir, exist_ok=True)
-    out, tmp = os.path.join(cdir, "printer.jpg"), os.path.join(cdir, ".printer.jpg.tmp")
+    out = os.path.join(cdir, "printer.jpg")
     refresh = False
     _state(camera_dir=cdir, status="idle")
     while True:
@@ -563,9 +597,18 @@ def watch(source=None, camera_dir=None):
         try:
             for jpg in source(refresh_code=refresh):
                 refresh = False
-                with open(tmp, "wb") as f:
-                    f.write(jpg)
-                os.replace(tmp, out)
+                tmp = _unique_tmp(os.path.join(cdir, ".printer.jpg"))
+                try:
+                    with open(tmp, "wb") as f:
+                        f.write(jpg)
+                    os.replace(tmp, out)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
                 n += 1
                 if n == 1 or n % 30 == 0:
                     _state(

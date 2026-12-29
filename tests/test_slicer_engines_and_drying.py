@@ -358,6 +358,85 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertEqual(sent[0][1], "http://127.0.0.1:8011/action")
         self.assertEqual(sent[0][2]["cmd"], "stop")
 
+    def test_gateway_ams_enrichment_from_real_cloud_status_matches_device_id(self):
+        """Unmocked PrinterManager.get_status enriches AMS 2 Pro info ONLY when cloud-status.json device_id matches."""
+        import time
+        from unittest import mock
+        from cloud import bambu_cloud
+
+        cloud_path = os.path.join(self._tmp.name, "cloud-status.json")
+        cfg_path = os.path.join(self._tmp.name, "printers-multi.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "printers": [
+                    {
+                        "id": "p1s-match", "name": "P1S Match", "model": "P1S",
+                        "serial": "01P00A111111111", "printer_num": 1,
+                        "gateway_url": "http://127.0.0.1:8010",
+                    },
+                    {
+                        "id": "p1s-other", "name": "P1S Other", "model": "P1S",
+                        "serial": "01P00A999999999", "printer_num": 2,
+                        "gateway_url": "http://127.0.0.1:8010",
+                    },
+                    {
+                        "id": "p1s-noserial", "name": "P1S NoSerial", "model": "P1S",
+                        "printer_num": 1,
+                        "gateway_url": "http://127.0.0.1:8010",
+                    },
+                ]
+            }, fh)
+
+        class _GatewayStubHttp:
+            def request_json(self, method, url, body=None, timeout=10.0):
+                # Real printer_gateway omits unit["info"] on AMS payloads
+                return 200, {
+                    "connected": True,
+                    "state": "IDLE",
+                    "temperatures": {"bed": 25.0, "nozzle": 28.0},
+                    "ams": [
+                        {
+                            "id": 0,
+                            "humidity_pct": 18,
+                            "temp": 26.0,
+                            "dry_time": 0,
+                            "tray": [{"id": 0, "exists": True, "tray_type": "PLA", "tray_color": "FFFFFFFF"}],
+                        }
+                    ],
+                }
+
+        with mock.patch.dict(os.environ, {"BAMBU_CLOUD_STATUS": cloud_path}):
+            bambu_cloud.write_status({
+                "connected": True,
+                "device_id": "01P00A111111111",
+                "at": time.time(),
+                "print": {
+                    "gcode_state": "IDLE",
+                    "ams": {"ams": [{"id": "0", "info": "3"}]},
+                },
+            })
+            mgr = printers.PrinterManager(
+                config_path=cfg_path,
+                ams_cache_path=os.path.join(self._tmp.name, "ams-cache.json"),
+                http_client=_GatewayStubHttp(),
+            )
+            # (a) Matching serial == device_id enriches AMS 2 Pro + can_dry=True
+            st_match = mgr.get_status(mgr.get("p1s-match"), include_plug=False)
+            self.assertEqual(len(st_match["ams_units"]), 1)
+            self.assertEqual(st_match["ams_units"][0]["ams_type_name"], "ams_2_pro")
+            self.assertTrue(st_match["ams_units"][0]["can_dry"])
+            self.assertEqual(st_match["ams_units"][0]["max_dry_temp_c"], 65)
+
+            # (b) Mismatched serial != device_id does NOT enrich
+            st_other = mgr.get_status(mgr.get("p1s-other"), include_plug=False)
+            self.assertEqual(st_other["ams_units"][0]["ams_type_name"], "ams")
+            self.assertFalse(st_other["ams_units"][0]["can_dry"])
+
+            # (c) Omitted serial in multi-printer config does NOT cross-contaminate
+            st_noser = mgr.get_status(mgr.get("p1s-noserial"), include_plug=False)
+            self.assertEqual(st_noser["ams_units"][0]["ams_type_name"], "ams")
+            self.assertFalse(st_noser["ams_units"][0]["can_dry"])
+
 
 if __name__ == "__main__":
     unittest.main()

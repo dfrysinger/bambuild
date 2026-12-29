@@ -14,7 +14,9 @@ import shutil
 import time
 import zipfile
 
+from cloud import bambu_cloud
 from cloud import camera as cloud_camera
+from cloud import lan_printer as cloud_lan
 from sim import virtual_printer as vp
 from workspace import printers
 
@@ -547,5 +549,390 @@ def test_lan_device_controls_drying_motion_fans_and_rack_batch_load_unload(tmp_p
             pm.close()
             await pr_h3c.stop()
             await pr_p3c.stop()
+
+    asyncio.run(_exercise())
+
+
+def test_mqtt_reader_partial_trickle_varint_cap_and_pingresp_loss(tmp_path):
+    """MqttPacketReader survives partial packets across timeouts, enforces caps, and detects PINGRESP loss."""
+    import socket
+    import ssl
+    import threading
+
+    # 1. Partial-packet trickle across >0.5s socket.timeout never drops framing bytes
+    a, b = socket.socketpair()
+    try:
+        reader = bambu_cloud.MqttPacketReader()
+        pkt = bambu_cloud.pkt_publish("device/SER1/report", b'{"print":{"layer_num":77,"gcode_state":"RUNNING"}}')
+        a.sendall(pkt[:4])
+        b.settimeout(0.15)
+        timed_out = 0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.55:
+            try:
+                reader.read_packet(b)
+                raise AssertionError("incomplete packet must not decode early")
+            except socket.timeout:
+                timed_out += 1
+        assert timed_out >= 3
+        a.sendall(pkt[4:17])
+        try:
+            reader.read_packet(b)
+            raise AssertionError("still-incomplete packet must wait for remainder")
+        except socket.timeout:
+            pass
+        a.sendall(pkt[17:])
+        typ, flags, body = reader.read_packet(b)
+        topic, payload = bambu_cloud.parse_publish(flags, body)
+        assert typ == 3 and topic == "device/SER1/report"
+        assert json.loads(payload)["print"]["layer_num"] == 77
+    finally:
+        a.close()
+        b.close()
+
+    # 2. Oversized 5-byte varint & >cap remaining length raise MqttFramingError immediately
+    a, b = socket.socketpair()
+    try:
+        reader = bambu_cloud.MqttPacketReader(max_packet_bytes=1024)
+        a.sendall(bytes([0x30, 0x80, 0x80, 0x80, 0x80, 0x01]))
+        raised = None
+        try:
+            reader.read_packet(b)
+        except bambu_cloud.MqttFramingError as e:
+            raised = str(e)
+        assert raised is not None and "4 bytes" in raised
+    finally:
+        a.close()
+        b.close()
+
+    a, b = socket.socketpair()
+    try:
+        reader = bambu_cloud.MqttPacketReader(max_packet_bytes=64)
+        a.sendall(bytes([0x30]) + bambu_cloud._len(128) + b"x" * 10)
+        raised = None
+        try:
+            reader.read_packet(b)
+        except bambu_cloud.MqttFramingError as e:
+            raised = str(e)
+        assert raised is not None and "exceeds limit" in raised
+    finally:
+        a.close()
+        b.close()
+
+    # 3. PINGRESP loss triggers disconnect (_connected=False) and clean reconnect
+    _, crt, key = vp.ensure_sim_certs(tmp_path / "certs", "PINGTEST001")
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=str(crt), keyfile=str(key))
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    conn_count = [0]
+    ping_seen = threading.Event()
+    reconnected_ev = threading.Event()
+    stop_srv = threading.Event()
+
+    def _broker():
+        srv.settimeout(0.2)
+        while not stop_srv.is_set():
+            try:
+                raw, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn_count[0] += 1
+            idx = conn_count[0]
+            try:
+                s = srv_ctx.wrap_socket(raw, server_side=True)
+            except Exception:
+                raw.close()
+                continue
+            try:
+                s.settimeout(0.2)
+                rdr = bambu_cloud.MqttPacketReader()
+                # Expect CONNECT -> reply CONNACK rc=0
+                typ, _, _ = rdr.read_packet(s)
+                assert typ == 1
+                s.sendall(bytes([0x20, 0x02, 0x00, 0x00]))
+                # Send an initial push_status so client reports connected=True
+                s.sendall(bambu_cloud.pkt_publish(
+                    "device/PINGTEST001/report",
+                    json.dumps({"print": {"command": "push_status", "gcode_state": "IDLE"}}).encode(),
+                ))
+                if idx >= 2:
+                    reconnected_ev.set()
+                while not stop_srv.is_set():
+                    try:
+                        t, _, _ = rdr.read_packet(s)
+                    except socket.timeout:
+                        continue
+                    except (OSError, ConnectionError):
+                        break
+                    if t == 12:  # PINGREQ
+                        ping_seen.set()
+                        if idx >= 2:
+                            s.sendall(bytes([0xD0, 0x00]))  # reply PINGRESP on 2nd conn only
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    th = threading.Thread(target=_broker, daemon=True)
+    th.start()
+    orig_ping_every = cloud_lan.PING_EVERY_S
+    orig_ping_timeout = cloud_lan.PING_TIMEOUT_S
+    client = cloud_lan.BambuLanClient("127.0.0.1", "PINGTEST001", "12345678", mqtt_port=port)
+    try:
+        cloud_lan.PING_EVERY_S = 0.25
+        cloud_lan.PING_TIMEOUT_S = 0.35
+        st0 = client.get_status(wait_initial_s=3.0)
+        assert st0["connected"] is True
+        assert ping_seen.wait(timeout=2.5), "client did not send PINGREQ"
+        # Wait for PINGRESP timeout to force disconnect and reconnect
+        assert reconnected_ev.wait(timeout=4.0), "client did not reconnect after missing PINGRESP"
+        assert conn_count[0] >= 2
+    finally:
+        client.close()
+        stop_srv.set()
+        srv.close()
+        th.join(timeout=2.0)
+        cloud_lan.PING_EVERY_S = orig_ping_every
+        cloud_lan.PING_TIMEOUT_S = orig_ping_timeout
+
+
+def test_send_print_fails_closed_on_ack_timeout_without_prepare_or_running(tmp_path):
+    """BambuLanClient.send_print raises LanPrinterError/AdapterError when ack times out without PREPARE/RUNNING."""
+    good_3mf = tmp_path / "noack.gcode.3mf"
+    _make_gcode_3mf(good_3mf, "; total layer number: 5\nM140 S60\nM104 S210\nG1 X50 Y50 Z0.2 E1.0\n")
+
+    st = vp.VirtualPrinterState(model="P1S", ams_preset="ams_1", access_code="55667788", strict_ftps=True)
+    _, crt, key = vp.ensure_sim_certs(tmp_path / "certs", st.serial)
+
+    async def _exercise():
+        printer = vp.VirtualBambuPrinter(
+            st, crt, key, bind_ip="127.0.0.1",
+            mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=0,
+            enable_ssdp=False, upload_dir=tmp_path / "uploads",
+        )
+        await printer.start()
+        pr_cfg = {
+            "id": "p1s-noack", "name": "P1S NoAck", "model": "P1S",
+            "ip": "127.0.0.1", "serial": st.serial, "access_code": "55667788",
+            "mqtt_port": printer.actual_ports["mqtt"], "ftps_port": printer.actual_ports["ftps"],
+            "gateway_url": "", "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr_cfg], ams_cache_path=str(tmp_path / "ams.json"))
+        orig_ack_timeout = cloud_lan.SEND_PRINT_ACK_TIMEOUT_S
+        orig_handle = st.handle_command
+        try:
+            cloud_lan.SEND_PRINT_ACK_TIMEOUT_S = 0.4
+            assert (await asyncio.to_thread(pm.get_status, pr_cfg, False))["connected"] is True
+
+            # 1. Swallow project_file completely (no ack, stays IDLE) -> MUST fail closed!
+            def _drop_project_file(msg):
+                if isinstance(msg, dict) and (msg.get("print") or {}).get("command") == "project_file":
+                    return None
+                return orig_handle(msg)
+
+            st.handle_command = _drop_project_file
+            raised = None
+            try:
+                await asyncio.to_thread(pm.send_print, pr_cfg, str(good_3mf), 1, ["A1"], True, False)
+            except printers.AdapterError as e:
+                raised = str(e)
+            assert raised is not None and "No print acknowledgement" in raised
+
+            # 2. If ack is dropped BUT live push_status transitions to PREPARE for this subtask, succeed!
+            def _no_ack_but_prepare(msg):
+                if isinstance(msg, dict) and (msg.get("print") or {}).get("command") == "project_file":
+                    p = msg["print"]
+                    st.gcode_state = "PREPARE"
+                    st.subtask_name = str(p.get("subtask_name") or "")
+                    st.total_layer_num = 5
+                    return st.build_push_status()
+                return orig_handle(msg)
+
+            st.handle_command = _no_ack_but_prepare
+            ok_res = await asyncio.to_thread(pm.send_print, pr_cfg, str(good_3mf), 1, ["A1"], True, False)
+            assert ok_res["ok"] is True and ok_res["sent"] is True and ok_res["state"] == "PREPARE" and ok_res["ack"] is None
+        finally:
+            st.handle_command = orig_handle
+            cloud_lan.SEND_PRINT_ACK_TIMEOUT_S = orig_ack_timeout
+            pm.close()
+            st.stop_print_simulation()
+            await printer.stop()
+
+    asyncio.run(_exercise())
+
+
+def test_socket_close_on_tls_error_camera_worker_fast_stop_and_6000_sharing(tmp_path):
+    """TLS wrap failure closes raw socket, _CameraStreamWorker.stop() kills stalled proc <1s, :6000 shares frames."""
+    import socket
+    import subprocess
+    import sys
+    import threading
+    from unittest import mock
+
+    # 1. Plain TCP server returning garbage breaks TLS wrap -> raw socket MUST be closed
+    plain_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    plain_srv.bind(("127.0.0.1", 0))
+    plain_srv.listen(2)
+    plain_port = plain_srv.getsockname()[1]
+
+    def _garbage():
+        try:
+            conn, _ = plain_srv.accept()
+            conn.sendall(b"NOT-TLS-GARBAGE\r\n")
+            conn.close()
+        except OSError:
+            pass
+
+    th = threading.Thread(target=_garbage, daemon=True)
+    th.start()
+    created_socks = []
+    real_create_conn = socket.create_connection
+
+    def _track_conn(*a, **kw):
+        s = real_create_conn(*a, **kw)
+        created_socks.append(s)
+        return s
+
+    try:
+        with mock.patch.object(socket, "create_connection", side_effect=_track_conn):
+            gen = cloud_camera.tls_jpeg_frames(ip="127.0.0.1", code="12345678", port=plain_port, timeout=2.0)
+            failed = False
+            try:
+                next(gen)
+            except Exception:
+                failed = True
+            assert failed is True
+        assert len(created_socks) == 1
+        assert created_socks[0].fileno() == -1, "raw socket leaked when TLS wrap_socket failed"
+    finally:
+        plain_srv.close()
+        th.join(timeout=1.0)
+
+    # 2. _CameraStreamWorker.stop() terminates a stalled child process immediately (<1s)
+    proc_started = threading.Event()
+
+    def _stalled_frames(_src, timeout=12.0, on_proc=None):
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if on_proc is not None:
+            on_proc(p)
+        proc_started.set()
+        try:
+            p.stdout.read()  # blocks until p is terminated/killed!
+        finally:
+            if on_proc is not None:
+                on_proc(None)
+            try:
+                p.kill()
+                p.wait(timeout=1)
+            except Exception:
+                pass
+            for pipe in (p.stdout, p.stderr):
+                if pipe:
+                    pipe.close()
+        return
+        yield  # pragma: no cover
+
+    with mock.patch.object(cloud_camera, "open_camera_frames", side_effect=_stalled_frames):
+        w = printers._CameraStreamWorker({"type": "bambu_rtsps"}, ("bambu_rtsps", "127.0.0.1", 322, "liveview", None))
+        w.start()
+        assert proc_started.wait(timeout=2.0)
+        t0 = time.monotonic()
+        w.stop()
+        w._thread.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not w._thread.is_alive(), "camera worker thread hung after stop()"
+        assert elapsed < 1.5, f"camera worker stop took too long: {elapsed:.2f}s"
+
+    # 3. Single-client :6000 MJPEG stream + concurrent fetch_camera_snapshot never collide
+    st = vp.VirtualPrinterState(model="P1S", ams_preset="ams_1", access_code="33445566")
+    _, crt, key = vp.ensure_sim_certs(tmp_path / "certs", st.serial)
+
+    async def _share_6000():
+        printer = vp.VirtualBambuPrinter(
+            st, crt, key, bind_ip="127.0.0.1",
+            mqtt_port=None, bind_plain_port=None, bind_tls_port=None, ftps_port=None,
+            camera_tls_port=0, camera_fps=12.0, enable_ssdp=False,
+        )
+        await printer.start()
+        pr_cfg = {
+            "id": "p1s-cam", "name": "P1S Cam", "model": "P1S",
+            "ip": "127.0.0.1", "serial": st.serial, "access_code": "33445566",
+            "camera_port": printer.actual_ports["camera_tls"], "gateway_url": "", "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr_cfg])
+        try:
+            def _run_stream_and_snap():
+                g = pm.iter_camera_mjpeg_frames(pr_cfg, cam="liveview", timeout=3.0)
+                try:
+                    f1 = next(g)
+                    assert f1.startswith(b"\xff\xd8")
+                    # Clear cache timestamp slightly past 1.5s to verify active-stream sharing path
+                    ck = ("p1s-cam", "liveview")
+                    ts, raw, stamp = pm._cam_cache[ck]
+                    pm._cam_cache[ck] = (ts - 2.0, raw, stamp)
+                    snap, s_stamp = pm.fetch_camera_snapshot(pr_cfg, timeout=3.0, cam="liveview")
+                    assert snap and snap.startswith(b"\xff\xd8") and s_stamp is not None
+                    f2 = next(g)
+                    assert f2.startswith(b"\xff\xd8")
+                finally:
+                    g.close()
+                # After closing stream, single-client :6000 is released cleanly
+                assert not pm._active_tls_streams
+            await asyncio.to_thread(_run_stream_and_snap)
+        finally:
+            pm.close()
+            await printer.stop()
+
+    asyncio.run(_share_6000())
+
+
+def test_dual_nozzle_m104_t0_when_right_nozzle_active(tmp_path):
+    """set_nozzle_temp(..., 'left') emits M104 T0 so H2D never heats T1 when active_nozzle == 1."""
+    st = vp.VirtualPrinterState(model="H2D", ams_preset="ams_2pro_ht", access_code="99887766")
+    _, crt, key = vp.ensure_sim_certs(tmp_path / "certs", st.serial)
+
+    async def _exercise():
+        printer = vp.VirtualBambuPrinter(
+            st, crt, key, bind_ip="127.0.0.1",
+            mqtt_port=0, bind_plain_port=None, bind_tls_port=None, ftps_port=None, enable_ssdp=False,
+        )
+        await printer.start()
+        pr_cfg = {
+            "id": "h2d-dual", "name": "H2D Dual", "model": "H2D",
+            "ip": "127.0.0.1", "serial": st.serial, "access_code": "99887766",
+            "mqtt_port": printer.actual_ports["mqtt"], "gateway_url": "", "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr_cfg], ams_cache_path=str(tmp_path / "ams.json"))
+        try:
+            assert (await asyncio.to_thread(pm.get_status, pr_cfg, False))["connected"] is True
+            st.active_nozzle = 1
+            st.nozzle_target_temper = 0.0
+            st.nozzle_right_target_temper = 0.0
+            await printer.broadcast_status()
+            await asyncio.sleep(0.15)
+
+            # Explicit left nozzle MUST emit M104 T0 and heat T0 (not active T1!)
+            await asyncio.to_thread(pm.set_nozzle_temp, pr_cfg, 225, "left")
+            assert st.nozzle_target_temper == 225.0
+            assert st.nozzle_right_target_temper == 0.0
+
+            # Bare M104 (nozzle=None) targets active_nozzle == 1 (firmware parity)
+            await asyncio.to_thread(pm.set_nozzle_temp, pr_cfg, 240, None)
+            assert st.nozzle_right_target_temper == 240.0
+        finally:
+            pm.close()
+            await printer.stop()
 
     asyncio.run(_exercise())

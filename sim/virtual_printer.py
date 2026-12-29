@@ -827,7 +827,8 @@ class VirtualPrinterState:
                     param = str(p.get("param") or "")
                     m_bed = re.search(r"M1[49]0\s+S(\d+(?:\.\d+)?)", param)
                     m_noz_r = re.search(r"M10[49]\s+T1\s+S(\d+(?:\.\d+)?)", param)
-                    m_noz = re.search(r"M10[49]\s+(?:T0\s+)?S(\d+(?:\.\d+)?)", param)
+                    m_noz_l = re.search(r"M10[49]\s+T0\s+S(\d+(?:\.\d+)?)", param)
+                    m_noz_bare = re.search(r"M10[49]\s+S(\d+(?:\.\d+)?)", param)
                     m_chm = re.search(r"M1[49]1\s+S(\d+(?:\.\d+)?)", param)
                     if m_bed:
                         t = min(float(self.spec.get("max_bed_c") or 100), float(m_bed.group(1)))
@@ -841,11 +842,23 @@ class VirtualPrinterState:
                             self.nozzle_right_temper = round(
                                 max(self.nozzle_right_temper, min(t, self.nozzle_right_temper + 35.0)), 1
                             )
-                    elif m_noz:
-                        t = min(float(self.spec.get("max_nozzle_c") or 300), float(m_noz.group(1)))
+                    if m_noz_l:
+                        t = min(float(self.spec.get("max_nozzle_c") or 300), float(m_noz_l.group(1)))
                         self.nozzle_target_temper = t
                         if t > 0:
                             self.nozzle_temper = round(max(self.nozzle_temper, min(t, self.nozzle_temper + 35.0)), 1)
+                    elif m_noz_bare and not m_noz_r:
+                        t = min(float(self.spec.get("max_nozzle_c") or 300), float(m_noz_bare.group(1)))
+                        if self.active_nozzle == 1 and self.nozzle_right_temper is not None:
+                            self.nozzle_right_target_temper = t
+                            if t > 0:
+                                self.nozzle_right_temper = round(
+                                    max(self.nozzle_right_temper, min(t, self.nozzle_right_temper + 35.0)), 1
+                                )
+                        else:
+                            self.nozzle_target_temper = t
+                            if t > 0:
+                                self.nozzle_temper = round(max(self.nozzle_temper, min(t, self.nozzle_temper + 35.0)), 1)
                     if m_chm and self.spec.get("chamber_heater"):
                         t = min(float(self.spec.get("chamber_temp_max_c") or 65), float(m_chm.group(1)))
                         self.chamber_target_temper = t

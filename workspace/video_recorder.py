@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from workspace.auto_power import _load_automation_store, update_automation_store
 
@@ -764,10 +765,14 @@ class VideoRecorderManager:
         pdir = self._printer_dir(pid)
         os.makedirs(pdir, exist_ok=True)
         out_mp4 = os.path.join(pdir, cid + ".mp4")
-        tmp_mp4 = out_mp4 + ".tmp.mp4"
+        tmp_tag = "%d.%d.%s" % (os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
+        tmp_mp4 = "%s.tmp.%s.mp4" % (out_mp4, tmp_tag)
         out_jpg = os.path.join(pdir, cid + ".jpg")
+        tmp_jpg = "%s.tmp.%s.jpg" % (out_jpg, tmp_tag)
         meta_path = os.path.join(pdir, cid + ".json")
+        tmp_meta = "%s.tmp.%s" % (meta_path, tmp_tag)
         tele_path = os.path.join(pdir, cid + ".telemetry.json")
+        tmp_tele = "%s.tmp.%s" % (tele_path, tmp_tag)
         fps = 12
         try:
             samples = self._read_staged_telemetry(stage_dir)
@@ -792,14 +797,16 @@ class VideoRecorderManager:
                         raise RuntimeError(proc.stderr.strip() or ("ffmpeg exit %d" % proc.returncode))
                     os.replace(tmp_mp4, out_mp4)
                     has_video = True
-                    # Copy representative poster frame (~80% through print)
+                    # Copy representative poster frame (~80% through print) atomically
                     p_idx = max(0, min(job["frame_count"] - 1, int(job["frame_count"] * 0.8)))
                     p_src = os.path.join(stage_dir, "f_%06d.jpg" % p_idx)
                     if os.path.isfile(p_src):
-                        shutil.copy2(p_src, out_jpg)
+                        shutil.copy2(p_src, tmp_jpg)
+                        os.replace(tmp_jpg, out_jpg)
                 if samples:
-                    with open(tele_path, "w", encoding="utf-8") as fh:
+                    with open(tmp_tele, "w", encoding="utf-8") as fh:
                         json.dump({"fps": fps, "samples": samples}, fh, separators=(",", ":"))
+                    os.replace(tmp_tele, tele_path)
                 now = time.time()
                 started_at = float(job.get("started_at") or now)
                 meta = {
@@ -820,8 +827,9 @@ class VideoRecorderManager:
                     "layer_num": job["layer_num"],
                     "total_layers": job["total_layers"],
                 }
-                with open(meta_path, "w", encoding="utf-8") as fh:
+                with open(tmp_meta, "w", encoding="utf-8") as fh:
                     json.dump(meta, fh, indent=2)
+                os.replace(tmp_meta, meta_path)
                 self._prune_old(pid)
             with self._lock:
                 st = self._state.setdefault(pid, self._new_printer_state())
@@ -833,11 +841,12 @@ class VideoRecorderManager:
             with self._lock:
                 st = self._state.setdefault(pid, self._new_printer_state())
                 st["last_error"] = str(e)[:240]
-            try:
-                if os.path.exists(tmp_mp4):
-                    os.remove(tmp_mp4)
-            except OSError:
-                pass
+            for tmp_f in (tmp_mp4, tmp_jpg, tmp_tele, tmp_meta):
+                try:
+                    if os.path.exists(tmp_f):
+                        os.remove(tmp_f)
+                except OSError:
+                    pass
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
             with self._lock:

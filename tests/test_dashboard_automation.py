@@ -396,6 +396,82 @@ def test_typed_mqtt_telemetry_coercion_and_error_logging():
     print("PASS test_typed_mqtt_telemetry_coercion_and_error_logging")
 
 
+def test_auto_power_tick_printer_non_blocking_get_state_and_cancel():
+    import threading
+    import time
+
+    entered_status = threading.Event()
+    release_status = threading.Event()
+    entered_final = threading.Event()
+    release_final = threading.Event()
+    power_off_calls = []
+
+    class SlowPM:
+        printers = [{"id": "p1", "name": "P1S", "smart_plug_id": 1, "gateway_url": "http://127.0.0.1:8010"}]
+        by_id = {"p1": printers[0]}
+
+        def __init__(self):
+            self.status_calls = 0
+            self.phase = "block_initial"
+
+        def get_status(self, pr, include_plug=True):
+            self.status_calls += 1
+            if self.phase == "block_initial":
+                entered_status.set()
+                release_status.wait(timeout=5.0)
+                return _mk_status("IDLE", noz=30.0)
+            if self.phase == "final_block" and self.status_calls >= 2:
+                entered_final.set()
+                release_final.wait(timeout=5.0)
+            return _mk_status("FINISH", noz=30.0)
+
+        def get_plug_info(self, pr):
+            return {"state": "ON", "reachable": True}
+
+        def get_queue(self, pr):
+            return []
+
+        def set_plug(self, pr, on):
+            power_off_calls.append(on)
+            return {"ok": True}
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = os.path.join(td, "auto.json")
+        pm = SlowPM()
+        ap = auto_power.AutoPowerManager(pm, config_path=cfg)
+        ap.configure("p1", {"enabled": True, "delay_min": 1})
+
+        # 1. Slow read_status inside tick_printer MUST NOT block get_state() or configure(cancel_countdown)
+        th = threading.Thread(target=ap.tick_printer, args=(pm.printers[0],), daemon=True)
+        th.start()
+        assert entered_status.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        st = ap.get_state("p1")
+        cfg_res = ap.configure("p1", {"cancel_countdown": True})
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.3, f"get_state/configure stalled {elapsed:.2f}s behind slow tick_printer"
+        assert st["enabled"] is True and cfg_res["armed"] is False
+
+        release_status.set()
+        th.join(timeout=2.0)
+
+        # 2. Cancel arriving during final re-check prevents power_off from firing
+        w = ap._watchers["p1"]
+        w._arm("finish", "Print finished", time.monotonic() - 120.0, "PartA")
+        pm.phase = "final_block"
+        pm.status_calls = 0
+        th2 = threading.Thread(target=ap.tick_printer, args=(pm.printers[0],), daemon=True)
+        th2.start()
+        assert entered_final.wait(timeout=2.0)
+
+        ap.configure("p1", {"cancel_countdown": True})
+        release_final.set()
+        th2.join(timeout=2.0)
+        assert not power_off_calls, "power_off fired despite cancel_countdown during final check"
+    print("PASS test_auto_power_tick_printer_non_blocking_get_state_and_cancel")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -404,3 +480,4 @@ if __name__ == "__main__":
     test_history_telemetry_capture_and_detail()
     test_shared_automation_lock_poster_lock_and_unlocked_camera_io()
     test_typed_mqtt_telemetry_coercion_and_error_logging()
+    test_auto_power_tick_printer_non_blocking_get_state_and_cancel()
