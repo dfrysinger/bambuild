@@ -16,6 +16,7 @@ import {
   _ROUND_MITER_BOWTIE_HALF_GAP,
   _MITER_MAX,
   _MITER_I8_MAX,
+  _MITER_OPEN_FLAT_I8,
   _MITER_OPEN_I8,
   _MITER_COS_LIMIT,
   _featHyBias,
@@ -26,7 +27,8 @@ import {
 // Single canonical GLSL cutaway, depth-handoff, and 3D brick-mask contract shared across
 // compact-bead (shell + interior), hiResPatch, topMesh, and topJointMesh shaders.
 export const SLICE_CUTAWAY_CONSTS = Object.freeze({
-  MITER_OPEN_THRESHOLD: ((_MITER_OPEN_I8 - 1) / 127).toFixed(6),
+  MITER_OPEN_THRESHOLD: ((_MITER_OPEN_FLAT_I8 - 1) / 127).toFixed(6),
+  MITER_ROUND_CAP_THRESHOLD: ((_MITER_OPEN_I8 - 0.5) / 127).toFixed(6),
   MITER_UNPACK_SCALE: ((127 * _MITER_MAX) / _MITER_I8_MAX).toFixed(6),
   ROUND_MITER_SHOULDER_X: _ROUND_MITER_SHOULDER_X.toFixed(6),
   ROUND_MITER_HALF_SPAN_X: _ROUND_MITER_HALF_SPAN_X.toFixed(6),
@@ -62,7 +64,8 @@ vec2 _bamMiterNeighborDir(vec2 du, vec2 dp, float a) {
 }
 bool _bamEvalBeadCutaway(
   vec2 p0, vec2 p1, float d0, float d1,
-  bool open0, bool open1, float m0, float m1, float segW,
+  bool open0, bool open1, bool roundCap0, bool roundCap1,
+  float m0, float m1, float segW,
   out float tCut0, out float tCut1, out bool cut0, out bool cut1
 ) {
   tCut0 = 0.0;
@@ -84,6 +87,8 @@ bool _bamEvalBeadCutaway(
     } else if (d0 <= t0 && !open0) {
       vec2 uPrev = _bamMiterNeighborDir(du, dp, m0);
       if (dot(-uPrev, camFwdXZ) <= 0.0) cut0 = true;
+    } else if (roundCap0 && d0 <= uCutNear + 0.52 * segW && dot(-du, camFwdXZ) < 0.0) {
+      cut0 = true;
     }
   } else {
     if (d0 <= t0) return true;
@@ -93,6 +98,8 @@ bool _bamEvalBeadCutaway(
     } else if (d1 <= t1 && !open1) {
       vec2 uNext = _bamMiterNeighborDir(du, dp, m1);
       if (dot(uNext, camFwdXZ) <= 0.0) cut1 = true;
+    } else if (roundCap1 && d1 <= uCutNear + 0.52 * segW && dot(du, camFwdXZ) < 0.0) {
+      cut1 = true;
     }
   }
   return false;
@@ -107,7 +114,8 @@ void _bamClampMiterBowtie(inout float x0, inout float x1, float xEnd0, float xEn
 void _bamEvalRoundMiter(
   float posX, float posZ, float normZ,
   float xEnd0, float xEnd1, float segW,
-  float a0, float a1, bool cut0, bool cut1, bool open0, bool open1, float weldOv,
+  float a0, float a1, bool cut0, bool cut1, bool open0, bool open1,
+  bool roundCap0, bool roundCap1, float weldOv,
   out float outLx, out float outLz, out float outNormX, out float outNormZ
 ) {
   float lz = posZ * segW;
@@ -116,12 +124,25 @@ void _bamEvalRoundMiter(
   float a = isStart ? a0 : a1;
   bool isCut = isStart ? cut0 : cut1;
   bool isOpen = isStart ? open0 : open1;
+  bool isRoundCap = isStart ? roundCap0 : roundCap1;
   float k = clamp((abs(posX) - ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_SHOULDER_X}) / ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_HALF_SPAN_X}, 0.0, 1.0);
   float xEnd = isStart ? xEnd0 : xEnd1;
   float outPush = endSign * a * lz;
   outNormX = 0.0;
   outNormZ = normZ;
-  if (outPush > 1e-6 && abs(a) > 1e-4 && !isCut && !isOpen) {
+  if (isOpen && isRoundCap && !isCut) {
+    // Open extruded nozzle stop: revolve existing end-arc rings 90 deg into a watertight
+    // R=W/2 semicircular nozzle cap (zero extra triangles, 100% cutaway-safe via !isCut).
+    float r = abs(lz);
+    float sZ = (lz >= 0.0) ? 1.0 : -1.0;
+    float phi = k * 1.5707963;
+    float sp = sin(phi);
+    float cp = cos(phi);
+    outLx = xEnd + endSign * r * sp;
+    outLz = sZ * r * cp;
+    outNormX = endSign * sZ * sp * normZ;
+    outNormZ = cp * normZ;
+  } else if (outPush > 1e-6 && abs(a) > 1e-4 && !isCut && !isOpen) {
     // Outer side of turn: exact circular arc of radius r = |lz| centered at segment endpoint V,
     // strictly partitioned by the shared bisector plane (zero overlap, 100% cutaway-safe).
     float r = abs(lz);
@@ -444,6 +465,8 @@ export const sliceEngineMethods = {
             float _segHy = max(0.01, aSeg1.z * 0.005);
             bool _open0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
             bool _open1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            bool _roundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
+            bool _roundCap1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
             float _m0 = _open0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _m1 = _open1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _beadFade = 1.0;
@@ -462,7 +485,7 @@ export const sliceEngineMethods = {
               _d1 = _bamViewDepth(vec3(_p1.x, _yMid, _p1.y));
               float _tCut0 = 0.0;
               float _tCut1 = 1.0;
-              _bamCulled = _bamEvalBeadCutaway(_p0, _p1, _d0, _d1, _open0, _open1, _m0, _m1, _segW, _tCut0, _tCut1, _cut0, _cut1);
+              _bamCulled = _bamEvalBeadCutaway(_p0, _p1, _d0, _d1, _open0, _open1, _roundCap0, _roundCap1, _m0, _m1, _segW, _tCut0, _tCut1, _cut0, _cut1);
               if (!_bamCulled) {
                 if (_cut0 && _tCut0 > 0.0) {
                   _p0 = mix(_p0, _p1, _tCut0);
@@ -478,8 +501,8 @@ export const sliceEngineMethods = {
             if (!_bamCulled) {
               if (_cut0) _m0 = 0.0;
               if (_cut1) _m1 = 0.0;
-              // Hide internal end-cap triangles at intact welded joints so they never poke through concave seams!
-              if ((aCapX < 0.0 && !_cut0 && !_open0) || (aCapX > 0.0 && !_cut1 && !_open1)) {
+              // Hide flat end-cap triangles at welded joints AND rounded open noses (revolved rings close watertight!)
+              if ((aCapX < 0.0 && !_cut0 && (!_open0 || _roundCap0)) || (aCapX > 0.0 && !_cut1 && (!_open1 || _roundCap1))) {
                 _bamCulled = true;
               }
             }
@@ -519,7 +542,8 @@ export const sliceEngineMethods = {
               _bamEvalRoundMiter(
                 position.x, position.z, normal.z,
                 -0.5 * _segLen, 0.5 * _segLen, _segW,
-                _m0, _m1, _cut0, _cut1, _open0, _open1, _weldOv,
+                _m0, _m1, _cut0, _cut1, _open0, _open1,
+                _roundCap0, _roundCap1, _weldOv,
                 _rmLx, _rmLz, _rmNx, _rmNz
               );
               if (abs(aCapX) > 0.0) {
@@ -559,7 +583,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v35' : (isInterior ? 'compact-bead-int-v35' : 'compact-bead-shell-v35'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v36' : (isInterior ? 'compact-bead-int-v36' : 'compact-bead-shell-v36'));
       return mat;
     };
 
@@ -662,7 +686,7 @@ export const sliceEngineMethods = {
     let tmpCap = Math.max(64, maxLaySegs);
     let lx0 = new Float32Array(tmpCap), lz0 = new Float32Array(tmpCap);
     let lx1 = new Float32Array(tmpCap), lz1 = new Float32Array(tmpCap);
-    let lyM = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2), lFeat = new Uint8Array(tmpCap);
+    let lyM = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2), lFeat = new Uint8Array(tmpCap), lFlat = new Uint8Array(tmpCap);
     for (let li = 0; li < nLayers; li++) {
       const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
@@ -673,7 +697,7 @@ export const sliceEngineMethods = {
         tmpCap = cnt;
         lx0 = new Float32Array(tmpCap); lz0 = new Float32Array(tmpCap);
         lx1 = new Float32Array(tmpCap); lz1 = new Float32Array(tmpCap);
-        lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap);
+        lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap); lFlat = new Uint8Array(tmpCap);
       }
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
@@ -688,14 +712,16 @@ export const sliceEngineMethods = {
         lz1[si] = -((ry1 + ady) - cy);
         const d2 = i * 2;
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
+        const isScarfTop = (dims[d2] & 0x4000) !== 0;
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
         const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const segZTop = lay.z - zOff;
         lyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
         lFeat[si] = attrs[c4];
+        lFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
       }
-      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat);
+      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat, lFlat);
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -821,18 +847,20 @@ export const sliceEngineMethods = {
             float _td1 = _bamViewDepth(_tp1);
             bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
             bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
+            bool _tRoundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
+            bool _tRoundCap1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
             float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _tu0 = 0.0;
             float _tu1 = 1.0;
             bool _tCut0 = false;
             bool _tCut1 = false;
-            _topCulled = _bamEvalBeadCutaway(_tp0.xz, _tp1.xz, _td0, _td1, _tOpen0, _tOpen1, _tm0, _tm1, _tW, _tu0, _tu1, _tCut0, _tCut1);
+            _topCulled = _bamEvalBeadCutaway(_tp0.xz, _tp1.xz, _td0, _td1, _tOpen0, _tOpen1, _tRoundCap0, _tRoundCap1, _tm0, _tm1, _tW, _tu0, _tu1, _tCut0, _tCut1);
             if (!_topCulled) {
               if (_tCut0) _tm0 = 0.0;
               if (_tCut1) _tm1 = 0.0;
-              // Hide internal end-cap triangles (normal.x = +-1) at intact welded joints on topMesh too!
-              if ((normal.x < -0.5 && !_tCut0 && !_tOpen0) || (normal.x > 0.5 && !_tCut1 && !_tOpen1)) {
+              // Hide flat end-cap triangles (normal.x = +-1) at welded joints AND rounded open noses!
+              if ((normal.x < -0.5 && !_tCut0 && (!_tOpen0 || _tRoundCap0)) || (normal.x > 0.5 && !_tCut1 && (!_tOpen1 || _tRoundCap1))) {
                 _topCulled = true;
               }
             }
@@ -849,7 +877,8 @@ export const sliceEngineMethods = {
               _bamEvalRoundMiter(
                 position.x, position.z, normal.z,
                 (_tu0 - 0.5) * _tLen, (_tu1 - 0.5) * _tLen, _tW,
-                _tm0, _tm1, _tCut0, _tCut1, _tOpen0, _tOpen1, ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE},
+                _tm0, _tm1, _tCut0, _tCut1, _tOpen0, _tOpen1,
+                _tRoundCap0, _tRoundCap1, ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE},
                 _tRmLx, _tRmLz, _tRmNx, _tRmNz
               );
               if (abs(normal.x) < 0.5) {
@@ -888,7 +917,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v8';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v9';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
@@ -1314,7 +1343,7 @@ export const sliceEngineMethods = {
         const cOy = src.coordOy || 0;
         const tx0 = new Float32Array(cnt), tz0 = new Float32Array(cnt);
         const tx1 = new Float32Array(cnt), tz1 = new Float32Array(cnt);
-        const tyM = new Float32Array(cnt), tFeat = src.attrs ? new Uint8Array(cnt) : null;
+        const tyM = new Float32Array(cnt), tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
         const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1329,15 +1358,17 @@ export const sliceEngineMethods = {
           tz1[si] = -((ry1 + ady) - cy);
           const d2 = i * 2;
           const isScarfFloor = (dims[d2] & 0x8000) !== 0;
+          const isScarfTop = (dims[d2] & 0x4000) !== 0;
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
           const zOff = ((hRaw >> 8) & 0xff) / 200.0;
           const segZTop = lay.z - zOff;
           tyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
           if (tFeat) tFeat[si] = src.attrs[c4];
+          tFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
-        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat);
+        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat);
 
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1389,21 +1420,14 @@ export const sliceEngineMethods = {
           topMat[m16 + 8] = px * w * puff; topMat[m16 + 9] = 0;   topMat[m16 + 10] = pz * w * puff; topMat[m16 + 11] = 0;
           topMat[m16 + 12] = mx;      topMat[m16 + 13] = yMid;    topMat[m16 + 14] = mz;       topMat[m16 + 15] = 1;
 
-          // Curves & sharp corners (<=143 deg) are seamlessly miter-welded by aMiter -> only emit rounded
-          // joint pucks on true open non-scarf extrusion ends and extreme >143 deg foldback hairpins!
-          // (Skipping scarf ramp endpoints stops buried white scarf floor pucks from poking through miter walls!)
+          // Open non-scarf ends now revolve natively into R=W/2 semicircular nozzle caps inside
+          // _bamEvalRoundMiter (shared SSOT with lower layers) -> topJointMesh only fills rare
+          // extreme >175 deg hairpin reversals without double-drawing overlapping open-end pucks!
           const disconnected = Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08;
-          if (!isScarfAny) {
-            if (!tMatchedS[si]) {
-              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, x0, z0, x1, z1);
-            } else if (!disconnected) {
-              const dot = prevUx * ux + prevUz * uz;
-              if (dot <= _MITER_COS_LIMIT) {
-                pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
-              }
-            }
-            if (!tMatchedE[si]) {
-              pushTopJoint(x1, yMid, z1, w, hy, r, g, b, isHi, x0, z0, x1, z1);
+          if (!isScarfAny && tMatchedS[si] && !disconnected) {
+            const dot = prevUx * ux + prevUz * uz;
+            if (dot <= _MITER_COS_LIMIT) {
+              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
             }
           }
           prevX0 = x0; prevZ0 = z0; prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
@@ -1584,6 +1608,7 @@ export const sliceEngineMethods = {
     const px1 = new Float32Array(cnt), pz1 = new Float32Array(cnt);
     const pyM = new Float32Array(cnt);
     const pFeat = new Uint8Array(cnt);
+    const pFlat = new Uint8Array(cnt);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     const colorFnSrc = s._colorFnSrc;
     const patchScarfU8 = computeScarfProgressU8(coords, dims, cnt, { layerIdx: layIdx });
@@ -1612,6 +1637,7 @@ export const sliceEngineMethods = {
       const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + _featHyBias(fiP));
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
       pFeat[k] = fiP;
+      pFlat[k] = (isScarfFloor || isScarfTop) ? 1 : 0;
       seg1[c4 + 0] = clampI16(Math.round(yMid * 100));
       seg1[c4 + 1] = clampI16(Math.round(w * 200));
       seg1[c4 + 2] = clampI16(Math.round(hy * 200));
@@ -1648,11 +1674,13 @@ export const sliceEngineMethods = {
           miter.subarray(pStart * 2, pEnd * 2),
           null,
           null,
-          pFeat.subarray(pStart, pEnd)
+          pFeat.subarray(pStart, pEnd),
+          pFlat.subarray(pStart, pEnd)
         );
       } else {
-        miter[pStart * 2] = _MITER_OPEN_I8;
-        miter[pStart * 2 + 1] = _MITER_OPEN_I8;
+        const sentinel = pFlat[pStart] ? _MITER_OPEN_FLAT_I8 : _MITER_OPEN_I8;
+        miter[pStart * 2] = sentinel;
+        miter[pStart * 2 + 1] = sentinel;
       }
       pStart = pEnd;
     }

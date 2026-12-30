@@ -243,6 +243,7 @@ export function evalRoundMiterLocal({
   a0 = 0, a1 = 0,
   cut0 = false, cut1 = false,
   open0 = false, open1 = false,
+  roundCap0 = false, roundCap1 = false,
   weldOv = 0,
 }) {
   const lz = posZ * segW;
@@ -251,10 +252,26 @@ export function evalRoundMiterLocal({
   const a = isStart ? a0 : a1;
   const isCut = isStart ? cut0 : cut1;
   const isOpen = isStart ? open0 : open1;
+  const isRoundCap = isStart ? roundCap0 : roundCap1;
   const k = Math.max(0, Math.min(1, (Math.abs(posX) - _ROUND_MITER_SHOULDER_X) / _ROUND_MITER_HALF_SPAN_X));
   const xEnd = isStart ? xEnd0 : xEnd1;
   const outPush = endSign * a * lz;
 
+  if (isOpen && isRoundCap && !isCut) {
+    // Open extruded nozzle stop: revolve the existing end-arc rings through 90° around the
+    // exact G-code endpoint (radius r = |lz| -> R = W/2 semicircular nozzle cap, 100% cutaway-safe).
+    const r = Math.abs(lz);
+    const sZ = lz >= 0 ? 1 : -1;
+    const phi = k * (Math.PI * 0.5);
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    return {
+      lx: xEnd + endSign * r * sp,
+      lz: sZ * r * cp,
+      normX: endSign * sZ * sp * normZ,
+      normZ: cp * normZ,
+    };
+  }
   if (outPush > 1e-6 && Math.abs(a) > 1e-4 && !isCut && !isOpen) {
     const r = Math.abs(lz);
     const sZ = lz >= 0 ? 1 : -1;
@@ -301,9 +318,11 @@ export function evalRoundMiterLocal({
 //     whose endpoints genuinely touch (<=0.025mm); real physical Z-seam / travel gaps (>0.025mm) stay
 //     honestly open-capped (+127 / _MITER_OPEN_I8) at their exact G-code coordinates.
 //   - Encodes a0 = +theta/2 at start (x=-0.5) and a1 = -theta/2 at end (x=+0.5) in [-124..+124], and
-//     reserves +127 (_MITER_OPEN_I8) for unmatched open ends (so internal caps hide only at touching joints).
+//     reserves +127 (_MITER_OPEN_I8) for rounded open nozzle caps and +126 (_MITER_OPEN_FLAT_I8)
+//     for flat open ends (e.g. buried scarf ramp starts/ends so they never poke through outer walls).
 export const _MITER_MAX = Math.PI * 0.5;
 export const _MITER_I8_MAX = 124; // Even: 90° (q=62) and 45° (q=31) quantize with zero error!
+export const _MITER_OPEN_FLAT_I8 = 126;
 export const _MITER_OPEN_I8 = 127;
 export const _MITER_COS_LIMIT = -0.996; // Exact round-miter weld up to ~175 deg turns; exact 180 deg reversals stay open-capped
 function _packMiterI8(a) {
@@ -388,8 +407,16 @@ function _miterHalfAngleFromDirs(u0x, u0z, u1x, u1z) {
   const a = 0.5 * Math.atan2(sin, cos);
   return a < -_MITER_MAX ? -_MITER_MAX : (a > _MITER_MAX ? _MITER_MAX : a);
 }
-export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null, featArr = null) {
-  outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
+export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null, featArr = null, flatOpenArr = null) {
+  if (flatOpenArr) {
+    for (let i = 0; i < cnt; i++) {
+      const sentinel = flatOpenArr[i] ? _MITER_OPEN_FLAT_I8 : _MITER_OPEN_I8;
+      outI8[i * 2] = sentinel;
+      outI8[i * 2 + 1] = sentinel;
+    }
+  } else {
+    outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
+  }
   if (outMatchedStart) outMatchedStart.fill(0, 0, cnt);
   if (outMatchedEnd) outMatchedEnd.fill(0, 0, cnt);
   if (cnt <= 1) return;

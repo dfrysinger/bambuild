@@ -45,6 +45,7 @@ import {
   evalRoundMiterLocal,
   makeBeadGeometry,
   makeLeanBeadGeometry,
+  _MITER_OPEN_FLAT_I8,
   _MITER_OPEN_I8,
   _MITER_I8_MAX,
   _MITER_MAX,
@@ -418,6 +419,39 @@ import {
     assert.ok(resPatch[0] > 0 && resPatch[1] > resPatch[0], 'Layer 10 scarf floor ramp must progress monotonically');
     assert.ok(resPatch[2] > 0 && resPatch[3] > resPatch[2], 'Layer 11 scarf top ramp must progress monotonically');
     assert.equal(resPatch[4], 0, 'Non-scarf segment must remain 0');
+  }
+
+  // 3c-4. SSOT rounded open nozzle cap math & flat-open scarf sentinel
+  {
+    const segW = 0.42;
+    // Open rounded cap (+X end) must trace an exact semicircle of radius r = |posZ| * segW and close watertight at lz=0
+    for (const posZ of [-0.48, -0.36, 0.36, 0.48]) {
+      const rExp = Math.abs(posZ) * segW;
+      const nz = posZ >= 0 ? 1 : -1;
+      const shoulder = evalRoundMiterLocal({ posX: 0.30, posZ, normZ: nz, xEnd0: -3, xEnd1: 3, segW, open1: true, roundCap1: true });
+      assert(Math.abs(shoulder.lx - 3) < 1e-6 && Math.abs(shoulder.lz - posZ * segW) < 1e-6, 'k=0 shoulder must match shaft seamlessly');
+      const mid = evalRoundMiterLocal({ posX: 0.40, posZ, normZ: nz, xEnd0: -3, xEnd1: 3, segW, open1: true, roundCap1: true });
+      assert(Math.abs(Math.hypot(mid.lx - 3, mid.lz) - rExp) < 1e-6, 'k=0.5 mid-arc must lie on exact circle r=|posZ|*segW');
+      const tip = evalRoundMiterLocal({ posX: 0.50, posZ, normZ: nz, xEnd0: -3, xEnd1: 3, segW, open1: true, roundCap1: true });
+      assert(Math.abs(tip.lx - (3 + rExp)) < 1e-6 && Math.abs(tip.lz) < 1e-6, 'k=1.0 tip must converge watertight to lz=0 at xEnd+r');
+      assert(Math.abs(tip.normX - 1) < 1e-6 && Math.abs(tip.normZ) < 1e-6, 'k=1.0 tip normal must point straight outward (+X)');
+    }
+    // Flat open cap (scarf ramp: roundCap=false) and cutaway (cut=true) must both stay completely flat at xEnd
+    const flatTip = evalRoundMiterLocal({ posX: 0.50, posZ: 0.48, normZ: 1, xEnd0: -3, xEnd1: 3, segW, open1: true, roundCap1: false });
+    assert(Math.abs(flatTip.lx - 3) < 1e-6 && Math.abs(flatTip.lz - 0.48 * segW) < 1e-6, 'Scarf flat open end must stay flush at xEnd');
+    const cutTip = evalRoundMiterLocal({ posX: 0.50, posZ: 0.48, normZ: 1, xEnd0: -3, xEnd1: 3, segW, open1: true, roundCap1: true, cut1: true });
+    assert(Math.abs(cutTip.lx - 3) < 1e-6 && Math.abs(cutTip.lz - 0.48 * segW) < 1e-6, 'Cutaway open end must collapse flat at cut plane');
+
+    // flatOpenArr marks scarf open ends with _MITER_OPEN_FLAT_I8 (126) and normal open ends with _MITER_OPEN_I8 (127)
+    const fx0 = new Float32Array([0, 5]), fz0 = new Float32Array([0, 0]);
+    const fx1 = new Float32Array([2, 7]), fz1 = new Float32Array([0, 0]);
+    const fOut = new Int8Array(4);
+    const fFlat = new Uint8Array([1, 0]);
+    computeLayerMitersFromCoords(fx0, fz0, fx1, fz1, null, 2, fOut, null, null, null, fFlat);
+    assert.equal(fOut[0], _MITER_OPEN_FLAT_I8, 'Scarf segment open start must get flat sentinel (126)');
+    assert.equal(fOut[1], _MITER_OPEN_FLAT_I8, 'Scarf segment open end must get flat sentinel (126)');
+    assert.equal(fOut[2], _MITER_OPEN_I8, 'Normal segment open start must get rounded cap sentinel (127)');
+    assert.equal(fOut[3], _MITER_OPEN_I8, 'Normal segment open end must get rounded cap sentinel (127)');
   }
 
   // 3d. Pure math helpers sanity
@@ -3069,10 +3103,11 @@ import {
   assert.equal(miterCalls.length, 3, 'Expected 3 computeLayerMitersFromCoords call sites in slice_engine.js');
   for (const call of miterCalls) {
     assert.ok(
-      /,\s*(lFeat|tFeat|pFeat\.subarray\(pStart,\s*pEnd\))\s*\);/.test(call),
-      `Every computeLayerMitersFromCoords call in slice_engine.js must pass featArr: ${call}`
+      /,\s*(lFeat,\s*lFlat|tFeat,\s*tFlat|pFeat\.subarray\(pStart,\s*pEnd\),\s*pFlat\.subarray\(pStart,\s*pEnd\))\s*\);/.test(call),
+      `Every computeLayerMitersFromCoords call in slice_engine.js must pass both featArr and flatOpenArr: ${call}`
     );
   }
+  assert.ok(seSrc.includes('MITER_ROUND_CAP_THRESHOLD') && seSrc.includes('_roundCap0') && seSrc.includes('_tRoundCap0'), 'Both lower-layer and top-layer bead shaders must wire unified rounded open nozzle caps');
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
   assert.ok(seSrc.includes('float _tBeadFade = 1.0;') && seSrc.includes('_tBeadFade = smoothstep('), 'topMat must attenuate sub-pixel bead AO/normal modulation via _tBeadFade');
   assert.ok(seSrc.includes('vColor.rgb = _tAo * instanceColor.rgb;'), 'topMat anti-moiré AO blend must preserve instanceColor.rgb');
