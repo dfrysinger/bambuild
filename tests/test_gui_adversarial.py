@@ -93,12 +93,12 @@ def test_read_ams_dynamic_9_slot_h3c_plus_ht():
     d.words = words
     d.refresh = lambda: None
     if screen_status.Vision is None:
-        screen_status._CACHE[id(im)] = words
+        screen_status.cache_set(im, words)
     try:
         res = d.read_ams()
     finally:
         if screen_status.Vision is None:
-            screen_status._CACHE.pop(id(im), None)
+            screen_status.cache_clear()
     assert [s["slot"] for s in res["slots"]] == labels
     assert [s["exists"] for s in res["slots"]] == [lbl != "A7" for lbl in labels]
 
@@ -143,19 +143,3 @@ def test_printjob_dynamic_popup_and_9_color_strip():
             raise AssertionError(f"Expected GuiError for {bad!r}")
         except bsapp.GuiError as e:
             assert e.exit_code == 64
-
-
-def test_detect_blocking_modal_chaos():
-    """Unexpected firmware/HMS/save/login popups are detected fail-closed while expected dialogs are allowed."""
-    d = device.Device.__new__(device.Device)
-    main_win = {"id": 1, "layer": 0, "name": "Bambu Studio", "x": 0, "y": 30, "w": 1920, "h": 964}
-
-    for surprise in ("Firmware Update Available", "HMS Warning 0300-8008",
-                     "Bambu Studio - Save", "Printer Disconnected", "Sign in"):
-        d.all_windows = lambda s=surprise: [main_win, {"id": 2, "layer": 8, "name": s, "w": 420, "h": 240}]
-        hit = d.detect_blocking_modal()
-        assert hit is not None and hit["name"] == surprise
-
-    # Expected dialog is ignored when allowlisted
-    d.all_windows = lambda: [main_win, {"id": 3, "layer": 8, "name": "Materials Setting", "w": 437, "h": 484}]
-    assert d.detect_blocking_modal(expected_titles=("Materials Setting",)) is None

@@ -13,7 +13,6 @@ import os
 import re
 import sys
 import time
-import unicodedata
 
 try:
     import Quartz
@@ -37,36 +36,81 @@ else:
     import tabs
     import screen_status
 
-_DEVICE_CHROME_RE = re.compile(
-    r"^(status|update|device|microsd|hms|printer|printers|failed\s+to\s+connect.*|connecting.*|offline|online)$",
-    re.I,
+_DEVICE_CHROME_BASE = (
+    "status", "update", "device", "microsd", "hms", "printer", "printers",
+    "offline", "online",
 )
+
+
+def _device_chrome_re(cat=None):
+    """Build localized regex matching Device sidebar chrome/status labels (not printer names)."""
+    parts = list(_DEVICE_CHROME_BASE) + [r"failed\s+to\s+connect.*", r"connecting.*"]
+    if cat is not None:
+        for key in ("Status", "Update", "Device", "MicroSD", "HMS", "Printer", "Printers", "Offline", "Online"):
+            for v in cat.variants(key):
+                parts.append(re.escape(v))
+        for prefix_key in ("Failed to connect to the printer", "Connecting"):
+            for v in cat.variants(prefix_key):
+                parts.append(re.escape(v) + r".*")
+    return re.compile(r"^(?:" + "|".join(parts) + r")$", re.I)
+
+
+def _selected_printer_box(words, cat=None):
+    """Locate the currently selected printer's header OCR hit in the Device tab sidebar, or None."""
+    if not words:
+        return None
+    chrome_re = _device_chrome_re(cat if cat is not None else i18n.studio())
+    cands = []
+    for t, (x0, y0, x1, y1) in words:
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        if not (0 <= cx <= 245 and 55 <= cy <= 165):
+            continue
+        s = str(t or "").strip()
+        if not s or len(s) < 2 or chrome_re.fullmatch(s) or chrome_re.fullmatch(i18n._strip_accents(s)):
+            continue
+        is_bambu = 0 if re.search(r"bambu\s+labs?", s, re.I) else 1
+        cands.append((is_bambu, cy, cx, s, (x0, y0, x1, y1)))
+    if not cands:
+        return None
+    cands.sort()
+    _, cy, cx, s, box = cands[0]
+    return {"text": s, "box": box, "x": cx, "y": cy}
 
 
 def _canonical_bambu_model(text):
     """Return canonical PRINTER_SPECS key if `text` is a recognized Bambu model label, else None."""
     if not text:
         return None
+    s = str(text).strip()
+    if any(ord(ch) > 127 for ch in s):
+        return None
     try:
         from bambu_core import printer_specs as _printer_specs
-        key = _printer_specs.normalize_printer_model(text)
+        key = _printer_specs.normalize_printer_model(s)
         return key if key in _printer_specs.PRINTER_SPECS else None
     except Exception:
         return None
 
 
 def _norm_printer_label(text):
-    return re.sub(r"[^a-z0-9]+", " ", str(text or "").strip().lower()).strip()
+    return re.sub(r"[\W_]+", " ", str(text or "").strip().lower(), flags=re.UNICODE).strip()
 
 
 def printer_names_match(expected_name, observed_name, expected_model=None):
-    """True unless `observed_name` is readable and clearly mismatches `expected_name` / `expected_model`."""
-    if not expected_name or not observed_name:
+    """True when `expected_name` is omitted, or `observed_name` is readable and matches `expected_name` / `expected_model`.
+
+    Fails closed (returns False) whenever `expected_name` is non-empty and `observed_name` is None/empty/unreadable.
+    """
+    if not expected_name:
         return True
     exp_norm = _norm_printer_label(expected_name)
-    obs_norm = _norm_printer_label(observed_name)
-    if not exp_norm or not obs_norm:
+    if not exp_norm:
         return True
+    if not observed_name:
+        return False
+    obs_norm = _norm_printer_label(observed_name)
+    if not obs_norm:
+        return False
     if exp_norm == obs_norm:
         return True
 
@@ -171,9 +215,10 @@ class Device:
 
     # ------------------------------------------------------------- capture and anchors
     def refresh(self):
+        cat = self._cat()
         self.im = bsapp.capture(self.wid)
-        self.words = ocr_ui._call_ocr(self.im, scale=2, languages=self._cat().vision_languages)
-        screen_status.cache_set(self.im, self.words)
+        self.words = ocr_ui.call_ocr(self.im, scale=2, languages=cat.vision_languages)
+        screen_status.cache_set(self.im, self.words, scale=2, languages=cat.vision_languages)
         return self.im
 
     def find(self, pattern, region=None, exact=False):
@@ -188,8 +233,7 @@ class Device:
             else:
                 matched = bool(re.search(pattern, t, re.I))
                 if not matched:
-                    plain = "".join(ch for ch in unicodedata.normalize("NFKD", t) if not unicodedata.combining(ch))
-                    matched = bool(re.search(pattern, plain, re.I))
+                    matched = bool(re.search(pattern, i18n._strip_accents(t), re.I))
             if matched:
                 hits.append((cy, cx, t, (x0, y0, x1, y1)))
         if not hits:
@@ -210,7 +254,10 @@ class Device:
         return a
 
     def text(self, region):
-        return screen_status.text_in(self.im, region)
+        words = getattr(self, "words", None)
+        if words is not None:
+            return screen_status.OcrSnapshot(self.im, words=words).text_in(region)
+        return screen_status.text_in(self.im, region, catalog=self._cat())
 
     # ------------------------------------------------------------- navigation
     def dismiss_startup_dialogs(self):
@@ -315,7 +362,6 @@ class Device:
     #   "Lamp" label itself          -> cross-check when OCR reads it (it often doesn't in light mode)
     #   "Printing Progress" header   -> the job panel
     CONTROL_REGION = (1300, 75, 1500, 120)
-    LAMP_FROM_CONTROL = (80, 293)
     LAMP_FROM_CONTROL_LEFT = (105, 293)
     ANCHOR_AGREE_PX = 12
 
@@ -403,7 +449,7 @@ class Device:
         x, y = int(g["pause"][0]), int(g["pause"][1])
         px = [self.im.getpixel((i, j)) for i in range(x - 7, x + 7) for j in range(y - 7, y + 7)]
         orange = sum(1 for p in px if p[0] > 200 and 60 < p[1] < 160 and p[2] < 80)
-        green = sum(1 for p in px if p[1] > 140 and p[0] < 120 and p[2] < 140)
+        green = sum(1 for p in px if ocr_ui.is_green_accent(p[:3]))
         if orange > green and orange > 5:
             return "running"
         if green > 5:
@@ -414,7 +460,7 @@ class Device:
         g = g or self.geom()
         x, y = int(g["lamp"][0]), int(g["lamp"][1]) - 8
         px = [self.im.getpixel((i, j)) for i in range(x - 8, x + 8) for j in range(y - 8, y + 8)]
-        return sum(1 for p in px if p[1] > 150 and p[0] < 140 and p[2] < 140) > 6
+        return sum(1 for p in px if ocr_ui.is_green_accent(p[:3])) > 6
 
     @staticmethod
     def _pair(s):
@@ -440,31 +486,23 @@ class Device:
         icon = self.connection_icon()
         return icon is not None and not icon["green"]
 
+    def selected_printer_box(self):
+        """Locate the currently selected printer's header OCR hit in the Device tab sidebar, or None."""
+        cat = self._cat() if hasattr(self, "_cat") else i18n.studio()
+        return _selected_printer_box(self.words, cat=cat)
+
     def selected_printer_name(self):
         """Read the currently selected printer's name from the Device tab sidebar, or None if unreadable."""
-        if not self.words:
-            return None
-        cands = []
-        for t, (x0, y0, x1, y1) in self.words:
-            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-            if not (0 <= cx <= 245 and 55 <= cy <= 165):
-                continue
-            s = str(t or "").strip()
-            if not s or len(s) < 2 or _DEVICE_CHROME_RE.fullmatch(s):
-                continue
-            is_bambu = 0 if re.search(r"bambu\s+labs?", s, re.I) else 1
-            cands.append((is_bambu, cy, cx, s))
-        if not cands:
-            return None
-        cands.sort()
-        return cands[0][3]
+        cat = self._cat() if hasattr(self, "_cat") else i18n.studio()
+        hit = _selected_printer_box(self.words, cat=cat)
+        return hit["text"] if hit else None
 
     def verify_selected_printer(self, expected_name, expected_model=None):
-        """Fail closed if `expected_name` is given and Bambu Studio clearly has a different printer selected."""
+        """Fail closed if `expected_name` is given and Bambu Studio's selected printer is unreadable or mismatches."""
         if not expected_name:
             return None
         observed = self.selected_printer_name()
-        if observed and not printer_names_match(expected_name, observed, expected_model=expected_model):
+        if not printer_names_match(expected_name, observed, expected_model=expected_model):
             raise bsapp.GuiError(
                 "selected printer mismatch: expected %r but Bambu Studio has %r selected"
                 % (expected_name, observed),
@@ -474,16 +512,20 @@ class Device:
 
     def connection_icon(self):
         """{"green": bool, "orange": bool, "box"} for the icon right of the printer name in the device list,
-        or None when the name isn't visible. Measured 2026-12-17: connected = 22 (dark) / 46 (light) green
-        pixels, offline = 0 green and ~10 orange."""
-        name = self.find(r"Bambu Lab", (0, 60, 220, 200))
-        if not name:
+        or None when the name isn't visible. Anchored to `selected_printer_box()` so custom-named printers
+        (e.g. 'Workshop P1S', '客厅P1S') run the offline-icon check identically to default Bambu Lab names."""
+        name = self.selected_printer_box()
+        if not name or self.im is None:
             return None
         x0, y0, x1, y1 = [int(v) for v in name["box"]]
         y = (y0 + y1) // 2
-        box = (x1 + 5, y - 8, x1 + 45, y + 8)
+        bx0 = max(0, min(self.im.width, x1 + 5))
+        bx1 = max(bx0, min(self.im.width, x1 + 45))
+        by0 = max(0, min(self.im.height, y - 8))
+        by1 = max(by0, min(self.im.height, y + 8))
+        box = (bx0, by0, bx1, by1)
         px = [self.im.getpixel((x, yy))[:3] for x in range(box[0], box[2]) for yy in range(box[1], box[3])]
-        g = sum(1 for p in px if p[1] > 140 and p[1] > p[0] + 40 and p[1] > p[2] + 20)
+        g = sum(1 for p in px if ocr_ui.is_green_accent(p))
         o = sum(1 for p in px if p[0] > 180 and p[0] > p[1] + 50 and p[2] < 120)
         return {"green": g >= 8, "orange": o >= 5, "box": box, "green_px": g, "orange_px": o}
 
@@ -508,11 +550,22 @@ class Device:
         finish = re.search(r"(?:%s)\s*[:：]?\s*([\d:]+)" % fin_lbl, prog, re.I)
         sp = re.search(r"(\d+)\s*%", self.text(g["speed_region"]))
         x0, y0, x1, y1 = g["progress_region"]
+        job_skip = re.compile(
+            r"(?:%s)|%%|min|(?:%s)|\d+\.\d+\s*g$|^\d+$|N/A|^(?:%s)$|^(?:%s)|^(?:%s)" % (
+                layer_lbl,
+                cat.pattern("Estimated finish time: ", "Estimated finish time", "Estimated"),
+                cat.pattern("Printing"),
+                cat.pattern("Paused", "Pause"),
+                cat.pattern("Preparing", "Prepare", "Prepar"),
+            ),
+            re.I,
+        )
         job = ""
         for t, b in sorted(self.words, key=lambda e: (e[1][1], e[1][0])):
             cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-            if x0 <= cx <= x1 and y0 <= cy <= y1 and not re.search(
-                    r"Layer|%|min|Estimated|\d+\.\d+\s*g$|^\d+$|N/A|^Printing$|^Paused|^Prepar", t):
+            if x0 <= cx <= x1 and y0 <= cy <= y1 and not (
+                job_skip.search(t) or job_skip.search(i18n._strip_accents(t))
+            ):
                 job = t
                 break
         icon = self.icon_state(g)
@@ -538,23 +591,6 @@ class Device:
         }
 
     _AMS_BADGE_RE = re.compile(r"^(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4])$")
-    _BLOCKING_MODAL_RE = re.compile(
-        r"(firmware|update\s+available|hms|error|warning|disconnect|offline|sign\s*in|log\s*in|bambu\s+studio\s*-\s*save)",
-        re.I,
-    )
-
-    def detect_blocking_modal(self, expected_titles=()):
-        """Return the first unexpected modal/error dialog window blocking Bambu Studio, or None."""
-        allow = {str(t).strip().lower() for t in (expected_titles or ())}
-        for w in self.all_windows():
-            name = str(w.get("name") or "").strip()
-            if not name or name.lower() in allow:
-                continue
-            if w.get("id") == getattr(self, "wid", None) or (w.get("layer", 0) == 0 and w.get("w", 0) >= 1000):
-                continue  # main Studio window
-            if self._BLOCKING_MODAL_RE.search(name):
-                return w
-        return None
 
     def _discover_ams_badges(self, ar):
         """Discover visible AMS slot badges dynamically above Auto-refill (supports A1..D4, A1..A9, HT1..HT8)."""
@@ -600,9 +636,10 @@ class Device:
             body = self.text((sx - 28, sy - 15, sx + 28, sy + 15))
             if not body:
                 # white text on a light/saturated spool (teal A3, 2026-12-17) is missed by the full-window pass;
-                # the same crop at 3x reads it
-                crop = self.im.crop((sx_i - 30, sy_i - 20, sx_i + 30, sy_i + 20)).resize((180, 120))
-                body = " ".join(t for t, _ in screen_status.ocr(crop))
+                # single-pass cropped OCR at 3x reads it cleanly without double-upscaling
+                cw = ocr_ui.ocr_crop(self.im, (sx_i - 30, sy_i - 20, sx_i + 30, sy_i + 20),
+                                     scale=3, languages=("en-US",))
+                body = " ".join(t for t, _ in sorted(cw, key=lambda e: (e[1][1], e[1][0])))
             label = body.split(" ")[0] if body else ""
             col = self.im.getpixel((sx_i, sy_i - 22))     # spool colour above the label
             # Non-OCR existence signal: loaded spools draw a bottom edit-pencil or RFID icon inside
@@ -619,7 +656,7 @@ class Device:
             )
             # the feeding slot has a green outline: ~30 green px on its left edge (x = centre-27), others 0
             edge = [self.im.getpixel((sx_i - 27, y))[:3] for y in range(sy_i - 30, sy_i + 30, 2)]
-            active = sum(1 for p in edge if p[1] > 140 and p[1] > p[0] + 50 and p[1] > p[2] + 40) >= 10
+            active = sum(1 for p in edge if ocr_ui.is_green_accent(p)) >= 10
             is_empty_ocr = bool(re.fullmatch(cat.exact_re("Empty"), label.strip(), re.I))
             exists = (not is_empty_ocr) and (label not in ("", "?") or icon_px >= 6)
             slots.append({"id": i, "slot": slot_lbl, "label": label, "exists": exists,
@@ -1144,7 +1181,7 @@ class Device:
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(s["xy"][0], s["xy"][1] + 21)
-        titles = self._cat().dialog_titles("Materials Setting", "", "AMS Materials Setting")
+        titles = self._cat().dialog_titles("AMS Materials Setting", "", "Materials Setting")
         w = self.dialog(titles[0] if len(titles) == 1 else titles)
         if not w:
             raise bsapp.GuiError("Materials Setting did not open for %s" % slot_label, exit_code=3,
@@ -1154,7 +1191,7 @@ class Device:
 
     def _read_slot_dialog(self, w):
         im = bsapp.capture(w["id"])
-        words = ocr_ui._call_ocr(im, scale=2, languages=self._cat().vision_languages)
+        words = ocr_ui.call_ocr(im, scale=2, languages=self._cat().vision_languages)
 
         def within(box):
             return " ".join(t for t, b in sorted(words, key=lambda e: e[1][0])
@@ -1171,11 +1208,12 @@ class Device:
             im = bsapp.capture(w["id"])
             if im is not None:
                 hits = []
-                for t, (x0, y0, x1, y1) in ocr_ui._call_ocr(im, scale=2, languages=self._cat().vision_languages):
+                for t, (x0, y0, x1, y1) in ocr_ui.call_ocr(im, scale=2, languages=self._cat().vision_languages):
                     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                     if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
                         continue
-                    if re.search(pattern, t.strip(), re.I):
+                    ts = t.strip()
+                    if re.search(pattern, ts, re.I) or re.search(pattern, i18n._strip_accents(ts), re.I):
                         hits.append((cy, cx, t))
                 if hits:
                     hits.sort(reverse=True)     # prefer bottom-most button row in dialogs
@@ -1202,7 +1240,7 @@ class Device:
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*xy, origin=(w["x"], w["y"]))
-        titles = cat.dialog_titles("Materials Setting", "", "AMS Materials Setting")
+        titles = cat.dialog_titles("AMS Materials Setting", "", "Materials Setting")
         dlg_arg = titles[0] if len(titles) == 1 else titles
         end = time.time() + 6
         while time.time() < end and self.dialog(dlg_arg, 0.2):
@@ -1239,7 +1277,7 @@ class Device:
 
             def locate(pattern, x0, x1):
                 im = bsapp.capture(pk["id"])
-                for t, b in ocr_ui._call_ocr(im, scale=2, languages=cat.vision_languages):
+                for t, b in ocr_ui.call_ocr(im, scale=2, languages=cat.vision_languages):
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if x0 <= cx <= x1 and t.strip().lower() == pattern.lower():
                         return cx, cy

@@ -35,8 +35,9 @@ DEFAULT_CONNECT_APP = "/Applications/Bambu Connect.app"
 DEFAULT_CONNECT_DATA = os.path.expanduser("~/Library/Application Support/Bambu Connect")
 
 _LANG_OVERRIDE = threading.local()
-_MO_CACHE = {}           # mo_path -> (mtime, dict[str, str])
-_ASAR_CACHE = {}         # asar_path -> (mtime, dict[str, dict[str, str]])
+_CACHE_LOCK = threading.Lock()
+_MO_CACHE = {}           # mo_path -> ((size, mtime_ns), dict[str, str])
+_ASAR_CACHE = {}         # asar_path -> ((size, mtime_ns), dict[str, dict[str, str]])
 _VISION_SUPPORTED = None # cached tuple[str, ...] from VNRecognizeTextRequest
 
 
@@ -198,16 +199,18 @@ def studio_available_languages(app_path=None):
 
 
 def _load_mo(mo_path):
-    """Load a gettext `.mo` file into a `{msgid: translated}` dict, cached by mtime."""
+    """Load a gettext `.mo` file into a `{msgid: translated}` dict, cached by (size, mtime_ns)."""
     if not mo_path or not os.path.isfile(mo_path):
         return {}
     try:
-        mt = os.path.getmtime(mo_path)
+        st = os.stat(mo_path)
+        sig = (st.st_size, st.st_mtime_ns)
     except OSError:
         return {}
-    cached = _MO_CACHE.get(mo_path)
-    if cached and cached[0] == mt:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _MO_CACHE.get(mo_path)
+        if cached and cached[0] == sig:
+            return cached[1]
     out = {}
     try:
         with open(mo_path, "rb") as fh:
@@ -224,7 +227,8 @@ def _load_mo(mo_path):
                 out.setdefault(k[1], v)
     except Exception:
         out = {}
-    _MO_CACHE[mo_path] = (mt, out)
+    with _CACHE_LOCK:
+        _MO_CACHE[mo_path] = (sig, out)
     return out
 
 
@@ -304,6 +308,10 @@ def _parse_js_translation_object(obj_src, consts):
     return out
 
 
+_MAX_ASAR_JSON_BYTES = 16 * 1024 * 1024
+_MAX_ASAR_ASSET_BYTES = 32 * 1024 * 1024
+
+
 def _load_connect_asar_bundles(app_path=None):
     """Dynamically discover and extract every i18next language bundle inside Bambu Connect's `app.asar`."""
     ap = os.path.abspath(os.path.expanduser(
@@ -313,12 +321,14 @@ def _load_connect_asar_bundles(app_path=None):
     if not os.path.isfile(asar):
         return {}
     try:
-        mt = os.path.getmtime(asar)
+        st = os.stat(asar)
+        sig = (st.st_size, st.st_mtime_ns)
     except OSError:
         return {}
-    cached = _ASAR_CACHE.get(asar)
-    if cached and cached[0] == mt:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _ASAR_CACHE.get(asar)
+        if cached and cached[0] == sig:
+            return cached[1]
 
     bundles = {}
     try:
@@ -328,6 +338,8 @@ def _load_connect_asar_bundles(app_path=None):
                 return {}
             hdr_pickle = struct.unpack("<I", hdr[4:8])[0]
             _, json_size = struct.unpack("<II", hdr[8:16])
+            if json_size <= 0 or json_size > _MAX_ASAR_JSON_BYTES:
+                return {}
             meta = json.loads(fh.read(json_size).decode("utf-8"))
             data_start = 8 + hdr_pickle
             cur = meta
@@ -337,36 +349,46 @@ def _load_connect_asar_bundles(app_path=None):
             for fn, info in assets.items():
                 if not (fn.startswith("index-") and fn.endswith(".js")):
                     continue
-                fh.seek(data_start + int(info["offset"]))
-                txt = fh.read(int(info["size"])).decode("utf-8", errors="ignore")
-                res_m = re.search(r"resources\s*:\s*\{", txt)
-                if not res_m:
+                try:
+                    offset = int(info["offset"])
+                    size = int(info["size"])
+                except (KeyError, TypeError, ValueError):
                     continue
-                res_obj = _extract_js_object(txt, res_m.end() - 1)
-                lang_vars = re.findall(
-                    r'(?:["\']?([A-Za-z]{2}(?:[-_][A-Za-z0-9]+)?)["\']?)\s*:\s*\{\s*translation\s*:\s*([A-Za-z_$][\w$]*)\s*\}',
-                    res_obj,
-                )
-                if not lang_vars:
+                if offset < 0 or size < 0 or size > _MAX_ASAR_ASSET_BYTES:
                     continue
-                consts = {}
-                for cm in re.finditer(r'(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*"([^"\\]*(?:\\.[^"\\]*)*)"', txt):
-                    try:
-                        consts[cm.group(1)] = json.loads('"' + cm.group(2) + '"')
-                    except Exception:
-                        consts[cm.group(1)] = cm.group(2)
-                for lang_code, var_name in lang_vars:
-                    vm = re.search(r'(?:^|[,;\s])' + re.escape(var_name) + r'\s*=\s*\{', txt)
-                    if not vm:
+                fh.seek(data_start + offset)
+                txt = fh.read(size).decode("utf-8", errors="ignore")
+                consts = None
+                for res_m in re.finditer(r"resources\s*:\s*\{", txt):
+                    res_obj = _extract_js_object(txt, res_m.end() - 1)
+                    lang_vars = re.findall(
+                        r'(?:["\']?([A-Za-z]{2}(?:[-_][A-Za-z0-9]+)?)["\']?)\s*:\s*\{\s*translation\s*:\s*([A-Za-z_$][\w$]*)\s*\}',
+                        res_obj,
+                    )
+                    if not lang_vars:
                         continue
-                    obj_src = _extract_js_object(txt, vm.end() - 1)
-                    bundles[lang_code] = _parse_js_translation_object(obj_src, consts)
+                    if consts is None:
+                        consts = {}
+                        for cm in re.finditer(r'(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*"([^"\\]*(?:\\.[^"\\]*)*)"', txt):
+                            try:
+                                consts[cm.group(1)] = json.loads('"' + cm.group(2) + '"')
+                            except Exception:
+                                consts[cm.group(1)] = cm.group(2)
+                    for lang_code, var_name in lang_vars:
+                        vm = re.search(r'(?:^|[,;\s])' + re.escape(var_name) + r'\s*=\s*\{', txt)
+                        if not vm:
+                            continue
+                        obj_src = _extract_js_object(txt, vm.end() - 1)
+                        parsed = _parse_js_translation_object(obj_src, consts)
+                        if parsed:
+                            bundles.setdefault(lang_code, {}).update(parsed)
                 if bundles:
                     break
     except Exception:
         bundles = {}
 
-    _ASAR_CACHE[asar] = (mt, bundles)
+    with _CACHE_LOCK:
+        _ASAR_CACHE[asar] = (sig, bundles)
     return bundles
 
 
@@ -439,8 +461,30 @@ def _flex_escape(text):
 
 
 def _strip_accents(text):
-    nfkd = unicodedata.normalize("NFKD", str(text or ""))
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    """Strip accents/combining marks from Latin (and Japanese kana dakuten) only.
+
+    Never decomposes Korean Hangul syllables into Jamo or strips Thai tone/vowel marks
+    (which would collapse distinct words like ส่ง/สง or ใช่/ใช).
+    """
+    out = []
+    for ch in str(text or ""):
+        cp = ord(ch)
+        if (0x0E00 <= cp <= 0x0E7F) or (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF) or (0x3130 <= cp <= 0x318F):
+            out.append(ch)
+            continue
+        if unicodedata.combining(ch):
+            if (0x0300 <= cp <= 0x036F) or cp in (0x3099, 0x309A):
+                continue
+            out.append(ch)
+            continue
+        name = unicodedata.name(ch, "")
+        if "LATIN" in name or "KATAKANA" in name or "HIRAGANA" in name:
+            for d in unicodedata.normalize("NFKD", ch):
+                if not unicodedata.combining(d):
+                    out.append(d)
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 class Catalog:
@@ -474,8 +518,12 @@ class Catalog:
         return val if val else msgid
 
     def variants(self, msgid, *extras):
-        """Return deduplicated candidate strings `[translated, english, *extras]`."""
-        raw = [self.text(msgid), msgid] + list(extras)
+        """Return deduplicated candidate strings translating every key in `(msgid, *extras)` plus English fallbacks."""
+        raw = []
+        for item in (msgid,) + extras:
+            if item:
+                raw.append(self.text(item))
+                raw.append(item)
         out = []
         seen = set()
         for item in raw:
@@ -529,14 +577,15 @@ class Catalog:
         """Suffix regex tolerating a leading icon glyph OCR'd before the word.
 
         In Latin scripts Vision separates the tab/button icon with whitespace ('Ea Device'),
-        whereas in non-spaced scripts (CJK, Hangul, Thai) Vision glues a 1-2 char icon glyph
-        directly onto the label with no space ('②准备', '目项目', '本校准').
+        whereas in non-spaced scripts (CJK, Hangul, Thai) Vision may glue a leading icon symbol,
+        digit/circled-digit ('②准备'), or single CJK-glyph misread of a square icon ('目项目', '本校准')
+        at token start without matching arbitrary longer compound words.
         """
         parts = []
         for v in self.variants(msgid, *extras):
             esc = _flex_escape(v)
             if any(ord(ch) > 0x058F for ch in v):
-                parts.append(r"(?:^|\s|.{1,2})" + esc + "$")
+                parts.append(r"(?:^|\s|^(?:[^\w\s]|[0-9①-⑳]){1,2}|^[\u3000-\u9fff])" + esc + "$")
             else:
                 parts.append(r"(?:^|\s)" + esc + "$")
         return "(?:" + "|".join(parts) + ")" if parts else r"(?:^|\s)" + re.escape(str(msgid)) + "$"

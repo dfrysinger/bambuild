@@ -42,11 +42,20 @@ else:
     import screen_status
     import slicer
 
-DEFAULT_CONNECT_APP = "/Applications/Bambu Connect.app"
+DEFAULT_CONNECT_APP = i18n.DEFAULT_CONNECT_APP
+
+_UPLOAD_ERROR_RE = re.compile(
+    r"(fail\w*|error|timed?\s*out|disconnect\w*|not\s+(?:connected|ready)|offline"
+    r"|失败|错误|超时|断开|离线|無法連接|失敗|錯誤|超時"
+    r"|fehler|fehlgeschlagen|échec|erreur|エラー|실패|오류|ล้มเหลว|ผิดพลาด)[^.\n]*",
+    re.I,
+)
+_PLATE_BLOCK_RE = re.compile(r"<plate\b[^>]*>[\s\S]*?</plate>")
+_PLATER_ID_RE = re.compile(r'key=["\']plater_id["\']\s+value=["\'](\d+)["\']')
 
 
 def connect_app_path():
-    return os.path.expanduser(os.environ.get("BAM_BAMBU_CONNECT_APP") or DEFAULT_CONNECT_APP)
+    return os.path.expanduser(os.environ.get("BAM_BAMBU_CONNECT_APP") or i18n.DEFAULT_CONNECT_APP)
 
 
 def is_available():
@@ -97,6 +106,31 @@ def _fallback_png_bytes():
     return buf.getvalue()
 
 
+def _patch_plate_thumbnail_xml(xml_text, plate_num, thumb_key):
+    """Inject thumbnail_file metadata into the <plate> XML block for `plate_num` if missing."""
+    blocks = list(_PLATE_BLOCK_RE.finditer(xml_text or ""))
+    if not blocks:
+        return xml_text, False
+    target = None
+    for m in blocks:
+        pm = _PLATER_ID_RE.search(m.group(0))
+        if pm and int(pm.group(1)) == int(plate_num):
+            target = m
+            break
+    if target is None:
+        idx = int(plate_num) - 1
+        if 0 <= idx < len(blocks):
+            target = blocks[idx]
+        else:
+            return xml_text, False
+    blk = target.group(0)
+    if re.search(r'key=["\']thumbnail_file["\']', blk):
+        return xml_text, False
+    insert = '  <metadata key="thumbnail_file" value="%s"/>\n  </plate>' % thumb_key
+    new_blk = blk[:-len("</plate>")] + insert
+    return xml_text[:target.start()] + new_blk + xml_text[target.end():], True
+
+
 def stage_with_thumbnail(src_path, plate_num=1):
     """Stage a copy of `src_path` in a temp dir, ensuring `Metadata/plate_{N}.png` exists.
 
@@ -119,7 +153,7 @@ def stage_with_thumbnail(src_path, plate_num=1):
             names = set(zin.namelist())
             has_thumb = thumb_key in names
             ms_raw = zin.read("Metadata/model_settings.config").decode("utf-8", errors="replace") if "Metadata/model_settings.config" in names else ""
-            needs_ms_patch = (not has_thumb) or ("thumbnail_file" not in ms_raw)
+            patched_ms, needs_ms_patch = _patch_plate_thumbnail_xml(ms_raw, pnum, thumb_key)
             if has_thumb and not needs_ms_patch:
                 shutil.copy2(ap, dst)
                 return dst, td, safe
@@ -136,14 +170,7 @@ def stage_with_thumbnail(src_path, plate_num=1):
                 for info in zin.infolist():
                     data = zin.read(info.filename)
                     if info.filename == "Metadata/model_settings.config" and needs_ms_patch:
-                        txt = data.decode("utf-8", errors="replace")
-                        if "thumbnail_file" not in txt and "</plate>" in txt:
-                            txt = txt.replace(
-                                "</plate>",
-                                '  <metadata key="thumbnail_file" value="%s"/>\n  </plate>' % thumb_key,
-                                1,
-                            )
-                        data = txt.encode("utf-8")
+                        data = patched_ms.encode("utf-8")
                     zout.writestr(info.filename, data)
                 if not has_thumb:
                     zout.writestr(thumb_key, thumb_blob)
@@ -374,14 +401,16 @@ def _confirm_cloud_started(stem, plate_name, layers, before, timeout=150):
     """Confirm the print job actually started on the printer via Bambu Cloud MQTT report."""
     end = time.time() + timeout
     last = None
+    before_idle = before is not None and before.get("state") in cloud.IDLE_STATES
     while time.time() < end:
         c = cloud.read()
         last = c
         if c is not None and c.get("state") in ("RUNNING", "PREPARE"):
             fresh = c.get("state") == "PREPARE" or (c.get("layer_num") or 0) <= 1
             layer_ok = (not layers) or (c.get("total_layers") == layers)
+            layer_matched = bool(layers) and c.get("total_layers") == layers
             name_ok = printjob._job_matches(c.get("subtask_name"), stem, plate_name) or (
-                before is not None and c.get("subtask_name") != before.get("subtask_name")
+                before_idle and layer_matched and c.get("subtask_name") != before.get("subtask_name")
             )
             if fresh and layer_ok and name_ok:
                 evidence.claim(
@@ -522,9 +551,9 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             modal_words = screen_status.ocr(modal_im, languages=vlangs)
             state = read_send_modal(modal_im, modal_words, catalog=cat)
 
-            # Verify target printer (open dropdown via OCR-anchored printer_xy if mismatched)
-            if printer_name and state.get("printer") and not device.printer_names_match(
-                printer_name, state["printer"], expected_model=printer_model
+            # Verify target printer (open dropdown via OCR-anchored printer_xy if unreadable or mismatched)
+            if printer_name and not device.printer_names_match(
+                printer_name, state.get("printer"), expected_model=printer_model
             ):
                 px, py = state["printer_xy"]
                 bsapp.click(px, py, pid=pid)
@@ -544,15 +573,15 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     modal_im = bsapp.capture(wid)
                     modal_words = screen_status.ocr(modal_im, languages=vlangs)
                     state = read_send_modal(modal_im, modal_words, catalog=cat)
-            if printer_name and state.get("printer") and not device.printer_names_match(
-                printer_name, state["printer"], expected_model=printer_model
+            if printer_name and not device.printer_names_match(
+                printer_name, state.get("printer"), expected_model=printer_model
             ):
                 shot = bsapp.save_shot(modal_im, "connect-printer-mismatch")
                 if state.get("cancel_xy"):
                     bsapp.click(*state["cancel_xy"], pid=pid)
                 raise bsapp.GuiError(
                     "Bambu Connect printer mismatch: expected %r but dialog targets %r"
-                    % (printer_name, state["printer"]),
+                    % (printer_name, state.get("printer")),
                     exit_code=4,
                     shot=shot,
                 )
@@ -653,19 +682,26 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError("Send button not found in Bambu Connect Send modal", exit_code=6)
             bsapp.click(*state["send_xy"], pid=pid)
 
-        # Wait for Send modal to close and verify upload has no error
+        # Wait for Send modal to close and verify upload has no error (fail closed if still open after 120s)
+        modal_closed = False
+        last_im = None
         end_s = time.time() + 120
         while time.time() < end_s:
             time.sleep(1.5)
             im = bsapp.capture(wid)
+            last_im = im
             words = screen_status.ocr(im, languages=vlangs)
             if not _send_modal_box(words, (im.width, im.height), catalog=cat):
+                modal_closed = True
                 break
             txt = " ".join(t for t, _ in words)
-            err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|offline)[^.]*", txt, re.I)
+            err = _UPLOAD_ERROR_RE.search(txt)
             if err:
                 shot = bsapp.save_shot(im, "connect-send-err")
                 raise bsapp.GuiError("Bambu Connect Send failed: %s" % err.group(0), exit_code=6, shot=shot)
+        if not modal_closed:
+            shot = bsapp.save_shot(last_im if last_im is not None else bsapp.capture(wid), "connect-send-timeout")
+            raise bsapp.GuiError("Bambu Connect Send modal did not close within 120s", exit_code=6, shot=shot)
 
         pname = names.get(eff_plate) or ""
         r = _confirm_cloud_started(display_name, pname, layers, before)

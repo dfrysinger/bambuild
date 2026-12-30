@@ -76,8 +76,9 @@ def read(im, words, catalog=None):
 
 def ensure(d, name, settle=1.5):
     """Make `name` the selected tab and prove it. d: a device.Device (refresh/im/words/pid)."""
+    cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
     d.refresh()
-    st = read(d.im, d.words)
+    st = read(d.im, d.words, catalog=cat)
     evidence.step("tab bar", selected=st["selected"], want=name)
     if st["selected"] == name:
         return st
@@ -89,7 +90,7 @@ def ensure(d, name, settle=1.5):
         bsapp.click(w["x"], w["y"])
     time.sleep(settle)
     d.refresh()
-    st = read(d.im, d.words)
+    st = read(d.im, d.words, catalog=cat)
     evidence.expect(st["selected"] == name, "clicking the %s tab selects it (green fill)" % name,
                     expected=name, observed=st["selected"] or st["all_green"], im=d.im, box=w["box"],
                     click=(w["x"], w["y"]), exit_code=3)

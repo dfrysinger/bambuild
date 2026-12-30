@@ -33,11 +33,6 @@ else:
     import slicer
     import evidence
 
-SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
-        "bed_leveling": {"on": (615, 564), "off": (658, 564)},
-        "send": (631, 648), "chip0": (80, 410)}
-# Legacy fallback popup positions for 1x 4-slot AMS; dynamic OCR lookup handles A1..D4, A1..A9, R1..R9, HT1..HT8, Ext.
-MAP_POPUP = {"A1": (50, 100), "A2": (113, 100), "A3": (166, 100), "A4": (225, 100), "Ext": (47, 180)}
 _SLOT_CHIP_RE = ocr_ui.SLOT_CHIP_RE
 _PRINTER_MODEL_RE = ocr_ui.PRINTER_MODEL_RE
 APP = bsapp.APP_PATH
@@ -55,7 +50,7 @@ def _find_popup_slot_in_image(im, slot):
 
 def _ocr_window(wid, languages=None):
     im = bsapp.capture(wid)
-    return im, ocr_ui._call_ocr(im, scale=2, languages=languages)
+    return im, ocr_ui.call_ocr(im, scale=2, languages=languages)
 
 
 def open_file(d, path, timeout=90):
@@ -108,26 +103,6 @@ def _print_plate_enabled(d):
     return green_px >= 20
 
 
-def _toggle_coords(words, opt):
-    """Locate On/Off toggle centres relative to OCR'd option label, falling back to SEND[opt]."""
-    pat = r"Timelapse" if opt == "timelapse" else r"Bed\s+Level"
-    lbl = next((b for t, b in words if re.search(pat, t, re.I)), None)
-    if lbl:
-        cy = (lbl[1] + lbl[3]) / 2
-        ons = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for t, b in words
-                     if re.fullmatch(r"On", t.strip(), re.I) and abs((b[1] + b[3]) / 2 - cy) < 25 and b[0] > lbl[2] - 10)
-        offs = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for t, b in words
-                      if re.fullmatch(r"Off", t.strip(), re.I) and abs((b[1] + b[3]) / 2 - cy) < 25 and b[0] > lbl[2] - 10)
-        if ons and offs:
-            return {"on": ons[0], "off": offs[0]}
-    return SEND[opt]
-
-
-def _toggle_state(im, coords):
-    """Which half of an On/Off toggle carries the green selection accent."""
-    return ocr_ui.binary_toggle_state(im, coords, rx=22, ry=13)
-
-
 def _read_filament_chips(im, fallback_words=()):
     """Read AMS slot chips (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext) from a single-pass upscaled crop.
 
@@ -137,19 +112,7 @@ def _read_filament_chips(im, fallback_words=()):
     raw_chips = ocr_ui.extract_slot_chips(
         im, region, scales=(1, 2, 3), row_bucket_px=36.0, dedup_px=28.0, full_words=fallback_words,
     )
-    if raw_chips:
-        return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
-    chips = []
-    for t, b in fallback_words:
-        cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
-        m = _SLOT_CHIP_RE.match(cleaned)
-        cy = (b[1] + b[3]) / 2.0
-        if m and (im.height * 0.52) < cy < (im.height * 0.73):
-            raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-            lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-            chips.append((round(cy / 36.0), b[0], lbl, ((b[0] + b[2]) / 2.0, cy)))
-    chips.sort()
-    return [(x_ord, lbl, xy) for _, x_ord, lbl, xy in chips]
+    return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
 
 
 def read_send_dialog(w, catalog=None):
@@ -162,15 +125,15 @@ def read_send_dialog(w, catalog=None):
     off_re = cat.pattern("Off")
     tl_info = ocr_ui.find_binary_toggle(
         im, words, cat.pattern("Timelapse"), region=opt_region, x_max=im.width * 0.52,
-        fallback=SEND["timelapse"], on_re=on_re, off_re=off_re, languages=cat.vision_languages,
+        on_re=on_re, off_re=off_re, languages=cat.vision_languages,
     )
     bl_info = ocr_ui.find_binary_toggle(
         im, words, cat.prefix_re("Auto Bed Leveling", "Bed Leveling", "Bed Level"),
-        region=opt_region, x_max=im.width, fallback=SEND["bed_leveling"],
+        region=opt_region, x_max=im.width,
         on_re=on_re, off_re=off_re, languages=cat.vision_languages,
     )
-    tl_xy = {"on": tl_info["on"], "off": tl_info["off"]}
-    bl_xy = {"on": bl_info["on"], "off": bl_info["off"]}
+    tl_xy = {"on": tl_info["on"], "off": tl_info["off"]} if tl_info else None
+    bl_xy = {"on": bl_info["on"], "off": bl_info["off"]} if bl_info else None
     title_cands = sorted(
         ((b[1], b[0], t) for t, b in words if (im.height * 0.12) < b[1] < (im.height * 0.18) and b[0] > (im.width * 0.25)),
     )
@@ -183,7 +146,8 @@ def read_send_dialog(w, catalog=None):
             "mapping": [c[1] for c in chips],
             "chip_xy": [c[2] for c in chips],
             "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
-            "timelapse": tl_info["state"], "bed_leveling": bl_info["state"]}
+            "timelapse": tl_info["state"] if tl_info else None,
+            "bed_leveling": bl_info["state"] if bl_info else None}
 
 
 def sliced_layers(path, plate=None):
@@ -259,7 +223,7 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     while d.dialog(send_arg, 0.1) and time.time() < end:
         im = bsapp.capture(w["id"])
         if im is not None:
-            txt = " ".join(t for t, _ in ocr_ui._call_ocr(im, scale=2, languages=cat.vision_languages))
+            txt = " ".join(t for t, _ in ocr_ui.call_ocr(im, scale=2, languages=cat.vision_languages))
             err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|insufficient)[^.]*", txt, re.I)
             evidence.expect(not err, "the send dialog shows no error while sending", expected="no error",
                             observed=err.group(0) if err else None, im=im, exit_code=6)
@@ -428,15 +392,15 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError("Send print job did not open", exit_code=3,
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
             time.sleep(2.5)                     # it fetches printer state before the controls settle
-            state = read_send_dialog(w)
-            if printer_name and state.get("printer") and not device.printer_names_match(
-                printer_name, state["printer"], expected_model=printer_model
+            state = read_send_dialog(w, catalog=cat)
+            if printer_name and not device.printer_names_match(
+                printer_name, state.get("printer"), expected_model=printer_model
             ):
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "printer-mismatch")
                 bsapp.key("escape")
                 raise bsapp.GuiError(
                     "send dialog printer mismatch: expected %r but dialog targets %r"
-                    % (printer_name, state["printer"]),
+                    % (printer_name, state.get("printer")),
                     exit_code=4,
                     shot=shot,
                 )
@@ -444,7 +408,16 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             for i, slot in enumerate(norm_mapping):
                 if i < len(state["mapping"]) and state["mapping"][i] == slot:
                     continue
-                chip_xy = state["chip_xy"][i] if i < len(state["chip_xy"]) else (SEND["chip0"][0] + 75 * i, SEND["chip0"][1])
+                if i >= len(state["chip_xy"]):
+                    shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-chips")
+                    bsapp.key("escape")
+                    raise bsapp.GuiError(
+                        "filament chip %d not found by OCR in Send dialog (visible chips: %s)"
+                        % (i, state["mapping"]),
+                        exit_code=3,
+                        shot=shot,
+                    )
+                chip_xy = state["chip_xy"][i]
                 bsapp.click(*chip_xy, origin=(w["x"], w["y"]))
                 time.sleep(1.0)
                 pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
@@ -453,22 +426,28 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 pop_im = bsapp.capture(pop[0]["id"])
                 slot_xy = _find_popup_slot_in_image(pop_im, slot)
                 if slot_xy is None:
-                    if slot in MAP_POPUP:
-                        slot_xy = MAP_POPUP[slot]
-                    else:
-                        shot = bsapp.save_shot(pop_im, "map-popup")
-                        bsapp.key("escape")
-                        raise bsapp.GuiError("AMS slot %r not found in filament mapping popup" % slot,
-                                             exit_code=3, shot=shot)
+                    shot = bsapp.save_shot(pop_im, "map-popup")
+                    bsapp.key("escape")
+                    raise bsapp.GuiError("AMS slot %r not found in filament mapping popup" % slot,
+                                         exit_code=3, shot=shot)
                 bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
                 time.sleep(0.8)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
-            state = read_send_dialog(w)
+            state = read_send_dialog(w, catalog=cat)
             for opt, v in want.items():
                 if state[opt] != v:
-                    bsapp.click(*state["toggle_xy"][opt][v], origin=(w["x"], w["y"]))
+                    coords = (state.get("toggle_xy") or {}).get(opt)
+                    if not coords or v not in coords:
+                        shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-toggle")
+                        bsapp.key("escape")
+                        raise bsapp.GuiError(
+                            "could not locate %s toggle by OCR in Send dialog" % opt,
+                            exit_code=3,
+                            shot=shot,
+                        )
+                    bsapp.click(*coords[v], origin=(w["x"], w["y"]))
                     time.sleep(0.5)
-            state = read_send_dialog(w)
+            state = read_send_dialog(w, catalog=cat)
             out["dialog"] = {k: v for k, v in state.items() if k not in ("chip_xy", "toggle_xy")}
             bad = [o for o, v in want.items() if state[o] != v]
             eff_plate = cli_info["plate"] if cli_info else plate
@@ -499,7 +478,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
-            send_xy = d._find_in_window(w, cat.exact_re("Send"), SEND["send"],
+            send_xy = d._find_in_window(w, cat.exact_re("Send"), None,
                                         region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
                                         what="Send print job Send", allow_fallback=False)
             bsapp.click(*send_xy, origin=(w["x"], w["y"]))

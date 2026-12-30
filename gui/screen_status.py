@@ -1,5 +1,6 @@
 """macOS Vision OCR helpers for reading text from GUI window captures."""
 import io
+import threading
 
 from PIL import Image
 
@@ -31,13 +32,25 @@ def _default_languages():
 def ocr(im, scale=2, languages=None):
     """Return [(text, (x0, y0, x1, y1) in image px)] for a PIL image.
 
+    When `im.info["native_im"]` carries a native Retina capture, Vision reads directly from the
+    crisp native pixels (no 2x->1x->2x downscale/upscale blur) while mapping boxes back into `im`'s
+    point-space `(im.width, im.height)`.
     `scale` controls single-pass upscaling before Vision OCR (default 2x for full windows;
     pass `scale=1` when the caller has already scaled a tight crop to avoid double-blurring).
     `languages` overrides Apple Vision's recognition language list (defaults to the active
     UI locale from `gui/i18n.py`, e.g. `["en-US"]` for English or `["de-DE", "en-US"]` for German).
     """
     buf = io.BytesIO()
-    if scale and scale > 1:
+    native = getattr(im, "info", {}).get("native_im")
+    if isinstance(native, Image.Image) and im.width > 0 and im.height > 0:
+        eff_scale = float(scale) if (scale and scale > 1) else 1.0
+        want_w = max(1, int(round(im.width * eff_scale)))
+        want_h = max(1, int(round(im.height * eff_scale)))
+        if native.width < want_w or native.height < want_h:
+            target = native.resize((want_w, want_h), Image.Resampling.LANCZOS)
+        else:
+            target = native
+    elif scale and scale > 1:
         w = max(1, int(round(im.width * scale)))
         h = max(1, int(round(im.height * scale)))
         target = im.resize((w, h), Image.Resampling.LANCZOS)
@@ -93,31 +106,40 @@ class OcrSnapshot:
         return " ".join(t for _, _, t in sorted(hits))
 
 
-_CACHE = {}
-_CACHE_REFS = {}  # keeps cached PIL image alive while its id() is in _CACHE so Python cannot reuse id()
+_CACHE_LOCK = threading.Lock()
+_CACHE = {}       # (id(im), scale, tuple(langs)) -> words
+_CACHE_REFS = {}  # id(im) -> im (keeps cached PIL image alive so Python cannot reuse id())
 
 
-def cache_set(im, words):
-    """Store `(im, words)` in the single-entry cache while holding a strong ref against id() recycling."""
-    _CACHE.clear()
-    _CACHE_REFS.clear()
-    key = id(im)
-    _CACHE[key] = words
-    _CACHE_REFS[key] = im
+def cache_set(im, words, scale=2, languages=None):
+    """Store `(im, words)` in the single-image cache under lock with a strong ref against id() recycling."""
+    langs_key = tuple(str(x) for x in languages) if languages else tuple(_default_languages())
+    with _CACHE_LOCK:
+        if id(im) not in _CACHE_REFS or _CACHE_REFS[id(im)] is not im:
+            _CACHE.clear()
+            _CACHE_REFS.clear()
+        _CACHE[(id(im), scale, langs_key)] = words
+        _CACHE_REFS[id(im)] = im
 
 
 def cache_clear():
-    _CACHE.clear()
-    _CACHE_REFS.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
+        _CACHE_REFS.clear()
 
 
-def text_in(im, box):
-    """Text whose centre falls inside box, from one OCR pass over the whole image (cached per image)."""
-    key = id(im)
-    # If _CACHE_REFS tracked an older object at this id() (unlikely while ref is held) or cache missed, re-OCR.
-    if key not in _CACHE or (key in _CACHE_REFS and _CACHE_REFS[key] is not im):
-        cache_set(im, ocr(im))
-    x0, y0, x1, y1 = box
-    hits = [(b[1], b[0], t) for t, b in _CACHE[key]
-            if x0 <= (b[0] + b[2]) / 2 <= x1 and y0 <= (b[1] + b[3]) / 2 <= y1]
-    return " ".join(t for _, _, t in sorted(hits))
+def text_in(im, box, scale=2, languages=None, catalog=None):
+    """Text whose centre falls inside box, from one OCR pass over the whole image (cached per image/scale/langs)."""
+    if languages is not None:
+        eff_langs = tuple(str(x) for x in languages)
+    elif catalog is not None:
+        eff_langs = tuple(str(x) for x in catalog.vision_languages)
+    else:
+        eff_langs = tuple(_default_languages())
+    key = (id(im), scale, eff_langs)
+    with _CACHE_LOCK:
+        words = _CACHE.get(key) if _CACHE_REFS.get(id(im)) is im else None
+    if words is None:
+        words = ocr(im, scale=scale, languages=list(eff_langs))
+        cache_set(im, words, scale=scale, languages=eff_langs)
+    return OcrSnapshot(im, words=words).text_in(box)

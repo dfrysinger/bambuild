@@ -11,7 +11,6 @@ import colorsys
 import os
 import re
 import sys
-import unicodedata
 
 from PIL import Image
 
@@ -21,9 +20,10 @@ if _REPO not in sys.path:
 from bambu_core import printer_specs
 
 if __package__:
-    from . import bsapp, screen_status
+    from . import bsapp, i18n, screen_status
 else:
     import bsapp
+    import i18n
     import screen_status
 
 SLOT_CHIP_RE = re.compile(
@@ -65,7 +65,7 @@ def normalize_slot_label(slot):
         )
 
 
-def _call_ocr(im, scale=1, languages=None):
+def call_ocr(im, scale=1, languages=None):
     """Invoke `screen_status.ocr`, falling back cleanly if a test monkeypatched a 1-arg lambda."""
     try:
         return screen_status.ocr(im, scale=scale, languages=languages)
@@ -77,28 +77,41 @@ def _call_ocr(im, scale=1, languages=None):
 
 
 def ocr_crop(im, box, scale=2, languages=None):
-    """Crop `box = (x0, y0, x1, y1)` from `im`, upscale once by `scale`, and map hits back to `im` coords."""
+    """Crop `box = (x0, y0, x1, y1)` from `im` (using `im.info['native_im']` when present to avoid Retina blur),
+    upscale once to reach `scale`, and map hits back to `im` point-space coords."""
     x0, y0, x1, y1 = [int(round(v)) for v in box]
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(im.width, x1), min(im.height, y1)
     if x1 <= x0 or y1 <= y0:
         return []
-    crop = im.crop((x0, y0, x1, y1))
-    if scale and scale > 1:
-        crop = crop.resize(
-            (max(1, int(round(crop.width * scale))), max(1, int(round(crop.height * scale)))),
-            Image.Resampling.LANCZOS,
-        )
+    eff = float(scale) if (scale and scale > 1) else 1.0
+    want_w = max(1, int(round((x1 - x0) * eff)))
+    want_h = max(1, int(round((y1 - y0) * eff)))
+    native = getattr(im, "info", {}).get("native_im")
+    if isinstance(native, Image.Image) and im.width > 0 and im.height > 0:
+        sx = native.width / float(im.width)
+        sy = native.height / float(im.height)
+        nx0, ny0 = max(0, int(round(x0 * sx))), max(0, int(round(y0 * sy)))
+        nx1, ny1 = min(native.width, int(round(x1 * sx))), min(native.height, int(round(y1 * sy)))
+        if nx1 > nx0 and ny1 > ny0:
+            crop = native.crop((nx0, ny0, nx1, ny1))
+        else:
+            crop = im.crop((x0, y0, x1, y1))
+    else:
+        crop = im.crop((x0, y0, x1, y1))
+    if crop.width < want_w or crop.height < want_h:
+        crop = crop.resize((want_w, want_h), Image.Resampling.LANCZOS)
+    rx = (x1 - x0) / float(crop.width)
+    ry = (y1 - y0) / float(crop.height)
     out = []
-    for t, b in _call_ocr(crop, scale=1, languages=languages):
-        div = float(scale) if (scale and scale > 1) else 1.0
-        out.append((t, (x0 + b[0] / div, y0 + b[1] / div, x0 + b[2] / div, y0 + b[3] / div)))
+    for t, b in call_ocr(crop, scale=1, languages=languages):
+        out.append((t, (x0 + b[0] * rx, y0 + b[1] * ry, x0 + b[2] * rx, y0 + b[3] * ry)))
     return out
 
 
 def _strip_combining(text):
-    """Strip Unicode combining marks (Latin accents, Japanese dakuten/handakuten) via NFKD."""
-    return "".join(ch for ch in unicodedata.normalize("NFKD", str(text or "")) if not unicodedata.combining(ch))
+    """Strip Latin accents / Japanese kana dakuten while preserving Korean Hangul and Thai tone marks."""
+    return i18n._strip_accents(text)
 
 
 def find_all_words(words, pattern, region=None):

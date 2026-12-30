@@ -23,10 +23,12 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if REPO not in sys.path:
@@ -222,6 +224,22 @@ def _parse_frame_list(spec):
     return out or [(0, 30, 1280, 800), (0, 30, 1920, 964)]
 
 
+def _atomic_write_text(path, text):
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer_name, printer_model, results):
     """Live non-destructive language x window-size sweep on Bambu Studio and Bambu Connect.
 
@@ -242,7 +260,8 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
     if bs_file and studio_langs and os.path.isfile(conf_p):
         with open(conf_p, "r", encoding="utf-8") as fh:
             orig_conf_raw = fh.read()
-        orig_cfg = json.loads(orig_conf_raw)
+        bak_p = conf_p + ".bak"
+        _atomic_write_text(bak_p, orig_conf_raw)
         try:
             for idx, lang in enumerate(studio_langs):
                 conf_code = _CONF_LOCALE_MAP.get(lang, lang)
@@ -251,8 +270,7 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
                 time.sleep(1.5)
                 cfg = json.loads(orig_conf_raw)
                 cfg.setdefault("app", {})["language"] = conf_code
-                with open(conf_p, "w", encoding="utf-8") as fh:
-                    json.dump(cfg, fh, indent=4)
+                _atomic_write_text(conf_p, json.dumps(cfg, indent=4))
                 bsapp.ensure_running(timeout=90)
                 time.sleep(3.0)
 
@@ -292,8 +310,19 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
             except Exception:
                 pass
             time.sleep(1.5)
-            with open(conf_p, "w", encoding="utf-8") as fh:
-                fh.write(orig_conf_raw)
+            restore_raw = orig_conf_raw
+            if os.path.isfile(bak_p):
+                try:
+                    with open(bak_p, "r", encoding="utf-8") as bfh:
+                        restore_raw = bfh.read()
+                except OSError:
+                    pass
+            _atomic_write_text(conf_p, restore_raw)
+            try:
+                if os.path.isfile(bak_p):
+                    os.remove(bak_p)
+            except OSError:
+                pass
             try:
                 bsapp.ensure_running(timeout=90)
             except Exception:
@@ -303,12 +332,7 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
     if orca_file and bambu_connect.is_available() and "zh" in i18n.connect_available_languages():
         app_c = bambu_connect.connect_app_path()
         try:
-            subprocess.run(["/usr/bin/osascript", "-e", 'tell application "Bambu Connect" to quit'],
-                           check=False, timeout=10)
-            for _ in range(20):
-                if not bsapp.app_pid(app_c):
-                    break
-                time.sleep(0.5)
+            bsapp.quit_app(app_path=app_c, timeout=15)
             subprocess.run(["/usr/bin/open", "-g", "-a", app_c, "--args",
                             "-AppleLanguages", "(zh-Hans)", "--lang=zh-CN"], check=True)
             for _ in range(30):
@@ -330,12 +354,10 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
                         detail=res_c.get("error") or str(res_c.get("dialog")),
                         evidence=res_c.get("evidence"), shot=res_c.get("shot"))
         finally:
-            subprocess.run(["/usr/bin/osascript", "-e", 'tell application "Bambu Connect" to quit'],
-                           check=False, timeout=10)
-            for _ in range(20):
-                if not bsapp.app_pid(app_c):
-                    break
-                time.sleep(0.5)
+            try:
+                bsapp.quit_app(app_path=app_c, timeout=15)
+            except Exception:
+                pass
             try:
                 bsapp.ensure_running(app_path=app_c)
             except Exception:
@@ -368,7 +390,7 @@ def main():
             "target_frame": bsapp.target_frame(),
             "displayplacer": shutil.which("displayplacer"),
             "bambu_studio_app": bsapp.APP_PATH,
-            "bambu_connect_app": os.environ.get("BAM_BAMBU_CONNECT_APP") or "/Applications/Bambu Connect.app",
+            "bambu_connect_app": bambu_connect.connect_app_path(),
             "studio_languages": i18n.studio_available_languages(),
             "connect_languages": i18n.connect_available_languages(),
         }, indent=2))

@@ -140,9 +140,45 @@ def process_pid(app_path=None):
     return pids[0] if pids else None
 
 
-def quit_app(timeout=60):
-    """Quit the app and prove it exited. Answers "Bambu Studio - Save" with No (the open project is always a
-    scratch copy; see printjob.open_file). Returns the seconds it took; raises if the process outlives timeout."""
+def quit_app(timeout=60, app_path=None, pid=None):
+    """Quit the app and prove it exited. For Bambu Studio, answers "Bambu Studio - Save" with No (the open
+    project is always a scratch copy; see printjob.open_file). Returns the seconds it took; raises if the
+    process outlives timeout."""
+    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    is_studio = (eff_path == os.path.abspath(os.path.expanduser(APP_PATH)))
+    app_name = os.path.splitext(os.path.basename(eff_path))[0]
+    t0 = time.time()
+    if pid is None:
+        pid = process_pid(app_path=eff_path)
+    if not pid:
+        return 0.0
+
+    def _still_running():
+        if process_pid(app_path=eff_path):
+            return True
+        if not is_studio:
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+        return False
+
+    if not is_studio:
+        a = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid) if NSRunningApplication else None
+        if a:
+            a.terminate()
+        else:
+            subprocess.run(["/usr/bin/osascript", "-e", 'tell application "%s" to quit' % app_name.replace('"', '\\"')],
+                           check=False, timeout=10)
+        while time.time() - t0 < timeout:
+            if not _still_running():
+                return round(time.time() - t0, 1)
+            time.sleep(0.5)
+        shot = save_shot(capture_screen(), "quit")
+        raise GuiError("%s did not exit within %ds (pid %d still running)" % (app_name, timeout, pid),
+                       exit_code=6, shot=shot)
+
     if __package__:
         from . import i18n, screen_status
     else:
@@ -151,10 +187,6 @@ def quit_app(timeout=60):
     cat = i18n.studio()
     save_titles = set(cat.dialog_titles("Save", prefix="Bambu Studio - "))
     no_pat = re.compile(cat.exact_re("No"), re.I)
-    t0 = time.time()
-    pid = process_pid()
-    if not pid:
-        return 0.0
     # Bring it forward BEFORE asking it to quit: once quitting, macOS refuses to activate it (no running-app
     # handle, and AXFrontmost is ignored), so its Save dialog could never be answered (2026-12-17, twice).
     with Foreground(pid):
@@ -167,7 +199,7 @@ def quit_app(timeout=60):
         answered = 0
         while time.time() - t0 < timeout:
             time.sleep(1.0)
-            if not process_pid():
+            if not _still_running():
                 return round(time.time() - t0, 1)
             # Find the dialog through Accessibility: wx hides it from the on-screen list whenever the app isn't
             # frontmost, and a quitting app loses frontmost. AXRaise + AXFrontmost still work on it (13:20).
@@ -391,13 +423,24 @@ def pin_frame(pid):
     err, wins = AXUIElementCopyAttributeValue(app, "AXWindows", None)
     if err or not wins:
         raise GuiError("no Accessibility window for the app")
-    target = None
+    best_std = None
+    best_large = None
     for w in wins:
-        e, sz = AXUIElementCopyAttributeValue(w, "AXSize", None)
-        e2, sub = AXUIElementCopyAttributeValue(w, "AXSubrole", None)
-        if sub == "AXStandardWindow" and (target is None):
-            target = w
-    target = target or wins[0]
+        f = _ax_frame(w)
+        area = (f[2] * f[3]) if f else 0
+        is_large = bool(f and f[2] >= 800 and f[3] >= 500)
+        _, sub = AXUIElementCopyAttributeValue(w, "AXSubrole", None)
+        if sub == "AXStandardWindow" and (best_std is None or area > best_std[0]):
+            best_std = (area, w)
+        if is_large and (best_large is None or area > best_large[0]):
+            best_large = (area, w)
+    # Prefer the largest >=800x500 window (wx main windows have subrole AXDialog; never resize a small modal wins[0]).
+    if best_std is not None and (best_large is None or best_std[0] >= 800 * 500):
+        target = best_std[1]
+    elif best_large is not None:
+        target = best_large[1]
+    else:
+        target = wins[0]
     x, y, w, h = target_frame()
     AXUIElementSetAttributeValue(target, "AXPosition", AXValueCreate(kAXValueCGPointType, Quartz.CGPoint(x, y)))
     AXUIElementSetAttributeValue(target, "AXSize", AXValueCreate(kAXValueCGSizeType, Quartz.CGSize(w, h)))
@@ -535,14 +578,23 @@ def capture(wid, path=None):
     if img is None:
         raise GuiError("window capture returned nothing (Screen Recording permission?)")
     w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+    if w <= 0 or h <= 0:
+        raise GuiError("window capture returned empty image (%dx%d)" % (w, h))
     data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
     bpr = Quartz.CGImageGetBytesPerRow(img)
-    im = Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA", bpr, 1).convert("RGB")
+    native_im = Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA", bpr, 1).convert("RGB")
     bounds = None
-    for d in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionIncludingWindow, wid):
-        bounds = d["kCGWindowBounds"]
-    pw = int(bounds["Width"]) if bounds else w // 2
-    im = im.resize((pw, h * pw // w))
+    for d in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionIncludingWindow, wid) or ():
+        bounds = d.get("kCGWindowBounds")
+    pw = int(bounds["Width"]) if bounds and bounds.get("Width", 0) > 0 else max(1, w // 2)
+    ph = max(1, int(round(h * pw / float(w))))
+    if pw != w or ph != h:
+        im = native_im.resize((pw, ph), Image.Resampling.LANCZOS)
+        # Preserve sharp native Retina pixels for Vision OCR while keeping point-space API for getpixel/crop callers.
+        im.info["native_im"] = native_im
+        im.info["retina_scale"] = w / float(pw)
+    else:
+        im = native_im
     if path:
         im.save(path)
     return im
@@ -723,16 +775,12 @@ def owner_at(sx, sy):
 
 
 COVER_WAIT_S = 3      # a passing banner gets this long to leave; after that the window is slid out from under it
-SCREEN = None
 _last_cover = {}      # owner name -> when a cover by it outlasted COVER_WAIT_S (persistent: don't wait again)
 
 
 def _screen():
-    global SCREEN
-    if SCREEN is None:
-        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-        SCREEN = (int(b.origin.x), int(b.origin.y), int(b.size.width), int(b.size.height))
-    return SCREEN
+    b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    return (int(b.origin.x), int(b.origin.y), int(b.size.width), int(b.size.height))
 
 
 def _ax_frame(w):

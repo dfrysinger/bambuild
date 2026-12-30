@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -136,7 +137,6 @@ _CI_LOCALE_MATRIX = {
 
 def _build_mo_bytes(entries):
     """Build a valid binary GNU gettext `.mo` catalog in pure Python (no msgfmt dependency)."""
-    items = sorted(("", "Content-Type: text/plain; charset=UTF-8\n") if "" not in entries else ())
     pairs = [("", "Content-Type: text/plain; charset=UTF-8\n")] + sorted(entries.items())
     ids_b = [k.encode("utf-8") for k, _ in pairs]
     strs_b = [v.encode("utf-8") for _, v in pairs]
@@ -780,6 +780,312 @@ class TestOcrUiRobustness(unittest.TestCase):
             3,
             f"Expected >=3 non-Latin locales to execute under macOS Vision OCR, got {non_latin_tested}",
         )
+
+    def test_m7_catalog_variants_and_ams_dialog_titles_across_non_english_locales(self):
+        """M7 killer (P0-6): Catalog.variants translates extras AND Device._open_slot_dialog resolves AMS Materials Setting."""
+        locale_titles = {
+            "de": "AMS Material Einstellung",
+            "zh_CN": "材料设置",
+            "ja": "AMS素材設定",
+            "th": "การตั้งค่าวัสดุ AMS",
+        }
+        for lang, localized_title in locale_titles.items():
+            with self.subTest(lang=lang):
+                cat = i18n.Catalog("Bambu Studio", lang, {"AMS Materials Setting": localized_title})
+                # Primary msgid OR extra arg MUST resolve localized title
+                self.assertIn(localized_title, cat.variants("AMS Materials Setting", "Materials Setting"))
+                self.assertIn(localized_title, cat.variants("Materials Setting", "AMS Materials Setting"))
+                titles = cat.dialog_titles("AMS Materials Setting", "", "Materials Setting")
+                self.assertEqual(titles[0], localized_title)
+                self.assertIn("AMS Materials Setting", titles)
+                self.assertIn("Materials Setting", titles)
+
+                # Verify Device._open_slot_dialog passes localized title to self.dialog()
+                d = object.__new__(device.Device)
+                d._catalog = cat
+                d.pid = 123
+                d.wid = 456
+                seen_dialog_args = []
+                d.show_device_tab = lambda: d
+                d.read_ams = lambda: {"slots": [{"id": 0, "slot": "A1", "xy": (100.0, 200.0), "exists": True}]}
+                d.dialog = lambda arg, timeout=5.0: (seen_dialog_args.append(arg), {"id": 9, "x": 0, "y": 0, "w": 437, "h": 484})[1]
+                with mock.patch.object(device.bsapp, "Foreground"), \
+                     mock.patch.object(device.bsapp, "click"), \
+                     mock.patch.object(device.time, "sleep"):
+                    d._open_slot_dialog("A1")
+                self.assertEqual(len(seen_dialog_args), 1)
+                self.assertIn(localized_title, seen_dialog_args[0])
+
+    def test_p0_4_printer_names_match_and_verify_fail_closed_on_unreadable(self):
+        """P0-4: Explicit printer_name MUST fail closed when observed printer is None or empty."""
+        self.assertTrue(device.printer_names_match(None, None))
+        self.assertTrue(device.printer_names_match("", None))
+        self.assertFalse(device.printer_names_match("P1S", None))
+        self.assertFalse(device.printer_names_match("P1S", ""))
+        self.assertFalse(device.printer_names_match("Workshop P1S", "   "))
+        # Unicode custom printer names preserve non-ASCII identity
+        self.assertTrue(device.printer_names_match("客厅P1S", "客厅P1S"))
+        self.assertFalse(device.printer_names_match("客厅P1S", "卧室P1S"))
+        self.assertFalse(device.printer_names_match("客厅P1S", None))
+
+        d = object.__new__(device.Device)
+        d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+        d.words = []  # OCR missed printer sidebar completely
+        with self.assertRaises(bsapp.GuiError) as ctx:
+            d.verify_selected_printer("Workshop P1S", expected_model="P1S")
+        self.assertEqual(ctx.exception.exit_code, 4)
+
+    def test_p0_5_printjob_read_send_dialog_has_no_blind_pixel_fallback(self):
+        """P0-5: read_send_dialog returns None toggles when OCR misses them instead of blind 1920x964 coords."""
+        fake_im = Image.new("RGB", (700, 692), (34, 36, 40))
+        with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, [])), \
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+             mock.patch.object(ocr_ui, "ocr_crop", return_value=[]):
+            st = printjob.read_send_dialog({"id": 1})
+        self.assertIsNone(st["timelapse"])
+        self.assertIsNone(st["bed_leveling"])
+        self.assertIsNone(st["toggle_xy"]["timelapse"])
+        self.assertIsNone(st["toggle_xy"]["bed_leveling"])
+        self.assertEqual(st["chip_xy"], [])
+
+    def test_p0_7_connection_icon_works_on_custom_and_unicode_printer_names(self):
+        """P0-7: Device.connection_icon anchors to selected_printer_box(), not hardcoded 'Bambu Lab'."""
+        for pname, lang, extra_chrome in (
+            ("Workshop P1S", "en", [("Status", (30.0, 65.0, 80.0, 80.0))]),
+            ("客厅P1S", "zh_CN", [("设备状态", (30.0, 65.0, 90.0, 80.0))]),
+        ):
+            with self.subTest(printer=pname, lang=lang):
+                im_on = Image.new("RGB", (320, 220), (32, 34, 38))
+                ImageDraw.Draw(im_on).rectangle((146, 94, 166, 108), fill=(51, 184, 100))
+                d = object.__new__(device.Device)
+                d._catalog = i18n.Catalog("Bambu Studio", lang, {"Status": "设备状态"} if lang == "zh_CN" else {})
+                d.im = im_on
+                d.words = extra_chrome + [(pname, (24.0, 92.0, 136.0, 110.0))]
+                self.assertEqual(d.selected_printer_name(), pname)
+                icon_on = d.connection_icon()
+                self.assertIsNotNone(icon_on)
+                self.assertTrue(icon_on["green"])
+                self.assertFalse(d.printer_offline())
+
+                # Offline orange icon right of custom name MUST trigger printer_offline() == True
+                im_off = Image.new("RGB", (320, 220), (32, 34, 38))
+                ImageDraw.Draw(im_off).rectangle((146, 94, 166, 108), fill=(235, 110, 30))
+                d.im = im_off
+                icon_off = d.connection_icon()
+                self.assertIsNotNone(icon_off)
+                self.assertFalse(icon_off["green"])
+                self.assertTrue(icon_off["orange"])
+                self.assertTrue(d.printer_offline())
+
+    def test_retina_native_im_used_by_ocr_crop_without_blur_downscale(self):
+        """Retina OCR fix: ocr_crop crops directly from im.info['native_im'] and maps boxes back to point-space."""
+        native = Image.new("RGB", (400, 200), (10, 20, 30))
+        point_im = native.resize((200, 100), Image.Resampling.LANCZOS)
+        point_im.info["native_im"] = native
+        point_im.info["retina_scale"] = 2.0
+
+        seen_sizes = []
+        def _fake_ocr(crop_im, scale=1, languages=None):
+            seen_sizes.append(crop_im.size)
+            # Hit covering central half of the crop
+            return [("OK", (crop_im.width * 0.25, crop_im.height * 0.25, crop_im.width * 0.75, crop_im.height * 0.75))]
+
+        with mock.patch.object(ocr_ui, "call_ocr", side_effect=_fake_ocr):
+            hits = ocr_ui.ocr_crop(point_im, (50, 20, 150, 70), scale=2)
+        # 100x50 point box on 2x native image -> crisp 200x100 native crop (zero downscale/re-upscale)
+        self.assertEqual(seen_sizes, [(200, 100)])
+        self.assertEqual(len(hits), 1)
+        t, (x0, y0, x1, y1) = hits[0]
+        self.assertEqual(t, "OK")
+        self.assertAlmostEqual(x0, 75.0, delta=0.5)
+        self.assertAlmostEqual(y0, 32.5, delta=0.5)
+        self.assertAlmostEqual(x1, 125.0, delta=0.5)
+        self.assertAlmostEqual(y1, 57.5, delta=0.5)
+
+    def test_synthetic_asar_parsing_bounds_and_multiple_resources_blocks(self):
+        """CI-portable .asar tests: valid multi-block resources, oversized json_size, and oversized asset rejection."""
+        def _make_asar(root_dir, meta_dict, payload_bytes, override_json_size=None):
+            asar_dir = os.path.join(root_dir, "Contents", "Resources")
+            os.makedirs(asar_dir, exist_ok=True)
+            meta_bytes = json.dumps(meta_dict).encode("utf-8")
+            jlen = len(meta_bytes)
+            pad = (4 - (jlen % 4)) % 4
+            hdr_pickle = 8 + jlen + pad
+            hdr = struct.pack("<IIII", 4, hdr_pickle, hdr_pickle - 4, override_json_size if override_json_size is not None else jlen)
+            with open(os.path.join(asar_dir, "app.asar"), "wb") as fh:
+                fh.write(hdr + meta_bytes + (b"\x00" * pad) + payload_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Valid .asar with a decoy `resources:{foo:1}` BEFORE the real i18next `resources:{...}`
+            js_src = (
+                'const decoy={resources:{foo:1}},'
+                'kSend="发送",'
+                'enT={"Send to print":"Send to print","Send":"Send"},'
+                'zhT={"Send to print":"发送打印","Send":kSend},'
+                'cfg={resources:{en:{translation:enT},zh:{translation:zhT}}};'
+            ).encode("utf-8")
+            app_ok = os.path.join(td, "OkConnect.app")
+            meta_ok = {"files": {".vite": {"files": {"renderer": {"files": {"main_window": {"files": {
+                "assets": {"files": {"index-abc123.js": {"offset": "0", "size": len(js_src)}}}
+            }}}}}}}}
+            _make_asar(app_ok, meta_ok, js_src)
+            bundles = i18n._load_connect_asar_bundles(app_path=app_ok)
+            self.assertEqual(bundles["en"]["Send"], "Send")
+            self.assertEqual(bundles["zh"]["Send"], "发送")
+            self.assertEqual(bundles["zh"]["Send to print"], "发送打印")
+
+            # 2) Oversized json_size (>16MB) rejected cleanly without OOM/read
+            app_bad_hdr = os.path.join(td, "BadHdr.app")
+            _make_asar(app_bad_hdr, {"files": {}}, b"", override_json_size=32 * 1024 * 1024)
+            self.assertEqual(i18n._load_connect_asar_bundles(app_path=app_bad_hdr), {})
+
+            # 3) Negative or oversized (>32MB) asset size rejected cleanly
+            app_bad_asset = os.path.join(td, "BadAsset.app")
+            meta_bad = {"files": {".vite": {"files": {"renderer": {"files": {"main_window": {"files": {
+                "assets": {"files": {"index-bad.js": {"offset": "0", "size": 64 * 1024 * 1024}}}
+            }}}}}}}}
+            _make_asar(app_bad_asset, meta_bad, b"x" * 16)
+            self.assertEqual(i18n._load_connect_asar_bundles(app_path=app_bad_asset), {})
+
+    def test_strip_accents_preserves_hangul_and_thai_and_suffix_re_tightening(self):
+        """Script safety: _strip_accents never corrupts Korean Hangul or Thai tones; suffix_re rejects 4-char CJK/Thai compounds."""
+        self.assertEqual(i18n._strip_accents("Gerät Contrôle Chuẩn bị"), "Gerat Controle Chuan bi")
+        self.assertEqual(i18n._strip_accents("장치"), "장치")
+        self.assertEqual(i18n._strip_accents("출력 작업 보내기"), "출력 작업 보내기")
+        self.assertEqual(i18n._strip_accents("ส่ง"), "ส่ง")
+        self.assertNotEqual(i18n._strip_accents("ส่ง"), "สง")
+        self.assertEqual(i18n._strip_accents("ใช่"), "ใช่")
+        self.assertNotEqual(i18n._strip_accents("ใช่"), "ใช")
+
+        cat_zh = i18n.Catalog("Bambu Studio", "zh_CN", {"Prepare": "准备", "Project": "项目", "Calibration": "校准"})
+        pat_prep = re.compile(cat_zh.suffix_re("Prepare"))
+        self.assertTrue(pat_prep.search("准备"))
+        self.assertTrue(pat_prep.search("②准备"))
+        self.assertFalse(pat_prep.search("重新准备"))
+        self.assertTrue(re.search(cat_zh.suffix_re("Project"), "目项目"))
+        self.assertTrue(re.search(cat_zh.suffix_re("Calibration"), "本校准"))
+
+        cat_th = i18n.Catalog("Bambu Studio", "th", {"Send": "ส่ง"})
+        pat_send_th = re.compile(cat_th.suffix_re("Send"))
+        self.assertTrue(pat_send_th.search("ส่ง"))
+        self.assertTrue(pat_send_th.search("①ส่ง"))
+        self.assertFalse(pat_send_th.search("รับส่ง"))
+
+    def test_m9_bambu_connect_upload_errors_open_modal_timeout_and_plate2_xml(self):
+        """M9 killer: localized upload errors, 120s still-open modal fail-closed, strict cloud start, and plate_num=2 XML patch."""
+        import zipfile
+
+        # 1) Localized upload error regex matches English + Chinese/German/Japanese/Korean/Thai errors
+        for msg in (
+            "Upload failed: network error",
+            "发送失败，请重试",
+            "Drucker offline",
+            "Verbindung Fehler",
+            "送信エラー",
+            "전송 실패",
+        ):
+            self.assertIsNotNone(bambu_connect._UPLOAD_ERROR_RE.search(msg), f"missed error text: {msg!r}")
+
+        # 2) stage_with_thumbnail(..., plate_num=2) patches plate 2 XML block, NOT plate 1
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "multi.gcode.3mf")
+            ms_xml = (
+                "<config>\n"
+                "  <plate>\n"
+                '    <metadata key="plater_id" value="1"/>\n'
+                '    <metadata key="thumbnail_file" value="Metadata/plate_1.png"/>\n'
+                "  </plate>\n"
+                "  <plate>\n"
+                '    <metadata key="plater_id" value="2"/>\n'
+                "  </plate>\n"
+                "</config>\n"
+            )
+            with zipfile.ZipFile(src, "w") as zf:
+                zf.writestr("Metadata/model_settings.config", ms_xml)
+                zf.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n")
+                zf.writestr("Metadata/plate_no_light_2.png", b"\x89PNG\r\n\x1a\n")
+                zf.writestr("Metadata/plate_2.gcode", b"; generated by OrcaSlicer\nG0 X0\n")
+            staged, sdir, _ = bambu_connect.stage_with_thumbnail(src, plate_num=2)
+            try:
+                with zipfile.ZipFile(staged, "r") as zf:
+                    self.assertIn("Metadata/plate_2.png", zf.namelist())
+                    patched = zf.read("Metadata/model_settings.config").decode("utf-8")
+                blocks = bambu_connect._PLATE_BLOCK_RE.findall(patched)
+                self.assertEqual(len(blocks), 2)
+                self.assertIn("Metadata/plate_1.png", blocks[0])
+                self.assertNotIn("Metadata/plate_2.png", blocks[0])
+                self.assertIn("Metadata/plate_2.png", blocks[1])
+            finally:
+                import shutil
+                shutil.rmtree(sdir, ignore_errors=True)
+
+        # 3) _confirm_cloud_started rejects unrelated concurrent job when layers is None
+        with mock.patch.object(bambu_connect.cloud, "read", return_value={
+            "state": "PREPARE", "subtask_name": "totally_other_job", "layer_num": 0, "total_layers": 50,
+        }), mock.patch.object(bambu_connect.time, "sleep"):
+            with self.assertRaises(bsapp.GuiError):
+                bambu_connect._confirm_cloud_started(
+                    "my_part", "Plate 1", None,
+                    {"state": "IDLE", "subtask_name": "old_job", "layer_num": 0, "total_layers": 0},
+                    timeout=0.05,
+                )
+
+        # 4) M9 killer: if Send modal stays open past 120s, send() MUST raise GuiError and NEVER call _confirm_cloud_started!
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "part.gcode.3mf")
+            with zipfile.ZipFile(src, "w") as zf:
+                zf.writestr("Metadata/plate_1.gcode", b"; generated by OrcaSlicer\n; total layer number: 10\nG0 X0\n")
+                zf.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n")
+                zf.writestr("Metadata/model_settings.config", '<config><plate><metadata key="plater_id" value="1"/><metadata key="thumbnail_file" value="Metadata/plate_1.png"/></plate></config>')
+
+            fake_im = Image.new("RGB", (1280, 800), (22, 25, 31))
+            t_clock = [1000.0]
+            def _fake_time():
+                t_clock[0] += 5.0
+                return t_clock[0]
+
+            # Sequence of OCR responses: dismiss_stale -> import modal -> preview ready -> send modal open -> stays open past 120s
+            ocr_seq = [
+                [],  # _dismiss_stale_modals
+                [("Import file", (400.0, 220.0, 520.0, 245.0)), ("Import Gcode 3MF", (620.0, 340.0, 790.0, 370.0))],
+                [("Print", (1100.0, 120.0, 1170.0, 150.0)), ("Bed type: High Temp", (920.0, 220.0, 1120.0, 245.0))],
+                [("Send to print", (300.0, 200.0, 440.0, 225.0)), ("Send", (880.0, 540.0, 940.0, 565.0))],
+                [("Send to print", (300.0, 200.0, 440.0, 225.0)), ("Send", (880.0, 540.0, 940.0, 565.0))],
+            ]
+            def _fake_ocr(_im, languages=None):
+                return ocr_seq.pop(0) if ocr_seq else [
+                    ("Send to print", (300.0, 200.0, 440.0, 225.0)), ("Send", (880.0, 540.0, 940.0, 565.0)),
+                ]
+
+            fake_state = {
+                "job": "part", "time": "10m", "weight_g": 4.2, "printer": "Bambu Labs P1S",
+                "printer_xy": (350.0, 260.0), "modal_box": (260.0, 170.0, 980.0, 610.0),
+                "mapping": ["A1"], "chip_xy": [(340.0, 360.0)],
+                "toggle_xy": {"timelapse": {"on": (450.0, 480.0), "off": (500.0, 480.0)},
+                              "bed_leveling": {"on": (780.0, 480.0), "off": (830.0, 480.0)}},
+                "timelapse": "off", "bed_leveling": "on",
+                "cancel_xy": (800.0, 550.0), "send_xy": (910.0, 550.0),
+            }
+            cat_en = i18n.Catalog("Bambu Connect", "en", {})
+            with mock.patch.object(bambu_connect, "is_available", return_value=True), \
+                 mock.patch.object(bambu_connect.cloud, "read", return_value={"state": "IDLE", "subtask_name": "", "layer_num": 0, "total_layers": 0}), \
+                 mock.patch.object(bambu_connect.i18n, "connect", return_value=cat_en), \
+                 mock.patch.object(bambu_connect.bsapp, "ensure_running", return_value=111), \
+                 mock.patch.object(bambu_connect.bsapp, "check_frame", return_value=222), \
+                 mock.patch.object(bambu_connect.bsapp, "Foreground"), \
+                 mock.patch.object(bambu_connect.bsapp, "click"), \
+                 mock.patch.object(bambu_connect.bsapp, "capture", return_value=fake_im), \
+                 mock.patch.object(bambu_connect.bsapp, "save_shot", return_value="/tmp/shot.png"), \
+                 mock.patch.object(bambu_connect.subprocess, "run"), \
+                 mock.patch.object(bambu_connect.screen_status, "ocr", side_effect=_fake_ocr), \
+                 mock.patch.object(bambu_connect, "read_send_modal", return_value=fake_state), \
+                 mock.patch.object(bambu_connect, "_confirm_cloud_started") as m_confirm, \
+                 mock.patch.object(bambu_connect.time, "sleep"), \
+                 mock.patch.object(bambu_connect.time, "time", side_effect=_fake_time):
+                with self.assertRaises(bsapp.GuiError) as ctx:
+                    bambu_connect.send(src, dry_run=False, printer_name="Bambu Labs P1S", printer_model="P1S")
+                self.assertIn("did not close", str(ctx.exception).lower())
+                m_confirm.assert_not_called()
 
 
 if __name__ == "__main__":

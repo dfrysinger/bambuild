@@ -2001,6 +2001,97 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertIn("active_bed_mm", region_block, "/api/slice/region must query hub.active_bed_mm()")
         self.assertIn("500_000", region_block, "/api/slice/region must clamp max_segs to <= 500_000")
 
+    def test_guard24_gui_ssot_invariants(self):
+        """Guard 24: No cross-module ocr_ui._* calls, no duplicate RGB green checks outside ocr_ui.py,
+        and single DEFAULT_CONNECT_APP string SSOT in gui/i18n.py."""
+        from gui import bambu_connect, i18n
+
+        self.assertIs(bambu_connect.DEFAULT_CONNECT_APP, i18n.DEFAULT_CONNECT_APP)
+
+        gui_dir = os.path.join(REPO_ROOT, "gui")
+        private_ocr_ui_hits = []
+        dup_green_hits = []
+        green_heuristic_re = re.compile(
+            r"\b[a-zA-Z_]\w*\[1\]\s*>\s*1[0-9]{2}\s+and\s+[a-zA-Z_]\w*\[(?:0|1|2)\]"
+        )
+
+        for fn in sorted(os.listdir(gui_dir)):
+            if not fn.endswith(".py") or fn == "ocr_ui.py":
+                continue
+            fpath = os.path.join(gui_dir, fn)
+            rel = f"gui/{fn}"
+            with open(fpath, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            tree = ast.parse(src, filename=rel)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "ocr_ui"
+                    and node.attr.startswith("_")
+                ):
+                    private_ocr_ui_hits.append(f"{rel}:{node.lineno}: ocr_ui.{node.attr}")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                if green_heuristic_re.search(line):
+                    dup_green_hits.append(f"{rel}:{lineno}: {line.strip()}")
+
+        self.assertEqual(
+            private_ocr_ui_hits,
+            [],
+            "Cross-module private ocr_ui._* attribute access forbidden in gui/:\n"
+            + "\n".join(private_ocr_ui_hits),
+        )
+        self.assertEqual(
+            dup_green_hits,
+            [],
+            "Duplicate hardcoded RGB green-accent heuristic outside gui/ocr_ui.py (use ocr_ui.is_green_accent):\n"
+            + "\n".join(dup_green_hits),
+        )
+
+        # Single DEFAULT_CONNECT_APP string literal definition in gui/i18n.py (docstrings excluded)
+        connect_literal_hits = []
+        for root_name in ("gui", "scripts", "bambu_core", "workspace", "cloud"):
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    if rel == "gui/i18n.py":
+                        continue
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        src = fh.read()
+                    tree = ast.parse(src, filename=rel)
+                    docstring_nodes = set()
+                    for n in ast.walk(tree):
+                        if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            if (
+                                n.body
+                                and isinstance(n.body[0], ast.Expr)
+                                and isinstance(n.body[0].value, ast.Constant)
+                                and isinstance(n.body[0].value.value, str)
+                            ):
+                                docstring_nodes.add(n.body[0].value)
+                    for node in ast.walk(tree):
+                        if (
+                            isinstance(node, ast.Constant)
+                            and isinstance(node.value, str)
+                            and node not in docstring_nodes
+                            and node.value == "/Applications/Bambu Connect.app"
+                        ):
+                            connect_literal_hits.append(f"{rel}:{node.lineno}")
+
+        self.assertEqual(
+            connect_literal_hits,
+            [],
+            "Duplicate '/Applications/Bambu Connect.app' literal outside gui/i18n.py:\n"
+            + "\n".join(connect_literal_hits),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
