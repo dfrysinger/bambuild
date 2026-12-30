@@ -188,6 +188,58 @@ def undo_stash_dir():
     return os.path.join(slice_disk_cache_dir(), "undo_stash")
 
 
+def prune_undo_stash(keep_paths=None, max_entries=16, max_bytes=800 * 1024 * 1024):
+    """Bound undo_stash/ by entry count and bytes while protecting live references."""
+    udir = undo_stash_dir()
+    if not os.path.isdir(udir):
+        return
+    keep = {os.path.abspath(p) for p in (keep_paths or ()) if p}
+    entries = []
+    total_bytes = 0
+    try:
+        for nm in os.listdir(udir):
+            if not nm.endswith(".gcode.3mf"):
+                continue
+            gp = os.path.join(udir, nm)
+            try:
+                st = os.stat(gp)
+            except OSError:
+                continue
+            entries.append((st.st_mtime_ns, st.st_size, os.path.abspath(gp)))
+            total_bytes += st.st_size
+    except OSError:
+        return
+    entries.sort(key=lambda x: x[0])  # oldest first
+    rem_count = len(entries)
+    for _, sz, gp in entries:
+        if rem_count <= max_entries and total_bytes <= max_bytes:
+            break
+        if gp in keep:
+            continue
+        try:
+            os.unlink(gp)
+            rem_count -= 1
+            total_bytes -= sz
+        except OSError:
+            pass
+
+
+def clear_undo_stash():
+    """Remove stale undo_stash/ files left over from a prior server process (no RAM refs survive restart)."""
+    udir = undo_stash_dir()
+    if not os.path.isdir(udir):
+        return
+    try:
+        for nm in os.listdir(udir):
+            if nm.endswith(".gcode.3mf") or nm.endswith(".tmp"):
+                try:
+                    os.unlink(os.path.join(udir, nm))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def _preserve_working_for_undo(gsrc, preserved_by_key=None):
     """Preserve a mutable working.3mf into undo_stash/ via O(1) hardlink (copy fallback on cross-FS).
 
@@ -321,6 +373,20 @@ def stash_plate_slices_for_undo_locked(hub, targets):
             "_slice_3d_cache": x.get("_slice_3d_cache"),
             "_slice_3d_ranges": x.get("_slice_3d_ranges"),
         })
+    if preserved_by_key:
+        keep_paths = set(preserved_by_key.values())
+        for pl in (hub.plates or ()):
+            p = pl.get("_cached_gcode_path")
+            if p:
+                keep_paths.add(p)
+        try:
+            with hub.orchestrator.lock:
+                for pkg in hub.orchestrator._slice_cache.values():
+                    if isinstance(pkg, dict) and pkg.get("file"):
+                        keep_paths.add(pkg["file"])
+        except Exception:
+            pass
+        prune_undo_stash(keep_paths=keep_paths)
 
 
 def restore_cached_slice_for_plate_locked(hub, x):

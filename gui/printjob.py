@@ -186,7 +186,7 @@ def _read_send_dialog_printer(im, words, cat):
     pm = _PRINTER_MODEL_RE.search(pr_text)
     if pm:
         return pm.group(1)
-    cleaned = pr_text.strip(" v∨>▾▼")
+    cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
     return cleaned or None
 
 

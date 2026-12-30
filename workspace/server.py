@@ -160,6 +160,7 @@ class WorkspaceHub:
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
         self.plates = []                    # Ordered list of Print Plate records
         self._select_seq = 0
+        slice_service.clear_undo_stash()
         self.clients = set()                # set of queue.Queue
         self.pending_captures = {}      # capture_id -> {"event": Event, "png": bytes|None}
         self.last_png = None

@@ -612,7 +612,7 @@ export function createPrintUI(ctx) {
         printersOverview = data.printers;
         if (drawerOpen && subView === 'printers' && !selectingPrinterId) renderDrawer();
         const anyPending = printersOverview.some((p) => p && p.status_pending);
-        if (drawerOpen && subView === 'printers' && anyPending && overviewRetryCount < 6) {
+        if (drawerOpen && subView === 'printers' && anyPending && overviewRetryCount < 15) {
           if (overviewRetryTimer) clearTimeout(overviewRetryTimer);
           overviewRetryCount += 1;
           overviewRetryTimer = setTimeout(() => {

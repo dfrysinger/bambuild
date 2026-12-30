@@ -1192,10 +1192,7 @@ class PlateWorkingSession:
         return "Textured PEI Plate"
 
     def _all_plate_nums(self, ms_root):
-        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
-        if plate_nums:
-            return plate_nums
-        found = set()
+        found = {int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)}
         try:
             with zipfile.ZipFile(self.working_path, "r") as zf:
                 for nm in zf.namelist():

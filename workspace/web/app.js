@@ -2977,6 +2977,10 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
     // Decoupled background catch-up: when switching plates from the Left Panel (nonBlocking or drawer open),
     // let the 3D canvas catch up independently while Left Panel stays 100% responsive!
     if ((nonBlocking || mobDrawer === 'left') && loadPrintFirst) {
+      if (supersededSseLoadCard) {
+        supersededSseLoadCard = false;
+        hideLoading();
+      }
       releaseSuppress();
       loadPrintWorld(st, plateKey, { showUi: false })
         .then(async (stillLatest) => {

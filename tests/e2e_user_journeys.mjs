@@ -48,7 +48,7 @@ if (VIDEO_DIR) {
   const realRepo = fs.realpathSync(REPO_ROOT);
   const realVideoDir = canonicalizePath(VIDEO_DIR);
   const rel = path.relative(realRepo, realVideoDir);
-  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+  if (rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))) {
     throw new Error(`VIDEO_DIR must be outside repository (${realRepo}); got ${realVideoDir}`);
   }
 }
