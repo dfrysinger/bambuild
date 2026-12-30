@@ -421,6 +421,14 @@ class Device:
         m = re.search(r"(-?\d+)\s*/\s*(-?\d+)", s)
         return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
+    def _read_temp_pair(self, region):
+        """Read `current / target` temperature pair, falling back to a 3x crop on low-contrast light-mode misses."""
+        cur, tgt = self._pair(self.text(region))
+        if cur is None and tgt is None and self.im is not None:
+            cw = ocr_ui.ocr_crop(self.im, region, scale=3, languages=("en-US",))
+            cur, tgt = self._pair(" ".join(t for t, _ in sorted(cw, key=lambda e: (e[1][1], e[1][0]))))
+        return cur, tgt
+
     def printer_offline(self):
         """True when the app does not have a live printer connection. Two signs, either is enough:
           - the orange "Failed to connect to the printer" banner above the device list;
@@ -489,8 +497,8 @@ class Device:
                     "note": "the app shows 'Failed to connect to the printer'"}
         cat = self._cat()
         g = self.geom()
-        noz, noz_t = self._pair(self.text(g["nozzle_region"]))
-        bed, bed_t = self._pair(self.text(g["bed_region"]))
+        noz, noz_t = self._read_temp_pair(g["nozzle_region"])
+        bed, bed_t = self._read_temp_pair(g["bed_region"])
         prog = self.text(g["progress_region"])
         layer_lbl = cat.pattern("Layer")
         layer = re.search(r"(?:%s)\s*[:：]?\s*(\d+)\s*/\s*(\d+)" % layer_lbl, prog, re.I)
