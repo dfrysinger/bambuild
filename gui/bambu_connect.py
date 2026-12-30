@@ -28,7 +28,7 @@ import zipfile
 from PIL import Image
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, ocr_ui, printjob, screen_status, slicer
+    from . import bsapp, cloud, device, evidence, i18n, ocr_ui, printjob, screen_status, slicer
 else:
     import bsapp
     import cloud
@@ -36,6 +36,7 @@ else:
         from gui import cloud
     import device
     import evidence
+    import i18n
     import ocr_ui
     import printjob
     import screen_status
@@ -152,23 +153,27 @@ def stage_with_thumbnail(src_path, plate_num=1):
     return dst, td, safe
 
 
-def _send_modal_box(words, im_size=None):
+def _send_modal_box(words, im_size=None, catalog=None):
     """Derive Bambu Connect's 'Send to print' modal bounding box dynamically from its OCR anchors."""
+    cat = catalog or i18n.connect()
+    hdr_re = cat.exact_re("Send to print")
+    send_re = cat.exact_re("Send")
+    cancel_re = cat.exact_re("Cancel")
     box = ocr_ui.derive_modal_box(
-        words, r"^Send to print$", r"^Send$",
+        words, hdr_re, send_re,
         im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
     )
     if box is not None:
         return box
     # Fallback 1: Cancel footer anchor (white-on-green Send can occasionally drop from full-frame OCR)
     box = ocr_ui.derive_modal_box(
-        words, r"^Send to print$", r"^Cancel$",
+        words, hdr_re, cancel_re,
         im_size=im_size, pad_left=35.0, pad_right=140.0, pad_top=30.0, pad_bottom=45.0,
     )
     if box is not None:
         return box
     # Fallback 2: anchor directly to the 'Send to print' header (never assume viewport center!)
-    hdr = ocr_ui.find_word(words, r"^Send to print$")
+    hdr = ocr_ui.find_word(words, hdr_re)
     if not hdr:
         return None
     x0 = max(0.0, hdr["box"][0] - 35.0)
@@ -178,13 +183,14 @@ def _send_modal_box(words, im_size=None):
     return (x0, y0, min(w_lim, x0 + 820.0), min(h_lim, y0 + 430.0))
 
 
-def _import_modal_box(words, im_size=None):
+def _import_modal_box(words, im_size=None, catalog=None):
     """Derive Bambu Connect's 'Import file' confirmation modal box dynamically from its OCR anchors."""
+    cat = catalog or i18n.connect()
     min_x = (im_size[0] * 0.10) if im_size else 180.0
     min_y = (im_size[1] * 0.14) if im_size else 150.0
     centered = [w for w in words if w[1][0] > min_x and w[1][1] > min_y]
     return ocr_ui.derive_modal_box(
-        centered, r"^Import file$", r"Import\s+Gcode\s+3MF",
+        centered, cat.exact_re("Import file"), cat.pattern("Import Gcode 3MF"),
         im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
     )
 
@@ -200,12 +206,14 @@ def _find_connect_popup_slot(im, slot, modal_box=None):
     return ocr_ui.find_popup_slot(im, slot, region=pop_region, scales=(2, 1, 3), a1_step_x=82.0)
 
 
-def read_send_modal(im, words=None):
+def read_send_modal(im, words=None, catalog=None):
     """Parse Bambu Connect's 'Send to print' modal state via anchor-relative Vision OCR."""
+    cat = catalog or i18n.connect()
+    vlangs = cat.vision_languages
     if words is None:
-        words = screen_status.ocr(im)
+        words = screen_status.ocr(im, languages=vlangs)
 
-    mbox = _send_modal_box(words, im_size=(im.width, im.height))
+    mbox = _send_modal_box(words, im_size=(im.width, im.height), catalog=cat)
     if mbox is None:
         # Fallback to centered viewport proportions if footer anchor wasn't read yet
         mbox = (im.width * 0.28, im.height * 0.30, im.width * 0.72, im.height * 0.74)
@@ -214,25 +222,38 @@ def read_send_modal(im, words=None):
 
     # Printer selector sits in the upper-left band of the modal (below title, above filament strip).
     # Prefer full-image OCR words first (preserves page orientation) before falling back to cropped OCR.
+    hdr_pat = re.compile(cat.pattern("Send to print"), re.I)
     pr_region = (mx0 + mw * 0.02, my0 + mh * 0.14, mx0 + mw * 0.55, my0 + mh * 0.34)
     pr_words = [
         (t, b) for t, b in words
         if pr_region[0] <= ocr_ui.box_center(b)[0] <= pr_region[2]
         and pr_region[1] <= ocr_ui.box_center(b)[1] <= pr_region[3]
-        and not re.search(r"Send\s+to\s+print", t, re.I)
+        and not hdr_pat.search(t)
     ]
     if not pr_words:
         pr_words = [
-            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=1)
-            if not re.search(r"Send\s+to\s+print", t, re.I)
+            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=1, languages=vlangs)
+            if not hdr_pat.search(t)
         ]
     if not pr_words:
         pr_words = [
-            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2)
-            if not re.search(r"Send\s+to\s+print", t, re.I)
+            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2, languages=vlangs)
+            if not hdr_pat.search(t)
         ]
     pr_text = " ".join(t.strip() for t, _ in pr_words)
     pm = ocr_ui.PRINTER_MODEL_RE.search(pr_text)
+    # In CJK/non-English Vision modes, ASCII model codes like "P1S" can misread ("Pis");
+    # re-read the printer box with en-US when no canonical model matched.
+    if not pm and not cat.is_english:
+        en_pr_words = [
+            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2, languages=("en-US",))
+            if not hdr_pat.search(t)
+        ]
+        en_pm = ocr_ui.PRINTER_MODEL_RE.search(" ".join(t.strip() for t, _ in en_pr_words))
+        if en_pm:
+            pm = en_pm
+            pr_words = en_pr_words
+            pr_text = " ".join(t.strip() for t, _ in pr_words)
     printer_name = pm.group(1) if pm else (pr_text.strip(" v∨>") or None)
     if pr_words:
         px0 = min(b[0] for _, b in pr_words)
@@ -251,24 +272,36 @@ def read_send_modal(im, words=None):
 
     # Print Options toggles sit in the lower-middle band of the modal
     opt_region = (mx0, my0 + mh * 0.55, mx1, my0 + mh * 0.86)
-    tl_info = ocr_ui.find_binary_toggle(im, words, r"Timelapse", region=opt_region, x_max=mx0 + mw * 0.52, sibling_dx=38.0)
-    bl_info = ocr_ui.find_binary_toggle(im, words, r"Bed\s+level", region=opt_region, x_max=mx1, sibling_dx=38.0)
+    on_re = cat.pattern("On")
+    off_re = cat.pattern("Off")
+    tl_info = ocr_ui.find_binary_toggle(
+        im, words, cat.pattern("Timelapse"), region=opt_region, x_max=mx0 + mw * 0.52,
+        sibling_dx=38.0, on_re=on_re, off_re=off_re, languages=vlangs,
+    )
+    bl_info = ocr_ui.find_binary_toggle(
+        im, words, cat.pattern("Bed leveling", "Bed level"), region=opt_region, x_max=mx1,
+        sibling_dx=38.0, on_re=on_re, off_re=off_re, languages=vlangs,
+    )
 
     # Footer Cancel and Send buttons in the bottom-right quadrant of the modal
     footer_region = (mx0 + mw * 0.50, my0 + mh * 0.72, mx1, my1)
-    cancel_btn = ocr_ui.find_word(words, r"^Cancel$", region=footer_region)
-    send_btn = ocr_ui.find_word(words, r"^Send$", region=footer_region)
+    cancel_re = cat.exact_re("Cancel")
+    send_re = cat.exact_re("Send")
+    cancel_btn = ocr_ui.find_word(words, cancel_re, region=footer_region)
+    send_btn = ocr_ui.find_word(words, send_re, region=footer_region)
     if not cancel_btn or not send_btn:
-        ftr_words = ocr_ui.ocr_crop(im, footer_region, scale=2)
+        ftr_words = ocr_ui.ocr_crop(im, footer_region, scale=2, languages=vlangs)
         if not cancel_btn:
-            cancel_btn = ocr_ui.find_word(ftr_words, r"^Cancel$", region=footer_region)
+            cancel_btn = ocr_ui.find_word(ftr_words, cancel_re, region=footer_region)
         if not send_btn:
-            send_btn = ocr_ui.find_word(ftr_words, r"^Send$", region=footer_region)
+            send_btn = ocr_ui.find_word(ftr_words, send_re, region=footer_region)
 
     # Right-hand metadata card (visible outside modal on preview screen)
     full_txt = " ".join(t for t, _ in words)
-    tm = re.search(r"Time:\s*(\d+[dhms](?:\s*\d+[dhms])*)", full_txt)
-    wm = re.search(r"Weight:\s*(\d+(?:\.\d+)?)\s*g", full_txt)
+    time_lbl = cat.pattern("Time")
+    weight_lbl = cat.pattern("Weight")
+    tm = re.search(r"(?:%s)\s*[:：]\s*(\d+[dhms](?:\s*\d+[dhms])*)" % time_lbl, full_txt, re.I)
+    wm = re.search(r"(?:%s)\s*[:：]\s*(\d+(?:\.\d+)?)\s*g" % weight_lbl, full_txt, re.I)
     # Imported filename sits centered in the preview toolbar (above the modal)
     title_words = [
         t.strip() for t, b in words
@@ -296,14 +329,15 @@ def read_send_modal(im, words=None):
     }
 
 
-def _dismiss_stale_modals(pid, wid):
+def _dismiss_stale_modals(pid, wid, catalog=None):
     """If an old 'Import file' or 'Send to print' modal is open in Bambu Connect, click Cancel."""
+    cat = catalog or i18n.connect()
     im = bsapp.capture(wid)
-    words = screen_status.ocr(im)
-    mbox = _send_modal_box(words, (im.width, im.height)) or _import_modal_box(words, (im.width, im.height))
+    words = screen_status.ocr(im, languages=cat.vision_languages)
+    mbox = _send_modal_box(words, (im.width, im.height), catalog=cat) or _import_modal_box(words, (im.width, im.height), catalog=cat)
     if not mbox:
         return
-    cancel = ocr_ui.find_word(words, r"^Cancel$", region=mbox)
+    cancel = ocr_ui.find_word(words, cat.exact_re("Cancel"), region=mbox)
     if cancel:
         with bsapp.Foreground(pid):
             time.sleep(0.2)
@@ -373,17 +407,20 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         out["before"] = before
 
     app_p = connect_app_path()
+    cat = i18n.connect(app_path=app_p)
+    cat.require_vision_support()
+    vlangs = cat.vision_languages
     try:
         pid = bsapp.ensure_running(app_path=app_p)
         wid = bsapp.check_frame(pid, app_path=app_p)
-        _dismiss_stale_modals(pid, wid)
+        _dismiss_stale_modals(pid, wid, catalog=cat)
 
         # 1. Trigger official bambu-connect://import-file handoff
         uri = "bambu-connect://import-file?" + urllib.parse.urlencode(
             {"path": staged_path, "name": display_name, "version": "1.0.0"},
             quote_via=urllib.parse.quote,
         )
-        evidence.step("opening OrcaSlicer .gcode.3mf in Bambu Connect", name=display_name, plate=eff_plate)
+        evidence.step("opening OrcaSlicer .gcode.3mf in Bambu Connect", name=display_name, plate=eff_plate, lang=cat.lang)
         subprocess.run(["/usr/bin/open", "-g", uri], check=True, timeout=15)
 
         # 2. Wait for "Import file" confirmation modal and click "Import Gcode 3MF"
@@ -392,10 +429,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         while time.time() < end:
             time.sleep(0.7)
             im = bsapp.capture(wid)
-            words = screen_status.ocr(im)
-            imbox = _import_modal_box(words, (im.width, im.height))
+            words = screen_status.ocr(im, languages=vlangs)
+            imbox = _import_modal_box(words, (im.width, im.height), catalog=cat)
             if imbox:
-                import_btn = ocr_ui.find_word(words, r"Import\s+Gcode\s+3MF", region=imbox)
+                import_btn = ocr_ui.find_word(words, cat.pattern("Import Gcode 3MF"), region=imbox)
                 if import_btn:
                     break
         if not import_btn:
@@ -410,22 +447,25 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         print_btn = None
         preview_time = None
         preview_weight_g = None
+        time_lbl = cat.pattern("Time")
+        weight_lbl = cat.pattern("Weight")
+        bed_type_re = r"(?:%s)\s*[:：]" % cat.pattern("Bed type")
         end = time.time() + timeout
         while time.time() < end:
             time.sleep(1.0)
             im = bsapp.capture(wid)
-            words = screen_status.ocr(im)
-            if _import_modal_box(words, (im.width, im.height)):
+            words = screen_status.ocr(im, languages=vlangs)
+            if _import_modal_box(words, (im.width, im.height), catalog=cat):
                 continue
             top_right = (im.width * 0.78, im.height * 0.10, im.width, im.height * 0.30)
             meta_card = (im.width * 0.65, im.height * 0.18, im.width, im.height * 0.55)
-            cand = ocr_ui.find_word(words, r"^Print$", region=top_right)
-            meta_ok = bool(ocr_ui.find_word(words, r"Bed\s+type:", region=meta_card))
+            cand = ocr_ui.find_word(words, cat.exact_re("Print"), region=top_right)
+            meta_ok = bool(ocr_ui.find_word(words, bed_type_re, region=meta_card))
             if cand and meta_ok:
                 print_btn = cand
                 full_txt = " ".join(t for t, _ in words)
-                tm = re.search(r"Time:\s*(\d+[dhms](?:\s*\d+[dhms])*)", full_txt)
-                wm = re.search(r"Weight:\s*(\d+(?:\.\d+)?)\s*g", full_txt)
+                tm = re.search(r"(?:%s)\s*[:：]\s*(\d+[dhms](?:\s*\d+[dhms])*)" % time_lbl, full_txt, re.I)
+                wm = re.search(r"(?:%s)\s*[:：]\s*(\d+(?:\.\d+)?)\s*g" % weight_lbl, full_txt, re.I)
                 preview_time = tm.group(1).strip() if tm else None
                 preview_weight_g = float(wm.group(1)) if wm else None
                 break
@@ -444,8 +484,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             while time.time() < end_m:
                 time.sleep(0.8)
                 im = bsapp.capture(wid)
-                words = screen_status.ocr(im)
-                if _send_modal_box(words, (im.width, im.height)):
+                words = screen_status.ocr(im, languages=vlangs)
+                if _send_modal_box(words, (im.width, im.height), catalog=cat):
                     modal_im, modal_words = im, words
                     break
             if modal_im is None:
@@ -454,8 +494,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
             time.sleep(1.0)
             modal_im = bsapp.capture(wid)
-            modal_words = screen_status.ocr(modal_im)
-            state = read_send_modal(modal_im, modal_words)
+            modal_words = screen_status.ocr(modal_im, languages=vlangs)
+            state = read_send_modal(modal_im, modal_words, catalog=cat)
 
             # Verify target printer (open dropdown via OCR-anchored printer_xy if mismatched)
             if printer_name and state.get("printer") and not device.printer_names_match(
@@ -467,7 +507,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 dd_im = bsapp.capture(wid)
                 mx0, my0, mx1, my1 = state["modal_box"]
                 mw = mx1 - mx0
-                dd_words = ocr_ui.ocr_crop(dd_im, (mx0, py + 15, mx0 + mw * 0.55, min(dd_im.height, py + 360)), scale=2)
+                dd_words = ocr_ui.ocr_crop(dd_im, (mx0, py + 15, mx0 + mw * 0.55, min(dd_im.height, py + 360)), scale=2, languages=vlangs)
                 picked = None
                 for t, b in dd_words:
                     if device.printer_names_match(printer_name, t, expected_model=printer_model):
@@ -477,8 +517,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     bsapp.click(picked[0], picked[1], pid=pid)
                     time.sleep(1.0)
                     modal_im = bsapp.capture(wid)
-                    modal_words = screen_status.ocr(modal_im)
-                    state = read_send_modal(modal_im, modal_words)
+                    modal_words = screen_status.ocr(modal_im, languages=vlangs)
+                    state = read_send_modal(modal_im, modal_words, catalog=cat)
             if printer_name and state.get("printer") and not device.printer_names_match(
                 printer_name, state["printer"], expected_model=printer_model
             ):
@@ -521,8 +561,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 bsapp.click(slot_xy[0], slot_xy[1], pid=pid)
                 time.sleep(0.7)
                 modal_im = bsapp.capture(wid)
-                modal_words = screen_status.ocr(modal_im)
-                state = read_send_modal(modal_im, modal_words)
+                modal_words = screen_status.ocr(modal_im, languages=vlangs)
+                state = read_send_modal(modal_im, modal_words, catalog=cat)
 
             # Apply Timelapse & Bed leveling toggles
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
@@ -533,8 +573,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     time.sleep(0.5)
 
             modal_im = bsapp.capture(wid)
-            modal_words = screen_status.ocr(modal_im)
-            state = read_send_modal(modal_im, modal_words)
+            modal_words = screen_status.ocr(modal_im, languages=vlangs)
+            state = read_send_modal(modal_im, modal_words, catalog=cat)
             if not state.get("time") and preview_time:
                 state["time"] = preview_time
             if state.get("weight_g") is None and preview_weight_g is not None:
@@ -579,7 +619,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 bsapp.click(*state["cancel_xy"], pid=pid)
                 time.sleep(0.8)
                 chk_im = bsapp.capture(wid)
-                if _send_modal_box(screen_status.ocr(chk_im), (chk_im.width, chk_im.height)):
+                if _send_modal_box(screen_status.ocr(chk_im, languages=vlangs), (chk_im.width, chk_im.height), catalog=cat):
                     raise bsapp.GuiError("could not close Bambu Connect Send modal after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
@@ -593,8 +633,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         while time.time() < end_s:
             time.sleep(1.5)
             im = bsapp.capture(wid)
-            words = screen_status.ocr(im)
-            if not _send_modal_box(words, (im.width, im.height)):
+            words = screen_status.ocr(im, languages=vlangs)
+            if not _send_modal_box(words, (im.width, im.height), catalog=cat):
                 break
             txt = " ".join(t for t, _ in words)
             err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|offline)[^.]*", txt, re.I)

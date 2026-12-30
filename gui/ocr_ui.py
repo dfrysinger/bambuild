@@ -11,6 +11,7 @@ import colorsys
 import os
 import re
 import sys
+import unicodedata
 
 from PIL import Image
 
@@ -64,15 +65,18 @@ def normalize_slot_label(slot):
         )
 
 
-def _call_ocr(im, scale=1):
+def _call_ocr(im, scale=1, languages=None):
     """Invoke `screen_status.ocr`, falling back cleanly if a test monkeypatched a 1-arg lambda."""
     try:
-        return screen_status.ocr(im, scale=scale)
+        return screen_status.ocr(im, scale=scale, languages=languages)
     except TypeError:
-        return screen_status.ocr(im)
+        try:
+            return screen_status.ocr(im, scale=scale)
+        except TypeError:
+            return screen_status.ocr(im)
 
 
-def ocr_crop(im, box, scale=2):
+def ocr_crop(im, box, scale=2, languages=None):
     """Crop `box = (x0, y0, x1, y1)` from `im`, upscale once by `scale`, and map hits back to `im` coords."""
     x0, y0, x1, y1 = [int(round(v)) for v in box]
     x0, y0 = max(0, x0), max(0, y0)
@@ -86,10 +90,15 @@ def ocr_crop(im, box, scale=2):
             Image.Resampling.LANCZOS,
         )
     out = []
-    for t, b in _call_ocr(crop, scale=1):
+    for t, b in _call_ocr(crop, scale=1, languages=languages):
         div = float(scale) if (scale and scale > 1) else 1.0
         out.append((t, (x0 + b[0] / div, y0 + b[1] / div, x0 + b[2] / div, y0 + b[3] / div)))
     return out
+
+
+def _strip_combining(text):
+    """Strip Unicode combining marks (Latin accents, Japanese dakuten/handakuten) via NFKD."""
+    return "".join(ch for ch in unicodedata.normalize("NFKD", str(text or "")) if not unicodedata.combining(ch))
 
 
 def find_all_words(words, pattern, region=None):
@@ -98,7 +107,7 @@ def find_all_words(words, pattern, region=None):
     out = []
     for t, b in words or ():
         txt = t.strip()
-        if not rx.search(txt):
+        if not (rx.search(txt) or rx.search(_strip_combining(txt))):
             continue
         cx, cy = box_center(b)
         if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
@@ -156,18 +165,21 @@ def binary_toggle_state(im, coords, rx=22, ry=13):
     return "on" if green_score_around(im, coords["on"], rx=rx, ry=ry) > green_score_around(im, coords["off"], rx=rx, ry=ry) else "off"
 
 
-def _extract_on_off(word_list, x_min, x_max, cy, y_tol=26.0):
+def _extract_on_off(word_list, x_min, x_max, cy, y_tol=26.0, on_re=r"On", off_re=r"Off"):
     ons, offs = [], []
+    on_pat = re.compile(r"^(?:%s)$" % on_re, re.I)
+    off_pat = re.compile(r"^(?:%s)$" % off_re, re.I)
+    merged_pat = re.compile(r"^(?:%s)\s*(?:%s)$" % (on_re, off_re), re.I)
     for t, b in word_list or ():
         cx, my = box_center(b)
         if not (x_min <= cx <= x_max and abs(my - cy) <= y_tol):
             continue
         ts = t.strip()
-        if re.fullmatch(r"On", ts, re.I):
+        if on_pat.fullmatch(ts):
             ons.append((cx, my))
-        elif re.fullmatch(r"Off", ts, re.I):
+        elif off_pat.fullmatch(ts):
             offs.append((cx, my))
-        elif re.fullmatch(r"On\s+Off", ts, re.I):
+        elif merged_pat.fullmatch(ts):
             w_box = b[2] - b[0]
             ons.append((b[0] + w_box * 0.22, my))
             offs.append((b[0] + w_box * 0.78, my))
@@ -176,9 +188,11 @@ def _extract_on_off(word_list, x_min, x_max, cy, y_tol=26.0):
     return ons, offs
 
 
-def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=38.0, fallback=None):
+def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=38.0, fallback=None,
+                       on_re=r"On", off_re=r"Off", languages=None):
     """Locate On/Off centers to the right of `label_re`, preferring full-image OCR words first.
 
+    Supports localized On/Off labels via `on_re`/`off_re` (e.g. An/Aus, 打开/关闭, オン/オフ).
     Checking full-image `words` first avoids both extra Vision calls and upside-down orientation
     hallucinations on tiny isolated horizontal crops; falls back to cropped upscaled OCR only
     when one or both sides were missed (e.g. dim green text on dark mode).
@@ -187,7 +201,7 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     lbl = find_word(words, label_re, region=region)
     if not lbl and region is not None:
         # If the option label itself dropped from full-frame OCR, re-OCR the option band at native 1x
-        band_words = ocr_crop(im, region, scale=1)
+        band_words = ocr_crop(im, region, scale=1, languages=languages)
         lbl = find_word(band_words, label_re, region=region)
         if lbl:
             words = list(words or ()) + band_words
@@ -199,11 +213,11 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     x_min = lbl["box"][2] + 4.0
     right_bound = float(x_max) if x_max is not None else (float(region[2]) if region else float(im.width))
 
-    ons, offs = _extract_on_off(words, x_min, right_bound, cy)
+    ons, offs = _extract_on_off(words, x_min, right_bound, cy, on_re=on_re, off_re=off_re)
     if not (ons and offs):
         for sc in (1, 2):
-            crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=sc)
-            c_ons, c_offs = _extract_on_off(crop_words, x_min, right_bound, cy)
+            crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=sc, languages=languages)
+            c_ons, c_offs = _extract_on_off(crop_words, x_min, right_bound, cy, on_re=on_re, off_re=off_re)
             if not ons:
                 ons = c_ons
             if not offs:
@@ -264,22 +278,29 @@ def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0):
 def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_px=30.0, full_words=None):
     """Extract ordered `[(slot_label, (cx, cy)), ...]` from a filament strip region.
 
-    Merges hits across full-image `full_words` (full orientation context) and cropped single-pass
-    OCR passes, keeping the highest-coverage deduplicated set so wrapped multi-row strips and
-    chevron-glued labels (e.g. 'A3V', 'A4Y', 'A1~') never drop a chip.
+    Prioritizes `en-US` cropped single-pass OCR hits (most accurate for ASCII slot tags
+    `A1..D4`/`HT1..HT8`/`Ext`, especially when `full_words` came from a CJK/non-English
+    full-window Vision pass), then merges `full_words` to fill in any missed chip positions.
     """
-    merged_words = list(full_words or ())
-    best = _chips_from_words(merged_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px) if merged_words else []
+    crop_words = []
+    best = []
     for sc in scales:
-        crop_w = ocr_crop(im, region, scale=sc)
+        crop_w = ocr_crop(im, region, scale=sc, languages=("en-US",))
         cand = _chips_from_words(crop_w, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
         if len(cand) > len(best):
             best = cand
         if crop_w:
-            merged_words.extend(crop_w)
-            union = _chips_from_words(merged_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
+            crop_words.extend(crop_w)
+            union = _chips_from_words(crop_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
             if len(union) > len(best):
                 best = union
+    if full_words:
+        # Append full_words AFTER crop_words so en-US crop readings win deduplication over CJK full-frame reads
+        union_all = _chips_from_words(
+            crop_words + list(full_words), region, row_bucket_px=row_bucket_px, dedup_px=dedup_px,
+        )
+        if len(union_all) > len(best):
+            best = union_all
     return best
 
 
@@ -292,7 +313,7 @@ def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
         pat = re.compile(r"^\s*%s\s*$" % re.escape(want), re.I)
     box = region or (0, 0, im.width, im.height)
     for sc in scales:
-        for t, b in ocr_crop(im, box, scale=sc):
+        for t, b in ocr_crop(im, box, scale=sc, languages=("en-US",)):
             raw = t.strip()
             cleaned = re.sub(r"^[^A-Za-z]+|[^A-Za-z0-9]+$", "", raw)
             if pat.fullmatch(raw) or pat.fullmatch(cleaned):

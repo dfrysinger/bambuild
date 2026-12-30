@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 
 try:
     import Quartz
@@ -24,13 +25,14 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 if __package__:
-    from . import bsapp, cloud, evidence, screen_status, tabs
+    from . import bsapp, cloud, evidence, i18n, screen_status, tabs
 else:
     import bsapp
     import cloud
     if not hasattr(cloud, "read"):
         from gui import cloud
     import evidence
+    import i18n
     import tabs
     import screen_status
 
@@ -83,12 +85,18 @@ def printer_names_match(expected_name, observed_name, expected_model=None):
 
 class Device:
     def __init__(self):
+        self._catalog = i18n.studio()
+        self._catalog.require_vision_support()
         self.pid = bsapp.ensure_running()
         self.wid = bsapp.check_frame(self.pid)
         self.dismiss_startup_dialogs()
         self.close_strays()
         self.im = None
         self.words = []
+
+    def _cat(self):
+        cat = getattr(self, "_catalog", None)
+        return cat if cat is not None else i18n.studio()
 
     def close_strays(self):
         """Close leftover modal dialogs. wx hides some dialogs when the app loses focus, but they stay modal and
@@ -117,7 +125,7 @@ class Device:
     def dismiss_popover(self):
         """Close a live popover the way a person does: a click on empty panel space (the Control header row, left
         of the header). Escape and a title-bar click do not close them. Call while the app is in front."""
-        ctl = self.need(r"^Control$", what="the Control header")
+        ctl = self.need(self._cat().exact_re("Control"), what="the Control header")
         bsapp.click(ctl["x"] - 200, ctl["y"])
         time.sleep(0.8)
 
@@ -163,7 +171,7 @@ class Device:
     # ------------------------------------------------------------- capture and anchors
     def refresh(self):
         self.im = bsapp.capture(self.wid)
-        self.words = screen_status.ocr(self.im)
+        self.words = screen_status.ocr(self.im, languages=self._cat().vision_languages)
         screen_status.cache_set(self.im, self.words)
         return self.im
 
@@ -174,7 +182,14 @@ class Device:
             cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
             if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
                 continue
-            if (t.strip() == pattern) if exact else re.search(pattern, t):
+            if exact:
+                matched = t.strip() == pattern
+            else:
+                matched = bool(re.search(pattern, t, re.I))
+                if not matched:
+                    plain = "".join(ch for ch in unicodedata.normalize("NFKD", t) if not unicodedata.combining(ch))
+                    matched = bool(re.search(pattern, plain, re.I))
+            if matched:
                 hits.append((cy, cx, t, (x0, y0, x1, y1)))
         if not hits:
             return None
@@ -198,22 +213,25 @@ class Device:
 
     # ------------------------------------------------------------- navigation
     def dismiss_startup_dialogs(self):
+        cat = self._cat()
+        cfg_titles = set(cat.dialog_titles("Configuration update"))
+        rst_titles = set(cat.dialog_titles("Restore", prefix="Bambu Studio - "))
         names = {w["name"]: w for w in self.all_windows()}
-        with_fg = [n for n in ("Configuration update", "Bambu Studio - Restore") if n in names]
-        if not with_fg:
+        targets = [t for group in (cfg_titles, rst_titles) for t in group if t in names]
+        if not targets:
             return
         with bsapp.Foreground(self.pid):
-            for n in ("Configuration update", "Bambu Studio - Restore"):   # top one first
+            for n in targets:   # top one first
                 w = next((x for x in self.all_windows() if x["name"] == n), None)
                 if not w:
                     continue
-                if n == "Configuration update":     # OK: install Bambu's preset update so it stops asking
-                    xy = self._find_in_window(w, r"^OK$", (w["w"] - 123, w["h"] - 47),
+                if n in cfg_titles:                 # OK: install Bambu's preset update so it stops asking
+                    xy = self._find_in_window(w, cat.exact_re("OK"), (w["w"] - 123, w["h"] - 47),
                                               region=(0, w["h"] * 0.6, w["w"], w["h"]),
                                               what="Configuration update OK", allow_fallback=True)
                     bsapp.click(*xy, origin=(w["x"], w["y"]))
                 else:                               # Cancel: do not replace the open project
-                    xy = self._find_in_window(w, r"^Cancel$", (w["w"] - 62, w["h"] - 22),
+                    xy = self._find_in_window(w, cat.exact_re("Cancel"), (w["w"] - 62, w["h"] - 22),
                                               region=(0, w["h"] * 0.6, w["w"], w["h"]),
                                               what="Restore Cancel", allow_fallback=True)
                     bsapp.click(*xy, origin=(w["x"], w["y"]))
@@ -229,10 +247,11 @@ class Device:
         return out
 
     def dialog(self, name, timeout=5.0):
+        want = {name} if isinstance(name, str) else set(name or ())
         end = time.time() + timeout
         while time.time() < end:
             for w in self.all_windows():
-                if w["name"] == name:
+                if w["name"] in want:
                     return w
             time.sleep(0.15)
         return None
@@ -253,10 +272,12 @@ class Device:
         the whole panel still renders, so without this every action "worked" against nothing (13:31, 2026-12-17:
         light/temp/unload/load dry runs passed, ams-get returned data, camera saved a stale frame). Only pure
         observers (the status poller, camera-stop) pass need_printer=False."""
+        cat = self._cat()
+        cat.require_vision_support()
         tabs.ensure(self, "Device")
         if not self.control_header():
-            status = self.find(r"^Status$", (0, 100, 220, 300))
-            evidence.expect(status is not None, "the Device tab's left menu shows Status", expected="Status",
+            status = self.find(cat.exact_re("Status"), (0, 100, 220, 300))
+            evidence.expect(status is not None, "the Device tab's left menu shows Status", expected=cat.text("Status"),
                             observed=status["text"] if status else "not found", im=self.im, box=(0, 100, 220, 300), exit_code=3)
             with bsapp.Foreground(self.pid):
                 time.sleep(0.2)
@@ -281,18 +302,20 @@ class Device:
         hdr = self.control_header()
         ctl_box = self.control_region()
         evidence.expect(hdr is not None, "Device > Status shows its Control panel header",
-                        expected="Control", observed="%s at (%d, %d)" % (hdr["text"], hdr["x"], hdr["y"]) if hdr
+                        expected=cat.text("Control"), observed="%s at (%d, %d)" % (hdr["text"], hdr["x"], hdr["y"]) if hdr
                         else "not found", im=self.im, box=ctl_box, exit_code=3,
-                        consts={"Device.control_region": ctl_box})
+                        consts={"Device.control_region": ctl_box, "lang": cat.lang})
         return self
 
     # ------------------------------------------------------------- geometry
     # Anchors, chosen to belong to what they locate (2026-12-17, both themes, ±2 px across captures):
-    #   "Control" header             -> the control column; Lamp label = header + LAMP_FROM_CONTROL
+    #   "Control" header left edge   -> the control column; Lamp label = left_edge + LAMP_FROM_CONTROL_LEFT
+    #                                   (left-edge anchoring is invariant to header width across languages!)
     #   "Lamp" label itself          -> cross-check when OCR reads it (it often doesn't in light mode)
     #   "Printing Progress" header   -> the job panel
     CONTROL_REGION = (1300, 75, 1500, 120)
     LAMP_FROM_CONTROL = (80, 293)
+    LAMP_FROM_CONTROL_LEFT = (105, 293)
     ANCHOR_AGREE_PX = 12
 
     def control_region(self):
@@ -302,30 +325,33 @@ class Device:
         return (int(self.im.width * 0.40), 70, int(self.im.width * 0.92), 130)
 
     def control_header(self):
-        return self.find(r"^Control$", self.control_region())
+        return self.find(self._cat().exact_re("Control"), self.control_region())
 
     def lamp_label(self):
-        """The Lamp label's centre: from the Control header, confirmed by the Lamp label when it is read."""
+        """The Lamp label's centre: from the Control header left edge, confirmed by the Lamp label when read."""
+        cat = self._cat()
         ctl = self.control_header()
         if not ctl:
             return None
-        x, y = ctl["x"] + self.LAMP_FROM_CONTROL[0], ctl["y"] + self.LAMP_FROM_CONTROL[1]
-        seen = self.find(r"(^|\s)Lamp$", (x - 60, y - 30, x + 60, y + 30))
+        x = ctl["box"][0] + self.LAMP_FROM_CONTROL_LEFT[0]
+        y = ctl["y"] + self.LAMP_FROM_CONTROL_LEFT[1]
+        seen = self.find(cat.suffix_re("Lamp"), (x - 60, y - 30, x + 60, y + 30))
         if seen:
             off = max(abs(seen["x"] - x), abs(seen["y"] - y))
             evidence.expect(off <= self.ANCHOR_AGREE_PX, "Lamp label sits where the Control header predicts",
                             expected=(round(x), round(y)), observed=(round(seen["x"]), round(seen["y"])),
                             im=self.im, box=seen["box"], exit_code=3,
-                            consts={"Device.LAMP_FROM_CONTROL": self.LAMP_FROM_CONTROL})
+                            consts={"Device.LAMP_FROM_CONTROL_LEFT": self.LAMP_FROM_CONTROL_LEFT})
             return seen
-        evidence.step("Lamp label not read; placed from the Control header", control=(ctl["x"], ctl["y"]))
+        evidence.step("Lamp label not read; placed from the Control header", control=(ctl["box"][0], ctl["y"]))
         return {"x": x, "y": y, "text": "Lamp (from Control)", "box": (x - 20, y - 8, x + 20, y + 8)}
 
     def geom(self):
+        cat = self._cat()
         lamp = self.lamp_label()
         if not lamp:
-            lamp = self.need(r"^Control$", self.control_region(), what="the Control panel header")
-        prog = self.need(r"Printing Progress", what="the Printing Progress header")
+            lamp = self.need(cat.exact_re("Control"), self.control_region(), what="the Control panel header")
+        prog = self.need(cat.pattern("Printing Progress"), what="the Printing Progress header")
         lx, ly = lamp["x"], lamp["y"]
         bar_y = int(prog["y"] + 99)
         # Theme-independent (light mode broke "max(p) > 150" at 11:41 on 2026-12-17: the whole light panel is
@@ -392,7 +418,7 @@ class Device:
           - the connection icon right of the printer's name is not green (orange when lost).
         The icon matters because in cloud mode the app flips back to a stale "connected" view of a powered-off
         printer with no banner (13:33 on 2026-12-17: plug off 3.5 min, panel showed 27 C and Finished)."""
-        if self.find(r"Failed to connect to the printer", (0, 60, 240, 110)) is not None:
+        if self.find(self._cat().pattern("Failed to connect to the printer"), (0, 60, 260, 120)) is not None:
             return True
         icon = self.connection_icon()
         return icon is not None and not icon["green"]
@@ -452,14 +478,17 @@ class Device:
                     "temperatures": {"nozzle": None, "nozzle_target": None, "bed": None, "bed_target": None},
                     "speed_pct": None, "chamber_light": None, "ams": None,
                     "note": "the app shows 'Failed to connect to the printer'"}
+        cat = self._cat()
         g = self.geom()
         noz, noz_t = self._pair(self.text(g["nozzle_region"]))
         bed, bed_t = self._pair(self.text(g["bed_region"]))
         prog = self.text(g["progress_region"])
-        layer = re.search(r"Layer:\s*(\d+)\s*/\s*(\d+)", prog)
+        layer_lbl = cat.pattern("Layer")
+        layer = re.search(r"(?:%s)\s*[:：]?\s*(\d+)\s*/\s*(\d+)" % layer_lbl, prog, re.I)
         pct = re.search(r"(\d+)\s*%", prog)
         remain = re.search(r"-\s*(?:(\d+)\s*h)?\s*(\d+)\s*min", prog)
-        finish = re.search(r"Estimated finish time:\s*([\d:]+)", prog)
+        fin_lbl = cat.pattern("Estimated finish time: ", "Estimated finish time")
+        finish = re.search(r"(?:%s)\s*[:：]?\s*([\d:]+)" % fin_lbl, prog, re.I)
         sp = re.search(r"(\d+)\s*%", self.text(g["speed_region"]))
         x0, y0, x1, y1 = g["progress_region"]
         job = ""
@@ -526,8 +555,9 @@ class Device:
         return ordered
 
     def read_ams(self):
+        cat = self._cat()
         slots = []
-        ar = self.find(r"Auto-refill")
+        ar = self.find(cat.pattern("Auto-refill"))
         if not ar:
             return {"humidity_pct": None, "slots": []}
         discovered = self._discover_ams_badges(ar)
@@ -573,7 +603,7 @@ class Device:
             # the feeding slot has a green outline: ~30 green px on its left edge (x = centre-27), others 0
             edge = [self.im.getpixel((sx_i - 27, y))[:3] for y in range(sy_i - 30, sy_i + 30, 2)]
             active = sum(1 for p in edge if p[1] > 140 and p[1] > p[0] + 50 and p[1] > p[2] + 40) >= 10
-            is_empty_ocr = label.lower() == "empty"
+            is_empty_ocr = bool(re.fullmatch(cat.exact_re("Empty"), label.strip(), re.I))
             exists = (not is_empty_ocr) and (label not in ("", "?") or icon_px >= 6)
             slots.append({"id": i, "slot": slot_lbl, "label": label, "exists": exists,
                           "colour": "%02X%02X%02X" % col[:3], "xy": (sx, sy), "active": active})
@@ -746,7 +776,8 @@ class Device:
             pop = self.popup()
             if not pop:
                 raise bsapp.GuiError("speed slider did not open", exit_code=3)
-            sp_xy = self._find_in_window(pop, r"(^|\b)(%s|%d%%)(\b|$)" % (level, pct), (px, 40),
+            sp_lbl = self._cat().pattern(level.capitalize())
+            sp_xy = self._find_in_window(pop, r"(^|\b)(%s|%d%%)(\b|$)" % (sp_lbl, pct), (px, 40),
                                          what="speed %s" % level, allow_fallback=True)
             bsapp.click(*sp_xy, origin=(pop["x"], pop["y"]))
             time.sleep(0.4)
@@ -824,13 +855,14 @@ class Device:
             return {"changed": False, "state": "idle", "cloud_verified": use_cloud}
         if dry_run:
             return {"dry_run": True, "state": st, "would_click": g["stop"], "then": "Cancel print > Yes"}
+        cat = self._cat()
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(*g["stop"])
-            d = self.dialog("Cancel print")
+            d = self.dialog(cat.dialog_titles("Cancel print"))
             if not d:
                 raise bsapp.GuiError("stop confirmation did not appear", exit_code=3)
-            yes_xy = self._find_in_window(d, r"^Yes$", (d["w"] - 92, d["h"] - 32),
+            yes_xy = self._find_in_window(d, cat.exact_re("Yes"), (d["w"] - 92, d["h"] - 32),
                                           what="Cancel print Yes", allow_fallback=False)
             bsapp.click(*yes_xy, origin=(d["x"], d["y"]))
             time.sleep(0.5)
@@ -863,7 +895,7 @@ class Device:
 
     def _filament_cycle(self, button, done, timeout, cloud_done=None, cloud_desc=None):
         use_cloud = cloud.read() is not None
-        b = self.need(r"^%s$" % button, what="the %s button" % button)
+        b = self.need(self._cat().exact_re(button), what="the %s button" % button)
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(b["x"], b["y"])
@@ -930,7 +962,7 @@ class Device:
         return {"changed": False, "loaded": False, "note": "no slot had Unload enabled (hotend empty?)"}
 
     def _button_enabled(self, label):
-        b = self.find(r"^%s$" % label)
+        b = self.find(self._cat().exact_re(label))
         if not b:
             return False
         # Theme-independent (the app follows macOS light/dark, which switches at sunrise/sunset): an enabled
@@ -1094,7 +1126,8 @@ class Device:
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(s["xy"][0], s["xy"][1] + 21)
-        w = self.dialog("Materials Setting")
+        titles = self._cat().dialog_titles("Materials Setting", "", "AMS Materials Setting")
+        w = self.dialog(titles)
         if not w:
             raise bsapp.GuiError("Materials Setting did not open for %s" % slot_label, exit_code=3,
                                  shot=bsapp.save_shot(bsapp.capture(self.wid), "matdlg"))
@@ -1103,7 +1136,7 @@ class Device:
 
     def _read_slot_dialog(self, w):
         im = bsapp.capture(w["id"])
-        words = screen_status.ocr(im)
+        words = screen_status.ocr(im, languages=self._cat().vision_languages)
 
         def within(box):
             return " ".join(t for t, b in sorted(words, key=lambda e: e[1][0])
@@ -1120,7 +1153,7 @@ class Device:
             im = bsapp.capture(w["id"])
             if im is not None:
                 hits = []
-                for t, (x0, y0, x1, y1) in screen_status.ocr(im):
+                for t, (x0, y0, x1, y1) in screen_status.ocr(im, languages=self._cat().vision_languages):
                     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                     if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
                         continue
@@ -1144,14 +1177,16 @@ class Device:
         return fallback
 
     def _close_dialog(self, w, button="close"):
-        pat = r"^Confirm$" if button == "confirm" else r"^Close$"
+        cat = self._cat()
+        pat = cat.exact_re("Confirm") if button == "confirm" else cat.exact_re("Close")
         xy = self._find_in_window(w, pat, self.MAT[button], region=(0, w["h"] * 0.75, w["w"], w["h"]),
                                   what="Materials Setting %s" % button, allow_fallback=(button != "confirm"))
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*xy, origin=(w["x"], w["y"]))
+        titles = cat.dialog_titles("Materials Setting", "", "AMS Materials Setting")
         end = time.time() + 6
-        while time.time() < end and self.dialog("Materials Setting", 0.2):
+        while time.time() < end and self.dialog(titles, 0.2):
             time.sleep(0.3)
 
     def ams_get(self, slot):
@@ -1169,21 +1204,22 @@ class Device:
             from . import ax
         else:
             import ax
+        cat = self._cat()
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*self.MAT["arrow"], origin=(w["x"], w["y"]))
-            pk = self.dialog("Select Filament")
+            pk = self.dialog(cat.dialog_titles("Select Filament"))
             if not pk:
                 raise bsapp.GuiError("filament picker did not open", exit_code=3)
             time.sleep(0.6)
-            ax.raise_window(self.pid, "Select Filament")      # it opens behind Materials Setting
+            ax.raise_window(self.pid, pk["name"])            # it opens behind Materials Setting
             time.sleep(0.4)
             bsapp.click(241, 50, origin=(pk["x"], pk["y"]))     # System presets tab
             time.sleep(0.8)
 
             def locate(pattern, x0, x1):
                 im = bsapp.capture(pk["id"])
-                for t, b in screen_status.ocr(im):
+                for t, b in screen_status.ocr(im, languages=cat.vision_languages):
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if x0 <= cx <= x1 and t.strip().lower() == pattern.lower():
                         return cx, cy
@@ -1204,14 +1240,14 @@ class Device:
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
                 time.sleep(0.4)
             if not p:
-                cancel_xy = self._find_in_window(pk, r"^Cancel$", (436, 532),
+                cancel_xy = self._find_in_window(pk, cat.exact_re("Cancel"), (436, 532),
                                                  region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
                                                  what="Select Filament Cancel", allow_fallback=True)
                 bsapp.click(*cancel_xy, origin=(pk["x"], pk["y"]))
                 raise bsapp.GuiError("preset %r not found under %s" % (preset, vendor), exit_code=4)
             bsapp.click(p[0], p[1], origin=(pk["x"], pk["y"]))
             time.sleep(0.4)
-            ok_xy = self._find_in_window(pk, r"^Confirm$", (326, 532),
+            ok_xy = self._find_in_window(pk, cat.exact_re("Confirm"), (326, 532),
                                          region=(0, pk["h"] * 0.75, pk["w"], pk["h"]),
                                          what="Select Filament Confirm", allow_fallback=False)
             bsapp.click(*ok_xy, origin=(pk["x"], pk["y"]))

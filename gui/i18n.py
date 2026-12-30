@@ -1,0 +1,544 @@
+"""Dynamic internationalization (i18n) SSOT for Bambu Studio and Bambu Connect GUI automation.
+
+Zero hardcoded language allowlists:
+  - Bambu Studio: dynamically discovers every `<app>/Contents/Resources/i18n/<lang>/BambuStudio.mo`
+    compiled gettext catalog (all 23 bundled today + any new languages added in future releases)
+    and reads the user's active language from `BambuStudio.conf`.
+  - Bambu Connect: dynamically discovers every language in `app.asar`'s i18next `resources` map
+    (`en`, `zh`, and any future languages Bambu adds) and extracts their exact translation strings.
+  - Apple Vision OCR: dynamically queries `VNRecognizeTextRequest.supportedRecognitionLanguages`
+    at runtime, resolving `[vision_lang, "en-US"]` automatically (with Latin-script fallback for
+    Latin locales not listed by Vision, and fail-closed diagnostics for unsupported non-Latin
+    scripts).
+"""
+import gettext
+import json
+import os
+import re
+import struct
+import subprocess
+import threading
+import unicodedata
+
+if __package__:
+    from . import bsapp
+else:
+    import bsapp
+
+try:
+    import Vision
+except ImportError:
+    Vision = None
+
+DEFAULT_STUDIO_CONF = os.path.expanduser("~/Library/Application Support/BambuStudio/BambuStudio.conf")
+DEFAULT_CONNECT_APP = "/Applications/Bambu Connect.app"
+DEFAULT_CONNECT_DATA = os.path.expanduser("~/Library/Application Support/Bambu Connect")
+
+_LANG_OVERRIDE = threading.local()
+_MO_CACHE = {}           # mo_path -> (mtime, dict[str, str])
+_ASAR_CACHE = {}         # asar_path -> (mtime, dict[str, dict[str, str]])
+_VISION_SUPPORTED = None # cached tuple[str, ...] from VNRecognizeTextRequest
+
+
+class LangOverride:
+    """Thread-local language override for offline & live multi-language QA testing."""
+
+    def __init__(self, lang, app="all"):
+        self.lang = lang
+        self.app = app
+        self._prev = None
+
+    def __enter__(self):
+        cur = dict(getattr(_LANG_OVERRIDE, "values", None) or {})
+        self._prev = dict(cur)
+        if self.app == "all":
+            cur["studio"] = self.lang
+            cur["connect"] = self.lang
+        else:
+            cur[self.app] = self.lang
+        _LANG_OVERRIDE.values = cur
+        return self
+
+    def __exit__(self, *exc):
+        _LANG_OVERRIDE.values = self._prev
+        return False
+
+
+def _norm_locale(code):
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(code or "").strip()).strip("_")
+
+
+def _match_locale(requested, available):
+    """Resolve `requested` (e.g. 'de_DE', 'zh-Hans', 'en_GB') against `available` catalog codes."""
+    avail = list(available or ())
+    if not avail:
+        return "en"
+    by_lower = {_norm_locale(a).lower(): a for a in avail}
+    req = _norm_locale(requested).lower()
+    if not req:
+        return by_lower.get("en", "en")
+    if req in by_lower:
+        return by_lower[req]
+    # Chinese script aliases
+    if req in ("zh_hans", "zh_sg", "zh_chs", "zh"):
+        for cand in ("zh_cn", "zh_hans", "zh"):
+            if cand in by_lower:
+                return by_lower[cand]
+    if req in ("zh_hant", "zh_hk", "zh_mo", "zh_cht"):
+        for cand in ("zh_tw", "zh_hant", "zh_hk", "zh"):
+            if cand in by_lower:
+                return by_lower[cand]
+    # Primary subtag match (e.g. de_de -> de, ja_jp -> ja, pt_pt -> pt_br)
+    primary = req.split("_", 1)[0]
+    if primary in by_lower:
+        return by_lower[primary]
+    for k, orig in by_lower.items():
+        if k.split("_", 1)[0] == primary:
+            return orig
+    return by_lower.get("en", "en")
+
+
+# ------------------------------------------------------------------ Apple Vision languages
+def supported_vision_languages():
+    """Return macOS Apple Vision's live supported recognition languages (dynamically queried)."""
+    global _VISION_SUPPORTED
+    if _VISION_SUPPORTED is not None:
+        return _VISION_SUPPORTED
+    if Vision is None:
+        _VISION_SUPPORTED = ("en-US",)
+        return _VISION_SUPPORTED
+    try:
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        langs = req.supportedRecognitionLanguagesAndReturnError_(None)[0]
+        _VISION_SUPPORTED = tuple(str(x) for x in (langs or ())) or ("en-US",)
+    except Exception:
+        _VISION_SUPPORTED = ("en-US",)
+    return _VISION_SUPPORTED
+
+
+def _is_latin_catalog(strings):
+    """Heuristic check whether a locale's translated strings are predominantly Latin script."""
+    letters = 0
+    latin = 0
+    for s in strings:
+        for ch in str(s or ""):
+            if ch.isalpha():
+                letters += 1
+                if "LATIN" in unicodedata.name(ch, ""):
+                    latin += 1
+    return letters == 0 or (latin / float(letters)) >= 0.70
+
+
+def resolve_vision_support(lang, sample_strings=(), vision_supported=None):
+    """Map any locale code to macOS Vision recognition languages dynamically.
+
+    Returns `{lang, vision_langs, supported, exact_match, script_fallback}`.
+    """
+    sup = tuple(vision_supported) if vision_supported is not None else supported_vision_languages()
+    sup_by_lower = {s.lower(): s for s in sup}
+    norm = _norm_locale(lang).lower()
+    bcp = norm.replace("_", "-")
+    primary = norm.split("_", 1)[0] if norm else "en"
+
+    if not primary or primary == "en":
+        return {"lang": lang or "en", "vision_langs": ("en-US",), "supported": True,
+                "exact_match": True, "script_fallback": False}
+
+    matched = None
+    # Chinese script mapping (Bambu uses zh_CN / zh_TW; Apple Vision uses zh-Hans / zh-Hant)
+    if primary == "zh":
+        want = "zh-hant" if any(t in norm for t in ("tw", "hk", "mo", "hant", "cht")) else "zh-hans"
+        matched = sup_by_lower.get(want)
+    if matched is None and bcp in sup_by_lower:
+        matched = sup_by_lower[bcp]
+    if matched is None:
+        for s in sup:
+            if s.lower().split("-", 1)[0] == primary:
+                matched = s
+                break
+
+    if matched is not None:
+        langs = (matched,) if matched == "en-US" else (matched, "en-US")
+        return {"lang": lang, "vision_langs": langs, "supported": True,
+                "exact_match": True, "script_fallback": False}
+
+    # Not listed directly by Vision: if the catalog uses Latin script (e.g. Hungarian 'hu'),
+    # Vision's Latin recognizers read it reliably; non-Latin scripts (e.g. Greek 'el') fail closed.
+    if _is_latin_catalog(sample_strings):
+        fallback_langs = ["en-US"]
+        if "de-DE" in sup:
+            fallback_langs.append("de-DE")
+        return {"lang": lang, "vision_langs": tuple(fallback_langs), "supported": True,
+                "exact_match": False, "script_fallback": True}
+
+    return {"lang": lang, "vision_langs": ("en-US",), "supported": False,
+            "exact_match": False, "script_fallback": False}
+
+
+# ------------------------------------------------------------------ Bambu Studio .mo discovery
+def studio_i18n_dir(app_path=None):
+    ap = os.path.abspath(os.path.expanduser(app_path or bsapp.APP_PATH))
+    return os.path.join(ap, "Contents", "Resources", "i18n")
+
+
+def studio_available_languages(app_path=None):
+    """Discover every language with a compiled `BambuStudio.mo` inside `BambuStudio.app`."""
+    root = studio_i18n_dir(app_path=app_path)
+    if not os.path.isdir(root):
+        return ["en"]
+    langs = []
+    try:
+        for entry in sorted(os.listdir(root)):
+            if os.path.isfile(os.path.join(root, entry, "BambuStudio.mo")):
+                langs.append(entry)
+    except OSError:
+        return ["en"]
+    return langs or ["en"]
+
+
+def _load_mo(mo_path):
+    """Load a gettext `.mo` file into a `{msgid: translated}` dict, cached by mtime."""
+    if not mo_path or not os.path.isfile(mo_path):
+        return {}
+    try:
+        mt = os.path.getmtime(mo_path)
+    except OSError:
+        return {}
+    cached = _MO_CACHE.get(mo_path)
+    if cached and cached[0] == mt:
+        return cached[1]
+    out = {}
+    try:
+        with open(mo_path, "rb") as fh:
+            tr = gettext.GNUTranslations(fh)
+        for k, v in tr._catalog.items():
+            if not v:
+                continue
+            if isinstance(k, str) and k:
+                out[k] = v
+                if "\x04" in k:
+                    plain = k.split("\x04", 1)[1]
+                    out.setdefault(plain, v)
+            elif isinstance(k, tuple) and len(k) == 2 and isinstance(k[1], str) and k[1]:
+                out.setdefault(k[1], v)
+    except Exception:
+        out = {}
+    _MO_CACHE[mo_path] = (mt, out)
+    return out
+
+
+def studio_configured_language(conf_path=None):
+    """Read Bambu Studio's configured UI language (override -> env -> BambuStudio.conf -> 'en')."""
+    ov = (getattr(_LANG_OVERRIDE, "values", None) or {}).get("studio")
+    if ov:
+        return str(ov)
+    env_lang = os.environ.get("BSGUI_LANG")
+    if env_lang:
+        return str(env_lang).strip()
+    cp = os.path.expanduser(conf_path or os.environ.get("BSGUI_STUDIO_CONF") or DEFAULT_STUDIO_CONF)
+    if os.path.isfile(cp):
+        try:
+            with open(cp, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            lang = ((data.get("app") or {}).get("language") or data.get("language") or "").strip()
+            if lang:
+                return lang
+        except Exception:
+            pass
+    return "en"
+
+
+# ------------------------------------------------------------------ Bambu Connect app.asar discovery
+def _extract_js_object(src, brace_start):
+    """Return slice `{...}` starting at `brace_start`, respecting quoted JS strings."""
+    if brace_start < 0 or brace_start >= len(src) or src[brace_start] != "{":
+        return ""
+    depth = 0
+    in_str = None
+    esc = False
+    for i in range(brace_start, len(src)):
+        ch = src[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return src[brace_start:i + 1]
+    return ""
+
+
+def _parse_js_translation_object(obj_src, consts):
+    """Parse a minified JS `{key:"val", "key 2":constVar}` translation object into a Python dict."""
+    out = {}
+    if not obj_src:
+        return out
+    pat = re.compile(
+        r'[,{]\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([A-Za-z_$][\w$]*))\s*:\s*'
+        r'(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([A-Za-z_$][\w$]*))'
+    )
+    for m in pat.finditer(obj_src):
+        key = m.group(1) if m.group(1) is not None else m.group(2)
+        if not key:
+            continue
+        if m.group(3) is not None:
+            raw_val = m.group(3)
+            try:
+                val = json.loads('"' + raw_val + '"')
+            except Exception:
+                val = raw_val
+        else:
+            val = consts.get(m.group(4))
+        if isinstance(val, str) and val:
+            out[key] = val
+    return out
+
+
+def _load_connect_asar_bundles(app_path=None):
+    """Dynamically discover and extract every i18next language bundle inside Bambu Connect's `app.asar`."""
+    ap = os.path.abspath(os.path.expanduser(
+        app_path or os.environ.get("BAM_BAMBU_CONNECT_APP") or DEFAULT_CONNECT_APP
+    ))
+    asar = os.path.join(ap, "Contents", "Resources", "app.asar")
+    if not os.path.isfile(asar):
+        return {}
+    try:
+        mt = os.path.getmtime(asar)
+    except OSError:
+        return {}
+    cached = _ASAR_CACHE.get(asar)
+    if cached and cached[0] == mt:
+        return cached[1]
+
+    bundles = {}
+    try:
+        with open(asar, "rb") as fh:
+            hdr = fh.read(16)
+            if len(hdr) < 16:
+                return {}
+            hdr_pickle = struct.unpack("<I", hdr[4:8])[0]
+            _, json_size = struct.unpack("<II", hdr[8:16])
+            meta = json.loads(fh.read(json_size).decode("utf-8"))
+            data_start = 8 + hdr_pickle
+            cur = meta
+            for part in (".vite", "renderer", "main_window", "assets"):
+                cur = (cur.get("files") or {}).get(part) or {}
+            assets = cur.get("files") or {}
+            for fn, info in assets.items():
+                if not (fn.startswith("index-") and fn.endswith(".js")):
+                    continue
+                fh.seek(data_start + int(info["offset"]))
+                txt = fh.read(int(info["size"])).decode("utf-8", errors="ignore")
+                res_m = re.search(r"resources\s*:\s*\{", txt)
+                if not res_m:
+                    continue
+                res_obj = _extract_js_object(txt, res_m.end() - 1)
+                lang_vars = re.findall(
+                    r'(?:["\']?([A-Za-z]{2}(?:[-_][A-Za-z0-9]+)?)["\']?)\s*:\s*\{\s*translation\s*:\s*([A-Za-z_$][\w$]*)\s*\}',
+                    res_obj,
+                )
+                if not lang_vars:
+                    continue
+                consts = {}
+                for cm in re.finditer(r'(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*"([^"\\]*(?:\\.[^"\\]*)*)"', txt):
+                    try:
+                        consts[cm.group(1)] = json.loads('"' + cm.group(2) + '"')
+                    except Exception:
+                        consts[cm.group(1)] = cm.group(2)
+                for lang_code, var_name in lang_vars:
+                    vm = re.search(r'(?:^|[,;\s])' + re.escape(var_name) + r'\s*=\s*\{', txt)
+                    if not vm:
+                        continue
+                    obj_src = _extract_js_object(txt, vm.end() - 1)
+                    bundles[lang_code] = _parse_js_translation_object(obj_src, consts)
+                if bundles:
+                    break
+    except Exception:
+        bundles = {}
+
+    _ASAR_CACHE[asar] = (mt, bundles)
+    return bundles
+
+
+def connect_available_languages(app_path=None):
+    bundles = _load_connect_asar_bundles(app_path=app_path)
+    return sorted(bundles.keys()) or ["en"]
+
+
+def _macos_preferred_language():
+    try:
+        r = subprocess.run(
+            ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+            capture_output=True, text=True, timeout=2,
+        )
+        m = re.search(r'"?([A-Za-z]{2}(?:[-_][A-Za-z0-9]+)*)"?', r.stdout or "")
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "en"
+
+
+def _connect_localstorage_language(data_dir=None):
+    """Best-effort read of Bambu Connect's persisted UI language from Chromium Local Storage."""
+    ldb_dir = os.path.join(os.path.expanduser(data_dir or DEFAULT_CONNECT_DATA), "Local Storage", "leveldb")
+    if not os.path.isdir(ldb_dir):
+        return None
+    try:
+        files = sorted(
+            (os.path.join(ldb_dir, f) for f in os.listdir(ldb_dir) if f.endswith((".log", ".ldb"))),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        )
+        for fp in files[:6]:
+            with open(fp, "rb") as fh:
+                raw = fh.read(256 * 1024)
+            for pat in (
+                rb'i18nextLng[^\x20-\x7e]{0,8}([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)',
+                rb'"language"\s*:\s*"([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)"',
+            ):
+                hits = re.findall(pat, raw)
+                if hits:
+                    return hits[-1].decode("ascii", errors="ignore")
+    except Exception:
+        pass
+    return None
+
+
+def connect_configured_language(data_dir=None):
+    ov = (getattr(_LANG_OVERRIDE, "values", None) or {}).get("connect")
+    if ov:
+        return str(ov)
+    for env_k in ("BSGUI_CONNECT_LANG", "BSGUI_LANG"):
+        val = os.environ.get(env_k)
+        if val:
+            return str(val).strip()
+    ls_lang = _connect_localstorage_language(data_dir=data_dir)
+    if ls_lang:
+        return ls_lang
+    return _macos_preferred_language()
+
+
+# ------------------------------------------------------------------ Catalog SSOT
+def _flex_escape(text):
+    """Regex-escape `text`, turning internal whitespace runs into `\\s+` for OCR tolerance."""
+    parts = re.split(r"\s+", str(text or "").strip())
+    return r"\s+".join(re.escape(p) for p in parts if p)
+
+
+def _strip_accents(text):
+    nfkd = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+class Catalog:
+    """Active-locale UI translation catalog with bilingual (active + English) pattern builders."""
+
+    def __init__(self, app, lang, mapping, vision_info=None):
+        self.app = app
+        self.lang = lang or "en"
+        self._map = dict(mapping or {})
+        sample = [self._map.get(k, "") for k in ("Device", "Control", "Send", "Cancel", "Send to print", "Print")]
+        self.vision_info = vision_info or resolve_vision_support(self.lang, sample_strings=sample)
+        self.vision_languages = tuple(self.vision_info["vision_langs"])
+
+    @property
+    def is_english(self):
+        return _norm_locale(self.lang).lower().split("_", 1)[0] == "en"
+
+    def require_vision_support(self):
+        """Fail closed with a clear message if the active locale's script isn't supported by macOS Vision."""
+        if not self.vision_info.get("supported"):
+            raise bsapp.GuiError(
+                "%s UI language %r uses a script not supported by macOS Vision OCR on this Mac "
+                "(supported Vision languages: %s); switch %s to a supported language such as English"
+                % (self.app, self.lang, ", ".join(supported_vision_languages()[:12]) + "...", self.app),
+                exit_code=3,
+            )
+
+    def text(self, msgid):
+        """Return translated string for `msgid` in this locale, falling back to `msgid`."""
+        val = self._map.get(msgid)
+        return val if val else msgid
+
+    def variants(self, msgid, *extras):
+        """Return deduplicated candidate strings `[translated, english, *extras]`."""
+        raw = [self.text(msgid), msgid] + list(extras)
+        out = []
+        seen = set()
+        for item in raw:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            key = s.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(s)
+            # Vision OCR on low-contrast UI fills (e.g. white-on-green tabs) occasionally drops Latin
+            # diacritics (Gerät -> Gerat, Contrôle -> Controle), so always include the accent-stripped form.
+            plain = _strip_accents(s)
+            if plain and plain.lower() not in seen:
+                seen.add(plain.lower())
+                out.append(plain)
+        return out
+
+    def pattern(self, msgid, *extras):
+        """Unanchored alternation regex matching active locale or English fallback."""
+        parts = [_flex_escape(v) for v in self.variants(msgid, *extras)]
+        return "(?:" + "|".join(parts) + ")" if parts else re.escape(str(msgid))
+
+    def exact_re(self, msgid, *extras):
+        """Full-token regex `^(?:...)$` matching active locale or English fallback."""
+        return "^" + self.pattern(msgid, *extras) + "$"
+
+    def suffix_re(self, msgid, *extras):
+        """Suffix regex `(?:^|\\s)(?:...)$` tolerating a leading icon glyph OCR'd before the word."""
+        return r"(?:^|\s)" + self.pattern(msgid, *extras) + "$"
+
+    def dialog_titles(self, msgid, prefix="", *extras):
+        """Candidate window/dialog titles (localized first, then English fallback)."""
+        out = []
+        seen = set()
+        for v in self.variants(msgid, *extras):
+            title = f"{prefix}{v}" if prefix else v
+            if title not in seen:
+                seen.add(title)
+                out.append(title)
+        return out
+
+
+def studio(app_path=None, conf_path=None, lang=None):
+    """Return the active Bambu Studio `Catalog` (auto-discovered from installed `.mo` files)."""
+    avail = studio_available_languages(app_path=app_path)
+    raw = lang if lang is not None else studio_configured_language(conf_path=conf_path)
+    resolved = _match_locale(raw, avail)
+    mapping = {}
+    if _norm_locale(resolved).lower().split("_", 1)[0] != "en":
+        mo = os.path.join(studio_i18n_dir(app_path=app_path), resolved, "BambuStudio.mo")
+        mapping = _load_mo(mo)
+    return Catalog("Bambu Studio", resolved, mapping)
+
+
+def connect(app_path=None, data_dir=None, lang=None):
+    """Return the active Bambu Connect `Catalog` (auto-discovered from installed `app.asar`)."""
+    bundles = _load_connect_asar_bundles(app_path=app_path)
+    avail = sorted(bundles.keys()) or ["en"]
+    raw = lang if lang is not None else connect_configured_language(data_dir=data_dir)
+    resolved = _match_locale(raw, avail)
+    mapping = bundles.get(resolved) or {}
+    return Catalog("Bambu Connect", resolved, mapping)
+
+
+def active_vision_languages(app="studio"):
+    """Return Vision recognition languages for the active `studio` or `connect` locale."""
+    cat = connect() if app == "connect" else studio()
+    return cat.vision_languages

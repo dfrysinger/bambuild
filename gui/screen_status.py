@@ -17,11 +17,24 @@ _LOOKALIKE = str.maketrans({"А": "A", "В": "B", "Е": "E", "З": "3", "К": "K
                             "о": "o", "р": "p", "с": "c", "х": "x", "Ο": "O", "Α": "A"})
 
 
-def ocr(im, scale=2):
+def _default_languages():
+    try:
+        if __package__:
+            from . import i18n
+        else:
+            import i18n
+        return list(i18n.active_vision_languages("studio"))
+    except Exception:
+        return ["en-US"]
+
+
+def ocr(im, scale=2, languages=None):
     """Return [(text, (x0, y0, x1, y1) in image px)] for a PIL image.
 
     `scale` controls single-pass upscaling before Vision OCR (default 2x for full windows;
     pass `scale=1` when the caller has already scaled a tight crop to avoid double-blurring).
+    `languages` overrides Apple Vision's recognition language list (defaults to the active
+    UI locale from `gui/i18n.py`, e.g. `["en-US"]` for English or `["de-DE", "en-US"]` for German).
     """
     buf = io.BytesIO()
     if scale and scale > 1:
@@ -39,11 +52,16 @@ def ocr(im, scale=2):
         handler = Vision.VNImageRequestHandler.alloc().initWithData_orientation_options_(data, 1, None)
     else:
         handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+    eff_langs = [str(x) for x in languages] if languages else _default_languages()
+    if not eff_langs:
+        eff_langs = ["en-US"]
     req = Vision.VNRecognizeTextRequest.alloc().init()
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
     req.setUsesLanguageCorrection_(False)
-    req.setRecognitionLanguages_(["en-US"])      # otherwise "A3" can come back as Cyrillic "АЗ"
+    req.setRecognitionLanguages_(eff_langs)
     ok, err = handler.performRequests_error_([req], None)
+    # Only normalize Cyrillic/Greek look-alikes when we are NOT intentionally reading Cyrillic/Greek UI text
+    apply_lookalike = not any(l.lower().startswith(("ru", "uk", "bg", "sr", "el")) for l in eff_langs)
     out = []
     for r in req.results() or []:
         c = r.topCandidates_(1)
@@ -54,16 +72,19 @@ def ocr(im, scale=2):
         y1 = (1 - bb.origin.y) * im.height
         x1 = x0 + bb.size.width * im.width
         y0 = y1 - bb.size.height * im.height
-        out.append((c[0].string().translate(_LOOKALIKE), (x0, y0, x1, y1)))
+        txt = c[0].string()
+        if apply_lookalike:
+            txt = txt.translate(_LOOKALIKE)
+        out.append((txt, (x0, y0, x1, y1)))
     return out
 
 
 class OcrSnapshot:
     """Immutable (image, words) pair avoiding global id(im) cache hazards."""
 
-    def __init__(self, im, words=None, scale=2):
+    def __init__(self, im, words=None, scale=2, languages=None):
         self.im = im
-        self.words = list(words) if words is not None else ocr(im, scale=scale)
+        self.words = list(words) if words is not None else ocr(im, scale=scale, languages=languages)
 
     def text_in(self, box):
         x0, y0, x1, y1 = box

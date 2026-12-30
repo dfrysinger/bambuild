@@ -14,14 +14,15 @@ import re
 import time
 
 if __package__:
-    from . import bsapp, evidence, ocr_ui
+    from . import bsapp, evidence, i18n, ocr_ui
 else:
     import bsapp
     import evidence
+    import i18n
     import ocr_ui
 
 NAMES = ("Prepare", "Preview", "Device", "Project", "Calibration")
-BAR = (0, 28, 900, 75)          # window points; the bar spans the window but the tabs sit at the left
+BAR = (0, 28, 900, 75)          # window points; widened proportionally below for verbose locales (de/es/fr)
 MIN_LABELS = 3                  # fewer = not the main window, a dialog covers it, or the layout changed
 
 
@@ -29,19 +30,30 @@ def _green(p):
     return ocr_ui.is_green_accent(p)
 
 
-def read(im, words):
+def read(im, words, catalog=None):
     """{"tabs": {name: word}, "selected": name|None}. Raises when the bar itself can't be found."""
+    cat = catalog or i18n.studio()
+    bar = (BAR[0], BAR[1], max(BAR[2], int(im.width * 0.72)), BAR[3])
+    patterns = {n: re.compile(cat.suffix_re(n), re.I) for n in NAMES}
     tabs = {}
-    for t, b in words:
-        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-        if not (BAR[0] <= cx <= BAR[2] and BAR[1] <= cy <= BAR[3]):
-            continue
-        for n in NAMES:
-            if re.search(r"(^|\s)%s$" % n, t) and n not in tabs:
-                tabs[n] = {"text": t, "box": tuple(b), "x": cx, "y": cy}
+
+    def _scan(word_list):
+        for t, b in word_list or ():
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            if not (bar[0] <= cx <= bar[2] and bar[1] <= cy <= bar[3]):
+                continue
+            for n, pat in patterns.items():
+                if pat.search(t) and n not in tabs:
+                    tabs[n] = {"text": t, "box": tuple(b), "x": cx, "y": cy}
+
+    _scan(words)
+    # White text on the green selected tab (especially short accented labels like German "Gerät")
+    # can drop from full-window OCR; one tiny cropped pass over the tab bar recovers it cleanly.
+    if len(tabs) < len(NAMES):
+        _scan(ocr_ui.ocr_crop(im, bar, scale=2, languages=cat.vision_languages))
     evidence.expect(len(tabs) >= MIN_LABELS, "the top tab bar is visible (>= %d of its labels read)" % MIN_LABELS,
-                    expected=list(NAMES), observed=sorted(tabs), im=im, box=BAR, exit_code=3,
-                    consts={"tabs.BAR": BAR, "tabs.MIN_LABELS": MIN_LABELS})
+                    expected=list(NAMES), observed=sorted(tabs), im=im, box=bar, exit_code=3,
+                    consts={"tabs.BAR": bar, "tabs.MIN_LABELS": MIN_LABELS, "lang": cat.lang})
     selected = []
     for n, w in tabs.items():
         x0, y0, x1, y1 = [int(v) for v in w["box"]]

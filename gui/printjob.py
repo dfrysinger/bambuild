@@ -20,13 +20,14 @@ if _REPO not in sys.path:
 from bambu_core import printer_specs
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, ocr_ui, screen_status, slicer
+    from . import bsapp, cloud, device, evidence, i18n, ocr_ui, screen_status, slicer
 else:
     import bsapp
     import cloud
     if not hasattr(cloud, "read"):
         from gui import cloud
     import device
+    import i18n
     import ocr_ui
     import screen_status
     import slicer
@@ -52,23 +53,27 @@ def _find_popup_slot_in_image(im, slot):
     return ocr_ui.find_popup_slot(im, slot, scales=(1, 2))
 
 
-def _ocr_window(wid):
+def _ocr_window(wid, languages=None):
     im = bsapp.capture(wid)
-    return im, screen_status.ocr(im)
+    return im, screen_status.ocr(im, languages=languages)
 
 
 def open_file(d, path, timeout=90):
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise bsapp.GuiError("no such file: %s" % path, exit_code=64)
+    cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
+    save_titles = cat.dialog_titles("Save", prefix="Bambu Studio - ")
+    loading_titles = set(cat.dialog_titles("Loading..."))
+    print_plate_re = cat.exact_re("Print plate")
     stem = os.path.basename(path).split(".")[0]
     subprocess.run(["open", "-g", "-a", APP, path], check=True)
     end = time.time() + timeout
     while time.time() < end:
         time.sleep(1.0)
-        save = d.dialog("Bambu Studio - Save", 0.1)
+        save = d.dialog(save_titles, 0.1)
         if save:
-            no_xy = d._find_in_window(save, r"^No$", (524, 138),
+            no_xy = d._find_in_window(save, cat.exact_re("No"), (524, 138),
                                       region=(0, save["h"] * 0.5, save["w"], save["h"]),
                                       what="Save dialog No", allow_fallback=True)
             with bsapp.Foreground(d.pid):
@@ -76,17 +81,18 @@ def open_file(d, path, timeout=90):
                 bsapp.click(*no_xy, origin=(save["x"], save["y"]))    # "No": don't save the scratch project
             continue
         names = [w["name"] for w in d.all_windows()]
-        if "Loading..." in names:
+        if any(n in loading_titles for n in names):
             continue
         d.refresh()
         main = [n for n in names if n.lstrip("* ").startswith(stem)]
-        if main and d.find(r"^Print plate$"):
+        if main and d.find(print_plate_re):
             return {"opened": path}
     raise bsapp.GuiError("file did not finish loading", exit_code=6, shot=bsapp.save_shot(bsapp.capture(d.wid), "open"))
 
 
 def _print_plate_enabled(d):
-    p = d.find(r"^Print plate$")
+    cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
+    p = d.find(cat.exact_re("Print plate"))
     if not p:
         return False
     sx = max(0, min(d.im.width - 1, int(p["x"]) - 40))
@@ -139,13 +145,23 @@ def _read_filament_chips(im, fallback_words=()):
     return [(x_ord, lbl, xy) for _, x_ord, lbl, xy in chips]
 
 
-def read_send_dialog(w):
-    im, words = _ocr_window(w["id"])
+def read_send_dialog(w, catalog=None):
+    cat = catalog or i18n.studio()
+    im, words = _ocr_window(w["id"], languages=cat.vision_languages)
     text = " ".join(t for t, _ in words)
     chips = _read_filament_chips(im, fallback_words=words)
     opt_region = (0, im.height * 0.72, im.width, im.height * 0.90)
-    tl_info = ocr_ui.find_binary_toggle(im, words, r"Timelapse", region=opt_region, x_max=im.width * 0.52, fallback=SEND["timelapse"])
-    bl_info = ocr_ui.find_binary_toggle(im, words, r"Bed\s+Level", region=opt_region, x_max=im.width, fallback=SEND["bed_leveling"])
+    on_re = cat.pattern("On")
+    off_re = cat.pattern("Off")
+    tl_info = ocr_ui.find_binary_toggle(
+        im, words, cat.pattern("Timelapse"), region=opt_region, x_max=im.width * 0.52,
+        fallback=SEND["timelapse"], on_re=on_re, off_re=off_re, languages=cat.vision_languages,
+    )
+    bl_info = ocr_ui.find_binary_toggle(
+        im, words, cat.pattern("Auto Bed Leveling", "Bed Leveling", "Bed Level"),
+        region=opt_region, x_max=im.width, fallback=SEND["bed_leveling"],
+        on_re=on_re, off_re=off_re, languages=cat.vision_languages,
+    )
     tl_xy = {"on": tl_info["on"], "off": tl_info["off"]}
     bl_xy = {"on": bl_info["on"], "off": bl_info["off"]}
     job = next((t for t, b in words if (im.height * 0.13) < b[1] < (im.height * 0.20) and b[0] > (im.width * 0.25)), None)
@@ -226,16 +242,18 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     stem = re.sub(r"\.3mf$", "", os.path.basename(path))
     layers = sliced_layers(path, plate)
     evidence.step("expecting job", stem=stem, plate_name=plate_name, sliced_layers=layers, before=before)
+    cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
+    send_titles = cat.dialog_titles("Send print job")
     end = time.time() + timeout
-    while d.dialog("Send print job", 0.1) and time.time() < end:
+    while d.dialog(send_titles, 0.1) and time.time() < end:
         im = bsapp.capture(w["id"])
         if im is not None:
-            txt = " ".join(t for t, _ in screen_status.ocr(im))
+            txt = " ".join(t for t, _ in screen_status.ocr(im, languages=cat.vision_languages))
             err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|insufficient)[^.]*", txt, re.I)
             evidence.expect(not err, "the send dialog shows no error while sending", expected="no error",
                             observed=err.group(0) if err else None, im=im, exit_code=6)
         time.sleep(2)
-    still_open = d.dialog("Send print job", 0.1)
+    still_open = d.dialog(send_titles, 0.1)
     evidence.expect(not still_open, "the send dialog closes after Send", expected="closed",
                     observed=("still open after %ds" % timeout) if still_open else "closed", exit_code=6)
     r = None
@@ -373,13 +391,16 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             evidence.step("sliced headlessly via BambuStudio CLI", plate=cli_info["plate"],
                           estimated_time=cli_info["estimated_time"], layers=cli_info["layers"])
 
+        cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
+        send_titles = cat.dialog_titles("Send print job")
         out.update(open_file(d, open_path))
-        p_btn = d.find(r"^Print plate$")
+        p_btn = d.find(cat.exact_re("Print plate"))
         evidence.expect(p_btn is not None and _print_plate_enabled(d),
                         "Print plate is enabled on open after CLI --min-save slice",
                         expected="Print plate green/enabled", observed="enabled" if _print_plate_enabled(d) else "disabled",
                         im=d.im, box=p_btn["box"] if p_btn else None, exit_code=6)
-        total = re.search(r"Total time:\s*([\dhms ]+)", " ".join(t for t, _ in d.words))
+        tot_lbl = cat.pattern("Total time")
+        total = re.search(r"(?:%s)\s*[:：]?\s*([\dhms ]+)" % tot_lbl, " ".join(t for t, _ in d.words), re.I)
         est = (cli_info or {}).get("estimated_time") or (total.group(1).strip() if total else None)
         s = {"sliced": False, "total_time": est, "print_plate": p_btn}
         out["total_time"] = s["total_time"]
@@ -390,7 +411,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             bsapp.click(fw * 0.55, fh * 0.55)
             time.sleep(0.3)
             bsapp.click(s["print_plate"]["x"], s["print_plate"]["y"])
-            w = d.dialog("Send print job", 10)
+            w = d.dialog(send_titles, 10)
             if not w:
                 raise bsapp.GuiError("Send print job did not open", exit_code=3,
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
@@ -462,11 +483,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             if dry_run:
                 bsapp.key("escape")
                 time.sleep(0.8)
-                if d.dialog("Send print job", 1):
+                if d.dialog(send_titles, 1):
                     raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
-            send_xy = d._find_in_window(w, r"^Send$", SEND["send"],
+            send_xy = d._find_in_window(w, cat.exact_re("Send"), SEND["send"],
                                         region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
                                         what="Send print job Send", allow_fallback=False)
             bsapp.click(*send_xy, origin=(w["x"], w["y"]))

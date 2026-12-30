@@ -9,6 +9,7 @@ to a background window, so every action here:
 Callers verify the effect against the printer status feed; this module never claims an action worked.
 """
 import os
+import re
 import subprocess
 import threading
 import time
@@ -126,9 +127,13 @@ def quit_app(timeout=60):
     """Quit the app and prove it exited. Answers "Bambu Studio - Save" with No (the open project is always a
     scratch copy; see printjob.open_file). Returns the seconds it took; raises if the process outlives timeout."""
     if __package__:
-        from . import screen_status
+        from . import i18n, screen_status
     else:
+        import i18n
         import screen_status
+    cat = i18n.studio()
+    save_titles = set(cat.dialog_titles("Save", prefix="Bambu Studio - "))
+    no_pat = re.compile(cat.exact_re("No"), re.I)
     t0 = time.time()
     pid = process_pid()
     if not pid:
@@ -151,14 +156,14 @@ def quit_app(timeout=60):
             # frontmost, and a quitting app loses frontmost. AXRaise + AXFrontmost still work on it (13:20).
             dlg = next((w for w in (AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), "AXWindows",
                                                                    None)[1] or [])
-                        if AXUIElementCopyAttributeValue(w, "AXTitle", None)[1] == "Bambu Studio - Save"), None)
+                        if AXUIElementCopyAttributeValue(w, "AXTitle", None)[1] in save_titles), None)
             if dlg is None:
                 continue
             AXUIElementPerformAction(dlg, "AXRaise")
             AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), "AXFrontmost", True)
             time.sleep(0.6)
             f = _ax_frame(dlg)
-            w = next((x for x in windows(pid) if x["name"] == "Bambu Studio - Save"), None)
+            w = next((x for x in windows(pid) if x["name"] in save_titles), None)
             if w is None:
                 # It exists but isn't drawn: wx puts this dialog on screen only after the app loses focus and gets
                 # it back (13:25 on 2026-12-17: 33 s frontmost, never on screen). Bounce focus via Finder.
@@ -171,10 +176,11 @@ def quit_app(timeout=60):
                 AXUIElementPerformAction(dlg, "AXRaise")
                 time.sleep(0.8)
                 f = _ax_frame(dlg)
-                w = next((x for x in windows(pid) if x["name"] == "Bambu Studio - Save"), None)
+                w = next((x for x in windows(pid) if x["name"] in save_titles), None)
             if not f or not w:
                 continue
-            no = [b for t, b in screen_status.ocr(capture(w["id"])) if t.strip() == "No"]
+            no = [b for t, b in screen_status.ocr(capture(w["id"]), languages=cat.vision_languages)
+                  if no_pat.fullmatch(t.strip())]
             if not no:              # still drawing: never click blind
                 continue
             x, y = (no[0][0] + no[0][2]) / 2, (no[0][1] + no[0][3]) / 2

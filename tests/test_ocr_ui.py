@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Offline OCR, anchor-relative geometry, perturbation fuzzing, framing, and occlusion QA suite."""
 import io
+import json
 import os
+import struct
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,22 +16,57 @@ REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-from gui import bambu_connect, bsapp, device, ocr_ui, printjob, screen_status, server as gui_server
+from gui import bambu_connect, bsapp, device, i18n, ocr_ui, printjob, screen_status, server as gui_server, tabs
 
 
-def _load_font(size):
-    for p in (
+def _load_font(size, cjk=False):
+    paths = (
+        (
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        )
+        if cjk else ()
+    ) + (
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/SFNS.ttf",
         "/Library/Fonts/Arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ):
+    )
+    for p in paths:
         if os.path.isfile(p):
             try:
                 return ImageFont.truetype(p, size)
             except Exception:
                 pass
     return ImageFont.load_default()
+
+
+def _build_mo_bytes(entries):
+    """Build a valid binary GNU gettext `.mo` catalog in pure Python (no msgfmt dependency)."""
+    items = sorted(("", "Content-Type: text/plain; charset=UTF-8\n") if "" not in entries else ())
+    pairs = [("", "Content-Type: text/plain; charset=UTF-8\n")] + sorted(entries.items())
+    ids_b = [k.encode("utf-8") for k, _ in pairs]
+    strs_b = [v.encode("utf-8") for _, v in pairs]
+    n = len(pairs)
+    orig_tbl_off = 28
+    trans_tbl_off = orig_tbl_off + n * 8
+    str_start = trans_tbl_off + n * 8
+    orig_meta, trans_meta = [], []
+    blob = bytearray()
+    for b in ids_b:
+        orig_meta.append((len(b), str_start + len(blob)))
+        blob.extend(b + b"\x00")
+    for b in strs_b:
+        trans_meta.append((len(b), str_start + len(blob)))
+        blob.extend(b + b"\x00")
+    out = bytearray(struct.pack("<Iiiiiii", 0x950412DE, 0, n, orig_tbl_off, trans_tbl_off, 0, 0))
+    for length, off in orig_meta:
+        out.extend(struct.pack("<ii", length, off))
+    for length, off in trans_meta:
+        out.extend(struct.pack("<ii", length, off))
+    out.extend(blob)
+    return bytes(out)
 
 
 def _apply_night_shift(im):
@@ -59,19 +97,35 @@ def _render_connect_send_modal(
     show_ams_popup=False,
     popup_tile_pitch=82,
     obscure_a1=False,
+    labels=None,
+    cjk=False,
 ):
     """Render a clean synthetic Bambu Connect dark-mode 'Send to print' UI for offline Vision OCR tests."""
+    lbl = {
+        "title": "Send to print",
+        "timelapse": "Timelapse",
+        "bed_level": "Bed leveling",
+        "on": "On",
+        "off": "Off",
+        "cancel": "Cancel",
+        "send": "Send",
+        "bed_type": "Bed type",
+        "time": "Time",
+        "weight": "Weight",
+    }
+    if labels:
+        lbl.update(labels)
     W, H = win_size
-    mw = min(800, W - 80)
+    mw = min(840 if labels else 800, W - 80)
     mh = min(420 if len(slots) > 4 else 400, H - 120)
     mx0 = modal_origin[0] if modal_origin else (W - mw) // 2
     my0 = modal_origin[1] if modal_origin else (H - mh) // 2
     im = Image.new("RGB", (W, H), (22, 25, 31))
     dr = ImageDraw.Draw(im)
 
-    f_title = _load_font(20)
-    f_med = _load_font(15)
-    f_sm = _load_font(13)
+    f_title = _load_font(20, cjk=cjk)
+    f_med = _load_font(15, cjk=cjk)
+    f_sm = _load_font(13, cjk=cjk)
 
     # Top preview toolbar + right metadata card
     dr.text((W // 2 - 90, int(H * 0.17)), "TestPart.3mf", fill=(210, 215, 222), font=f_med)
@@ -79,13 +133,13 @@ def _render_connect_send_modal(
     meta_y = int(H * 0.25)
     if meta_x + 180 < W:
         dr.rectangle((meta_x - 10, meta_y - 10, W - 16, meta_y + 150), fill=(18, 20, 25))
-        dr.text((meta_x, meta_y), "Bed type: High Temp Plate", fill=(200, 205, 212), font=f_sm)
-        dr.text((meta_x, meta_y + 30), f"Time: {time_str}", fill=(200, 205, 212), font=f_sm)
-        dr.text((meta_x, meta_y + 60), f"Weight: {weight_str}", fill=(200, 205, 212), font=f_sm)
+        dr.text((meta_x, meta_y), f"{lbl['bed_type']}: High Temp Plate", fill=(200, 205, 212), font=f_sm)
+        dr.text((meta_x, meta_y + 30), f"{lbl['time']}: {time_str}", fill=(200, 205, 212), font=f_sm)
+        dr.text((meta_x, meta_y + 60), f"{lbl['weight']}: {weight_str}", fill=(200, 205, 212), font=f_sm)
 
     # Modal card
     dr.rounded_rectangle((mx0, my0, mx0 + mw, my0 + mh), radius=10, fill=(42, 44, 49))
-    dr.text((mx0 + 24, my0 + 24), "Send to print", fill=(238, 240, 244), font=f_title)
+    dr.text((mx0 + 24, my0 + 24), lbl["title"], fill=(238, 240, 244), font=f_title)
 
     # Printer selector box
     dr.rounded_rectangle((mx0 + 24, my0 + 70, mx0 + min(340, int(mw * 0.48)), my0 + 122), radius=6, fill=(10, 12, 15))
@@ -105,30 +159,36 @@ def _render_connect_send_modal(
         dr.text((cx + 26, cy + 2), "PLA", fill=(245, 245, 245), font=f_sm)
         dr.text((cx + 38, cy + 24), slot, fill=(235, 238, 242), font=f_sm)
 
-    # Print Options row (proportional to modal height)
+    # Print Options row (proportional to modal height, sized so verbose locales never collide)
     opt_y = my0 + int(mh * 0.70)
     dr.text((mx0 + 24, opt_y - 34), "Print Options", fill=(230, 234, 240), font=f_med)
-    dr.text((mx0 + 24, opt_y), "Timelapse", fill=(230, 234, 240), font=f_med)
+    dr.text((mx0 + 24, opt_y), lbl["timelapse"], fill=(230, 234, 240), font=f_med)
     green = (51, 184, 100)
     muted = (210, 214, 220)
-    tl_x = mx0 + int(mw * 0.39)
-    dr.rounded_rectangle((tl_x, opt_y - 4, tl_x + 84, opt_y + 24), radius=4, fill=(58, 61, 68))
-    dr.text((tl_x + 10, opt_y), "On", fill=green if timelapse_on else muted, font=f_sm)
-    dr.text((tl_x + 50, opt_y), "Off", fill=muted if timelapse_on else green, font=f_sm)
+    half_w = max(44, int(max(len(lbl["on"]), len(lbl["off"])) * (13 if cjk else 8.5)) + 16)
+    pill_w = half_w * 2
+    tl_x = mx0 + int(mw * 0.48) - pill_w - 14
+    dr.rounded_rectangle((tl_x, opt_y - 4, tl_x + pill_w, opt_y + 24), radius=4, fill=(58, 61, 68))
+    dr.text((tl_x + 8, opt_y), lbl["on"], fill=green if timelapse_on else muted, font=f_sm)
+    dr.text((tl_x + half_w + 6, opt_y), lbl["off"], fill=muted if timelapse_on else green, font=f_sm)
 
-    bl_lbl_x = mx0 + int(mw * 0.53)
-    bl_x = mx0 + int(mw * 0.85)
-    dr.text((bl_lbl_x, opt_y), "Bed leveling", fill=(230, 234, 240), font=f_med)
-    dr.rounded_rectangle((bl_x, opt_y - 4, bl_x + 84, opt_y + 24), radius=4, fill=(58, 61, 68))
-    dr.text((bl_x + 10, opt_y), "On", fill=green if bed_level_on else muted, font=f_sm)
-    dr.text((bl_x + 50, opt_y), "Off", fill=muted if bed_level_on else green, font=f_sm)
+    bl_lbl_x = mx0 + int(mw * 0.50)
+    bl_x = mx0 + mw - pill_w - 16
+    dr.text((bl_lbl_x, opt_y), lbl["bed_level"], fill=(230, 234, 240), font=f_med)
+    dr.rounded_rectangle((bl_x, opt_y - 4, bl_x + pill_w, opt_y + 24), radius=4, fill=(58, 61, 68))
+    dr.text((bl_x + 8, opt_y), lbl["on"], fill=green if bed_level_on else muted, font=f_sm)
+    dr.text((bl_x + half_w + 6, opt_y), lbl["off"], fill=muted if bed_level_on else green, font=f_sm)
 
     # Footer buttons
     fy = my0 + mh - 50
-    dr.rounded_rectangle((mx0 + mw - 186, fy, mx0 + mw - 110, fy + 32), radius=6, fill=(72, 75, 82))
-    dr.text((mx0 + mw - 170, fy + 8), "Cancel", fill=(235, 238, 242), font=f_sm)
-    dr.rounded_rectangle((mx0 + mw - 96, fy, mx0 + mw - 24, fy + 32), radius=6, fill=(51, 184, 100))
-    dr.text((mx0 + mw - 78, fy + 8), "Send", fill=(250, 252, 250), font=f_sm)
+    c_w = max(86, len(lbl["cancel"]) * 10 + 26)
+    s_w = max(78, len(lbl["send"]) * 10 + 26)
+    sx0 = mx0 + mw - s_w - 20
+    cx0 = sx0 - c_w - 14
+    dr.rounded_rectangle((cx0, fy, cx0 + c_w, fy + 32), radius=6, fill=(72, 75, 82))
+    dr.text((cx0 + 14, fy + 8), lbl["cancel"], fill=(235, 238, 242), font=f_sm)
+    dr.rounded_rectangle((sx0, fy, sx0 + s_w, fy + 32), radius=6, fill=(51, 184, 100))
+    dr.text((sx0 + 14, fy + 8), lbl["send"], fill=(250, 252, 250), font=f_sm)
 
     # Optional in-DOM AMS popover
     if show_ams_popup:
@@ -369,6 +429,186 @@ class TestOcrUiRobustness(unittest.TestCase):
                 self.assertIsNotNone(a1)
                 self.assertIsNotNone(a2)
                 self.assertAlmostEqual(a2[0] - a1[0], float(pitch), delta=6.0)
+
+    def test_i18n_discovers_all_installed_studio_catalogs_and_auto_supports_future_languages(self):
+        # 1) All bundled Bambu Studio .mo catalogs load dynamically with non-empty core UI strings
+        avail = i18n.studio_available_languages()
+        if os.path.isdir(i18n.studio_i18n_dir()):
+            self.assertGreaterEqual(len(avail), 20, f"expected >=20 Studio .mo catalogs, got {avail}")
+            core_keys = (
+                "Prepare", "Preview", "Device", "Project", "Calibration",
+                "Control", "Lamp", "Printing Progress", "Print plate",
+                "Send print job", "Send", "Cancel", "Timelapse", "Auto Bed Leveling", "On", "Off",
+            )
+            for lang in avail:
+                cat = i18n.studio(lang=lang)
+                for k in core_keys:
+                    self.assertTrue(cat.text(k).strip(), f"empty translation for {k!r} in {lang}")
+
+        # 2) Future language dropped into a new i18n/<lang>/BambuStudio.mo works with zero code changes
+        with tempfile.TemporaryDirectory() as td:
+            mo_dir = os.path.join(td, "BambuStudio.app", "Contents", "Resources", "i18n", "eo_FUTURE")
+            os.makedirs(mo_dir)
+            with open(os.path.join(mo_dir, "BambuStudio.mo"), "wb") as fh:
+                fh.write(_build_mo_bytes({
+                    "Device": "Aparato",
+                    "Control": "Regilo",
+                    "Send": "Sendi",
+                    "On": "En",
+                    "Off": "El",
+                    "Save": "Konservi",
+                }))
+            conf = os.path.join(td, "BambuStudio.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                json.dump({"app": {"language": "eo_FUTURE"}}, fh)
+            fake_app = os.path.join(td, "BambuStudio.app")
+            self.assertIn("eo_FUTURE", i18n.studio_available_languages(app_path=fake_app))
+            cat = i18n.studio(app_path=fake_app, conf_path=conf)
+            self.assertEqual(cat.lang, "eo_FUTURE")
+            self.assertEqual(cat.text("Device"), "Aparato")
+            self.assertEqual(cat.text("Control"), "Regilo")
+            self.assertEqual(cat.dialog_titles("Save", prefix="Bambu Studio - "),
+                             ["Bambu Studio - Konservi", "Bambu Studio - Save"])
+            # Latin-script future language automatically gets Latin Vision fallback
+            self.assertTrue(cat.vision_info["supported"])
+
+    def test_i18n_discovers_bambu_connect_asar_bundles(self):
+        if not bambu_connect.is_available():
+            self.skipTest("Bambu Connect.app not installed")
+        langs = i18n.connect_available_languages()
+        self.assertIn("en", langs)
+        self.assertIn("zh", langs)
+        cat_zh = i18n.connect(lang="zh")
+        for k in ("Send to print", "Import file", "Import Gcode 3MF", "Print", "Send", "Cancel",
+                  "Timelapse", "Bed leveling", "Bed type", "Time", "Weight", "On", "Off"):
+            self.assertNotEqual(cat_zh.text(k), k, f"Connect zh key {k!r} failed to extract from app.asar")
+
+    def test_i18n_vision_language_resolution_and_fail_closed_unsupported_script(self):
+        sample_vision = ("en-US", "de-DE", "zh-Hans", "zh-Hant", "ja-JP", "ru-RU", "pt-BR", "fr-FR", "es-ES")
+        self.assertEqual(i18n.resolve_vision_support("en_GB", vision_supported=sample_vision)["vision_langs"], ("en-US",))
+        self.assertEqual(i18n.resolve_vision_support("de", vision_supported=sample_vision)["vision_langs"], ("de-DE", "en-US"))
+        self.assertEqual(i18n.resolve_vision_support("zh_CN", vision_supported=sample_vision)["vision_langs"], ("zh-Hans", "en-US"))
+        self.assertEqual(i18n.resolve_vision_support("zh_TW", vision_supported=sample_vision)["vision_langs"], ("zh-Hant", "en-US"))
+        self.assertEqual(i18n.resolve_vision_support("ja", vision_supported=sample_vision)["vision_langs"], ("ja-JP", "en-US"))
+        self.assertEqual(i18n.resolve_vision_support("pt_BR", vision_supported=sample_vision)["vision_langs"], ("pt-BR", "en-US"))
+
+        # Hungarian (Latin script not listed by Vision) -> supported via Latin fallback
+        hu = i18n.resolve_vision_support("hu", sample_strings=("Eszköz", "Vezérlés", "Küldés"), vision_supported=sample_vision)
+        self.assertTrue(hu["supported"])
+        self.assertTrue(hu["script_fallback"])
+
+        # Greek (non-Latin not in Vision) -> fails closed cleanly today, auto-enables if future macOS adds el-GR
+        el = i18n.resolve_vision_support("el", sample_strings=("Συσκευή", "Έλεγχος", "Αποστολή"), vision_supported=sample_vision)
+        self.assertFalse(el["supported"])
+        with self.assertRaises(bsapp.GuiError):
+            i18n.Catalog("Bambu Studio", "el", {"Device": "Συσκευή"}, vision_info=el).require_vision_support()
+        el_future = i18n.resolve_vision_support("el", sample_strings=("Συσκευή",), vision_supported=sample_vision + ("el-GR",))
+        self.assertTrue(el_future["supported"])
+        self.assertEqual(el_future["vision_langs"], ("el-GR", "en-US"))
+
+    @unittest.skipIf(screen_status.Vision is None or not os.path.isdir(i18n.studio_i18n_dir()),
+                     "macOS Vision or Bambu Studio .mo catalogs unavailable")
+    def test_real_vision_ocr_multilingual_studio_tabs_and_device_control(self):
+        for lang, cjk in (("de", False), ("zh_CN", True), ("ja", True), ("fr", False), ("es", False)):
+            with self.subTest(lang=lang):
+                cat = i18n.studio(lang=lang)
+                im = Image.new("RGB", (1440, 600), (36, 38, 42))
+                dr = ImageDraw.Draw(im)
+                f = _load_font(16, cjk=cjk)
+                # Top tab bar with Device selected (green fill)
+                dr.rectangle((0, 28, 1440, 74), fill=(26, 28, 32))
+                x = 40
+                for name in tabs.NAMES:
+                    txt = cat.text(name)
+                    tw = max(72, len(txt) * (18 if cjk else 10) + 28)
+                    if name == "Device":
+                        dr.rectangle((x - 8, 32, x + tw, 70), fill=(57, 150, 60))
+                    dr.text((x + 12, 42), txt, fill=(242, 244, 248), font=f)
+                    x += tw + 18
+                # Control header left-aligned at x=880, Lamp centered at 880 + 105 = 985, y = 96 + 293 = 389
+                dr.text((880, 88), cat.text("Control"), fill=(225, 228, 232), font=f)
+                lamp_txt = cat.text("Lamp")
+                lamp_w = len(lamp_txt) * (15 if cjk else 8)
+                dr.text((int(880 + 105 - lamp_w / 2), 381), lamp_txt, fill=(225, 228, 232), font=f)
+
+                words = screen_status.ocr(im, languages=cat.vision_languages)
+                st = tabs.read(im, words, catalog=cat)
+                self.assertEqual(st["selected"], "Device", f"failed to detect Device tab in {lang}: {st}")
+                d = object.__new__(device.Device)
+                d._catalog = cat
+                d.im = im
+                d.words = words
+                ctl = d.control_header()
+                self.assertIsNotNone(ctl, f"Control header missed in {lang}: {words}")
+                lamp = d.lamp_label()
+                self.assertIsNotNone(lamp)
+                self.assertAlmostEqual(lamp["x"], 985.0, delta=14.0)
+
+    @unittest.skipIf(screen_status.Vision is None or not os.path.isdir(i18n.studio_i18n_dir()),
+                     "macOS Vision or Bambu Studio .mo catalogs unavailable")
+    def test_real_vision_ocr_multilingual_send_modals_across_languages(self):
+        # 1) Bambu Connect's own live zh bundle from app.asar
+        if bambu_connect.is_available():
+            cat_zh = i18n.connect(lang="zh")
+            im_zh, _ = _render_connect_send_modal(
+                win_size=(1440, 900), slots=("A2", "A4"), timelapse_on=True, bed_level_on=False, cjk=True,
+                labels={
+                    "title": cat_zh.text("Send to print"),
+                    "timelapse": cat_zh.text("Timelapse"),
+                    "bed_level": cat_zh.text("Bed leveling"),
+                    "on": cat_zh.text("On"),
+                    "off": cat_zh.text("Off"),
+                    "cancel": cat_zh.text("Cancel"),
+                    "send": cat_zh.text("Send"),
+                    "bed_type": cat_zh.text("Bed type"),
+                    "time": cat_zh.text("Time"),
+                    "weight": cat_zh.text("Weight"),
+                },
+            )
+            st_zh = bambu_connect.read_send_modal(im_zh, catalog=cat_zh)
+            self.assertEqual(st_zh["printer"], "Bambu Labs P1S")
+            self.assertEqual(st_zh["mapping"], ["A2", "A4"])
+            self.assertEqual(st_zh["timelapse"], "on")
+            self.assertEqual(st_zh["bed_leveling"], "off")
+            self.assertIsNotNone(st_zh["cancel_xy"])
+            self.assertIsNotNone(st_zh["send_xy"])
+
+        # 2) Bambu Studio .mo catalogs for German, Japanese, French, and Spanish (including verbose German labels!)
+        for lang, cjk in (("de", False), ("ja", True), ("fr", False), ("es", False)):
+            with self.subTest(lang=lang):
+                cat = i18n.studio(lang=lang)
+                # Build a Connect-shaped catalog backed by Studio's .mo strings to test real Vision OCR end-to-end
+                modal_cat = i18n.Catalog("Bambu Connect", lang, {
+                    "Send to print": cat.text("Send print job"),
+                    "Timelapse": cat.text("Timelapse"),
+                    "Bed leveling": cat.text("Auto Bed Leveling"),
+                    "On": cat.text("On"),
+                    "Off": cat.text("Off"),
+                    "Cancel": cat.text("Cancel"),
+                    "Send": cat.text("Send"),
+                    "Time": cat.text("Total time"),
+                    "Weight": "Weight",
+                    "Bed type": "Bed type",
+                }, vision_info=cat.vision_info)
+                im, _ = _render_connect_send_modal(
+                    win_size=(1440, 900), slots=("A1", "A3"), timelapse_on=False, bed_level_on=True, cjk=cjk,
+                    labels={
+                        "title": modal_cat.text("Send to print"),
+                        "timelapse": modal_cat.text("Timelapse"),
+                        "bed_level": modal_cat.text("Bed leveling"),
+                        "on": modal_cat.text("On"),
+                        "off": modal_cat.text("Off"),
+                        "cancel": modal_cat.text("Cancel"),
+                        "send": modal_cat.text("Send"),
+                    },
+                )
+                st = bambu_connect.read_send_modal(im, catalog=modal_cat)
+                self.assertEqual(st["printer"], "Bambu Labs P1S")
+                self.assertEqual(st["mapping"], ["A1", "A3"])
+                self.assertEqual(st["timelapse"], "off")
+                self.assertEqual(st["bed_leveling"], "on")
+                self.assertIsNotNone(st["cancel_xy"])
+                self.assertIsNotNone(st["send_xy"])
 
 
 if __name__ == "__main__":
