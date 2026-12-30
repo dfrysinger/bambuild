@@ -370,6 +370,101 @@ class ArchGuardsTest(unittest.TestCase):
             f"position: fixed must NEVER target html or body (breaks Safari top bleed): {fixed_root}",
         )
 
+    def test_guard2_pending_skeleton_data_hide_ssot(self):
+        """Pending skeleton UI hides data-bound children via one SSOT [data-hide-pending] rule."""
+        from html.parser import HTMLParser
+
+        with open(STYLES_CSS, "r", encoding="utf-8") as fh:
+            clean_css = re.sub(r"/\*[\s\S]*?\*/", "", fh.read())
+
+        ssot_rules = [
+            body
+            for header, body in _iter_css_rule_blocks(clean_css)
+            if any(re.fullmatch(r"\.is-pending\s+\[data-hide-pending\]", s.strip()) for s in header.split(","))
+        ]
+        self.assertEqual(
+            len(ssot_rules),
+            1,
+            "styles.css must define exactly one `.is-pending [data-hide-pending]` SSOT rule",
+        )
+        rule_body = ssot_rules[0]
+        self.assertRegex(rule_body, r"opacity\s*:\s*0\b")
+        self.assertRegex(rule_body, r"visibility\s*:\s*hidden\b")
+        self.assertRegex(rule_body, r"pointer-events\s*:\s*none\b")
+
+        # Forbid per-element ad-hoc `.slice-v-rail.is-pending .child` / `.slice-prog-bar.is-pending .child` drift lists
+        adhoc_descendants = []
+        for header, _ in _iter_css_rule_blocks(clean_css):
+            for sel in header.split(","):
+                s = sel.strip()
+                if re.search(r"(?:\.slice-v-rail|\.slice-prog-bar)\.is-pending\s+", s):
+                    adhoc_descendants.append(s)
+        self.assertEqual(
+            adhoc_descendants,
+            [],
+            f"Use declarative [data-hide-pending] in index.html instead of per-child .is-pending CSS selectors: {adhoc_descendants}",
+        )
+        self.assertNotIn(".prog-fill", clean_css, "Dead selector .prog-fill must not linger in styles.css")
+
+        # Verify index.html declares data-hide-pending on all data-bound slicer rail children
+        # (and leaves static skeleton track chrome visible).
+        class _AttrCollector(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.by_id = {}
+                self.by_class = {}
+
+            def handle_starttag(self, tag, attrs):
+                ad = {k: (v if v is not None else "") for k, v in attrs}
+                if "id" in ad:
+                    self.by_id[ad["id"]] = ad
+                for cls in (ad.get("class") or "").split():
+                    self.by_class.setdefault(cls, []).append(ad)
+
+        parser = _AttrCollector()
+        with open(os.path.join(WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            parser.feed(fh.read())
+
+        readouts = parser.by_class.get("v-rail-readout", [])
+        self.assertTrue(readouts, "Expected .v-rail-readout in workspace/web/index.html")
+        for el in readouts:
+            self.assertIn(
+                "data-hide-pending",
+                el,
+                ".v-rail-readout must declare data-hide-pending so empty layer placeholders never render in skeleton UI",
+            )
+
+        required_hidden_ids = (
+            "v-layer-fill",
+            "v-layer-pin-ticks",
+            "v-layer-thumb-min",
+            "v-layer-thumb",
+            "v-layer-tether",
+            "v-layer-badge",
+            "prog-unplayed",
+            "prog-thumb",
+            "prog-tether",
+            "prog-zoom-badge",
+        )
+        for el_id in required_hidden_ids:
+            self.assertIn(el_id, parser.by_id, f"Missing expected element #{el_id} in index.html")
+            self.assertIn(
+                "data-hide-pending",
+                parser.by_id[el_id],
+                f"Data-bound rail element #{el_id} must declare data-hide-pending",
+            )
+
+        # Static track backgrounds must NOT carry data-hide-pending so the skeleton rail stays visible
+        for static_cls in ("v-layer-rail-bg", "prog-minimap"):
+            els = parser.by_class.get(static_cls, [])
+            self.assertTrue(els, f"Expected static track .{static_cls} in index.html")
+            for el in els:
+                self.assertNotIn(
+                    "data-hide-pending",
+                    el,
+                    f"Static skeleton track .{static_cls} must stay visible (do not set data-hide-pending)",
+                )
+
     # ==================== GUARD 3: FRONTEND ES MODULES & NO-UNDEF ====================
 
     def test_guard3_js_syntax_import_graph_and_exports(self):

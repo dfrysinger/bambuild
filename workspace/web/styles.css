@@ -993,6 +993,7 @@ body.hud-hidden .mesh-view-bar { display: none; }
   background: rgba(18, 22, 30, 0.64); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.15);
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
+  transition: opacity 0.16s ease;
 }
 .v-rail-readout strong { font-size: 11px; color: #f2f6fc; font-weight: 700; }
 .v-rail-readout span { font-size: 9px; color: rgba(214, 224, 238, 0.86); }
@@ -1078,13 +1079,13 @@ body.hud-hidden .mesh-view-bar { display: none; }
   pointer-events: none;
   filter: grayscale(0.55);
 }
-.slice-v-rail.is-pending .v-layer-fill,
-.slice-v-rail.is-pending .v-layer-thumb,
-.slice-v-rail.is-pending .v-layer-badge,
-.slice-v-rail.is-pending .v-layer-tether,
-.slice-prog-bar.is-pending .prog-thumb,
-.slice-prog-bar.is-pending .prog-fill {
+/* SSOT skeleton contract: data-bound children inside any .is-pending container
+   declare [data-hide-pending] in HTML so empty/stale readouts, fills, ticks,
+   and handles vanish without shifting the static rail geometry. */
+.is-pending [data-hide-pending] {
   opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 .v-layer-tether {
   position: absolute; right: 50%; height: 2px; transform: translateY(50%);
