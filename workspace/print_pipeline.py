@@ -165,7 +165,7 @@ class PrintOrchestrator:
         self._slice_running = None    # currently executing single-lane job dict or None
         self._slice_queue = []        # FIFO list of pending job dicts
         self._slice_worker = None     # single background slicer thread
-        self._slice_timeout_s = 180.0
+        self._slice_timeout_s = 300.0
         self.queue_boot_id = uuid.uuid4().hex[:12]
         self.queue_rev = 0
 
@@ -535,6 +535,7 @@ class PrintOrchestrator:
             "state": job.get("state"),
             "pct": int(job.get("pct") or 0),
             "stage": job.get("stage") or "",
+            "phase": job.get("phase") or "slicing",
             "elapsed_s": round(elapsed_s, 2),
             "timeout_s": int(job.get("timeout_s") or self._slice_timeout_s),
             "priority": bool(job.get("priority")),
@@ -598,6 +599,7 @@ class PrintOrchestrator:
                 job["started_at"] = self.clock()
                 job["pct"] = max(5, int(job.get("pct") or 5))
                 job["stage"] = "Slicing…"
+                job["phase"] = "slicing"
                 self._slice_running = job
                 self._bump_queue_rev_locked()
             self._emit_slice_queue()
@@ -608,19 +610,22 @@ class PrintOrchestrator:
             scope_key = job["scope_key"]
             slice_req = job["req"]
 
-            def _prog(pct, stage):
+            def _prog(pct, stage, phase=None):
                 with self.lock:
                     if job["cancel_event"].is_set():
                         return
                     job["pct"] = int(pct)
                     job["stage"] = stage
+                    if phase:
+                        job["phase"] = str(phase)
+                    cur_phase = job.get("phase") or "slicing"
                     is_current = (self._active_slice_keys.get(scope_key) == key)
                     if is_current:
                         self._bump_queue_rev_locked()
                 if is_current:
                     self.emit_cb("slice_progress", {
                         "plate_id": plate_id, "plate_num": plate_num,
-                        "state": "running", "pct": int(pct), "stage": stage,
+                        "state": "running", "pct": int(pct), "stage": stage, "phase": cur_phase,
                     })
                     self._emit_slice_queue()
 

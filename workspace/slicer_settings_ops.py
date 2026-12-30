@@ -531,6 +531,7 @@ def update_slicer_settings(
             defer_disk=defer_disk,
             structural=False,
         )
+        session.attach_top_undo_meta({"settings_only": True})
         return {
             "ok": True,
             "scope": eff_scope,
@@ -723,6 +724,7 @@ def update_slicer_settings(
         defer_disk=defer_disk,
         structural=False,
     )
+    session.attach_top_undo_meta({"settings_only": True})
     return {"ok": True, "scope": "project", "updated_keys": updated_keys, "revision": rev}
 
 
@@ -812,6 +814,7 @@ def apply_process_preset(
         defer_disk=defer_disk,
         structural=False,
     )
+    session.attach_top_undo_meta({"settings_only": True})
     return {
         "ok": True,
         "preset_id": str(preset_name),

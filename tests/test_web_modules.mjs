@@ -2459,4 +2459,32 @@ import {
   assert.ok(sseSrc.includes('for_project_id') && sseSrc.includes('for_world'), 'sse_sync.js pushState must attach for_project_id and for_world');
 }
 
-console.log('WEB_MODULES_TESTS_PASS');
+  // progress_bar.js: multi-phase slicing progress never slams to 99% and freezes during long steps
+  const { createTimeoutProgress } = await import('../workspace/web/progress_bar.js');
+  let fakeNow = 0;
+  const tp = createTimeoutProgress({
+    steps: [
+      { id: 'slicing', timeoutMs: 300000 },
+      { id: 'parsing', timeoutMs: 45000 },
+      { id: 'load_3d', timeoutMs: 60000 },
+    ],
+    nowFn: () => fakeNow,
+  });
+  // Simulate a huge slice running 2x over its initial 300s budget — must stay strictly <= 0.95 (never frozen at 99%!)
+  for (let i = 0; i < 600; i += 1) {
+    fakeNow += 1000;
+    tp.tick(fakeNow);
+  }
+  assert.ok(tp.getProgress() <= 0.95, `Running progress must cap at <=0.95, got ${tp.getProgress()}`);
+  assert.ok(tp.getProgress() > 0.70, `Running progress should advance smoothly, got ${tp.getProgress()}`);
+  // Advancing to parsing & load_3d never jumps backwards, and completeAll reaches 1.0 cleanly
+  const pBeforeParse = tp.getProgress();
+  tp.setActiveStep('parsing', fakeNow);
+  assert.equal(tp.getProgress(), pBeforeParse);
+  tp.setActiveStep('load_3d', fakeNow);
+  assert.equal(tp.getProgress(), pBeforeParse);
+  tp.completeAll(fakeNow);
+  fakeNow += 400;
+  assert.equal(tp.tick(fakeNow), 1);
+
+  console.log('WEB_MODULES_TESTS_PASS');

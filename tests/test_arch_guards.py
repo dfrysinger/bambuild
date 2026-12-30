@@ -1760,7 +1760,7 @@ class ArchGuardsTest(unittest.TestCase):
                 rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
                 with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
-                for forbidden in ("_explicit_assembly_file", "loaded_assembly"):
+                for forbidden in ("_explicit_assembly_file", "loaded_assembly", "legacy_asm_file", "ignored_legacy_asm"):
                     if re.search(rf"\b{forbidden}\b", text):
                         hits.append(f"{rel} references {forbidden}")
         self.assertEqual(

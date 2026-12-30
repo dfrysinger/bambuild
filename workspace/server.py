@@ -4960,31 +4960,82 @@ class WorkspaceHub:
                         if self.cross_file_undo and self.cross_file_undo[-1]["dst_wp"] == sess.working_path and self.cross_file_undo[-1]["dst_rev"] == sess.revision:
                             xf = self.cross_file_undo.pop()
                         pin_snap = self.pin_undo_snapshots.pop((sess.working_path, sess.revision), None)
-                        top_meta = sess.undo_stack[-1].get("meta") if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
+                        top_entry = sess.undo_stack[-1] if (sess.undo_stack and isinstance(sess.undo_stack[-1], dict)) else None
+                        top_meta = top_entry.get("meta") if top_entry else None
+                        top_label = str((top_entry or {}).get("label") or "")
                         top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
-                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
-                        cur_meta = (
-                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
-                            if top_asm_only
-                            else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                        top_settings_only = (
+                            (isinstance(top_meta, dict) and bool(top_meta.get("settings_only")))
+                            or top_label.startswith((
+                                "Update slicer settings", "Update project settings",
+                                "Update plate settings", "Update object settings",
+                                "Update part settings", "Switch preset to",
+                            ))
                         )
+                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
+                        if top_settings_only:
+                            cur_meta = {"settings_only": True}
+                        elif top_asm_only:
+                            cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
+                        else:
+                            cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
                         res = sess.undo(current_meta=cur_meta, defer_disk=True)
                         if not res.get("ok"):
                             return res
                         restored_meta = res.pop("restored_meta", None)
+                        restored_label = str(res.get("label") or "")
+                        restored_settings_only = (
+                            (isinstance(restored_meta, dict) and bool(restored_meta.get("settings_only")))
+                            or restored_label.startswith((
+                                "Update slicer settings", "Update project settings",
+                                "Update plate settings", "Update object settings",
+                                "Update part settings", "Switch preset to",
+                            ))
+                        )
                         restored_omit_pins = isinstance(restored_meta, dict) and bool(restored_meta.get("assembly_only")) and restored_meta.get("pins") is None
                         if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
                             self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
-                        elif pin_snap is not None and not restored_omit_pins:
+                        elif pin_snap is not None and not restored_omit_pins and not restored_settings_only:
                             self.state["pins"] = pin_snap
                         if res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
                             fast_xml_mode = True
                             fast_xml_assembly_only = True
-                        elif res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
-                            fast_xml_mesh = restored_meta["mesh"]
+                        elif res.get("kind") == "xml" and not xf and restored_settings_only:
+                            # Slicer-settings-only XML undo: geometry & part poses are untouched (<1ms, zero ZIP flush or assembly.load!)
+                            bt_now = sess.get_bed_type(plate_num=pn)
+                            pt_cfg = sess.get_prime_tower_cfg()
+                            pt_now = pt_cfg.get("enabled") if isinstance(pt_cfg, dict) else None
+                            for x in self.plates:
+                                if x.get("file") == sess.working_path and bt_now:
+                                    x["_bed_type"] = bt_now
+                            if prev_mesh is not None:
+                                m_upd = prev_mesh
+                                if bt_now:
+                                    m_upd = self._apply_bed_type_in_memory(m_upd, bt_now)
+                                if pt_now is not None:
+                                    m_upd = self._apply_prime_tower_in_memory(m_upd, bool(pt_now))
+                                fast_xml_mesh = m_upd
                             fast_xml_mode = True
+                            fast_xml_all_plates = True
+                        elif res.get("kind") == "xml" and not xf and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None:
+                            meta_pn = int(restored_meta.get("plate_num") or pn)
+                            if meta_pn == pn:
+                                fast_xml_mesh = restored_meta["mesh"]
+                                fast_xml_mode = True
+                            else:
+                                other_pl = next((x for x in self.plates if x["file"] == sess.working_path and x["plate_num"] == meta_pn), None)
+                                if other_pl is not None:
+                                    other_pl["_loaded_mesh"] = restored_meta["mesh"]
+                                    other_pl["has_gcode"] = False
+                                    other_pl["_parsed_slice"] = None
+                                    other_pl["_slice_3d_cache"] = None
+                                    other_pl["_generated_thumb"] = None
+                                    fast_xml_mesh = prev_mesh
+                                    fast_xml_mode = True
+                                else:
+                                    post_flush_sess = sess
                         elif res.get("kind") == "xml" and not xf:
-                            # XML undo on a different plate or without cached meta: flush outside lock before full sync
+                            # XML undo without cached mesh metadata: flush outside lock before full sync
                             post_flush_sess = sess
                         if xf:
                             for ss in xf.get("src_sessions") or []:
@@ -5003,26 +5054,76 @@ class WorkspaceHub:
                                     self.plates.append(restored)
                         pref_pn = pn
                     elif op == "redo":
-                        top_meta = sess.redo_stack[-1].get("meta") if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
+                        top_entry = sess.redo_stack[-1] if (sess.redo_stack and isinstance(sess.redo_stack[-1], dict)) else None
+                        top_meta = top_entry.get("meta") if top_entry else None
+                        top_label = str((top_entry or {}).get("label") or "")
                         top_asm_only = isinstance(top_meta, dict) and bool(top_meta.get("assembly_only"))
-                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
-                        cur_meta = (
-                            {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
-                            if top_asm_only
-                            else ({"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None)
+                        top_settings_only = (
+                            (isinstance(top_meta, dict) and bool(top_meta.get("settings_only")))
+                            or top_label.startswith((
+                                "Update slicer settings", "Update project settings",
+                                "Update plate settings", "Update object settings",
+                                "Update part settings", "Switch preset to",
+                            ))
                         )
+                        top_omit_pins = top_asm_only and top_meta.get("pins") is None
+                        if top_settings_only:
+                            cur_meta = {"settings_only": True}
+                        elif top_asm_only:
+                            cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh) if prev_mesh is not None else None, "pins": None if top_omit_pins else pins_before_edit, "plate_num": pn, "assembly_only": True}
+                        else:
+                            cur_meta = {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before_edit, "plate_num": pn} if prev_mesh is not None else None
                         res = sess.redo(current_meta=cur_meta, defer_disk=True)
                         if not res.get("ok"):
                             return res
                         restored_meta = res.pop("restored_meta", None)
+                        restored_label = str(res.get("label") or "")
+                        restored_settings_only = (
+                            (isinstance(restored_meta, dict) and bool(restored_meta.get("settings_only")))
+                            or restored_label.startswith((
+                                "Update slicer settings", "Update project settings",
+                                "Update plate settings", "Update object settings",
+                                "Update part settings", "Switch preset to",
+                            ))
+                        )
                         if isinstance(restored_meta, dict) and restored_meta.get("pins") is not None:
                             self.state["pins"] = _copy.deepcopy(restored_meta["pins"])
                         if res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("assembly_only"):
                             fast_xml_mode = True
                             fast_xml_assembly_only = True
-                        elif res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None and int(restored_meta.get("plate_num") or pn) == pn:
-                            fast_xml_mesh = restored_meta["mesh"]
+                        elif res.get("kind") == "xml" and restored_settings_only:
+                            bt_now = sess.get_bed_type(plate_num=pn)
+                            pt_cfg = sess.get_prime_tower_cfg()
+                            pt_now = pt_cfg.get("enabled") if isinstance(pt_cfg, dict) else None
+                            for x in self.plates:
+                                if x.get("file") == sess.working_path and bt_now:
+                                    x["_bed_type"] = bt_now
+                            if prev_mesh is not None:
+                                m_upd = prev_mesh
+                                if bt_now:
+                                    m_upd = self._apply_bed_type_in_memory(m_upd, bt_now)
+                                if pt_now is not None:
+                                    m_upd = self._apply_prime_tower_in_memory(m_upd, bool(pt_now))
+                                fast_xml_mesh = m_upd
                             fast_xml_mode = True
+                            fast_xml_all_plates = True
+                        elif res.get("kind") == "xml" and isinstance(restored_meta, dict) and restored_meta.get("mesh") is not None:
+                            meta_pn = int(restored_meta.get("plate_num") or pn)
+                            if meta_pn == pn:
+                                fast_xml_mesh = restored_meta["mesh"]
+                                fast_xml_mode = True
+                            else:
+                                other_pl = next((x for x in self.plates if x["file"] == sess.working_path and x["plate_num"] == meta_pn), None)
+                                if other_pl is not None:
+                                    other_pl["_loaded_mesh"] = restored_meta["mesh"]
+                                    other_pl["has_gcode"] = False
+                                    other_pl["_parsed_slice"] = None
+                                    other_pl["_slice_3d_cache"] = None
+                                    other_pl["_generated_thumb"] = None
+                                    fast_xml_mesh = prev_mesh
+                                    fast_xml_mode = True
+                                else:
+                                    post_flush_sess = sess
                         elif res.get("kind") == "xml":
                             post_flush_sess = sess
                         pref_pn = pn
@@ -5063,7 +5164,7 @@ class WorkspaceHub:
         res["state"] = st
         res["violations"] = self.get_plate_violations(st.get("active_plate_id"))
         self.broadcast("loaded", st)
-        self._schedule_save_session(immediate=(op not in ("transform", "visibility", "bed_type", "prime_tower")))
+        self._schedule_save_session(immediate=(not fast_xml_mode and op not in ("transform", "visibility", "bed_type", "prime_tower")))
         return res
 
     def get_plate_violations(self, plate_id=None):
@@ -5232,13 +5333,20 @@ class WorkspaceHub:
         if not src or not os.path.isfile(src):
             raise ValueError("no source .3mf available to slice")
 
+        def _emit_prog(pct, stage, phase=None):
+            if not progress_cb:
+                return
+            try:
+                progress_cb(pct, stage, phase=phase)
+            except TypeError:
+                progress_cb(pct, stage)
+
         # Check persistent disk slice cache first so unchanged plates survive server restarts without re-slicing!
         disk_hit = self._lookup_disk_slice_cache(req_key)
         if disk_hit:
             out_path, cached_meta = disk_hit
             cli_res = dict(cached_meta.get("cli") or {}, file=out_path)
-            if progress_cb:
-                progress_cb(75, "Loading cached slice")
+            _emit_prog(75, "Loading cached slice", phase="parsing")
         else:
             # Unique per-run directory prevents parallel CLI runs from colliding on result.json!
             run_dir = os.path.join(tempfile.gettempdir(), "bambuild-slices", "run_%s" % uuid.uuid4().hex[:10])
@@ -5256,6 +5364,7 @@ class WorkspaceHub:
                     skip_objects=slice_req.get("skip_objects") or None,
                     load_filaments=slice_req.get("resolved_filament_profiles") or None,
                     progress_cb=progress_cb,
+                    timeout=int(slice_req.get("timeout_s") or 300),
                     cancel_event=slice_req.get("cancel_event"),
                     expected_bed_type=want_bed,
                     printer_model=slice_req.get("printer_model"),
@@ -5393,6 +5502,7 @@ class WorkspaceHub:
                 cli_res = dict(cli_res, file=saved_g)
 
         # Parse resulting G-code & compute Slice Breakdown right away; run heavy gc_lint in background!
+        _emit_prog(85, "Parsing G-code…", phase="parsing")
         parsed = gc_parser.parse(out_path, plate=plate_num)
         seg_est = sum(len(ld.get("segs") or ()) for ld in (parsed.get("layers") or {}).values())
         defer_lint = seg_est > 250_000
@@ -5420,6 +5530,7 @@ class WorkspaceHub:
                 mesh = None
         plate_parts = (mesh or {}).get("parts") or []
 
+        _emit_prog(92, "Summarizing layers…", phase="parsing")
         summary = slice_summary.summarize_slice(
             parsed, result_json=cli_res, plate_parts=plate_parts,
             source_path=out_path, plate_num=plate_num,

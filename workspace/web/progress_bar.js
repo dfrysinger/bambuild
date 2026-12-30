@@ -53,13 +53,14 @@ export function createTimeoutProgress({
       const s = normSteps[i];
       if (completedIds.has(s.id)) continue;
       if (i === activeIdx) {
-        // Soft asymptotic floor keeps the bar moving smoothly even if timeout error arrives a beat late
-        rem += Math.max(1500, s.timeoutMs - activeStepElapsedMs);
+        // Proportional asymptotic tail prevents slamming into 99% and freezing if a step runs long
+        const tailFloor = Math.max(4000, s.timeoutMs * 0.25);
+        rem += Math.max(tailFloor, s.timeoutMs - activeStepElapsedMs);
       } else {
         rem += s.timeoutMs;
       }
     }
-    return Math.max(1500, rem);
+    return Math.max(4000, rem);
   }
 
   function tick(now = nowFn()) {
@@ -70,7 +71,8 @@ export function createTimeoutProgress({
         activeStepElapsedMs += dt;
         const rem = remainingBudgetMs();
         const stepDelta = ((1 - progress) / rem) * dt;
-        progress = Math.min(0.994, Math.max(progress, progress + stepDelta));
+        // Cap running asymptote at 95% so the bar never sits frozen at 99% waiting on post-processing
+        progress = Math.min(0.95, Math.max(progress, progress + stepDelta));
       }
     } else if (status === 'completing') {
       const u = finishDurationMs > 0 ? Math.min(1, (now - finishStartAt) / finishDurationMs) : 1;

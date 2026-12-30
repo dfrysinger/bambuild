@@ -494,23 +494,20 @@ class WorkspaceStateMachineTests(unittest.TestCase):
                 self.assertEqual(st_asm_b["world"], "assembly")
                 self.assertEqual(st_asm_b["nav"]["project_id"], projB)
 
-                # 9c. Legacy assembly-only session.json resumes persisted working.3mf + undo history
-                hub_edit = _make_hub()
-                hub_edit.open_file(fA, world="assembly")
-                part_id = hub_edit.assembly_meta()["parts"][0]["id"]
-                self.assertTrue(hub_edit.assembly_edit("transform", {"transforms": [{"part_id": part_id, "dz_mm": 5.0}]})["ok"])
-                wpA = hub_edit.plates[0]["file"]
-                hub_edit._session_for_file_locked(wpA).flush_to_disk(wait=True)
-
-                sess_only_asm = os.path.join(td, "sess_asm_only.json")
-                with open(sess_only_asm, "w", encoding="utf-8") as fh:
-                    json.dump({"assembly_file": fA, "plates": [], "world": "assembly"}, fh)
-                hub_res = server.WorkspaceHub(persist_path=sess_only_asm)
-                hub_res._schedule_save_session = lambda immediate=False: None
-                hub_res.broadcast = lambda *a, **kw: None
-                self.assertTrue(session_store.restore_session(hub_res))
-                self.assertEqual(os.path.basename(hub_res.plates[0]["file"]), "working.3mf")
-                self.assertTrue(plate_ops.has_persisted_undo_history(hub_res.plates[0]["file"]))
+                # 9c. Fast XML undo/redo for slicer-settings edits (including meta=None entries) never flushes ZIP or calls assembly.load
+                hub_su = _make_hub()
+                hub_su.open_file(fA, world="print")
+                sess_su, pl_su = hub_su._ensure_plate_session_locked(hub_su.plates[0]["id"])
+                _, _, _, _, cfg_su = sess_su._read_xml_state()
+                cfg_su["sparse_infill_density"] = "25%"
+                sess_su._commit_xml("Update slicer settings (1 key)", cfg=cfg_su, defer_disk=True, structural=False)
+                # Deliberately leave meta=None on the top entry (like older persisted history) and verify undo/redo stays <1ms off-disk!
+                with mock.patch.object(sess_su, "flush_to_disk", side_effect=AssertionError("fast XML settings undo must not flush ZIP synchronously")), \
+                     mock.patch("workspace.assembly.load", side_effect=AssertionError("fast XML settings undo must not re-parse 3MF")):
+                    res_u = hub_su.plate_edit("undo", {"plate_id": pl_su["id"]})
+                    self.assertTrue(res_u["ok"])
+                    res_r = hub_su.plate_edit("redo", {"plate_id": pl_su["id"]})
+                    self.assertTrue(res_r["ok"])
 
                 # 9d. Fallback session restore when active_plate_file is missing preserves fallback plate B's own camera_print
                 sess_fb = os.path.join(td, "sess_fallback.json")

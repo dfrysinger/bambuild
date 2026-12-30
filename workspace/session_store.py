@@ -159,7 +159,6 @@ def restore_session(hub):
                     for k, v in data["stashed_project_pins"].items()
                     if isinstance(v, list)
                 }
-        legacy_asm_file = data.get("assembly_file")
         plates = data.get("plates") or []
         loaded_any_plate = False
         old_plate_id_map = {}
@@ -196,16 +195,6 @@ def restore_session(hub):
                 except Exception:
                     pass
 
-        # Legacy upgrade: if an old session.json had ONLY "assembly_file" and zero plates, open it once as a normal Project.
-        # If plates exist, ignore legacy "assembly_file" AND discard its top-level ghost assembly view fields!
-        ignored_legacy_asm = bool(legacy_asm_file and loaded_any_plate)
-        if not loaded_any_plate and legacy_asm_file and os.path.exists(legacy_asm_file):
-            try:
-                hub.open_file(legacy_asm_file, world="assembly", append_plate=False, activate=False, resume_working=True)
-                loaded_any_plate = bool(hub.plates)
-            except Exception:
-                pass
-
         with hub.lock:
             act_file = data.get("active_plate_file")
             act_num = data.get("active_plate_num")
@@ -234,30 +223,16 @@ def restore_session(hub):
                     "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
                     "gcode_open", "camera_print", "camera_3d",
                 ))
-            if ignored_legacy_asm:
-                # Discard ghost standalone assembly view fields so they never pollute the active project!
-                skip_keys.update(("explode", "hidden_parts", "camera_assembly"))
-                if saved_world == "assembly":
-                    skip_keys.add("camera_3d")
-            has_proj_asm_views = isinstance(data.get("project_assembly_views"), dict) and bool(data["project_assembly_views"])
-            if has_proj_asm_views:
-                # Per-project assembly views are authoritative over top-level legacy mirrors
-                skip_keys.update(("explode", "hidden_parts", "camera_assembly"))
+            # Per-project assembly state lives strictly in `project_assembly_views` (never top-level session keys).
             for k in (
                 "plate_view", "layer", "seg_in_layer", "color_mode",
                 "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
-                "gcode_open", "camera_3d", "camera_assembly", "camera_print",
-                "explode", "hidden_parts",
+                "gcode_open", "camera_print",
             ):
                 if k in skip_keys:
                     continue
                 if k in data and data[k] is not None:
                     hub.state[k] = data[k]
-            if not ignored_legacy_asm and not has_proj_asm_views and isinstance(data.get("palette"), dict) and data["palette"]:
-                if not hub.state.get("assembly_is_project"):
-                    merged = dict(hub.state.get("palette") or {})
-                    merged.update(data["palette"])
-                    hub.state["palette"] = merged
             if isinstance(data.get("pins"), list):
                 remapped_pins = []
                 for pin in data["pins"]:
@@ -299,7 +274,7 @@ def restore_session(hub):
             hub._bump_state_rev_locked()
     finally:
         hub._restoring = False
-    if migrated_plate_ids or ignored_legacy_asm:
+    if migrated_plate_ids:
         hub._schedule_save_session(immediate=True)
     if isinstance(data.get("orchestrator"), dict):
         try:

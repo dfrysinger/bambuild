@@ -120,13 +120,14 @@ export function createPrintUI(ctx) {
   }
 
   function sliceTimeoutMs(job = null) {
-    return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 180) * 1000);
+    return Math.max(15000, Number(job?.timeout_s || printCtx?.timeouts?.slice_s || 300) * 1000);
   }
 
   function sliceSteps(job = null) {
     return [
-      { id: 'slice', timeoutMs: sliceTimeoutMs(job) },
-      { id: 'load_3d', timeoutMs: 25000 },
+      { id: 'slicing', timeoutMs: sliceTimeoutMs(job) },
+      { id: 'parsing', timeoutMs: 45000 },
+      { id: 'load_3d', timeoutMs: 60000 },
     ];
   }
 
@@ -158,11 +159,14 @@ export function createPrintUI(ctx) {
       const runKeyStr = canonicalSliceKey(run.slice_key);
       const isNewJob = Boolean(prevRunKey && runKeyStr && prevRunKey !== runKeyStr && prevRunPid === run.plate_id);
       if (isNewJob) progMgr.clear(skey);
-      // Seed monotonic 2-step bar (slice + load_3d) from server elapsed_s — NEVER restarts or jumps backward!
-      progMgr.ensure(skey, {
+      // Seed monotonic 3-step bar (slicing + parsing + load_3d) from server elapsed_s — NEVER restarts or jumps backward!
+      const sCtrl = progMgr.ensure(skey, {
         steps: sliceSteps(run),
         initialElapsedMs: Math.max(0, Number(run.elapsed_s || 0) * 1000),
       });
+      if (run.phase === 'parsing' && sCtrl.getStatus() === 'running') {
+        sCtrl.setActiveStep('parsing');
+      }
       lastRunningPlateId = run.plate_id;
       lastRunningSliceKey = runKeyStr || prevRunKey || null;
     } else if (nextQueued.length === 1 && nextQueued[0]?.plate_id) {
@@ -514,7 +518,8 @@ export function createPrintUI(ctx) {
       const pct = pill.querySelector('.as-pct');
       const qBadge = $('as-q-badge');
       if (jumpBtn) {
-        jumpBtn.textContent = `Slicing ${describeSliceTarget(runPid, run)}…`;
+        const phaseVerb = run.phase === 'parsing' ? 'Parsing' : 'Slicing';
+        jumpBtn.textContent = `${phaseVerb} ${describeSliceTarget(runPid, run)}…`;
         jumpBtn.dataset.plateId = runPid || '';
       }
       if (qBadge) {
@@ -2381,9 +2386,9 @@ export function createPrintUI(ctx) {
       const skey = sliceTrackKey(plateId);
       const ctrl = progMgr.get(skey);
       if (ctrl && ctrl.getStatus() === 'running') {
-        ctrl.completeStep('slice');
+        ctrl.setActiveStep('load_3d');
       } else if (!ctrl) {
-        progMgr.ensure(skey, { steps: [{ id: 'load_3d', timeoutMs: 25000 }], initialElapsedMs: 2000 });
+        progMgr.ensure(skey, { steps: [{ id: 'load_3d', timeoutMs: 60000 }], initialElapsedMs: 2000 });
       }
       updateAutoSlicePill();
     },
@@ -2420,19 +2425,23 @@ export function createPrintUI(ctx) {
           state: 'running',
           pct: ev.pct ?? prev.pct ?? 5,
           stage: ev.stage || prev.stage || 'Slicing…',
+          phase: ev.phase || prev.phase || 'slicing',
         };
         sliceQueue.queued = (sliceQueue.queued || []).filter((q) => q.plate_id !== pid);
         sliceQueue.queued_count = sliceQueue.queued.length;
-        progMgr.ensure(skey, { steps: sliceSteps(sliceQueue.running) });
+        const ctrl = progMgr.ensure(skey, { steps: sliceSteps(sliceQueue.running) });
+        if (sliceQueue.running.phase === 'parsing' && ctrl.getStatus() === 'running') {
+          ctrl.setActiveStep('parsing');
+        }
         updateAutoSlicePill();
         return;
       }
       if (ev.state === 'done') {
         if (viewingThisSlicedPlate) {
-          // Fold 3D toolpath download & GPU build directly into the SAME monotonic progress bar (step 2: load_3d)!
+          // Fold 3D toolpath download & GPU build directly into the SAME monotonic progress bar (step 3: load_3d)!
           loading3DPlateId = pid;
           const ctrl = progMgr.get(skey);
-          if (ctrl && ctrl.getStatus() === 'running') ctrl.completeStep('slice');
+          if (ctrl && ctrl.getStatus() === 'running') ctrl.setActiveStep('load_3d');
           updateAutoSlicePill();
           const loadP = onOpenPlateEditRefresh ? Promise.resolve(onOpenPlateEditRefresh({ silent: true })) : Promise.resolve();
           loadP.finally(() => {
