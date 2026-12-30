@@ -2834,6 +2834,109 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work_dir
 
+    def test_plate_thumb_embedded_no_light_and_disk_cache(self):
+        """Plate thumbnails serve Metadata/plate_no_light_N.png in ~2ms and persist fallback renders to disk."""
+        import io
+        from PIL import Image
+        from unittest import mock
+        from workspace import plate_thumbs
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "no_light_plate.3mf")
+            _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0))
+            buf = io.BytesIO()
+            Image.new("RGBA", (64, 64), (255, 255, 255, 255)).save(buf, format="PNG")
+            rgba_png = buf.getvalue()
+            with zipfile.ZipFile(src, "a") as zf:
+                zf.writestr("Metadata/plate_no_light_1.png", rgba_png)
+
+            plates = assembly.inspect_3mf_plates(src)
+            self.assertEqual(plates[0]["thumb_file"], "Metadata/plate_no_light_1.png")
+            self.assertEqual(plate_thumbs.read_embedded_plate_thumb(src, plate_num=1), rgba_png)
+
+            # Fallback render path (no embedded RGBA thumb) persists across restarts via disk_thumb_get/put
+            src2 = os.path.join(td, "no_thumb_plate.3mf")
+            _make_multi_subpart_3mf(src2, plate1_xy=(128.0, 128.0))
+            orig_work_dir = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                hub = server.WorkspaceHub()
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.open_file(src2, world="print")
+                pid = hub.plates[0]["id"]
+                hub.plates[0]["_generated_thumb"] = None
+                png1 = hub.plate_thumb(pid)
+                self.assertTrue(png1 and png1.startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # Clear RAM cache (simulating server restart): second call MUST hit disk cache without re-rendering
+                hub.plates[0]["_generated_thumb"] = None
+                with mock.patch("workspace.plate_thumbs.render_plate_thumb_from_file", side_effect=AssertionError("should hit disk cache")):
+                    png2 = hub.plate_thumb(pid)
+                self.assertEqual(png2, png1)
+            finally:
+                if orig_work_dir is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work_dir
+
+    def test_prime_tower_painted_ext_max_z_and_tight_autofix(self):
+        """Painted secondary colors stopping below bbox[5] cap prime tower height, avoiding false overlaps."""
+        helmet_r = 102.0
+        cx, cy = 146.3, 108.9
+        hull = [
+            [round(cx + helmet_r * math.cos(math.radians(a)), 3), round(cy + helmet_r * math.sin(math.radians(a)), 3)]
+            for a in range(0, 360, 10)
+        ]
+        helmet = [{
+            "id": "p1_3_1",
+            "object_id": "3",
+            "name": "Stormtrooper",
+            "extruder": 1,
+            "paint_colors": ["#FFFFFF", "#000000"],
+            "paint_extruders": [1, 2],
+            "paint_ext_max_z": {"1": 229.83, "2": 187.55},
+            "bbox": [cx - helmet_r, cy - helmet_r, 0.0, cx + helmet_r, cy + helmet_r, 229.83],
+            "buf_bbox": [cx - helmet_r, cy - helmet_r, 0.0, cx + helmet_r, cy + helmet_r, 229.83],
+            "center": [cx, cy, 114.9],
+            "hull_2d": hull,
+            "hidden": False,
+            "parked": False,
+        }]
+        cfg = {
+            "enable_prime_tower": "1",
+            "prime_tower_rib_wall": "1",
+            "prime_tower_rib_width": "12",
+            "prime_tower_fillet_wall": "1",
+            "prime_tower_brim_width": "15",
+            "prime_tower_width": "35",
+            "filament_prime_volume": ["45", "45"],
+            "prime_tower_infill_gap": "150%",
+            "layer_height": "0.2",
+            "wipe_tower_x": ["18.0576"],
+            "wipe_tower_y": ["202.117"],
+        }
+        pt = layout.compute_prime_tower(helmet, cfg=cfg, plate_num=1, bed_mm=(256.0, 256.0))
+        self.assertTrue(pt["active"])
+        # Tower height must stop at black paint top (187.55mm), NOT white dome crown (229.83mm)
+        self.assertAlmostEqual(pt["height_mm"], 187.55, places=1)
+        # Side matches BambuStudio formula (12/sqrt(2) + 31.67 = ~40.16mm) without +1.5mm fillet overestimate
+        self.assertLess(pt["width_mm"], 41.0)
+        # No extra 2.5mm front fillet protrusion outside a 15mm brim
+        self.assertAlmostEqual(pt["rect_mm"][1] - pt["brim_rect_mm"][1], 15.0, places=1)
+        # Helmet at author pose clears the accurate prime tower cleanly
+        viols = layout.detect_plate_violations(helmet, bed_mm=(256.0, 256.0), prime_tower=pt)
+        self.assertEqual(viols, [])
+
+        # If helmet is dragged 10mm into the prime tower corner, Auto-Fix tight-fit must recover cleanly
+        shifted = [dict(helmet[0])]
+        shifted[0]["center"] = [cx - 10.0, cy + 10.0, 114.9]
+        shifted[0]["hull_2d"] = [[p[0] - 10.0, p[1] + 10.0] for p in hull]
+        shifted[0]["bbox"] = [cx - 10.0 - helmet_r, cy + 10.0 - helmet_r, 0.0, cx - 10.0 + helmet_r, cy + 10.0 + helmet_r, 229.83]
+        self.assertTrue(layout.detect_plate_violations(shifted, bed_mm=(256.0, 256.0), prime_tower=pt))
+        fixes = layout.compute_autofix_transforms(shifted, bed_mm=(256.0, 256.0), spacing_mm=6.0, prime_tower=pt)
+        self.assertEqual(len(fixes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

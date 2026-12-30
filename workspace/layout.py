@@ -381,8 +381,19 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         if max_z > plate_max_z:
             plate_max_z = max_z
         paint_cols = p.get("paint_colors") or p.get("colors")
+        paint_ext_z = p.get("paint_ext_max_z")
         exts_list = p.get("extruders")
-        if isinstance(exts_list, (list, tuple)) and len(exts_list) >= 2:
+        if isinstance(paint_ext_z, dict) and len(paint_ext_z) >= 2:
+            buf_bb = p.get("buf_bbox")
+            z_scale = 1.0
+            if buf_bb and len(buf_bb) >= 6 and float(buf_bb[5]) > 0.1 and bb and len(bb) >= 6:
+                z_scale = max(0.05, float(bb[5]) / float(buf_bb[5]))
+            for ek, ez in paint_ext_z.items():
+                k = "ext_%s" % str(ek)
+                zv = min(max_z, max(0.4, float(ez) * z_scale))
+                if zv > ext_max_z.get(k, 0.0):
+                    ext_max_z[k] = zv
+        elif isinstance(exts_list, (list, tuple)) and len(exts_list) >= 2:
             for ev in exts_list:
                 k = "ext_%s" % str(ev if ev is not None else 1)
                 if max_z > ext_max_z.get(k, 0.0):
@@ -507,8 +518,7 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         rib_w = _parse_float_val(cfg.get("prime_tower_rib_width"), DEFAULT_PRIME_TOWER_RIB_WIDTH_MM)
         rib_w = max(0.0, min(float(rib_w if rib_w is not None else DEFAULT_PRIME_TOWER_RIB_WIDTH_MM), d * 0.5))
         extra_rib = max(0.0, float(_parse_float_val(cfg.get("prime_tower_extra_rib_length"), 0.0) or 0.0))
-        fillet_extra = 1.5 if use_fillet_wall else 0.0
-        side = (rib_w / math.sqrt(2.0)) + max(d + extra_rib, vol_depth) + fillet_extra
+        side = (rib_w / math.sqrt(2.0)) + max(d + extra_rib, vol_depth)
         side = max(12.0, min(bw * 0.4, side))
         width = side
         depth = side
@@ -562,9 +572,10 @@ def compute_prime_tower(parts, cfg=None, plate_num=1, bed_mm=DEFAULT_BED_MM, sli
         def_pos = retarget_pos or _parse_default_tower_pos(cfg.get("default_wipe_tower_pos"), bw, bh)
         wx, wy = def_pos if def_pos is not None else DEFAULT_PRIME_TOWER_XY
 
-    # Clamp inside build volume margin WITH brim clearance so the tower brim stays >= 2mm inside the bed
-    # (and extra front-Y clearance when prime_tower_fillet_wall extends the front base skirt ~2.5mm below wipe_tower_y).
-    fillet_front_pad = 2.5 if (use_rib_wall and use_fillet_wall) else 0.0
+    # Clamp inside build volume margin WITH brim clearance so the tower brim stays >= 2mm inside the bed.
+    # When prime_tower_fillet_wall is enabled with a tiny/zero brim (<2.5mm), reserve front base skirt clearance;
+    # once brim >= 2.5mm, BambuStudio's fillet skirt sits strictly inside the brim footprint.
+    fillet_front_pad = max(0.0, 2.5 - brim) if (use_rib_wall and use_fillet_wall) else 0.0
     margin = WIPE_TOWER_MARGIN_MM + brim
     wx = max(margin, min(bw - width - margin, wx))
     wy = max(margin + fillet_front_pad, min(bh - depth - margin, wy))
@@ -1679,6 +1690,7 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
         return False
 
     extra_excl = []
+    extra_excl_tight = []
     if isinstance(prime_tower, dict) and prime_tower.get("active"):
         r = prime_tower.get("brim_rect_mm") or prime_tower.get("rect_mm")
         if r and len(r) >= 4:
@@ -1690,14 +1702,20 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
                 min(float(bed_mm[0]), float(r[2]) + pt_pad),
                 min(float(bed_mm[1]), float(r[3]) + pt_pad),
             ))
+            extra_excl_tight.append((
+                max(0.0, float(r[0])),
+                max(0.0, float(r[1])),
+                min(float(bed_mm[0]), float(r[2])),
+                min(float(bed_mm[1]), float(r[3])),
+            ))
 
     stationary = [p for p in parts if not p.get("hidden") and not p.get("parked") and not _matches_target(p)]
     moving = [p for p in parts if not p.get("hidden") and not p.get("parked") and _matches_target(p)]
 
-    def _build_occ_with_stationary(m_mm, p_mm):
+    def _build_occ_with_stationary(m_mm, p_mm, excl_override=None):
         g_occ, g_w, g_h, g_bnds = _build_blocked_grid(
             bed_mm=bed_mm, exclude_mm=exclude_mm, margin_mm=m_mm,
-            res_mm=res_mm, extra_excludes=extra_excl,
+            res_mm=res_mm, extra_excludes=(extra_excl if excl_override is None else excl_override),
         )
         for sp in stationary:
             sm = rasterize_part(sp, 0.0, pad_mm=p_mm, res_mm=res_mm)
@@ -1808,7 +1826,7 @@ def compute_autofix_transforms(parts, issue_part_ids=None, bed_mm=DEFAULT_BED_MM
     if unplaced:
         tight_margin = min(margin_mm, 0.5)
         tight_pad = 0.5 if (stationary or len(moving) > 1) else 0.0
-        t_occ, t_dil, t_gw, t_gh, t_bnds = _build_occ_with_stationary(tight_margin, tight_pad)
+        t_occ, t_dil, t_gw, t_gh, t_bnds = _build_occ_with_stationary(tight_margin, tight_pad, excl_override=extra_excl_tight)
         # Stamp any parts already placed in Pass 1 onto the tight grid
         placed_by_id = {tr["part_id"]: tr for tr in transforms}
         for mp in moving:

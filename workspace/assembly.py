@@ -632,6 +632,8 @@ def inspect_3mf_plates(path):
                 "Metadata/plate_%d_small.png" % pnum,
                 pl.get("thumb_file") or "",
                 "Metadata/plate_%d.png" % pnum,
+                "Metadata/plate_no_light_%d.png" % pnum,
+                "Metadata/top_%d.png" % pnum,
             ):
                 if cand and cand in names:
                     th = cand
@@ -822,6 +824,7 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
             has_vertex_colors = False
             paint_colors = None
             paint_extruders = None
+            paint_ext_max_z = None
             if paint_exts is not None and len(paint_exts) == n_tris and fil_rgb_bytes:
                 def_rgb = _hex_to_rgb_bytes(hx)
                 lut_bytes = [def_rgb] * 256
@@ -850,6 +853,24 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
                     has_vertex_colors = True
                     paint_colors = used_hex
                     paint_extruders = sorted(resolved_exts)
+                    # Record actual max Z per painted extruder so pre-slice prime tower height
+                    # reflects the highest color-swap layer instead of assuming every color reaches bbox[5].
+                    base_ext = int(extruder or 1)
+                    ext_z = {}
+                    step = max(1, n_tris // 80000)
+                    for ti in range(0, n_tris, step):
+                        ue = paint_exts[ti]
+                        en = ue if ue > 0 else base_ext
+                        bi = ti * 3
+                        z0 = t_verts[idxs[bi] * 3 + 2]
+                        z1 = t_verts[idxs[bi + 1] * 3 + 2]
+                        z2 = t_verts[idxs[bi + 2] * 3 + 2]
+                        tz = z0 if (z0 >= z1 and z0 >= z2) else (z1 if z1 >= z2 else z2)
+                        prev_z = ext_z.get(en)
+                        if prev_z is None or tz > prev_z:
+                            ext_z[en] = tz
+                    if ext_z:
+                        paint_ext_max_z = {str(k): round(float(v), 3) for k, v in sorted(ext_z.items())}
                 elif len(used_hex) == 1:
                     hx = used_hex[0]
                     if resolved_exts:
@@ -883,6 +904,8 @@ def _load_3mf(path, plate_num=None, bed_mm=None, use_assemble=False, xml_overrid
                 part_rec["paint_colors"] = paint_colors
             if paint_extruders:
                 part_rec["paint_extruders"] = paint_extruders
+            if paint_ext_max_z:
+                part_rec["paint_ext_max_z"] = paint_ext_max_z
             if use_assemble:
                 part_rec["instance_id"] = int(instance_id)
                 part_rec["volume_id"] = int(volume_id)

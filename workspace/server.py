@@ -148,6 +148,7 @@ class WorkspaceHub:
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self._assembly_load_lock = threading.Lock()
         self._thumb_render_sem = threading.Semaphore(2)
+        self._plate_thumb_inflight = {}      # disk_key -> threading.Event (singleflight dedupe)
         self._assembly_thumb_cache = {}      # cache_key -> png_bytes (LRU capped at 24)
         self._part_thumb_cache = {}          # cache_key -> png_bytes (LRU capped at 256)
         self.print_loaded_mesh = None       # Active Print Plate mesh payload
@@ -1617,34 +1618,89 @@ class WorkspaceHub:
             fpath = pl["file"]
             pnum = pl["plate_num"]
             tfile = pl.get("thumb_file")
-            cached = pl.get("_generated_thumb")
+            obj_cnt = pl.get("object_count")
+            fsig = self._file_sig(fpath)
+            cached = pl.get("_generated_thumb") if pl.get("_generated_thumb_sig") == fsig else None
             pl_sess = None if empty_plate else self._session_for_file_locked(fpath)
         if empty_plate:
             return plate_thumbs.render_empty_plate_thumb_png()
+        if cached and not (pl_sess and pl_sess.is_dirty()):
+            return cached
         # For working copies edited by BamBuild (not unsliced raw Bambu Studio .gcode.3mf),
         # regenerate if we haven't rendered an isometric 3D thumb yet!
         is_working = os.path.basename(fpath) == "working.3mf"
-        if tfile and not (pl_sess and pl_sess.is_dirty()):
-            raw = assembly.read_3mf_entry(fpath, tfile)
+        sess_dirty = bool(pl_sess and pl_sess.is_dirty())
+        if not sess_dirty:
+            raw = plate_thumbs.read_embedded_plate_thumb(fpath, plate_num=pnum, preferred_entry=tfile)
             # Serve immediately if non-working, already iso3d_v2, or a native transparent RGBA 3D thumbnail
             # (old flat-2D and v1 shadow-blob thumbnails were opaque RGB color_type=2 at PNG byte 25).
             is_rgba_png = bool(raw and len(raw) > 26 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[25] == 6)
             if raw and (not is_working or b"iso3d_v2" in raw[:512] or is_rgba_png):
+                with self.lock:
+                    pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
+                    if pl2 is not None and pl2["file"] == fpath and pl2["plate_num"] == pnum:
+                        pl2["_generated_thumb"] = raw
+                        pl2["_generated_thumb_sig"] = fsig
                 return raw
-        if cached:
-            return cached
-        if pl_sess and pl_sess.is_dirty():
+        if sess_dirty:
             pl_sess.flush_to_disk(wait=True)
-        # Render crisp zoomed-in isometric 3D thumbnail outside self.lock
-        try:
-            png = plate_thumbs.render_plate_thumb_from_file(fpath, plate_num=pnum)
-        except Exception:
-            png = assembly.read_3mf_entry(fpath, tfile) if tfile else plate_thumbs.render_empty_plate_thumb_png()
-        if png:
+            with self.lock:
+                fsig = self._file_sig(fpath)
+        disk_key = ("plate_thumb_v3", fpath, int(pnum or 1), fsig, obj_cnt)
+        disk_png = plate_thumbs.disk_thumb_get(disk_key)
+        if disk_png is not None:
             with self.lock:
                 pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
                 if pl2 is not None and pl2["file"] == fpath and pl2["plate_num"] == pnum:
-                    pl2["_generated_thumb"] = png
+                    pl2["_generated_thumb"] = disk_png
+                    pl2["_generated_thumb_sig"] = fsig
+            return disk_png
+
+        # Singleflight deduplication + bounded render concurrency so concurrent drawer opens
+        # never parse the same heavy 3MF twice or starve the Python GIL.
+        wait_ev = None
+        my_ev = None
+        with self.lock:
+            existing = self._plate_thumb_inflight.get(disk_key)
+            if existing is not None:
+                wait_ev = existing
+            else:
+                my_ev = threading.Event()
+                self._plate_thumb_inflight[disk_key] = my_ev
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            disk_png = plate_thumbs.disk_thumb_get(disk_key)
+            if disk_png is not None:
+                return disk_png
+            with self.lock:
+                pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
+                if pl2 and pl2.get("_generated_thumb"):
+                    return pl2["_generated_thumb"]
+            return None
+
+        png = None
+        try:
+            with self._thumb_render_sem:
+                try:
+                    png = plate_thumbs.render_plate_thumb_from_file(fpath, plate_num=pnum)
+                except Exception:
+                    png = (
+                        plate_thumbs.read_embedded_plate_thumb(fpath, plate_num=pnum, preferred_entry=tfile)
+                        or plate_thumbs.render_empty_plate_thumb_png()
+                    )
+            if png:
+                plate_thumbs.disk_thumb_put(disk_key, png)
+                with self.lock:
+                    pl2 = next((x for x in self.plates if x["id"] == plate_id), None)
+                    if pl2 is not None and pl2["file"] == fpath and pl2["plate_num"] == pnum:
+                        pl2["_generated_thumb"] = png
+                        pl2["_generated_thumb_sig"] = fsig
+        finally:
+            with self.lock:
+                if self._plate_thumb_inflight.get(disk_key) is my_ev:
+                    self._plate_thumb_inflight.pop(disk_key, None)
+            if my_ev is not None:
+                my_ev.set()
         return png
 
     def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True,
@@ -3537,6 +3593,8 @@ class WorkspaceHub:
                 rec["extruders"] = [p.get("extruder") if p.get("extruder") is not None else 1]
                 col0 = str(p.get("color_hex") or "#60708A")
                 rec["colors"] = list(p.get("paint_colors") or [col0])
+                if isinstance(p.get("paint_ext_max_z"), dict):
+                    rec["paint_ext_max_z"] = dict(p["paint_ext_max_z"])
                 grouped[key] = rec
                 order.append(key)
             else:
@@ -3548,6 +3606,12 @@ class WorkspaceHub:
                 for col_i in (p.get("paint_colors") or [str(p.get("color_hex") or "#60708A")]):
                     if col_i not in rec["colors"]:
                         rec["colors"].append(col_i)
+                if isinstance(p.get("paint_ext_max_z"), dict):
+                    merged_ez = dict(rec.get("paint_ext_max_z") or {})
+                    for ek, ev in p["paint_ext_max_z"].items():
+                        if ev is not None and float(ev) > float(merged_ez.get(ek, 0.0)):
+                            merged_ez[ek] = float(ev)
+                    rec["paint_ext_max_z"] = merged_ez
                 pb, rb = p.get("bbox"), rec.get("bbox")
                 if pb and rb and len(pb) == 6 and len(rb) == 6:
                     ub = [

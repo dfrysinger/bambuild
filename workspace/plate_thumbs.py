@@ -68,6 +68,36 @@ def disk_thumb_put(cache_key, png_bytes, max_entries=200):
         pass
 
 
+def read_embedded_plate_thumb(path, plate_num=1, preferred_entry=None):
+    """Fast ~2ms read of an embedded per-plate PNG inside a .3mf archive (zero XML/mesh parsing)."""
+    if not path or not str(path).lower().endswith(".3mf") or not os.path.isfile(path):
+        return None
+    pnum = max(1, int(plate_num or 1))
+    candidates = []
+    if preferred_entry:
+        candidates.append(str(preferred_entry).lstrip("/"))
+    candidates.extend([
+        f"Metadata/plate_{pnum}_small.png",
+        f"Metadata/plate_{pnum}.png",
+        f"Metadata/plate_no_light_{pnum}.png",
+        f"Metadata/top_{pnum}.png",
+    ])
+    try:
+        with zipfile.ZipFile(path, "r") as z:
+            names = set(z.namelist())
+            seen = set()
+            for cand in candidates:
+                if not cand or cand in seen or cand not in names:
+                    continue
+                seen.add(cand)
+                raw = z.read(cand)
+                if raw and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return raw
+    except Exception:
+        return None
+    return None
+
+
 def read_embedded_3mf_thumb(path, preferred_entry=None):
     """Fast ~2ms read of an embedded cover or plate PNG inside a .3mf archive (zero XML/mesh parsing)."""
     if not path or not str(path).lower().endswith(".3mf") or not os.path.isfile(path):
@@ -456,18 +486,22 @@ def render_assembly_thumb_png(asm_data, size=180):
 def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None):
     """Render a zoomed-in isometric 3D PNG thumbnail directly from a .3mf/.stl/.obj file."""
     ap = os.path.abspath(os.path.expanduser(path))
-    if ap.lower().endswith(".3mf"):
-        reader = parts_reader or assembly.read_3mf_parts_for_layout
-        objs = reader(ap, plate_num)
+    if ap.lower().endswith(".3mf") and parts_reader is not None:
+        objs = parts_reader(ap, plate_num)
         return render_plate_thumb_png(objs, size=size)
     asm = assembly.load(ap, plate_num=plate_num)
     parts = asm.get("parts") or []
     buffers = asm.get("buffers") or {}
+    visible = [p for p in parts if not p.get("hidden") and buffers.get(p.get("id"))]
+    if not visible:
+        return render_empty_plate_thumb_png(size=size)
+    small_cap = max(1800, min(6000, 20000 // max(1, len(visible))))
+    large_cap = max(4000, min(18000, 36000 // max(1, len(visible))))
     objs = []
-    for p in parts:
-        t3 = assembly.unpack_world_triangles(buffers.get(p["id"]), part_meta=p, max_tris=1800)
+    for p in visible:
+        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
         objs.append({
-            "hidden": bool(p.get("hidden")),
+            "hidden": False,
             "bbox": p.get("bbox"),
             "color_hex": p.get("color_hex"),
             "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
