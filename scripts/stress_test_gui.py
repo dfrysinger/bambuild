@@ -260,15 +260,12 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
     if bs_file and studio_langs and os.path.isfile(conf_p):
         bak_p = conf_p + ".bak"
         if os.path.isfile(bak_p):
-            # Preserve existing backup from an interrupted earlier run, and save current live conf too.
-            try:
-                with open(conf_p, "r", encoding="utf-8") as cfh:
-                    live_raw = cfh.read()
-                safety_p = f"{conf_p}.pre_sweep_{int(time.time())}.bak"
-                _atomic_write_text(safety_p, live_raw)
-                print(f"[stress_test_gui] WARNING: leftover {bak_p} found; saved current conf to {safety_p}", file=sys.stderr)
-            except OSError:
-                pass
+            # Preserve existing backup from an interrupted earlier run, and fail closed if live conf cannot be saved.
+            with open(conf_p, "r", encoding="utf-8") as cfh:
+                live_raw = cfh.read()
+            safety_p = f"{conf_p}.pre_sweep_{int(time.time())}.bak"
+            _atomic_write_text(safety_p, live_raw)
+            print(f"[stress_test_gui] WARNING: leftover {bak_p} found; saved current conf to {safety_p}", file=sys.stderr)
             with open(bak_p, "r", encoding="utf-8") as fh:
                 orig_conf_raw = fh.read()
         else:

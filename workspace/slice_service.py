@@ -196,10 +196,16 @@ def prune_undo_stash(keep_paths=None, max_entries=16, max_bytes=800 * 1024 * 102
     keep = {os.path.abspath(p) for p in (keep_paths or ()) if p}
     entries = []
     total_bytes = 0
+    my_pid = os.getpid()
     try:
         for nm in os.listdir(udir):
             if not nm.endswith(".gcode.3mf"):
                 continue
+            m = re.match(r"^stash_p(\d+)_[0-9a-f]+\.gcode\.3mf$", nm)
+            if m:
+                owner = int(m.group(1))
+                if owner != my_pid and _pid_is_alive(owner):
+                    continue
             gp = os.path.join(udir, nm)
             try:
                 st = os.stat(gp)
@@ -224,16 +230,39 @@ def prune_undo_stash(keep_paths=None, max_entries=16, max_bytes=800 * 1024 * 102
             pass
 
 
-def clear_undo_stash():
-    """Remove stale undo_stash/ files left over from a prior server process (no RAM refs survive restart)."""
+def _pid_is_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def clear_dead_undo_stashes():
+    """Remove undo_stash/ files owned by exited processes (never touches a live server's stash)."""
     udir = undo_stash_dir()
     if not os.path.isdir(udir):
         return
+    now = time.time()
     try:
         for nm in os.listdir(udir):
-            if nm.endswith(".gcode.3mf") or nm.endswith(".tmp"):
+            fp = os.path.join(udir, nm)
+            m = re.match(r"^stash_p(\d+)_[0-9a-f]+\.gcode\.3mf(?:\.|$)", nm)
+            if m:
+                if _pid_is_alive(int(m.group(1))):
+                    continue
                 try:
-                    os.unlink(os.path.join(udir, nm))
+                    os.unlink(fp)
+                except OSError:
+                    pass
+            elif nm.endswith(".gcode.3mf") or nm.endswith(".tmp"):
+                try:
+                    if (now - os.path.getmtime(fp)) > 86400.0:
+                        os.unlink(fp)
                 except OSError:
                     pass
     except OSError:
@@ -262,7 +291,7 @@ def _preserve_working_for_undo(gsrc, preserved_by_key=None):
     digest = hashlib.sha256(
         f"{abs_src}|{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
     ).hexdigest()[:20]
-    dst = os.path.join(udir, f"stash_{digest}.gcode.3mf")
+    dst = os.path.join(udir, f"stash_p{os.getpid()}_{digest}.gcode.3mf")
     tmp = None
     try:
         os.makedirs(udir, exist_ok=True)
