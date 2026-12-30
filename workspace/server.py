@@ -106,6 +106,8 @@ class WorkspaceHub:
             "plate": 1,
             "plates": [],
             "active_plate_id": None,
+            "active_project_id": None,
+            "nav": {"world": "print", "project_id": None, "plate_id": None, "plate_view": "3d_model"},
             "layer": 1,
             "seg_in_layer": None,
             "color_mode": "feature",
@@ -143,10 +145,10 @@ class WorkspaceHub:
         self._region_grid_lock = threading.Lock()
         self._slice_3d_build_lock = threading.Lock()
         self._mesh_reload_lock = threading.Lock()
-        self.loaded_assembly = None         # Assembled World mesh payload (standalone CAD assembly)
-        self._explicit_assembly_file = None  # Explicit standalone assembly file opened via world="assembly"
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self._assembly_load_lock = threading.Lock()
+        self.project_assembly_views = {}     # project_id -> {camera_assembly, explode, hidden_parts, palette}
+        self._project_last_plate_id = {}     # unpersisted project_id -> last active plate_id (validated against live plates)
         self._thumb_render_sem = threading.Semaphore(2)
         self._plate_thumb_inflight = {}      # disk_key -> threading.Event (singleflight dedupe)
         self._assembly_thumb_cache = {}      # cache_key -> png_bytes (LRU capped at 24)
@@ -459,6 +461,18 @@ class WorkspaceHub:
         "plate_view", "layer", "seg_in_layer", "below_mode", "color_mode",
         "show_seams", "top_2d", "gcode_open", "camera_print", "viewport_2d", "selection",
     )
+    _ASSEMBLY_VIEW_KEYS = (
+        "camera_assembly", "explode", "hidden_parts", "palette",
+    )
+
+    @staticmethod
+    def _default_assembly_view_state():
+        return {
+            "camera_assembly": {"pos": None, "target": None, "fov": 38},
+            "explode": 0.0,
+            "hidden_parts": [],
+            "palette": {},
+        }
 
     @staticmethod
     def _default_plate_view_state():
@@ -1069,38 +1083,106 @@ class WorkspaceHub:
                 pass
 
     def _active_assembly_source_locked(self):
-        """Return (asm_file, project_id, project_name, is_explicit) for the Assembled World.
+        """Return (asm_file, project_id, project_name, is_non_3mf) for the Assembled World.
 
-        When no explicit standalone CAD assembly is loaded, automatically binds Assembled World
-        to the active project's .3mf (using Bambu Studio's native `<assemble>` transforms across
-        all plates in that project).
+        Always derives the active assembly strictly from the active project/plate (every opened file
+        is a normal Project; zero hidden standalone assembly slot). `is_non_3mf` is True for raw
+        .stl/.obj/.glb/.gltf projects that are not backed by a .3mf PlateWorkingSession XML file.
         """
-        if self.loaded_assembly is not None and self._explicit_assembly_file:
-            return (self._explicit_assembly_file, None, None, True)
         act_pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
         if act_pl is None and self.plates:
             act_pl = self.plates[0]
         if act_pl is not None:
             f = act_pl.get("file")
-            if f and str(f).lower().endswith(".3mf") and act_pl.get("has_mesh", True) and os.path.isfile(f):
+            if f and act_pl.get("has_mesh", True) and os.path.exists(f):
                 proj_id = self._plate_project_id_locked(act_pl)
                 src_file = self._plate_source_file_locked(act_pl)
                 proj_name = self._project_display_name_locked(
                     proj_id, src_file, fallback_plate_name=act_pl.get("name") or "",
                 )
-                return (f, proj_id, proj_name, False)
+                is_3mf = str(f).lower().endswith(".3mf")
+                return (f, proj_id, proj_name, not is_3mf)
         return (None, None, None, False)
 
-    def _sync_active_world_fields(self):
+    def _is_plate_slicing_or_queued_locked(self, plate_id):
+        if not plate_id:
+            return False
+        try:
+            with self.orchestrator.lock:
+                run = self.orchestrator._slice_running
+                if run and run.get("plate_id") == plate_id:
+                    return True
+                for qj in (self.orchestrator._slice_queue or ()):
+                    if qj.get("plate_id") == plate_id:
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _enforce_nav_invariants_locked(self, explicit_plate_view=None):
+        """Enforce canonical navigation invariants over (world, active_project_id, active_plate_id, plate_view)."""
+        if not self.plates:
+            self.state["active_plate_id"] = None
+            self.state["active_project_id"] = None
+            self.state["world"] = "print"
+            self.state["plate_view"] = "3d_model"
+            return
+
+        act_id = self.state.get("active_plate_id")
+        act_pl = next((x for x in self.plates if x["id"] == act_id), None)
+        if act_pl is None:
+            act_pl = self.plates[0]
+            self.state["active_plate_id"] = act_pl["id"]
+        proj_id = self._plate_project_id_locked(act_pl)
+        self.state["active_project_id"] = proj_id
+        if proj_id:
+            self._project_last_plate_id[proj_id] = act_pl["id"]
+
+        has_mesh = bool(act_pl.get("has_mesh", True))
+        has_gcode = bool(act_pl.get("has_gcode") or act_pl.get("_parsed_slice") is not None)
+        w = self.state.get("world")
+        if w not in ("print", "assembly"):
+            w = "print"
+        if w == "assembly" and not has_mesh:
+            w = "print"
+        self.state["world"] = w
+
+        pv = self.state.get("plate_view")
+        if pv not in ("3d_model", "3d_sliced", "overlay", "2d"):
+            pv = "3d_sliced" if has_gcode else "3d_model"
+        if pv in ("3d_sliced", "overlay", "2d") and not has_gcode:
+            allow_sliced_wait = (
+                pv == "3d_sliced"
+                and has_mesh
+                and (
+                    explicit_plate_view == "3d_sliced"
+                    or self._is_plate_slicing_or_queued_locked(act_pl["id"])
+                )
+            )
+            if not allow_sliced_wait:
+                pv = "3d_model"
+        elif pv in ("3d_model", "overlay") and (not has_mesh) and has_gcode:
+            pv = "3d_sliced"
+        self.state["plate_view"] = pv
+
+    def _sync_camera_3d_from_world_locked(self):
+        w = self.state.get("world")
+        src_key = "camera_print" if w == "print" else "camera_assembly"
+        cam = self.state.get(src_key)
+        if isinstance(cam, dict):
+            self.state["camera_3d"] = json.loads(json.dumps(cam))
+
+    def _sync_active_world_fields(self, explicit_plate_view=None):
+        self._enforce_nav_invariants_locked(explicit_plate_view=explicit_plate_view)
         w = self.state["world"]
         pv = self.state["plate_view"]
         self.state["plates"] = self._public_plates()
         self.state["projects"] = self._public_projects_locked()
-        asm_f, asm_pid, asm_pname, is_explicit = self._active_assembly_source_locked()
+        asm_f, asm_pid, asm_pname, is_non_3mf = self._active_assembly_source_locked()
         self.state["assembly_file"] = asm_f
         self.state["assembly_project_id"] = asm_pid
         self.state["assembly_project_name"] = asm_pname
-        self.state["assembly_is_project"] = bool(asm_f and not is_explicit)
+        self.state["assembly_is_project"] = bool(asm_f and not is_non_3mf)
         self.state["has_assembly_world"] = bool(asm_f)
         self.state["has_assembly"] = bool(asm_f) or (self.print_loaded_mesh is not None)
         self.state["has_print_world"] = len(self.plates) > 0
@@ -1112,6 +1194,12 @@ class WorkspaceHub:
             self.state["print_file"] if (w == "print" and self.state["print_file"])
             else (self.state["assembly_file"] or self.state["print_file"])
         )
+        self.state["nav"] = {
+            "world": w,
+            "project_id": self.state.get("active_project_id"),
+            "plate_id": self.state.get("active_plate_id"),
+            "plate_view": pv,
+        }
 
     def _schedule_background_lint(self, pl, parsed, summary_ctx=None):
         """Run gc_lint.lint(parsed) asynchronously so giant models render immediately while lint finishes."""
@@ -1370,25 +1458,74 @@ class WorkspaceHub:
             "gcode_open": bool(self.state.get("gcode_open", False)) if has_slice else False,
         }
 
-    def _activate_plate_locked(self, plate_id, preferred_view=None):
+    def _capture_active_assembly_view_locked(self):
+        proj_id = self.state.get("active_project_id") or self.state.get("assembly_project_id")
+        if not proj_id:
+            return
+        self.project_assembly_views[proj_id] = {
+            "camera_assembly": json.loads(json.dumps(self.state.get("camera_assembly") or {"pos": None, "target": None, "fov": 38})),
+            "explode": float(self.state.get("explode") or 0.0),
+            "hidden_parts": list(self.state.get("hidden_parts") or []),
+            "palette": json.loads(json.dumps(self.state.get("palette") or {})),
+        }
+
+    def _restore_assembly_view_locked(self, proj_id, fallback_mesh=None):
+        avs = self._default_assembly_view_state()
+        saved = self.project_assembly_views.get(proj_id) if proj_id else None
+        if isinstance(saved, dict):
+            if isinstance(saved.get("camera_assembly"), dict):
+                avs["camera_assembly"] = json.loads(json.dumps(saved["camera_assembly"]))
+            if saved.get("explode") is not None:
+                avs["explode"] = float(saved["explode"])
+            if isinstance(saved.get("hidden_parts"), list):
+                avs["hidden_parts"] = list(saved["hidden_parts"])
+            if isinstance(saved.get("palette"), dict):
+                avs["palette"] = json.loads(json.dumps(saved["palette"]))
+        if not avs["palette"] and isinstance(fallback_mesh, dict) and fallback_mesh.get("parts"):
+            avs["palette"] = {
+                p["id"]: {
+                    "name": p["name"],
+                    "hex": p["color_hex"],
+                    "finish": p["finish"],
+                    "filament": p.get("filament") or "",
+                    "ams_slot": None,
+                }
+                for p in fallback_mesh["parts"]
+            }
+        self.state["camera_assembly"] = avs["camera_assembly"]
+        self.state["explode"] = avs["explode"]
+        self.state["hidden_parts"] = avs["hidden_parts"]
+        self.state["palette"] = avs["palette"]
+
+    def _activate_plate_locked(self, plate_id, preferred_view=None, bump_rev=True, explicit_plate_view=None, skip_load_if_assembly=True):
         pl = next((x for x in self.plates if x["id"] == plate_id), None)
         if pl is None:
             return None
         prev_id = self.state.get("active_plate_id")
+        prev_proj = self.state.get("active_project_id")
+        next_proj = self._plate_project_id_locked(pl)
         if prev_id and prev_id != plate_id:
             self._capture_active_plate_view_locked()
-        self._ensure_plate_loaded(pl)
+        if prev_proj and prev_proj != next_proj:
+            self._capture_active_assembly_view_locked()
+        # Never block hub.lock parsing uncached print-plate meshes/G-code when activating Assembly world;
+        # Print world navigation preloads off-lock via _preload_plate_off_lock().
+        if not (skip_load_if_assembly and self.state.get("world") == "assembly"):
+            self._ensure_plate_loaded(pl)
         self.print_loaded_mesh = pl["_loaded_mesh"]
         self.parsed_slice = pl["_parsed_slice"]
         self.lint_report = pl["_lint_report"]
         self.layer_cache = pl["_layer_cache"]
         self._slice_3d_cache = pl["_slice_3d_cache"]
         self.state["active_plate_id"] = pl["id"]
+        self.state["active_project_id"] = next_proj
         self.state["print_file"] = pl["file"]
         self.state["plate"] = pl["plate_num"]
         self.state["has_slice"] = self.parsed_slice is not None
         self.state["slice_version"] = int(pl.get("slice_version") or 0)
-        self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
+        self.state["has_assembly"] = bool(pl.get("has_mesh", True)) or (self.print_loaded_mesh is not None)
+        if next_proj != prev_proj:
+            self._restore_assembly_view_locked(next_proj, fallback_mesh=self.print_loaded_mesh)
 
         # Always rebuild EVERY per-plate view field from canonical defaults + this plate's saved view_state
         # so zero state can ever bleed from the previously active plate.
@@ -1415,8 +1552,6 @@ class WorkspaceHub:
             self.state["camera_print"] = json.loads(json.dumps(cam_saved))
         else:
             self.state["camera_print"] = {"pos": None, "target": None, "fov": 38}
-        if self.state.get("world") == "print":
-            self.state["camera_3d"] = json.loads(json.dumps(self.state["camera_print"]))
         self.state["top_2d"] = bool(vs.get("top_2d"))
         self.state["below_mode"] = "single" if vs.get("below_mode") == "single" else "solid"
         self.state["color_mode"] = vs.get("color_mode") or "feature"
@@ -1430,32 +1565,59 @@ class WorkspaceHub:
             pv = vs["plate_view"]
         else:
             pv = "3d_sliced" if pl["has_gcode"] else "3d_model"
-        if pv in ("3d_sliced", "overlay", "2d") and not pl["has_gcode"]:
-            pv = "3d_model"
-        elif pv in ("3d_model", "overlay") and not pl["has_mesh"] and pl["has_gcode"]:
-            pv = "3d_sliced"
         self.state["plate_view"] = pv
-        self._sync_active_world_fields()
-        self._bump_state_rev_locked()
+        self._sync_active_world_fields(explicit_plate_view=explicit_plate_view)
+        self._sync_camera_3d_from_world_locked()
+        if bump_rev:
+            self._bump_state_rev_locked()
         return pl
 
-    def select_plate(self, plate_id):
-        # Honor this plate's (or its project's) remembered printer BEFORE disk slice-cache lookup
-        # so the active printer & slice cache match the selected plate automatically.
-        self._sync_remembered_printer_for_plate(plate_id)
-        # Pre-load uncached mesh / G-code OUTSIDE self.lock so heavy 3MF/G-code parses never stall other endpoints!
-        with self.lock:
-            self._select_seq += 1
-            my_sel_seq = self._select_seq
+    def _resolve_target_plate_locked(self, plate_id=None, project_id=None):
+        if plate_id:
             pl = next((x for x in self.plates if x["id"] == plate_id), None)
             if pl is None:
                 raise KeyError("plate not found: %s" % plate_id)
-            need_mesh = bool(pl["has_mesh"] and pl["_loaded_mesh"] is None)
+            return pl
+        if project_id:
+            pid = str(project_id).strip()
+            proj_plates = [x for x in self.plates if self._plate_project_id_locked(x) == pid]
+            if not proj_plates:
+                raise KeyError("project not found: %s" % pid)
+            cur_id = self.state.get("active_plate_id")
+            cur_pl = next((x for x in proj_plates if x["id"] == cur_id), None)
+            if cur_pl is not None:
+                return cur_pl
+            last_id = self._project_last_plate_id.get(pid)
+            last_pl = next((x for x in proj_plates if x["id"] == last_id), None) if last_id else None
+            return last_pl or proj_plates[0]
+        cur_id = self.state.get("active_plate_id")
+        return next((x for x in self.plates if x["id"] == cur_id), None) or (self.plates[0] if self.plates else None)
+
+    def _preload_plate_off_lock(self, target_plate_id, skip_mesh_if_assembly=False, my_sel_seq=None):
+        """Preload uncached mesh / G-code for `target_plate_id` outside self.lock, fenced by `_select_seq`."""
+        with self.lock:
+            if my_sel_seq is None:
+                self._select_seq += 1
+                my_sel_seq = self._select_seq
+            elif my_sel_seq != self._select_seq:
+                return {
+                    "my_sel_seq": my_sel_seq,
+                    "pre_mesh": None,
+                    "mesh_failed": False,
+                    "disk_hit": None,
+                    "pre_parsed": None,
+                    "pre_lint": None,
+                    "pre_defer_lint": False,
+                }
+            pl = next((x for x in self.plates if x["id"] == target_plate_id), None)
+            if pl is None:
+                raise KeyError("plate not found: %s" % target_plate_id)
+            need_mesh = bool((not skip_mesh_if_assembly) and pl["has_mesh"] and pl["_loaded_mesh"] is None)
             pl_file = pl["file"]
             pl_num = pl["plate_num"]
             pl_sess = self._session_for_file_locked(pl_file)
-            need_disk_check = bool((not pl["has_gcode"]) and pl["_parsed_slice"] is None and pl_file and os.path.isfile(pl_file))
-            need_gcode = bool(pl["has_gcode"] and pl["_parsed_slice"] is None)
+            need_disk_check = bool((not skip_mesh_if_assembly) and (not pl["has_gcode"]) and pl["_parsed_slice"] is None and pl_file and os.path.isfile(pl_file))
+            need_gcode = bool((not skip_mesh_if_assembly) and pl["has_gcode"] and pl["_parsed_slice"] is None)
             cached_gcode_path = pl.get("_cached_gcode_path")
             skey_for_disk = self._default_slice_key_for_plate(pl) if (need_disk_check and not (pl_sess and pl_sess.is_dirty())) else None
 
@@ -1463,7 +1625,7 @@ class WorkspaceHub:
             pl_sess.flush_to_disk(wait=True)
             if need_disk_check:
                 with self.lock:
-                    pl_ref = next((x for x in self.plates if x["id"] == plate_id), None)
+                    pl_ref = next((x for x in self.plates if x["id"] == target_plate_id), None)
                     if pl_ref:
                         skey_for_disk = self._default_slice_key_for_plate(pl_ref)
 
@@ -1505,43 +1667,183 @@ class WorkspaceHub:
             except Exception:
                 pre_parsed = None
 
-        with self.lock:
-            pl = next((x for x in self.plates if x["id"] == plate_id), None)
-            if pl is None:
-                raise KeyError("plate not found: %s" % plate_id)
-            if pre_mesh is not None and pl["_loaded_mesh"] is None:
-                pl["_loaded_mesh"] = pre_mesh
-                if pl["object_count"] is None:
-                    pl["object_count"] = len({
-                        str(p.get("object_id") or p.get("id"))
-                        for p in (pre_mesh.get("parts") or [])
-                    })
-            elif mesh_failed and pl["_loaded_mesh"] is None:
-                pl["has_mesh"] = False
-            if disk_hit and not pl["has_gcode"]:
-                pl["_cached_gcode_path"] = disk_hit[0]
-                pl["_cached_cli_res"] = disk_hit[1].get("cli")
-                pl["has_gcode"] = True
-            if pre_parsed is not None and pl["_parsed_slice"] is None:
-                pl["_parsed_slice"] = pre_parsed
-                if pre_defer_lint:
-                    self._schedule_background_lint(pl, pre_parsed)
-                else:
-                    pl["_lint_report"] = pre_lint
-            # If a newer select_plate arrived while we were loading this plate off-lock, keep the warmed
-            # mesh/slice cached on `pl` but never steal active focus back from the newer selection!
-            if my_sel_seq != self._select_seq:
-                return self.snapshot_state()
-            pl = self._activate_plate_locked(plate_id)
-            if pl is None:
-                raise KeyError("plate not found: %s" % plate_id)
-            self.state["world"] = "print"
+        return {
+            "my_sel_seq": my_sel_seq,
+            "pre_mesh": pre_mesh,
+            "mesh_failed": mesh_failed,
+            "disk_hit": disk_hit,
+            "pre_parsed": pre_parsed,
+            "pre_lint": pre_lint,
+            "pre_defer_lint": pre_defer_lint,
+        }
+
+    def _apply_preload_result_locked(self, target_plate_id, preload):
+        pl = next((x for x in self.plates if x["id"] == target_plate_id), None)
+        if pl is None:
+            return None
+        pre_mesh = preload["pre_mesh"]
+        if pre_mesh is not None and pl["_loaded_mesh"] is None:
+            pl["_loaded_mesh"] = pre_mesh
+            if pl["object_count"] is None:
+                pl["object_count"] = len({
+                    str(p.get("object_id") or p.get("id"))
+                    for p in (pre_mesh.get("parts") or [])
+                })
+        elif preload["mesh_failed"] and pl["_loaded_mesh"] is None:
+            pl["has_mesh"] = False
+        disk_hit = preload["disk_hit"]
+        if disk_hit and not pl["has_gcode"]:
+            pl["_cached_gcode_path"] = disk_hit[0]
+            pl["_cached_cli_res"] = disk_hit[1].get("cli")
+            pl["has_gcode"] = True
+        pre_parsed = preload["pre_parsed"]
+        if pre_parsed is not None and pl["_parsed_slice"] is None:
+            pl["_parsed_slice"] = pre_parsed
+            if preload["pre_defer_lint"]:
+                self._schedule_background_lint(pl, pre_parsed)
+            else:
+                pl["_lint_report"] = preload["pre_lint"]
+        return pl
+
+    def _commit_nav_locked(
+        self,
+        *,
+        plate_id=None,
+        project_id=None,
+        world=None,
+        plate_view=None,
+        bump_seq=True,
+        bump_rev=True,
+        force_activate=False,
+    ):
+        """Atomically commit a navigation transition under `self.lock`. Returns `(structural_changed, target_plate_id)`."""
+        prev_plate = self.state.get("active_plate_id")
+        prev_proj = self.state.get("active_project_id")
+        prev_world = self.state.get("world")
+        pl = self._resolve_target_plate_locked(plate_id=plate_id, project_id=project_id)
+        if pl is None:
             self._sync_active_world_fields()
+            if bump_rev:
+                self._bump_state_rev_locked()
+            return False, None
+
+        if bump_seq:
+            self._select_seq += 1
+
+        target_id = pl["id"]
+        target_proj = self._plate_project_id_locked(pl)
+        next_world = world if world in ("print", "assembly") else prev_world
+        explicit_pv = plate_view if plate_view in ("3d_model", "3d_sliced", "overlay", "2d") else None
+        structural = (target_id != prev_plate) or (target_proj != prev_proj)
+        need_print_rebind = bool(
+            next_world == "print"
+            and (
+                (pl.get("has_mesh") and (self.print_loaded_mesh is None or self.print_loaded_mesh is not pl.get("_loaded_mesh")))
+                or (pl.get("has_gcode") and (self.parsed_slice is None or self.parsed_slice is not pl.get("_parsed_slice")))
+            )
+        )
+
+        if structural or force_activate or need_print_rebind or self.state.get("active_plate_id") is None:
+            if next_world in ("print", "assembly"):
+                self.state["world"] = next_world
+            self._activate_plate_locked(
+                target_id,
+                preferred_view=explicit_pv,
+                bump_rev=False,
+                explicit_plate_view=explicit_pv,
+            )
+        else:
+            if next_world != prev_world:
+                self._capture_active_plate_view_locked()
+                self._capture_active_assembly_view_locked()
+                self.state["world"] = next_world
+                self.state["selection"] = {"part_id": None, "finding_id": None, "point_mm": None}
+            if explicit_pv is not None:
+                self.state["plate_view"] = explicit_pv
+            self._sync_active_world_fields(explicit_plate_view=explicit_pv)
+            if next_world != prev_world:
+                self._sync_camera_3d_from_world_locked()
+
+        if bump_rev:
             self._bump_state_rev_locked()
+        return structural, target_id
+
+    def navigate(
+        self,
+        *,
+        project_id=None,
+        plate_id=None,
+        world=None,
+        plate_view=None,
+        source="browser",
+        sync_printer=True,
+    ):
+        """Canonical atomic server navigation entrypoint for project, plate, world, and plate_view switches."""
+        with self.lock:
+            target_pl = self._resolve_target_plate_locked(plate_id=plate_id, project_id=project_id)
+            if target_pl is None:
+                return self.snapshot_state()
+            target_id = target_pl["id"]
+            self._select_seq += 1
+            my_sel_seq = self._select_seq
+            eff_world = world if world in ("print", "assembly") else self.state.get("world")
+            need_preload = (
+                eff_world != "assembly"
+                and (
+                    (target_pl["has_mesh"] and target_pl["_loaded_mesh"] is None)
+                    or (target_pl["has_gcode"] and target_pl["_parsed_slice"] is None)
+                    or (not target_pl["has_gcode"] and target_pl["_parsed_slice"] is None and target_id != self.state.get("active_plate_id"))
+                )
+            )
+
+        if sync_printer:
+            self._sync_remembered_printer_for_plate(target_id)
+
+        preload = None
+        if need_preload:
+            preload = self._preload_plate_off_lock(
+                target_id,
+                skip_mesh_if_assembly=(eff_world == "assembly"),
+                my_sel_seq=my_sel_seq,
+            )
+
+        with self.lock:
+            if preload is not None:
+                pl_live = self._apply_preload_result_locked(target_id, preload)
+                if pl_live is None or my_sel_seq != self._select_seq:
+                    return self.snapshot_state()
+            elif my_sel_seq != self._select_seq or not any(x["id"] == target_id for x in self.plates):
+                return self.snapshot_state()
+            structural, committed_pid = self._commit_nav_locked(
+                plate_id=target_id,
+                world=world,
+                plate_view=plate_view,
+                bump_seq=False,
+                bump_rev=True,
+            )
             st = self.snapshot_state()
-        self.broadcast("loaded", st)
+
+        self.broadcast("loaded" if structural else "state", st)
         self._schedule_save_session(immediate=True)
         return st
+
+    def select_plate(self, plate_id=None, project_id=None, world=None, plate_view=None):
+        """Select a plate or project assembly atomically.
+
+        Compatibility default: legacy plate-only calls (`plate_id` set, `world` omitted)
+        default to `world="print"` matching prior `select_plate` behavior.
+        """
+        eff_world = world
+        if eff_world is None and plate_id is not None:
+            eff_world = "print"
+        return self.navigate(
+            project_id=project_id,
+            plate_id=plate_id,
+            world=eff_world,
+            plate_view=plate_view,
+            source="browser",
+            sync_printer=True,
+        )
 
     def remove_plate(self, plate_id):
         return self.remove_plates([plate_id])["state"]
@@ -1585,21 +1887,24 @@ class WorkspaceHub:
 
             fallback_pid = None
             if was_active_removed or (self.state.get("active_plate_id") and not any(x["id"] == self.state.get("active_plate_id") for x in self.plates)):
+                self._select_seq += 1
                 if self.plates:
                     fallback_pid = self.plates[0]["id"]
-                    self._activate_plate_locked(fallback_pid)
+                    self._activate_plate_locked(fallback_pid, bump_rev=False)
                 else:
                     self.print_loaded_mesh = None
                     self.parsed_slice = None
                     self.lint_report = None
                     self.layer_cache = {}
                     self._slice_3d_cache = None
+                    self._project_assembly_cache = None
                     self.state["active_plate_id"] = None
+                    self.state["active_project_id"] = None
                     self.state["print_file"] = None
                     self.state["has_slice"] = False
-                    self.state["has_assembly"] = self.loaded_assembly is not None
-                    if self.loaded_assembly is not None:
-                        self.state["world"] = "assembly"
+                    self.state["has_assembly"] = False
+                    self.state["world"] = "print"
+                    self.state["plate_view"] = "3d_model"
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
             st = self.snapshot_state()
@@ -1703,7 +2008,7 @@ class WorkspaceHub:
                 my_ev.set()
         return png
 
-    def open_file(self, path, mode=None, plate=None, world=None, append_plate=False, activate=True,
+    def open_file(self, path, mode=None, plate=None, world=None, append_plate=None, activate=True,
                   plate_id=None, source_file=None, project_name=None, resume_working=True):
         raw_ap = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(raw_ap):
@@ -1712,12 +2017,12 @@ class WorkspaceHub:
         ap = raw_ap
         recovery_warning = None
 
-        # If reopening a source .3mf that already has a persisted working.3mf on disk, seamlessly resume edits
+        # Always resume a persisted working.3mf across EVERY world (print AND assembly) when resume_working=True,
+        # so reopening an edited .3mf into Assembly never overwrites working.3mf or drops undo history!
         if (
             resume_working
             and ap.lower().endswith(".3mf")
             and os.path.basename(ap) != "working.3mf"
-            and (world or "").lower() != "assembly"
         ):
             _, det_wp = plate_ops.working_copy_path_for_source(canonical_src)
             if det_wp != ap and os.path.isfile(det_wp):
@@ -1767,46 +2072,22 @@ class WorkspaceHub:
         inspected = assembly.inspect_3mf_plates(ap) if ap.lower().endswith(".3mf") else []
         want_mode = (mode or "").lower()
         want_world = (world or "").lower()
+        is_gltf = ap.lower().endswith((".glb", ".gltf"))
         if want_world not in ("assembly", "print"):
-            if want_mode == "slice" or has_slice or len(inspected) > 1 or append_plate:
+            if is_gltf:
+                want_world = "assembly"
+            elif want_mode == "slice" or has_slice or len(inspected) > 1 or bool(append_plate):
                 want_world = "print"
             else:
                 want_world = "assembly"
         if want_world == "assembly" and not has_asm:
             want_world = "print"
 
-        if want_world == "assembly":
-            asm = assembly.load(ap)
-            with self.lock:
-                self.loaded_assembly = asm
-                self._explicit_assembly_file = ap
-                self.state["world"] = "assembly"
-                self.state["assembly_file"] = ap
-                self.state["has_assembly"] = True
-                self.state["hidden_parts"] = []
-                self.state["explode"] = 0.0
-                self.state["selection"] = {"part_id": None, "finding_id": None, "point_mm": None}
-                self.state["camera_3d"] = {"pos": None, "target": None, "fov": 38}
-                self.state["palette"] = {
-                    p["id"]: {
-                        "name": p["name"],
-                        "hex": p["color_hex"],
-                        "finish": p["finish"],
-                        "filament": p.get("filament") or "",
-                        "ams_slot": None,
-                    }
-                    for p in asm["parts"]
-                }
-                if not self._restoring or recovery_warning:
-                    self.state["recovery_warning"] = recovery_warning
-                self._sync_active_world_fields()
-                self._bump_state_rev_locked()
-                st = self.snapshot_state()
-            self.broadcast("loaded", st)
-            self._schedule_save_session(immediate=True)
-            return st
+        # Resolve omitted append_plate=None AFTER world inference:
+        # assembly opens preserve existing open projects by default; print opens replace unless append_plate=True.
+        eff_append = (want_world == "assembly") if append_plate is None else bool(append_plate)
 
-        # Print Plates World (multi-plate Bambu .3mf OR single/appended .gcode.3mf / .3mf)
+        # Every opened file (.3mf, .stl, .obj, .glb, .gltf, STL dir) registers as a standard Project in self.plates.
         plate_specs = inspected or [{
             "plate_num": 1,
             "name": os.path.splitext(os.path.basename(canonical_src))[0],
@@ -1821,7 +2102,7 @@ class WorkspaceHub:
 
         proj_id = self._project_id_for_source(canonical_src)
         with self.lock:
-            if not append_plate:
+            if not eff_append:
                 self.plates = []
             if project_name:
                 self.project_names[proj_id] = str(project_name).strip()
@@ -1908,21 +2189,14 @@ class WorkspaceHub:
             if not activate:
                 return None
 
-            self.state["world"] = "print"
-            self._activate_plate_locked(target_id, preferred_view=pref_view)
-            # If no assembly is loaded yet and this plate has meshes, mirror palette for compatibility
-            if self.loaded_assembly is None and self.print_loaded_mesh:
-                self.state["palette"] = {
-                    p["id"]: {
-                        "name": p["name"],
-                        "hex": p["color_hex"],
-                        "finish": p["finish"],
-                        "filament": p.get("filament") or "",
-                        "ams_slot": None,
-                    }
-                    for p in self.print_loaded_mesh["parts"]
-                }
-            self._bump_state_rev_locked()
+            self._commit_nav_locked(
+                plate_id=target_id,
+                world=want_world,
+                plate_view=pref_view,
+                bump_seq=True,
+                bump_rev=True,
+                force_activate=True,
+            )
             st = self.snapshot_state()
         if self._sync_remembered_printer_for_plate(target_id):
             st = self.snapshot_state()
@@ -1996,20 +2270,27 @@ class WorkspaceHub:
                 self._manual_ams_picks.pop(pl_id, None)
 
             if was_active or (self.state.get("active_plate_id") and not any(x["id"] == self.state.get("active_plate_id") for x in self.plates)):
+                self._select_seq += 1
                 if self.plates:
-                    self._activate_plate_locked(self.plates[0]["id"])
+                    self._activate_plate_locked(self.plates[0]["id"], bump_rev=False)
                 else:
                     self.print_loaded_mesh = None
                     self.parsed_slice = None
                     self.lint_report = None
                     self.layer_cache = {}
                     self._slice_3d_cache = None
+                    self._project_assembly_cache = None
                     self.state["active_plate_id"] = None
+                    self.state["active_project_id"] = None
                     self.state["print_file"] = None
                     self.state["has_slice"] = False
-                    self.state["has_assembly"] = self.loaded_assembly is not None
-                    if self.loaded_assembly is not None:
-                        self.state["world"] = "assembly"
+                    self.state["has_assembly"] = False
+                    self.state["world"] = "print"
+                    self.state["plate_view"] = "3d_model"
+            # Prune closed project AFTER fallback activation so _capture_active_assembly_view_locked
+            # cannot re-insert the closed project's view state!
+            self.project_assembly_views.pop(pid, None)
+            self._project_last_plate_id.pop(pid, None)
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
             st = self.snapshot_state()
@@ -2092,30 +2373,134 @@ class WorkspaceHub:
         return session_store.fs_remove_favorite(self, raw_path)
 
     def update_state(self, patch, source="agent"):
+        req_plate = patch.get("plate_id")
+        req_proj = patch.get("project_id")
+        req_world = patch.get("world")
+        req_pv = patch.get("plate_view")
+        if "mode" in patch and patch["mode"] == "slice" and req_world is None and req_pv is None:
+            req_world = "print"
+            req_pv = "2d"
+
+        # If navigation targets another plate (or switches into Print on an uncached plate),
+        # validate browser scope FIRST, then reserve _select_seq under lock and preload off-lock BEFORE the single atomic commit!
+        preload = None
+        preload_target_id = None
+        my_sel_seq = None
+        for_plate = patch.get("for_plate_id")
+        for_project = patch.get("for_project_id")
+        for_world = patch.get("for_world")
+        is_browser = (source == "browser")
+        if req_plate or req_proj or req_world == "print":
+            with self.lock:
+                stale_pre_scope = bool(
+                    is_browser and not req_plate and not req_proj and (
+                        (for_plate and self.state.get("active_plate_id") and for_plate != self.state.get("active_plate_id"))
+                        or (for_project and self.state.get("active_project_id") and for_project != self.state.get("active_project_id"))
+                        or (for_world and self.state.get("world") and for_world != self.state.get("world"))
+                    )
+                )
+                t_pl = None
+                if not stale_pre_scope:
+                    try:
+                        t_pl = self._resolve_target_plate_locked(plate_id=req_plate, project_id=req_proj)
+                    except KeyError:
+                        t_pl = None
+                eff_w = req_world if req_world in ("print", "assembly") else self.state.get("world")
+                if t_pl is not None and eff_w != "assembly" and (
+                    (t_pl["has_mesh"] and t_pl["_loaded_mesh"] is None)
+                    or (t_pl["has_gcode"] and t_pl["_parsed_slice"] is None)
+                    or (t_pl["id"] != self.state.get("active_plate_id") and not t_pl["has_gcode"] and t_pl["_parsed_slice"] is None)
+                ):
+                    preload_target_id = t_pl["id"]
+                    self._select_seq += 1
+                    my_sel_seq = self._select_seq
+            if preload_target_id:
+                preload = self._preload_plate_off_lock(
+                    preload_target_id,
+                    skip_mesh_if_assembly=False,
+                    my_sel_seq=my_sel_seq,
+                )
+
         plate_switched = False
+        switched_pid = None
         with self.lock:
+            if preload is not None and preload_target_id:
+                pl_live = self._apply_preload_result_locked(preload_target_id, preload)
+                if pl_live is None or my_sel_seq != self._select_seq:
+                    return self.snapshot_state()
+
             allowed = (
-                "world", "plate_view", "mode", "layer", "seg_in_layer", "color_mode",
+                "layer", "seg_in_layer", "color_mode",
                 "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d", "gcode_open",
                 "viewport_2d", "camera_3d", "camera_assembly", "camera_print", "view_3d",
                 "explode", "hidden_parts", "selection", "focus", "palette", "note",
             )
             changed = False
-            req_plate = patch.get("plate_id")
-            if req_plate and req_plate != self.state.get("active_plate_id"):
-                if self._activate_plate_locked(req_plate):
-                    plate_switched = True
-                    changed = True
             for_plate = patch.get("for_plate_id")
+            for_project = patch.get("for_project_id")
+            for_world = patch.get("for_world")
+            is_browser = (source == "browser")
             stale_plate_patch = bool(
-                source == "browser" and for_plate and self.state.get("active_plate_id")
+                is_browser and for_plate and self.state.get("active_plate_id")
                 and for_plate != self.state.get("active_plate_id")
             )
+            stale_project_patch = bool(
+                is_browser and for_project and self.state.get("active_project_id")
+                and for_project != self.state.get("active_project_id")
+            )
+            stale_world_patch = bool(
+                is_browser and for_world and self.state.get("world")
+                and for_world != self.state.get("world")
+            )
+            stale_browser_scope = stale_plate_patch or stale_project_patch or stale_world_patch
+
+            has_nav_keys = any(k in patch for k in ("plate_id", "project_id", "world", "plate_view", "mode"))
+            explicit_pv = None
+            # Reject stale implicit browser nav patches (e.g. delayed plate_view/world push from an older plate/project/world)
+            # BEFORE touching _commit_nav_locked or bumping _select_seq!
+            if has_nav_keys and not (is_browser and not req_plate and not req_proj and stale_browser_scope):
+                nav_pv = req_pv
+                if nav_pv in ("3d_model", "3d_sliced", "overlay", "2d"):
+                    explicit_pv = nav_pv
+                try:
+                    structural, committed_pid = self._commit_nav_locked(
+                        plate_id=req_plate,
+                        project_id=req_proj,
+                        world=req_world,
+                        plate_view=nav_pv,
+                        bump_seq=(preload is None),
+                        bump_rev=False,
+                    )
+                    if structural:
+                        plate_switched = True
+                        switched_pid = committed_pid
+                    changed = True
+                except KeyError:
+                    pass
+                # Re-evaluate staleness against the post-nav target if nav wasn't rejected
+                stale_plate_patch = bool(
+                    is_browser and for_plate and self.state.get("active_plate_id")
+                    and for_plate != self.state.get("active_plate_id")
+                )
+                stale_project_patch = bool(
+                    is_browser and for_project and self.state.get("active_project_id")
+                    and for_project != self.state.get("active_project_id")
+                )
+                stale_world_patch = bool(
+                    is_browser and for_world and self.state.get("world")
+                    and for_world != self.state.get("world")
+                )
+
             for k in allowed:
                 if k not in patch:
                     continue
-                if stale_plate_patch and (k in self._PLATE_VIEW_KEYS or (k == "camera_3d" and self.state.get("world") == "print")):
-                    continue
+                if is_browser:
+                    if k in self._PLATE_VIEW_KEYS and (stale_plate_patch or stale_world_patch):
+                        continue
+                    if k in self._ASSEMBLY_VIEW_KEYS and (stale_project_patch or stale_world_patch):
+                        continue
+                    if k == "camera_3d" and (stale_plate_patch or stale_project_patch or stale_world_patch):
+                        continue
                 if k == "focus" and isinstance(patch[k], dict):
                     self._focus_seq += 1
                     fobj = dict(patch[k])
@@ -2149,26 +2534,25 @@ class WorkspaceHub:
                     cam = dict(self.state[k])
                     cam.update(patch[k])
                     self.state[k] = cam
+                    cur_w = self.state.get("world")
                     if k == "camera_3d":
-                        wk = "camera_print" if self.state.get("world") == "print" else "camera_assembly"
+                        wk = "camera_print" if cur_w == "print" else "camera_assembly"
                         wcam = dict(self.state[wk])
                         wcam.update(patch[k])
                         self.state[wk] = wcam
+                    elif (k == "camera_print" and cur_w == "print") or (k == "camera_assembly" and cur_w == "assembly"):
+                        # Reverse camera_3d compatibility mirror so subsequent same-target SSE broadcasts
+                        # and headless /api/see renders keep the user's live camera.
+                        self.state["camera_3d"] = json.loads(json.dumps(cam))
                     changed = True
                 else:
                     self.state[k] = patch[k]
                     changed = True
             if changed:
-                if "world" in patch or "plate_view" in patch:
-                    self._sync_active_world_fields()
-                elif "mode" in patch:
-                    if patch["mode"] == "slice" and self.plates:
-                        self.state["world"] = "print"
-                        self.state["plate_view"] = "2d"
-                        self._sync_active_world_fields()
+                self._sync_active_world_fields(explicit_plate_view=explicit_pv)
                 self._bump_state_rev_locked()
             st = self.snapshot_state()
-        if plate_switched and self._sync_remembered_printer_for_plate(req_plate):
+        if plate_switched and switched_pid and self._sync_remembered_printer_for_plate(switched_pid):
             st = self.snapshot_state()
         if changed:
             self._schedule_save_session(immediate=False)
@@ -2594,23 +2978,37 @@ class WorkspaceHub:
     def part_thumb(self, scope, part_ids, plate_id=None):
         return assembly_service.part_thumb(self, scope, part_ids, plate_id=plate_id)
 
-    def assembly_meta(self):
-        a = self._ensure_project_assembly()
-        with self.lock:
-            extra = {}
-            if a and self.state.get("assembly_is_project"):
-                extra["project_id"] = self.state.get("assembly_project_id")
-                extra["project_name"] = self.state.get("assembly_project_name")
-                extra["has_bambu_assemble"] = bool(a.get("has_bambu_assemble"))
-                extra["has_bambu_steps"] = bool(a.get("has_bambu_steps"))
-                extra["assembly_steps"] = a.get("assembly_steps") or []
-            return self._format_mesh_meta(a, extra=extra or None)
-
-    def assembly_buffer(self, part_id):
-        a = self._ensure_project_assembly()
+    def assembly_meta_scoped(self, project_id=None):
+        a, asm_pid, asm_pname, _, is_3mf = assembly_service.resolve_assembly_record(self, expected_project_id=project_id)
+        if a == "conflict":
+            return None, True
         if not a:
-            return None
-        return a["buffers"].get(part_id)
+            return None, False
+        extra = {
+            "project_id": asm_pid,
+            "project_name": asm_pname,
+        }
+        if is_3mf:
+            extra["has_bambu_assemble"] = bool(a.get("has_bambu_assemble"))
+            extra["has_bambu_steps"] = bool(a.get("has_bambu_steps"))
+            extra["assembly_steps"] = a.get("assembly_steps") or []
+        return self._format_mesh_meta(a, extra=extra), False
+
+    def assembly_meta(self, project_id=None):
+        meta, _ = self.assembly_meta_scoped(project_id=project_id)
+        return meta
+
+    def assembly_buffer_scoped(self, part_id, project_id=None):
+        a, _, _, _, _ = assembly_service.resolve_assembly_record(self, expected_project_id=project_id)
+        if a == "conflict":
+            return None, True
+        if not a:
+            return None, False
+        return a["buffers"].get(part_id), False
+
+    def assembly_buffer(self, part_id, project_id=None):
+        buf, _ = self.assembly_buffer_scoped(part_id, project_id=project_id)
+        return buf
 
     def assembly_subparts(self, part_id=None):
         return assembly_service.assembly_subparts(self, part_id=part_id)
@@ -3313,6 +3711,41 @@ class WorkspaceHub:
         )
 
     def print_meta(self, plate_id=None):
+        reload_info = None
+        with self.lock:
+            if plate_id:
+                pl = next((x for x in self.plates if x["id"] == plate_id), None)
+                if not pl:
+                    return None
+                a = pl.get("_loaded_mesh")
+                if a is None and self.state.get("active_plate_id") == plate_id:
+                    a = self.print_loaded_mesh
+            else:
+                a = self.print_loaded_mesh
+                pl = next((x for x in self.plates if x["id"] == self.state.get("active_plate_id")), None)
+            if a is None and pl and pl.get("has_mesh") and pl.get("file") and os.path.isfile(pl["file"]):
+                reload_info = (pl["id"], pl["file"], pl["plate_num"], self._session_for_file_locked(pl["file"]))
+        if reload_info:
+            pid_r, f_r, pn_r, sess_r = reload_info
+            with self._mesh_reload_lock:
+                if sess_r and sess_r.is_dirty():
+                    sess_r.flush_to_disk(wait=True)
+                with self.lock:
+                    pl_chk = next((x for x in self.plates if x["id"] == pid_r), None)
+                    need_load = bool(pl_chk and pl_chk.get("_loaded_mesh") is None and pl_chk.get("file") == f_r and pl_chk.get("plate_num") == pn_r)
+                if need_load:
+                    try:
+                        fresh = assembly.load(f_r, plate_num=pn_r)
+                        self._ensure_mesh_poses(fresh)
+                    except Exception:
+                        fresh = None
+                    if fresh is not None:
+                        with self.lock:
+                            pl_chk = next((x for x in self.plates if x["id"] == pid_r), None)
+                            if pl_chk and pl_chk.get("file") == f_r and pl_chk.get("plate_num") == pn_r:
+                                pl_chk["_loaded_mesh"] = fresh
+                                if self.state.get("active_plate_id") == pid_r:
+                                    self.print_loaded_mesh = fresh
         with self.lock:
             if plate_id:
                 pl = next((x for x in self.plates if x["id"] == plate_id), None)
@@ -3883,7 +4316,7 @@ class WorkspaceHub:
             self.state["seg_in_layer"] = None
             self.state["gcode_open"] = False
             self.state["plate_view"] = "3d_model"
-            self.state["has_assembly"] = (self.loaded_assembly is not None) or (self.print_loaded_mesh is not None)
+            self.state["has_assembly"] = bool(active_target.get("has_mesh", True)) or (self.print_loaded_mesh is not None)
         self._sync_active_world_fields()
         self._bump_state_rev_locked()
         return self.snapshot_state()
@@ -5201,7 +5634,13 @@ class WorkspaceHub:
             pn = pl["plate_num"]
             pl_id = pl["id"]
             raw_nm = str(pl.get("name") or "").strip()
-            pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
+            proj_id_sl = self._plate_project_id_locked(pl)
+            src_sl = self._plate_source_file_locked(pl)
+            proj_nm_sl = self._project_display_name_locked(proj_id_sl, src_sl, fallback_plate_name=raw_nm)
+            if proj_nm_sl:
+                pl_label = f"{proj_nm_sl} · Plate {pn}"
+            else:
+                pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
             src_key = self.plate_source_map.get(f, f)
             sess = self.plate_sessions.get(src_key)
             skip_objs = sess.get_skip_object_ids(pn) if sess else []

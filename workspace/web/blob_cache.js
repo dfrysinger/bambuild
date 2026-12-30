@@ -184,6 +184,7 @@ export async function cachedBuffer(cacheKey, url, ver = '', signal = null) {
     if (signal?.aborted) return null;
     try {
       const r = await fetch(fetchUrl, signal ? { signal } : undefined);
+      if (r.status === 409) return null;
       if (r.ok) {
         const ab = await r.arrayBuffer();
         const maxCacheBytes = (typeof window !== 'undefined' && window.innerWidth <= 900)

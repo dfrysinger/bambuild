@@ -322,22 +322,24 @@ export function showToast(msg, opts = 2400) {
   const el = document.getElementById('toast');
   if (!el) return;
   const cfg = typeof opts === 'number' ? { ms: opts } : (opts || {});
-  const hasUndo = typeof cfg.onUndo === 'function';
-  const ms = cfg.ms ?? (hasUndo ? 5200 : 2400);
+  const hasAction = typeof cfg.onAction === 'function' || typeof cfg.onUndo === 'function';
+  const actionFn = typeof cfg.onAction === 'function' ? cfg.onAction : cfg.onUndo;
+  const actionLabel = cfg.actionLabel || cfg.undoLabel || 'Undo';
+  const ms = cfg.ms ?? (hasAction ? 5200 : 2400);
   clearTimeout(el._toastTimer);
   el._toastTimer = null;
-  if (hasUndo) {
+  if (hasAction) {
     el.innerHTML = '';
     const sp = document.createElement('span');
     sp.textContent = String(msg ?? '');
     const btn = document.createElement('button');
     btn.className = 'toast-undo-btn';
-    btn.textContent = cfg.undoLabel || 'Undo';
+    btn.textContent = actionLabel;
     btn.onclick = () => {
       clearTimeout(el._toastTimer);
       el._toastTimer = null;
       el.classList.add('hidden');
-      cfg.onUndo();
+      actionFn();
     };
     el.appendChild(sp);
     el.appendChild(btn);

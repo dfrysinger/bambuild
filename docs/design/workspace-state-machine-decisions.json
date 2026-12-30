@@ -1,0 +1,47 @@
+{
+  "work_id": "workspace-state-machine",
+  "revision": 1,
+  "decisions": [
+    {
+      "event_id": "wsm-dec-01",
+      "topic": "Standalone assembly files vs Project-bound assemblies",
+      "question": "How should standalone assembly files (like crane_base_test.3mf or .glb) work? Option A (Recommended): Everything is a Project (eliminate _explicit_assembly_file completely). Option B: Keep a separate standalone assembly slot, but auto-clear it.",
+      "recommended": "Option A — Everything is a Project (eliminate _explicit_assembly_file completely)",
+      "user_answer": "yes we dont want to deviate much if at all from the standard 3mf behaviors and BS behaviors.",
+      "context": "User reported selecting an assembly below the Stormtrooper Helmet showed a stale crane base while the sidebar highlighted Stormtrooper Helmet Assembly, and asked for a generalized SSOT state machine.",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "wsm-dec-02",
+      "topic": "Background slicing visibility and completion behavior",
+      "question": "What should happen when a background slice is running (or finishes) while viewing a different plate or assembly? Option A: strictly target-scoped pill + toast on finish. Option B: global labeled pill + toast on finish, never yank viewport.",
+      "recommended": "Option A (then Option B once user asked about maintenance cost — same state structure, better mobile visibility)",
+      "user_answer": "def no view yanking, im open to a or b, is b harder to maintain?",
+      "context": "No view yanking is settled; user is open to A or B depending on maintenance cost.",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "wsm-dec-03",
+      "topic": "Refactor scope boundary (Workspace Navigation + Per-View State Machine vs Full App Store)",
+      "question": "How broad should this SSOT state machine refactor be? Option A (Recommended): Workspace Navigation + Per-View State Machine (server + frontend), keeping Printer Dashboard and Slicer Settings independent modules that read canonical nav. Option B: Full App Store folding in Printer Dashboard & Slicer Settings.",
+      "recommended": "Option A — Workspace Navigation + Per-View State Machine (server + frontend)",
+      "user_answer": "A seems better, allowing independent modules to stay that way seems good",
+      "context": "User prefers keeping Printer Dashboard and Slicer Settings as independent modules rather than expanding blast radius.",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "wsm-dec-04",
+      "topic": "Proceed from design doc straight into implementation",
+      "question": "Confirm whether to pause after presenting the design doc or proceed straight into implementation.",
+      "recommended": "Write + review design doc, then continue to development-loop on user confirmation.",
+      "user_answer": "and yes to design doc and implementation",
+      "context": "User explicitly authorized continuing from the reviewed design work order directly into development-loop implementation.",
+      "authority": "top-level",
+      "resolved": true
+    }
+  ],
+  "unresolved_event_ids": []
+}

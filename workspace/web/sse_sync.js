@@ -7,6 +7,7 @@ import { acceptRevision } from './shared/utils.js';
 export function createSseSyncController({
   $,
   getState,
+  getNavTarget,
   getPlateSwitchPending,
   getSliceMeta,
   setSliceMeta,
@@ -87,8 +88,9 @@ export function createSseSyncController({
   }
 
   function advanceContiguousStateRev(st) {
-    // Only advance stateRevTracker on a contiguous rev + 1 for the same bootId so partial HTTP
-    // responses never jump across a revision gap and discard queued SSE events.
+    // Only advance stateRevTracker on a contiguous rev + 1 for the same bootId while idle
+    // so partial HTTP responses never jump across a revision gap or leapfrog a pending navigation.
+    if (getPlateSwitchPending()) return;
     if (
       st
       && typeof st.state_rev === 'number'
@@ -103,9 +105,19 @@ export function createSseSyncController({
     if (isPushSuppressed() || getPlateSwitchPending()) return;
     try {
       const state = getState();
+      const nav = getNavTarget ? getNavTarget() : null;
       const body = { ...patch, source: 'browser' };
-      if (state?.active_plate_id && !body.for_plate_id) {
-        body.for_plate_id = state.active_plate_id;
+      const scopePlateId = nav?.plateId ?? state?.active_plate_id ?? null;
+      const scopeProjectId = nav?.projectId ?? state?.active_project_id ?? state?.assembly_project_id ?? null;
+      const scopeWorld = nav?.world ?? state?.world ?? null;
+      if (scopePlateId && !body.for_plate_id) {
+        body.for_plate_id = scopePlateId;
+      }
+      if (scopeProjectId && !body.for_project_id) {
+        body.for_project_id = scopeProjectId;
+      }
+      if (scopeWorld && !body.for_world) {
+        body.for_world = scopeWorld;
       }
       const d = await apiPost('/api/state', body);
       advanceContiguousStateRev(d?.state);

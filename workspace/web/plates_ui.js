@@ -7,9 +7,9 @@ import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
 export function createPlatesUI(ctx) {
   const {
-    $, getState, getPrintMeta, getAsmMeta, printView, asmView, toast, openFilePicker,
+    $, getState, getEffectiveNav, onNavigate, getPrintMeta, getAsmMeta, printView, asmView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
-    onBeforePlateSwitch, onPlateSwitchFailed, onBeforePlateEdit, onUpdateUndoRedoBtns,
+    onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
     onTransformsIdle, onOpenColorPicker,
     onSwitchToAssembly, onSwitchToPrint, onAssemblyExplodeChange, onAssemblyToggleVisibility,
@@ -35,10 +35,6 @@ export function createPlatesUI(ctx) {
   let plateSelectMode = false;
   let selectedPlateIds = new Set();
   let lastActivePlateId = null;
-  let pendingPlateId = null;
-  let desiredPlateId = null;
-  let desiredShowLoading = false;
-  let selectInFlight = false;
   const thumbImgCache = new Map(); // thumbUrl -> decoded HTMLImageElement (prevents flash on re-render)
   const partThumbImgCache = new Map(); // partThumbUrl -> decoded HTMLImageElement (LRU capped)
   const plateCardCache = new Map(); // plateId -> reconciled card entry (keeps CSS accordion & chevron transitions smooth)
@@ -215,72 +211,29 @@ export function createPlatesUI(ctx) {
     return runUndoRedo('redo', { waitBefore });
   }
 
+  function currentNav() {
+    if (getEffectiveNav) return getEffectiveNav();
+    const st = getState();
+    return {
+      world: st?.world === 'assembly' ? 'assembly' : 'print',
+      projectId: st?.active_project_id || st?.assembly_project_id || null,
+      plateId: st?.active_plate_id || null,
+      plateView: st?.plate_view || '3d_model',
+    };
+  }
+
   function activePlateId() {
-    return pendingPlateId || getState()?.active_plate_id || null;
+    return currentNav().plateId || getState()?.active_plate_id || null;
   }
 
   function requestPlateSwitch(targetId, { expand = false, showUi = false } = {}) {
     if (!targetId || plateOpBusy) return;
-    pendingPlateId = targetId;
     selectMode = false;
     if (expand) expandedPlateIds.add(targetId);
-    // Immediate 0ms visual feedback in Left Panel without waiting for 3D canvas catch-up!
-    renderPlatesDrawer();
-    if (showUi) {
-      const pl = (getState()?.plates || []).find((p) => p.id === targetId);
-      const lbl = pl?.name && !/^plate\s+\d+$/i.test(pl.name) ? `Loading ${pl.name}…` : `Loading Plate ${pl?.plate_num || ''}…`;
-      onBeforePlateSwitch?.(targetId, lbl.trim());
-    }
-    desiredPlateId = targetId;
-    desiredShowLoading = Boolean(showUi);
-    flushPlateSelect();
-  }
-
-  async function flushPlateSelect() {
-    if (selectInFlight) return;
-    selectInFlight = true;
-    try {
-      while (desiredPlateId) {
-        const targetId = desiredPlateId;
-        const showUi = desiredShowLoading;
-        desiredPlateId = null;
-        desiredShowLoading = false;
-        const curSt = getState();
-        const curMeta = getPrintMeta();
-        if (curSt?.active_plate_id === targetId && curMeta?.plate_id === targetId) {
-          if (pendingPlateId === targetId) pendingPlateId = null;
-          if (showUi) onPlateSwitchFailed?.();
-          if (curSt?.world !== 'print') onSwitchToPrint?.();
-          renderPlatesDrawer();
-          continue;
-        }
-        try {
-          const r = await apiPost('/api/plates/select', { plate_id: targetId });
-          if (r.state && r.state.world !== 'print') {
-            r.state.world = 'print';
-            onSwitchToPrint?.();
-          }
-          if (desiredPlateId && desiredPlateId !== targetId) {
-            // User already tapped a newer plate — skip heavy 3D canvas load for this superseded one!
-            continue;
-          }
-          if (pendingPlateId === targetId) pendingPlateId = null;
-          if (r.state) {
-            // Picker tap: drive the loading bar cleanly to completion; drawer chevron expand: stay non-blocking!
-            onStateUpdated(r.state, showUi ? { silent: false, nonBlocking: false } : { silent: true, nonBlocking: true });
-          } else if (showUi) {
-            onPlateSwitchFailed?.();
-          }
-        } catch (err) {
-          if (pendingPlateId === targetId) pendingPlateId = null;
-          if (showUi) onPlateSwitchFailed?.();
-          toast(`Switch plate failed: ${err.message}`, 2600);
-          renderPlatesDrawer();
-        }
-      }
-    } finally {
-      selectInFlight = false;
-      if (desiredPlateId) flushPlateSelect();
+    if (onNavigate) {
+      onNavigate({ plateId: targetId, world: 'print' }, { showUi: Boolean(showUi), nonBlocking: !showUi });
+    } else {
+      renderPlatesDrawer();
     }
   }
 
@@ -620,11 +573,13 @@ export function createPlatesUI(ctx) {
     }
 
     if (badge) badge.textContent = String(projects.length);
-    if (pendingPlateId && !plateIdSet.has(pendingPlateId)) pendingPlateId = null;
-    if (pendingPlateId && st.active_plate_id === pendingPlateId && !desiredPlateId) {
-      pendingPlateId = null;
-    }
-    const effectiveActiveId = pendingPlateId || st.active_plate_id || null;
+    const effNav = currentNav();
+    const effectiveActiveId = (effNav.plateId && plateIdSet.has(effNav.plateId))
+      ? effNav.plateId
+      : (st.active_plate_id || null);
+    const effectiveProjectId = (effNav.projectId && projectIdSet.has(effNav.projectId))
+      ? effNav.projectId
+      : (st.active_project_id || st.assembly_project_id || null);
     if (lastActivePlateId !== effectiveActiveId) {
       selectMode = false;
       lastActivePlateId = effectiveActiveId;
@@ -883,8 +838,8 @@ export function createPlatesUI(ctx) {
 
     const activeThumbUrls = new Set();
     const activePartThumbUrls = new Set();
-    const inPrintWorld = st.world === 'print';
-    const inAsmWorld = st.world === 'assembly';
+    const inPrintWorld = effNav.world === 'print';
+    const inAsmWorld = effNav.world === 'assembly';
 
     const buildPartThumbUrl = (scope, partIds, revSig, plateId = null) => {
       if (!partIds || !partIds.length) return '';
@@ -1292,7 +1247,7 @@ export function createPlatesUI(ctx) {
 
       const selectPlate = () => {
         if (plateSelectMode || dragPayload) return;
-        const curInPrint = getState()?.world === 'print';
+        const curInPrint = currentNav().world === 'print';
         const switching = !entry.isAct || !curInPrint;
         onCloseDrawer?.();
         if (!entry.isAct) {
@@ -1312,7 +1267,7 @@ export function createPlatesUI(ctx) {
       entry.expBtn.onclick = (e) => {
         e.stopPropagation();
         if (plateSelectMode) return;
-        const curInPrint = getState()?.world === 'print';
+        const curInPrint = currentNav().world === 'print';
         if (!entry.isAct) {
           requestPlateSwitch(entry.id, { expand: true });
           return;
@@ -1800,8 +1755,8 @@ export function createPlatesUI(ctx) {
       g.asmExpBtn.onclick = (e) => {
         e.stopPropagation();
         if (plateSelectMode) return;
-        const curSt = getState();
-        const isActAsm = curSt?.world === 'assembly' && (curSt.assembly_project_id === g.id || (!curSt.assembly_project_id && g.proj?.plate_ids?.includes(curSt.active_plate_id)));
+        const eff = currentNav();
+        const isActAsm = eff.world === 'assembly' && eff.projectId === g.id;
         if (!isActAsm) {
           expandedAsmProjectIds.add(g.id);
           onSwitchToAssembly?.(g.id, { expand: true });
@@ -1850,7 +1805,11 @@ export function createPlatesUI(ctx) {
         g.proj = proj;
         const projPlateIds = proj.plate_ids || [];
         const projPlateIdSet = new Set(projPlateIds);
-        const isActiveProject = Boolean(effectiveActiveId && projPlateIdSet.has(effectiveActiveId));
+        const isActiveProject = Boolean(
+          effectiveProjectId
+            ? proj.id === effectiveProjectId
+            : (effectiveActiveId && projPlateIdSet.has(effectiveActiveId))
+        );
         const isCollapsed = collapsedProjectIds.has(proj.id) && !plateSelectMode;
         const menuOpen = openProjectMenuId === proj.id;
 
@@ -2391,20 +2350,6 @@ export function createPlatesUI(ctx) {
     selectPlateById(pid) {
       onCloseDrawer?.();
       requestPlateSwitch(pid, { expand: false, showUi: true });
-    },
-    setPendingPlateId(pid) {
-      if (!pid || pendingPlateId === pid) return;
-      pendingPlateId = pid;
-      renderPlatesDrawer();
-    },
-    clearPendingPlateId(pid = null) {
-      if (!pendingPlateId) return;
-      if (pid && pendingPlateId !== pid) return;
-      pendingPlateId = null;
-      renderPlatesDrawer();
-    },
-    getDesiredPlateId() {
-      return desiredPlateId || null;
     },
     updateZHandlePosition: canvasTools.updateZHandlePosition,
     resetTransientTools: canvasTools.resetTransientTools,

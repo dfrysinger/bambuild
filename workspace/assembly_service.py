@@ -17,17 +17,20 @@ from workspace import (
 )
 
 
-def ensure_project_assembly(hub):
-    """Lazily load and cache the active project's Bambu Studio `<assemble>` 3D view.
+def resolve_assembly_record(hub, expected_project_id=None):
+    """Atomically resolve `(loaded_asm, project_id, project_name, asm_file, is_3mf_project)` for the active assembly.
 
-    Parses outside `hub.lock` so the HTTP server stays responsive while loading multi-plate 3MFs.
+    Returns:
+      - `(loaded, proj_id, proj_name, asm_f, is_3mf)` on success
+      - `("conflict", None, None, None, False)` when `expected_project_id` does not match the active assembly
+      - `(None, None, None, None, False)` when no assembly is available
     """
-    with hub.lock:
-        if hub.loaded_assembly is not None and hub._explicit_assembly_file:
-            return hub.loaded_assembly
-        asm_f, _, _, _ = hub._active_assembly_source_locked()
+    exp_pid = str(expected_project_id or "").strip() or None
+
+    def _read_active_locked():
+        asm_f, asm_pid, asm_pname, is_non_3mf = hub._active_assembly_source_locked()
         if not asm_f:
-            return hub.print_loaded_mesh
+            return None, None, None, False, None, None
         sess = hub._session_for_file_locked(asm_f)
         xml_ov = sess.get_xml_overrides() if sess is not None else None
         cache_key = (
@@ -37,41 +40,62 @@ def ensure_project_assembly(hub):
             int(sess.layout_rev) if sess else 0,
             "" if sess else hub._file_sig(asm_f),
         )
+        return asm_f, asm_pid, asm_pname, (not is_non_3mf), xml_ov, cache_key
+
+    with hub.lock:
+        asm_f, asm_pid, asm_pname, is_3mf, xml_ov, cache_key = _read_active_locked()
+        if not asm_f:
+            if exp_pid:
+                return ("conflict", None, None, None, False)
+            return (hub.print_loaded_mesh, None, None, None, False)
+        if exp_pid and str(asm_pid or "") != exp_pid:
+            return ("conflict", None, None, None, False)
         if hub._project_assembly_cache is not None and hub._project_assembly_cache[0] == cache_key:
-            return hub._project_assembly_cache[1]
+            return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
+
     with hub._assembly_load_lock:
         with hub.lock:
-            if hub.loaded_assembly is not None and hub._explicit_assembly_file:
-                return hub.loaded_assembly
-            asm_f, _, _, _ = hub._active_assembly_source_locked()
+            asm_f, asm_pid, asm_pname, is_3mf, xml_ov, cache_key = _read_active_locked()
             if not asm_f:
-                return hub.print_loaded_mesh
-            sess = hub._session_for_file_locked(asm_f)
-            xml_ov = sess.get_xml_overrides() if sess is not None else None
-            cache_key = (
-                asm_f,
-                getattr(sess, "session_uid", "") if sess else "",
-                int(sess.geometry_rev) if sess else 1,
-                int(sess.layout_rev) if sess else 0,
-                "" if sess else hub._file_sig(asm_f),
-            )
+                if exp_pid:
+                    return ("conflict", None, None, None, False)
+                return (hub.print_loaded_mesh, None, None, None, False)
+            if exp_pid and str(asm_pid or "") != exp_pid:
+                return ("conflict", None, None, None, False)
             if hub._project_assembly_cache is not None and hub._project_assembly_cache[0] == cache_key:
-                return hub._project_assembly_cache[1]
+                return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
         loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
         with hub.lock:
             hub._project_assembly_cache = (cache_key, loaded)
-        return loaded
+            # Final active-project check under hub.lock after off-lock load so a mid-lookup switch
+            # returns HTTP 409 Conflict instead of serving stale bytes for a superseded project.
+            cur_f, cur_pid, cur_pname, cur_non_3mf = hub._active_assembly_source_locked()
+            if exp_pid and str(cur_pid or "") != exp_pid:
+                return ("conflict", None, None, None, False)
+            if cur_f != asm_f or cur_pid != asm_pid:
+                return (loaded, asm_pid, asm_pname, asm_f, is_3mf)
+            return (loaded, cur_pid, cur_pname, cur_f, not cur_non_3mf)
+
+
+def ensure_project_assembly(hub, expected_project_id=None):
+    """Lazily load and cache the active project's Bambu Studio `<assemble>` 3D view.
+
+    Parses outside `hub.lock` so the HTTP server stays responsive while loading multi-plate 3MFs.
+    """
+    loaded, _, _, _, _ = resolve_assembly_record(hub, expected_project_id=expected_project_id)
+    if loaded == "conflict":
+        return None
+    return loaded
 
 
 def assembly_thumb_key_locked(hub):
-    asm_f, _, _, is_explicit = hub._active_assembly_source_locked()
+    asm_f, asm_pid, _, _ = hub._active_assembly_source_locked()
     if not asm_f:
         return None
-    if is_explicit:
-        return ("explicit", asm_f, hub._file_sig(asm_f))
     sess = hub._session_for_file_locked(asm_f)
     return (
         "project",
+        asm_pid,
         asm_f,
         str(getattr(sess, "session_uid", "") or "") if sess else "",
         int(sess.geometry_rev) if sess else 1,

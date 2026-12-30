@@ -1,7 +1,7 @@
 // BamBuild Phase 1 — Unified Print Drawer, Inline Slice Breakdown, AMS Profile Editor & Host Pipeline
 import { createProgressBarManager } from './progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
-import { acceptRevision, escHtml as esc, fmtDuration, safeCssColor } from './shared/utils.js';
+import { acceptRevision, escHtml as esc, fmtDuration, safeCssColor, showToast } from './shared/utils.js';
 import { apiGet, apiPost, apiDelete } from './shared/api.js';
 import {
   normalizeVideoMode,
@@ -42,10 +42,34 @@ function fmtFinishClock(remainingMin) {
 
 export function createPrintUI(ctx) {
   const {
-    $, getState, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
+    $, getState, getEffectiveNav, onNavigate, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
     onPrintersChanged, isPlateLoading, canvasProgress, progMgr: sharedProgMgr,
   } = ctx;
+
+  function currentNav() {
+    if (getEffectiveNav) return getEffectiveNav();
+    const st = getState();
+    return {
+      world: st?.world === 'assembly' ? 'assembly' : 'print',
+      projectId: st?.active_project_id || st?.assembly_project_id || null,
+      plateId: st?.active_plate_id || null,
+      plateView: st?.plate_view || '3d_model',
+    };
+  }
+
+  function describeSliceTarget(pid, evOrRun = null) {
+    const st = getState();
+    const pl = (st?.plates || []).find((p) => p.id === pid);
+    if (pl) {
+      const proj = (st?.projects || []).find((pr) => pr.id === pl.project_id);
+      const pName = proj?.name || pl.project_name || '';
+      const plNum = pl.plate_num || evOrRun?.plate_num || 1;
+      if (pName) return `${pName} · Plate ${plNum}`;
+    }
+    if (evOrRun?.plate_label) return evOrRun.plate_label;
+    return `Plate ${evOrRun?.plate_num || 1}`;
+  }
 
   let drawerOpen = false;
   let subView = 'main'; // 'main' | 'ams_list' | 'ams_edit' | 'printers'
@@ -419,10 +443,12 @@ export function createPrintUI(ctx) {
     const activeAnim = Boolean(sCtrl && sCtrl.isActive());
 
     // Show unified in-canvas progress card over the empty plate while slicing OR finishing 3D load on Sliced tab!
-    const activePlateLoading3D = Boolean(activePid && loading3DPlateId === activePid);
-    const activePlateAnim = Boolean(activePid && progMgr.get(sliceTrackKey(activePid))?.isActive());
-    const inEmptySlicedTab = Boolean(st?.world === 'print' && st?.plate_view === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
-    const activePlateRunning = Boolean(run && runPid === activePid);
+    const nav = currentNav();
+    const effActivePid = nav.plateId || activePid;
+    const activePlateLoading3D = Boolean(effActivePid && loading3DPlateId === effActivePid);
+    const activePlateAnim = Boolean(effActivePid && progMgr.get(sliceTrackKey(effActivePid))?.isActive());
+    const inEmptySlicedTab = Boolean(nav.world === 'print' && nav.plateView === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
+    const activePlateRunning = Boolean(run && runPid === effActivePid);
     const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
     if (canvasProgress) {
       if (showCenterCard) {
@@ -488,9 +514,7 @@ export function createPrintUI(ctx) {
       const pct = pill.querySelector('.as-pct');
       const qBadge = $('as-q-badge');
       if (jumpBtn) {
-        jumpBtn.textContent = (runPid && runPid !== activePid)
-          ? `Slicing ${run.plate_label || 'plate'}…`
-          : 'Slicing…';
+        jumpBtn.textContent = `Slicing ${describeSliceTarget(runPid, run)}…`;
         jumpBtn.dataset.plateId = runPid || '';
       }
       if (qBadge) {
@@ -2307,7 +2331,9 @@ export function createPrintUI(ctx) {
   $('print-drawer-scrim')?.addEventListener('click', closeDrawer);
   $('as-jump')?.addEventListener('click', () => {
     const pid = $('as-jump')?.dataset?.plateId;
-    if (pid && onSelectPlate) onSelectPlate(pid);
+    if (!pid) return;
+    if (onNavigate) onNavigate({ plateId: pid, world: 'print', plateView: '3d_sliced' }, { showUi: true });
+    else if (onSelectPlate) onSelectPlate(pid);
   });
   $('btn-autoslice-cancel')?.addEventListener('click', () => {
     cancelPlateSlice(sliceQueue.running?.plate_id || getState()?.active_plate_id || null);
@@ -2378,7 +2404,11 @@ export function createPrintUI(ctx) {
       const pid = ev.plate_id || null;
       if (!pid) return;
       const skey = sliceTrackKey(pid);
-      const isActivePlate = (pid === getState()?.active_plate_id);
+      const eff = currentNav();
+      const viewingThisSlicedPlate = Boolean(
+        eff.world === 'print' && eff.plateId === pid && eff.plateView === '3d_sliced'
+      );
+      const viewingThisPrintPlate = Boolean(eff.world === 'print' && eff.plateId === pid);
       if (ev.state === 'running') {
         // Keep live stage/pct fresh & recover cleanly if an HTTP snapshot lagged behind worker startup
         const prev = sliceQueue.running?.plate_id === pid ? sliceQueue.running : {};
@@ -2386,7 +2416,7 @@ export function createPrintUI(ctx) {
           ...prev,
           plate_id: pid,
           plate_num: ev.plate_num ?? prev.plate_num ?? 1,
-          plate_label: prev.plate_label || `Plate ${ev.plate_num || 1}`,
+          plate_label: ev.plate_label || prev.plate_label || describeSliceTarget(pid, ev),
           state: 'running',
           pct: ev.pct ?? prev.pct ?? 5,
           stage: ev.stage || prev.stage || 'Slicing…',
@@ -2398,7 +2428,7 @@ export function createPrintUI(ctx) {
         return;
       }
       if (ev.state === 'done') {
-        if (isActivePlate) {
+        if (viewingThisSlicedPlate) {
           // Fold 3D toolpath download & GPU build directly into the SAME monotonic progress bar (step 2: load_3d)!
           loading3DPlateId = pid;
           const ctrl = progMgr.get(skey);
@@ -2416,11 +2446,26 @@ export function createPrintUI(ctx) {
             else finalize();
           });
         } else {
+          // Zero view yanking: user is viewing Assembly, Model, or another plate/project —
+          // keep their viewport untouched and surface a non-intrusive toast with a View action!
           const hadTrack = Boolean(progMgr.get(skey));
+          const lbl = describeSliceTarget(pid, sliceQueue.running?.plate_id === pid ? sliceQueue.running : ev);
           const finishOther = () => {
+            if (loading3DPlateId === pid) loading3DPlateId = null;
             progMgr.clear(skey);
             updateAutoSlicePill();
-            if (drawerOpen) renderDrawer();
+            if (drawerOpen) {
+              if (printCtx?.plate?.id === pid) refreshContext().catch(() => {});
+              else renderDrawer();
+            }
+            showToast(`Sliced ${lbl}`, {
+              ms: 5200,
+              actionLabel: 'View',
+              onAction: () => {
+                if (onNavigate) onNavigate({ plateId: pid, world: 'print', plateView: '3d_sliced' }, { showUi: true });
+                else if (onSelectPlate) onSelectPlate(pid);
+              },
+            });
           };
           if (hadTrack) progMgr.complete(skey, finishOther);
           else finishOther();
@@ -2430,13 +2475,13 @@ export function createPrintUI(ctx) {
         progMgr.fail(skey);
         progMgr.clear(skey);
         updateAutoSlicePill();
-        if (isActivePlate) {
+        if (viewingThisPrintPlate) {
           if (drawerOpen) renderDrawer();
           if (ev.violation && onShowViolation3D) {
             onShowViolation3D(ev.violation);
           } else {
             toast(`Slice error: ${ev.error || 'failed'}`, 3500);
-            if (getState()?.plate_view === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
+            if (eff.plateView === '3d_sliced' && !getState()?.has_slice && onSwitchToModel) {
               onSwitchToModel();
             }
           }

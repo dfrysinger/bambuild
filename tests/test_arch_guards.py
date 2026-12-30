@@ -1747,6 +1747,28 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(thumb_io_hits),
         )
 
+    def test_guard_no_ghost_assembly_slots(self):
+        """AC-1 / AC-2 ratchet: _explicit_assembly_file and loaded_assembly must never reappear in workspace/."""
+        ws_dir = os.path.join(REPO_ROOT, "workspace")
+        hits = []
+        for dirpath, dirnames, filenames in os.walk(ws_dir):
+            dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "vendor")]
+            for fn in sorted(filenames):
+                if not fn.endswith((".py", ".js", ".mjs")):
+                    continue
+                fpath = os.path.join(dirpath, fn)
+                rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                for forbidden in ("_explicit_assembly_file", "loaded_assembly"):
+                    if re.search(rf"\b{forbidden}\b", text):
+                        hits.append(f"{rel} references {forbidden}")
+        self.assertEqual(
+            hits,
+            [],
+            "Ghost standalone assembly slots must NOT exist in workspace/:\n" + "\n".join(hits),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

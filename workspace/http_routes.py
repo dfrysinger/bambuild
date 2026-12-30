@@ -757,7 +757,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(200, png, "image/png", cache_control=cc)
             return
         if p == "/api/assembly/meta":
-            meta = hub.assembly_meta()
+            proj_q = (qs.get("project_id", [""])[0] or "").strip() or None
+            meta, conflict = hub.assembly_meta_scoped(project_id=proj_q)
+            if conflict:
+                self._send_json(409, {"ok": False, "error": "assembly project mismatch"}, cache_control="no-store")
+                return
             cc = "private, max-age=604800, immutable" if (meta and qs.get("v")) else "no-store"
             self._send_json(200 if meta else 404, meta or {"ok": False, "error": "no assembly loaded"}, cache_control=cc)
             return
@@ -779,9 +783,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/assembly/mesh/"):
             pid = urllib.parse.unquote(p[len("/api/assembly/mesh/"):])
-            buf = hub.assembly_buffer(pid)
+            proj_q = (qs.get("project_id", [""])[0] or "").strip() or None
+            buf, conflict = hub.assembly_buffer_scoped(pid, project_id=proj_q)
+            if conflict:
+                self._send_json(409, {"ok": False, "error": "assembly project mismatch"}, cache_control="no-store")
+                return
             if buf is None:
-                self._send_json(404, {"ok": False, "error": "part buffer not found"})
+                self._send_json(404, {"ok": False, "error": "part buffer not found"}, cache_control="no-store")
             else:
                 cc = "private, max-age=604800, immutable" if qs.get("v") else "no-store"
                 self._send_bytes(200, buf, "application/octet-stream", pre_gzip=hub.get_pre_gzip(buf), cache_control=cc)
@@ -812,9 +820,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(200, png, "image/png", cache_control=cc)
             return
         if p == "/api/assembly/gltf":
-            meta = hub.assembly_meta()
+            proj_q = (qs.get("project_id", [""])[0] or "").strip() or None
+            meta, conflict = hub.assembly_meta_scoped(project_id=proj_q)
+            if conflict:
+                self._send_json(409, {"ok": False, "error": "assembly project mismatch"}, cache_control="no-store")
+                return
             if not meta or meta["format"] != "gltf":
-                self._send_json(404, {"ok": False, "error": "no gltf loaded"})
+                self._send_json(404, {"ok": False, "error": "no gltf loaded"}, cache_control="no-store")
                 return
             gltf_path = _validate_hub_path(hub, meta["file"], purpose="read")
             is_glb = gltf_path.lower().endswith(".glb")
@@ -1170,9 +1182,11 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/open":
                 body = self._read_json()
                 fp = _validate_hub_path(hub, body["file"], purpose="read")
+                raw_ap = body.get("append_plate")
+                ap_opt = None if raw_ap is None else bool(raw_ap)
                 st = hub.open_file(
                     fp, mode=body.get("mode"), plate=body.get("plate"),
-                    world=body.get("world"), append_plate=bool(body.get("append_plate")),
+                    world=body.get("world"), append_plate=ap_opt,
                 )
                 self._send_json(200, {"ok": True, "state": st})
                 return
@@ -1250,7 +1264,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/plates/select":
                 body = self._read_json()
-                st = hub.select_plate(body["plate_id"])
+                st = hub.select_plate(
+                    body.get("plate_id"),
+                    project_id=body.get("project_id"),
+                    world=body.get("world"),
+                    plate_view=body.get("plate_view"),
+                )
                 self._send_json(200, {"ok": True, "state": st})
                 return
             if p == "/api/plates/transform":
@@ -1487,7 +1506,11 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     raise
                 req_world = (self.headers.get("X-World") or "").strip().lower() or None
-                append_pl = (self.headers.get("X-Append-Plate") or "").strip().lower() in ("1", "true", "yes")
+                raw_ap_hdr = self.headers.get("X-Append-Plate")
+                if raw_ap_hdr is None or not str(raw_ap_hdr).strip():
+                    append_pl = None
+                else:
+                    append_pl = str(raw_ap_hdr).strip().lower() in ("1", "true", "yes")
                 st = hub.open_file(dest, world=req_world, append_plate=append_pl)
                 self._send_json(200, {"ok": True, "state": st})
                 return

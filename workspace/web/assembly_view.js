@@ -1846,7 +1846,7 @@ export class AssemblyView {
     const myGen = this._loadGen;
     this.meta = meta;
     if (meta.format === 'gltf') {
-      await this._loadGltf(palette);
+      await this._loadGltf(palette, meta);
       if (this._disposed || myGen !== this._loadGen) return;
       if (onProgress) onProgress(1, 1);
       return;
@@ -1884,9 +1884,9 @@ export class AssemblyView {
     const loadOnePart = async (p) => {
       let ab = null;
       if (fetchPartBuffer) {
+        // When a scoped fetcher is provided, null (409 Conflict or AbortError) is final — NEVER fall back to an unscoped URL!
         try { ab = await fetchPartBuffer(p.id); } catch (_) { ab = null; }
-      }
-      if (!ab) {
+      } else {
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
             const r = await fetch(`${this.meshBaseUrl}/${encodeURIComponent(p.id)}`);
@@ -2103,10 +2103,13 @@ export class AssemblyView {
     if (!skipFit) this.fitCamera('iso');
   }
 
-  async _loadGltf(palette) {
+  async _loadGltf(palette, meta = null) {
     const myGen = this._loadGen;
     const loader = new GLTFLoader();
-    const gltf = await loader.loadAsync('/api/assembly/gltf');
+    const gltfUrl = meta?.project_id
+      ? `/api/assembly/gltf?project_id=${encodeURIComponent(meta.project_id)}`
+      : '/api/assembly/gltf';
+    const gltf = await loader.loadAsync(gltfUrl);
     if (this._disposed || myGen !== this._loadGen) return;
     const root = gltf.scene;
     const box = new THREE.Box3().setFromObject(root);

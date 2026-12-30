@@ -289,7 +289,7 @@ def test_workspace_http_and_sse_live_capture(tmp_path):
         assert r_asm["state"]["has_print_world"] is True  # Print plates preserved!
 
         r_pl2 = post("/api/open", {"file": f3mf, "world": "print", "append_plate": True})
-        assert r_pl2["state"]["world"] == "print" and len(r_pl2["state"]["plates"]) == 2
+        assert r_pl2["state"]["world"] == "print" and len(r_pl2["state"]["plates"]) == 3
         assert r_pl2["state"]["has_assembly_world"] is True  # Assembly world preserved!
         pmeta = get_json("/api/print/meta")
         assert pmeta["plate_id"] == r_pl2["state"]["active_plate_id"]

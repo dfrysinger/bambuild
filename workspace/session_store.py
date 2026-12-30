@@ -42,9 +42,9 @@ def save_session(hub, strict=False):
         if not path or hub._restoring:
             return
         hub._capture_active_plate_view_locked()
+        hub._capture_active_assembly_view_locked()
         active_pl = next((x for x in hub.plates if x["id"] == hub.state.get("active_plate_id")), None)
         data = copy.deepcopy({
-            "assembly_file": hub._explicit_assembly_file,
             "plates": [
                 {
                     "id": pl["id"],
@@ -58,10 +58,12 @@ def save_session(hub, strict=False):
             ],
             "project_names": dict(hub.project_names),
             "project_printers": dict(hub.project_printers),
+            "project_assembly_views": dict(hub.project_assembly_views),
             "recent_projects": list(hub.recent_projects[:20]),
             "favorite_folders": list(hub.favorite_folders[:10]),
             "last_browse_dir": hub.last_browse_dir,
             "stashed_project_pins": hub.stashed_project_pins,
+            "active_project_id": hub.state.get("active_project_id"),
             "active_plate_file": active_pl["file"] if active_pl else None,
             "active_plate_num": active_pl["plate_num"] if active_pl else None,
             "world": hub.state.get("world"),
@@ -131,7 +133,6 @@ def restore_session(hub):
         except ValueError:
             restored_eng = slicer_engines.DEFAULT_ENGINE_ID
     hub._restoring = True
-    defer_asm_file = None
     try:
         with hub.lock:
             hub.state["recovery_warning"] = None
@@ -140,6 +141,12 @@ def restore_session(hub):
                 hub.project_names = {str(k): str(v) for k, v in data["project_names"].items() if k and v}
             if isinstance(data.get("project_printers"), dict):
                 hub.project_printers = {str(k): str(v) for k, v in data["project_printers"].items() if k and v}
+            if isinstance(data.get("project_assembly_views"), dict):
+                hub.project_assembly_views = {
+                    str(k): json.loads(json.dumps(v))
+                    for k, v in data["project_assembly_views"].items()
+                    if k and isinstance(v, dict)
+                }
             if isinstance(data.get("recent_projects"), list):
                 hub.recent_projects = [dict(r) for r in data["recent_projects"][:20] if isinstance(r, dict) and r.get("path")]
             if isinstance(data.get("favorite_folders"), list):
@@ -152,17 +159,7 @@ def restore_session(hub):
                     for k, v in data["stashed_project_pins"].items()
                     if isinstance(v, list)
                 }
-        asm_file = data.get("assembly_file")
-        saved_world = data.get("world")
-        if asm_file and os.path.exists(asm_file):
-            if saved_world == "assembly":
-                try:
-                    hub.open_file(asm_file, world="assembly")
-                except Exception:
-                    pass
-            else:
-                # Keep Print World startup instant: hydrate Assembly World in background after active plate is live
-                defer_asm_file = asm_file
+        legacy_asm_file = data.get("assembly_file")
         plates = data.get("plates") or []
         loaded_any_plate = False
         old_plate_id_map = {}
@@ -198,40 +195,69 @@ def restore_session(hub):
                                 match_p["view_state"] = vs_clean
                 except Exception:
                     pass
+
+        # Legacy upgrade: if an old session.json had ONLY "assembly_file" and zero plates, open it once as a normal Project.
+        # If plates exist, ignore legacy "assembly_file" AND discard its top-level ghost assembly view fields!
+        ignored_legacy_asm = bool(legacy_asm_file and loaded_any_plate)
+        if not loaded_any_plate and legacy_asm_file and os.path.exists(legacy_asm_file):
+            try:
+                hub.open_file(legacy_asm_file, world="assembly", append_plate=False, activate=False, resume_working=True)
+                loaded_any_plate = bool(hub.plates)
+            except Exception:
+                pass
+
         with hub.lock:
             act_file = data.get("active_plate_file")
             act_num = data.get("active_plate_num")
             target_pl = None
+            matched_saved_active = False
             if act_file and hub.plates:
                 target_pl = next((x for x in hub.plates if x["file"] == act_file and (act_num is None or x["plate_num"] == act_num)), None)
+                matched_saved_active = target_pl is not None
             if target_pl is None and hub.plates:
                 target_pl = hub.plates[-1]
+            saved_world = data.get("world") if data.get("world") in ("print", "assembly") else "print"
             if target_pl is not None:
-                hub.state["world"] = "print"
-                hub._activate_plate_locked(target_pl["id"], preferred_view=data.get("plate_view"))
-                if hub.loaded_assembly is None and hub.print_loaded_mesh:
-                    hub.state["palette"] = {
-                        p["id"]: {
-                            "name": p["name"],
-                            "hex": p["color_hex"],
-                            "finish": p["finish"],
-                            "filament": p.get("filament") or "",
-                            "ams_slot": None,
-                        }
-                        for p in hub.print_loaded_mesh["parts"]
-                    }
+                hub._commit_nav_locked(
+                    plate_id=target_pl["id"],
+                    world=saved_world,
+                    plate_view=(data.get("plate_view") if matched_saved_active else None),
+                    bump_seq=False,
+                    bump_rev=False,
+                )
+            skip_keys = set()
+            if not matched_saved_active and loaded_any_plate:
+                # Active plate file was missing on disk and we fell back to a different plate:
+                # preserve the fallback plate's own saved view_state instead of overlaying the missing plate's top-level view!
+                skip_keys.update((
+                    "plate_view", "layer", "seg_in_layer", "color_mode",
+                    "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
+                    "gcode_open", "camera_print", "camera_3d",
+                ))
+            if ignored_legacy_asm:
+                # Discard ghost standalone assembly view fields so they never pollute the active project!
+                skip_keys.update(("explode", "hidden_parts", "camera_assembly"))
+                if saved_world == "assembly":
+                    skip_keys.add("camera_3d")
+            has_proj_asm_views = isinstance(data.get("project_assembly_views"), dict) and bool(data["project_assembly_views"])
+            if has_proj_asm_views:
+                # Per-project assembly views are authoritative over top-level legacy mirrors
+                skip_keys.update(("explode", "hidden_parts", "camera_assembly"))
             for k in (
-                "world", "plate_view", "layer", "seg_in_layer", "color_mode",
+                "plate_view", "layer", "seg_in_layer", "color_mode",
                 "show_ghost", "show_seams", "show_travels", "below_mode", "top_2d",
                 "gcode_open", "camera_3d", "camera_assembly", "camera_print",
                 "explode", "hidden_parts",
             ):
+                if k in skip_keys:
+                    continue
                 if k in data and data[k] is not None:
                     hub.state[k] = data[k]
-            if hub._explicit_assembly_file and isinstance(data.get("palette"), dict) and data["palette"]:
-                merged = dict(hub.state["palette"])
-                merged.update(data["palette"])
-                hub.state["palette"] = merged
+            if not ignored_legacy_asm and not has_proj_asm_views and isinstance(data.get("palette"), dict) and data["palette"]:
+                if not hub.state.get("assembly_is_project"):
+                    merged = dict(hub.state.get("palette") or {})
+                    merged.update(data["palette"])
+                    hub.state["palette"] = merged
             if isinstance(data.get("pins"), list):
                 remapped_pins = []
                 for pin in data["pins"]:
@@ -267,28 +293,14 @@ def restore_session(hub):
                     if mapped_pid in valid_pids:
                         restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
                 hub._manual_ams_picks = restored_picks
+            hub._enforce_nav_invariants_locked()
             hub._sync_active_world_fields()
+            hub._sync_camera_3d_from_world_locked()
             hub._bump_state_rev_locked()
     finally:
         hub._restoring = False
-    if migrated_plate_ids:
+    if migrated_plate_ids or ignored_legacy_asm:
         hub._schedule_save_session(immediate=True)
-    if defer_asm_file:
-        def _bg_load_asm(fp):
-            try:
-                asm = assembly.load(fp)
-                with hub.lock:
-                    if hub.loaded_assembly is None:
-                        hub.loaded_assembly = asm
-                        hub._explicit_assembly_file = os.path.abspath(fp)
-                        hub.state["assembly_file"] = os.path.abspath(fp)
-                        hub.state["has_assembly"] = True
-                        hub.state["has_assembly_world"] = True
-                        hub._sync_active_world_fields()
-                        hub._bump_state_rev_locked()
-            except Exception:
-                pass
-        threading.Thread(target=_bg_load_asm, args=(defer_asm_file,), daemon=True).start()
     if isinstance(data.get("orchestrator"), dict):
         try:
             hub.orchestrator.recover_orphaned_jobs(data["orchestrator"])

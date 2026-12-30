@@ -2231,4 +2231,232 @@ import {
   assert.match(dashSrc, /querySelectorAll\('\[data-cam-fs\]'\)/);
 }
 
+// 29. shared/nav_store.js — Workspace Navigation & Load-Fencing State Machine
+{
+  const {
+    createNavStore,
+    extractNavTarget,
+    matchesPartialTarget,
+  } = await import('../workspace/web/shared/nav_store.js');
+
+  const transitions = [];
+  const nav = createNavStore({
+    onTargetChanged: (prev, next) => transitions.push({ prev, next }),
+  });
+
+  // Initial commit from canonical st.nav
+  const stA = {
+    server_boot_id: 'boot-1',
+    state_rev: 1,
+    nav: { world: 'print', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+    world: 'print',
+    active_plate_id: 'pl_A1',
+    assembly_project_id: 'proj_A',
+    plate_view: '3d_model',
+  };
+  assert.equal(nav.shouldAcceptServerState(stA), true);
+  nav.commitServerState(stA);
+  assert.deepEqual(nav.effectiveTarget(), { world: 'print', projectId: 'proj_A', plateId: 'pl_A1', plateView: '3d_model' });
+  assert.equal(transitions.length, 1);
+
+  // Rapid coalescing A -> B -> C while B is in flight
+  const r1 = nav.request({ projectId: 'proj_B', world: 'assembly' });
+  assert.equal(r1.coalesced, false);
+  assert.equal(nav.effectiveTarget().projectId, 'proj_B');
+  assert.equal(nav.effectiveTarget().world, 'assembly');
+  const r2 = nav.request({ projectId: 'proj_C', world: 'assembly' });
+  assert.equal(r2.coalesced, true);
+  assert.equal(nav.effectiveTarget().projectId, 'proj_C');
+  // Late server state for proj_B is rejected while proj_C is queued
+  const stB = {
+    server_boot_id: 'boot-1', state_rev: 2,
+    nav: { world: 'assembly', project_id: 'proj_B', plate_id: 'pl_B1', plate_view: '3d_model' },
+  };
+  assert.equal(nav.shouldAcceptServerState(stB), false);
+  // Settling r1 dispatches queued proj_C next
+  const s1 = nav.settleRequest(r1.token, { ok: true, state: stB });
+  assert.equal(s1.action, 'dispatch_queued');
+  assert.equal(s1.partial.projectId, 'proj_C');
+  // Partial target matching works for {projectId, world}
+  const stC = {
+    server_boot_id: 'boot-1', state_rev: 3,
+    nav: { world: 'assembly', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+  };
+  assert.equal(matchesPartialTarget(extractNavTarget(stC), { projectId: 'proj_C', world: 'assembly' }), true);
+  const s2 = nav.settleRequest(s1.token, { ok: true, state: stC });
+  assert.equal(s2.action, 'commit');
+  assert.equal(nav.isPending(), false);
+  assert.equal(nav.effectiveTarget().projectId, 'proj_C');
+  assert.equal(nav.effectiveTarget().plateId, 'pl_C1');
+
+  // Settlement on HTTP failure reverts desired back to committed
+  const rFail = nav.request({ projectId: 'proj_D', world: 'assembly' });
+  assert.equal(nav.effectiveTarget().projectId, 'proj_D');
+  const sFail = nav.settleRequest(rFail.token, { ok: false, error: new Error('404') });
+  assert.equal(sFail.action, 'revert');
+  assert.equal(nav.isPending(), false);
+  assert.equal(nav.effectiveTarget().projectId, 'proj_C');
+
+  // Settlement on server clamping (requested 3d_sliced, server clamped to 3d_model) commits clamped authoritative state
+  const rClamp = nav.request({ plateId: 'pl_C1', world: 'print', plateView: '3d_sliced' });
+  const stClamped = {
+    server_boot_id: 'boot-1', state_rev: 4,
+    nav: { world: 'print', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+  };
+  const sClamp = nav.settleRequest(rClamp.token, { ok: true, state: stClamped });
+  assert.equal(sClamp.action, 'commit');
+  assert.equal(nav.isPending(), false);
+  assert.equal(nav.effectiveTarget().plateView, '3d_model');
+
+  // Monotonic SSE reconciliation: rev N+1 agent switch arrives BEFORE rev N HTTP response returns
+  const rSlow = nav.request({ projectId: 'proj_A', world: 'assembly' });
+  const stAgent = {
+    server_boot_id: 'boot-1', state_rev: 6,
+    nav: { world: 'print', project_id: 'proj_B', plate_id: 'pl_B1', plate_view: '3d_model' },
+  };
+  assert.equal(nav.shouldAcceptServerState(stAgent), false); // deferred while rSlow is in flight
+  const stSlowResp = {
+    server_boot_id: 'boot-1', state_rev: 5,
+    nav: { world: 'assembly', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+  };
+  const sSlow = nav.settleRequest(rSlow.token, { ok: true, state: stSlowResp });
+  assert.equal(sSlow.action, 'commit');
+  assert.equal(sSlow.state.state_rev, 6, 'rev N+1 deferred SSE must win over rev N HTTP response');
+  assert.equal(nav.effectiveTarget().projectId, 'proj_B');
+
+  // Failure path also reconciles to deferred rev N+1 SSE instead of reverting to stale pre-request state
+  const rFailDeferred = nav.request({ projectId: 'proj_A', world: 'assembly' });
+  const stAgent2 = {
+    server_boot_id: 'boot-1', state_rev: 7,
+    nav: { world: 'assembly', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+  };
+  assert.equal(nav.shouldAcceptServerState(stAgent2), false);
+  const sFailDef = nav.settleRequest(rFailDeferred.token, { ok: false, error: new Error('network') });
+  assert.equal(sFailDef.action, 'commit');
+  assert.equal(nav.effectiveTarget().projectId, 'proj_C');
+
+  // Cross-boot restart: lower-rev new server_boot_id SSE wins over higher-rev prior-boot HTTP response!
+  const rRestart = nav.request({ projectId: 'proj_A', world: 'assembly' });
+  const stNewBoot = {
+    server_boot_id: 'boot-2', state_rev: 0,
+    nav: { world: 'print', project_id: 'proj_B', plate_id: 'pl_B1', plate_view: '3d_model' },
+  };
+  assert.equal(nav.shouldAcceptServerState(stNewBoot), false);
+  const stOldBootResp = {
+    server_boot_id: 'boot-1', state_rev: 99,
+    nav: { world: 'assembly', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+  };
+  const sRestart = nav.settleRequest(rRestart.token, { ok: true, state: stOldBootResp });
+  assert.equal(sRestart.action, 'commit');
+  assert.equal(sRestart.state.server_boot_id, 'boot-2', 'New server_boot_id SSE must beat prior-boot HTTP response even with lower numeric rev');
+  assert.equal(nav.effectiveTarget().projectId, 'proj_B');
+
+  // Local plateView sync keeps effectiveTarget().plateView in sync & triggers onTargetChanged
+  const changesBeforePv = transitions.length;
+  nav.setLocalPlateView('3d_sliced');
+  assert.equal(nav.effectiveTarget().plateView, '3d_sliced');
+  assert.equal(transitions.length, changesBeforePv + 1, 'setLocalPlateView must invoke onTargetChanged');
+  nav.setLocalPlateView('3d_sliced');
+  assert.equal(transitions.length, changesBeforePv + 1, 'No-op setLocalPlateView must not double-fire onTargetChanged');
+
+  // Deferred snapshot hygiene: newer deferred SSE (rev 12) is NEVER overtaken by older matching SSE (rev 11)
+  const navDef = createNavStore();
+  navDef.commitServerState({
+    server_boot_id: 'boot-1', state_rev: 10,
+    nav: { world: 'print', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+  });
+  const rWantB = navDef.request({ projectId: 'proj_B', world: 'assembly' });
+  const stC12 = {
+    server_boot_id: 'boot-1', state_rev: 12,
+    nav: { world: 'print', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+  };
+  const stB11 = {
+    server_boot_id: 'boot-1', state_rev: 11,
+    nav: { world: 'assembly', project_id: 'proj_B', plate_id: 'pl_B1', plate_view: '3d_model' },
+  };
+  assert.equal(navDef.shouldAcceptServerState(stC12), false); // deferred rev 12
+  assert.equal(navDef.shouldAcceptServerState(stB11), false, 'Older matching SSE rev 11 must not overtake deferred rev 12');
+  const settledDef = navDef.settleRequest(rWantB.token, { ok: true, state: stB11 });
+  assert.equal(settledDef.action, 'commit');
+  assert.equal(settledDef.state.state_rev, 12);
+  assert.equal(navDef.effectiveTarget().projectId, 'proj_C');
+
+  // Leftover stale deferred snapshot is cleared when matching SSE commits & cannot poison a later failed request
+  const rWantA = navDef.request({ projectId: 'proj_A', world: 'assembly' });
+  const stOldDeferred = {
+    server_boot_id: 'boot-1', state_rev: 13,
+    nav: { world: 'print', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+  };
+  assert.equal(navDef.shouldAcceptServerState(stOldDeferred), false);
+  const stMatchA14 = {
+    server_boot_id: 'boot-1', state_rev: 14,
+    nav: { world: 'assembly', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+  };
+  assert.equal(navDef.shouldAcceptServerState(stMatchA14), true);
+  navDef.commitServerState(stMatchA14);
+  assert.equal(navDef.getDeferredState(), null, 'commitServerState must clear deferredServerState when desired clears');
+  const rFailNext = navDef.request({ projectId: 'proj_B', world: 'assembly' });
+  const sFailClean = navDef.settleRequest(rFailNext.token, { ok: false, error: new Error('offline') });
+  assert.equal(sFailClean.action, 'revert');
+  assert.equal(navDef.effectiveTarget().projectId, 'proj_A');
+
+  // Load generation fencing + AbortController across BOTH worlds + background warming isolation
+  const load1 = nav.beginLoad('assembly');
+  assert.equal(nav.isCurrentLoad(load1.gen), true);
+  assert.equal(load1.signal.aborted, false);
+  const bgLoad = nav.beginLoad('print', { background: true });
+  assert.equal(load1.signal.aborted, false, 'Background print warming must NOT abort foreground assembly load');
+  assert.equal(nav.isCurrentLoad(load1.gen), true, 'Background warming must NOT invalidate foreground loadGen');
+  assert.equal(bgLoad.gen, load1.gen);
+  const load2 = nav.beginLoad('print');
+  assert.equal(load1.signal.aborted, true, 'Starting new foreground print load must abort prior assembly load');
+  assert.equal(nav.isCurrentLoad(load1.gen), false);
+  assert.equal(nav.isCurrentLoad(load2.gen), true);
+}
+
+// 30. Static regression guards for Workspace Navigation & Per-View State Machine (AC-1, AC-6, AC-7, AC-8)
+{
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const platesSrc = fs.readFileSync(path.join(webDir, 'plates_ui.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+  const printSrc = fs.readFileSync(path.join(webDir, 'print_ui.js'), 'utf8');
+  const sseSrc = fs.readFileSync(path.join(webDir, 'sse_sync.js'), 'utf8');
+  const asmViewSrc = fs.readFileSync(path.join(webDir, 'assembly_view.js'), 'utf8');
+  const loadOneIdx = asmViewSrc.indexOf('const loadOnePart = async (p) =>');
+  assert.ok(loadOneIdx > 0);
+  const loadOneBlock = asmViewSrc.slice(loadOneIdx, loadOneIdx + 550);
+  assert.ok(!loadOneBlock.includes('if (!ab) {'), 'assembly_view.js loadOnePart must NOT fall back to unscoped fetch when fetchPartBuffer returns null');
+
+  // plates_ui.js: no fallback highlight on missing assembly_project_id, no duplicate pending/desired flags
+  assert.ok(!platesSrc.includes('!curSt.assembly_project_id'), 'plates_ui.js must not use !curSt.assembly_project_id fallback highlight');
+  for (const oldFlag of ['pendingPlateId', 'desiredPlateId', 'selectInFlight']) {
+    assert.ok(!new RegExp(`\\b${oldFlag}\\b`).test(platesSrc), `plates_ui.js must not reintroduce ${oldFlag}`);
+  }
+
+  // app.js: no scattered nav flags, no view yank in onOpenPlateEditRefresh, no browser camera_3d pushes, fenced loadAssemblyWorld
+  for (const oldFlag of ['slicedIntentPlateId', 'pendingSwitchTargetId', 'plateSwitchPending', 'lastHandledLoadedVersion', 'printLoadSeq', 'printLoadAbort']) {
+    assert.ok(!new RegExp(`\\b${oldFlag}\\b`).test(appSrc), `app.js must not reintroduce ${oldFlag}`);
+  }
+  const editRefreshIdx = appSrc.indexOf('onOpenPlateEditRefresh:');
+  assert.ok(editRefreshIdx > 0, 'app.js must define onOpenPlateEditRefresh');
+  const editRefreshBlock = appSrc.slice(editRefreshIdx, editRefreshIdx + 900);
+  assert.ok(!editRefreshBlock.includes("setPlateView('3d_sliced'"), 'onOpenPlateEditRefresh must never yank user to 3d_sliced');
+  assert.ok(!/pushStateDebounced\([^)]*camera_3d\s*:/.test(appSrc), 'Browser camera emitters must send scoped camera_print/camera_assembly, never camera_3d');
+  const loadAsmIdx = appSrc.indexOf('async function loadAssemblyWorld(');
+  assert.ok(loadAsmIdx > 0);
+  const loadAsmBlock = appSrc.slice(loadAsmIdx, loadAsmIdx + 1200);
+  assert.ok(loadAsmBlock.includes("navStore.beginLoad('assembly')"), 'loadAssemblyWorld must fence with navStore.beginLoad("assembly")');
+  assert.ok(loadAsmBlock.includes('navStore.isCurrentLoad('), 'loadAssemblyWorld must check navStore.isCurrentLoad after awaits');
+  assert.ok(loadAsmBlock.includes('project_id='), 'loadAssemblyWorld must scope /api/assembly/* requests with project_id=');
+
+  // print_ui.js: always label #as-jump, 3-part viewingThisSlicedPlate guard on slice completion
+  const jumpIdx = printSrc.indexOf("const jumpBtn = $('as-jump');");
+  assert.ok(jumpIdx > 0);
+  const jumpBlock = printSrc.slice(jumpIdx, jumpIdx + 360);
+  assert.ok(jumpBlock.includes('describeSliceTarget('), 'print_ui.js #as-jump must always include project/plate label via describeSliceTarget');
+  assert.ok(!jumpBlock.includes(": 'Slicing…'"), 'print_ui.js #as-jump must not fall back to bare Slicing…');
+  assert.ok(printSrc.includes('viewingThisSlicedPlate'), 'print_ui.js onSliceProgressEvent must gate hydration on viewingThisSlicedPlate');
+  assert.ok(sseSrc.includes('for_project_id') && sseSrc.includes('for_world'), 'sse_sync.js pushState must attach for_project_id and for_world');
+}
+
 console.log('WEB_MODULES_TESTS_PASS');
