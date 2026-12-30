@@ -32,7 +32,13 @@ def ocr(im, scale=2):
         target = im
     target.save(buf, format="PNG")
     data = NSData.dataWithBytes_length_(buf.getvalue(), len(buf.getvalue()))
-    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
+    # Explicitly pass EXIF orientation=1 (kCGImagePropertyOrientationUp) so Vision knows desktop
+    # UI captures are upright and stops misclassifying short labels ("Send"->"puas", "On Off"->"HO UO")
+    # as 180-degree rotated text.
+    if hasattr(Vision.VNImageRequestHandler.alloc(), "initWithData_orientation_options_"):
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_orientation_options_(data, 1, None)
+    else:
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
     req = Vision.VNRecognizeTextRequest.alloc().init()
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
     req.setUsesLanguageCorrection_(False)

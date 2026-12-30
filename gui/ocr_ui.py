@@ -25,7 +25,10 @@ else:
     import bsapp
     import screen_status
 
-SLOT_CHIP_RE = re.compile(r"\s*(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4]|Ext)\b", re.I)
+SLOT_CHIP_RE = re.compile(
+    r"\s*(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4]|Ext)(?=$|\s|[^A-Za-z0-9]|[vVyY](?=$|\s|[^A-Za-z0-9]))",
+    re.I,
+)
 PRINTER_MODEL_RE = re.compile(
     r"\b(Bambu\s+Labs?\s+(?:A1\s*mini|A1|A2L|P1P|P1S|P2S|P3C|X1\s*Carbon|X1E|X1C|X1|X2D|H2S|H2D(?:\s*Pro)?|H2C|H3C)"
     r"|P1S|P1P|P2S|P3C|X1C|X1E|H2D|H2C|H2S|H3C|A1\s*mini|A1)\b",
@@ -182,6 +185,12 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     Returns `{"on": (x, y), "off": (x, y), "state": "on"|"off"}` or `None` (unless `fallback` given).
     """
     lbl = find_word(words, label_re, region=region)
+    if not lbl and region is not None:
+        # If the option label itself dropped from full-frame OCR, re-OCR the option band at native 1x
+        band_words = ocr_crop(im, region, scale=1)
+        lbl = find_word(band_words, label_re, region=region)
+        if lbl:
+            words = list(words or ()) + band_words
     if not lbl:
         if fallback:
             return {"on": fallback["on"], "off": fallback["off"], "state": binary_toggle_state(im, fallback)}
@@ -192,12 +201,15 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
 
     ons, offs = _extract_on_off(words, x_min, right_bound, cy)
     if not (ons and offs):
-        crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=2)
-        c_ons, c_offs = _extract_on_off(crop_words, x_min, right_bound, cy)
-        if not ons:
-            ons = c_ons
-        if not offs:
-            offs = c_offs
+        for sc in (1, 2):
+            crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=sc)
+            c_ons, c_offs = _extract_on_off(crop_words, x_min, right_bound, cy)
+            if not ons:
+                ons = c_ons
+            if not offs:
+                offs = c_offs
+            if ons and offs:
+                break
 
     coords = None
     if ons and offs:
@@ -213,28 +225,62 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     return {"on": coords["on"], "off": coords["off"], "state": binary_toggle_state(im, coords)}
 
 
-def extract_slot_chips(im, region, scales=(2, 1, 3), row_bucket_px=48.0, dedup_px=30.0):
-    """Extract ordered `[(slot_label, (cx, cy)), ...]` from a filament strip region via multi-scale OCR."""
+def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0):
+    x0, y0, x1, y1 = region
+    raw = []
+    seen = []
+    for t, b in word_list or ():
+        cx, cy = box_center(b)
+        if not (x0 <= cx <= x1 and y0 <= cy <= y1):
+            continue
+        cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
+        m = SLOT_CHIP_RE.match(cleaned)
+        if not m:
+            continue
+        raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
+        lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
+        if any(abs(cx - px) < dedup_px and abs(cy - py) < dedup_px for px, py in seen):
+            continue
+        seen.append((cx, cy))
+        raw.append((cy, b[0], lbl, (cx, cy)))
+    if not raw:
+        return []
+    # Cluster into visual rows by vertical proximity (avoids round(cy/bucket) .5 cliff-edge misordering)
+    row_tol = max(16.0, float(row_bucket_px) * 0.45)
+    raw.sort(key=lambda item: item[0])
+    rows = []
+    for item in raw:
+        if rows and abs(item[0] - rows[-1][0]) <= row_tol:
+            rows[-1][1].append(item)
+        else:
+            rows.append([item[0], [item]])
+    out = []
+    for _, items in rows:
+        items.sort(key=lambda item: item[1])
+        out.extend((lbl, xy) for _, _, lbl, xy in items)
+    return out
+
+
+def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_px=30.0, full_words=None):
+    """Extract ordered `[(slot_label, (cx, cy)), ...]` from a filament strip region.
+
+    Merges hits across full-image `full_words` (full orientation context) and cropped single-pass
+    OCR passes, keeping the highest-coverage deduplicated set so wrapped multi-row strips and
+    chevron-glued labels (e.g. 'A3V', 'A4Y', 'A1~') never drop a chip.
+    """
+    merged_words = list(full_words or ())
+    best = _chips_from_words(merged_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px) if merged_words else []
     for sc in scales:
-        crop_words = ocr_crop(im, region, scale=sc)
-        chips = []
-        seen = []
-        for t, b in crop_words:
-            cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
-            m = SLOT_CHIP_RE.match(cleaned)
-            if not m:
-                continue
-            raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-            lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-            cx, cy = box_center(b)
-            if any(abs(cx - px) < dedup_px and abs(cy - py) < dedup_px for px, py in seen):
-                continue
-            seen.append((cx, cy))
-            chips.append((round(cy / row_bucket_px), b[0], lbl, (cx, cy)))
-        if chips:
-            chips.sort()
-            return [(lbl, xy) for _, _, lbl, xy in chips]
-    return []
+        crop_w = ocr_crop(im, region, scale=sc)
+        cand = _chips_from_words(crop_w, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
+        if len(cand) > len(best):
+            best = cand
+        if crop_w:
+            merged_words.extend(crop_w)
+            union = _chips_from_words(merged_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
+            if len(union) > len(best):
+                best = union
+    return best
 
 
 def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
@@ -254,5 +300,8 @@ def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
     if want == "A1" and a1_step_x:
         a2 = find_popup_slot(im, "A2", region=region, scales=scales, a1_step_x=None)
         if a2:
-            return (a2[0] - float(a1_step_x), a2[1])
+            # Prefer dynamic tile pitch (A3 - A2) over static fallback so any UI scale/zoom works.
+            a3 = find_popup_slot(im, "A3", region=region, scales=scales, a1_step_x=None)
+            pitch = (a3[0] - a2[0]) if (a3 and 30.0 <= (a3[0] - a2[0]) <= 220.0) else float(a1_step_x)
+            return (a2[0] - pitch, a2[1])
     return None

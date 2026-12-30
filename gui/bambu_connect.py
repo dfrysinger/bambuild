@@ -154,16 +154,35 @@ def stage_with_thumbnail(src_path, plate_num=1):
 
 def _send_modal_box(words, im_size=None):
     """Derive Bambu Connect's 'Send to print' modal bounding box dynamically from its OCR anchors."""
-    return ocr_ui.derive_modal_box(
+    box = ocr_ui.derive_modal_box(
         words, r"^Send to print$", r"^Send$",
         im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
     )
+    if box is not None:
+        return box
+    # Fallback 1: Cancel footer anchor (white-on-green Send can occasionally drop from full-frame OCR)
+    box = ocr_ui.derive_modal_box(
+        words, r"^Send to print$", r"^Cancel$",
+        im_size=im_size, pad_left=35.0, pad_right=140.0, pad_top=30.0, pad_bottom=45.0,
+    )
+    if box is not None:
+        return box
+    # Fallback 2: anchor directly to the 'Send to print' header (never assume viewport center!)
+    hdr = ocr_ui.find_word(words, r"^Send to print$")
+    if not hdr:
+        return None
+    x0 = max(0.0, hdr["box"][0] - 35.0)
+    y0 = max(0.0, hdr["box"][1] - 30.0)
+    w_lim = float(im_size[0]) if im_size else (x0 + 820.0)
+    h_lim = float(im_size[1]) if im_size else (y0 + 430.0)
+    return (x0, y0, min(w_lim, x0 + 820.0), min(h_lim, y0 + 430.0))
 
 
 def _import_modal_box(words, im_size=None):
     """Derive Bambu Connect's 'Import file' confirmation modal box dynamically from its OCR anchors."""
-    # Constrain header away from the top-left 'Import file' tab (which sits near x < 180, y < 140)
-    centered = [w for w in words if w[1][0] > 180 and w[1][1] > 150]
+    min_x = (im_size[0] * 0.10) if im_size else 180.0
+    min_y = (im_size[1] * 0.14) if im_size else 150.0
+    centered = [w for w in words if w[1][0] > min_x and w[1][1] > min_y]
     return ocr_ui.derive_modal_box(
         centered, r"^Import file$", r"Import\s+Gcode\s+3MF",
         im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
@@ -193,9 +212,25 @@ def read_send_modal(im, words=None):
     mx0, my0, mx1, my1 = mbox
     mw, mh = mx1 - mx0, my1 - my0
 
-    # Printer selector sits in the upper-left band of the modal (below title, above filament strip)
-    pr_region = (mx0 + mw * 0.02, my0 + mh * 0.15, mx0 + mw * 0.52, my0 + mh * 0.34)
-    pr_words = ocr_ui.ocr_crop(im, pr_region, scale=2)
+    # Printer selector sits in the upper-left band of the modal (below title, above filament strip).
+    # Prefer full-image OCR words first (preserves page orientation) before falling back to cropped OCR.
+    pr_region = (mx0 + mw * 0.02, my0 + mh * 0.14, mx0 + mw * 0.55, my0 + mh * 0.34)
+    pr_words = [
+        (t, b) for t, b in words
+        if pr_region[0] <= ocr_ui.box_center(b)[0] <= pr_region[2]
+        and pr_region[1] <= ocr_ui.box_center(b)[1] <= pr_region[3]
+        and not re.search(r"Send\s+to\s+print", t, re.I)
+    ]
+    if not pr_words:
+        pr_words = [
+            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=1)
+            if not re.search(r"Send\s+to\s+print", t, re.I)
+        ]
+    if not pr_words:
+        pr_words = [
+            (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2)
+            if not re.search(r"Send\s+to\s+print", t, re.I)
+        ]
     pr_text = " ".join(t.strip() for t, _ in pr_words)
     pm = ocr_ui.PRINTER_MODEL_RE.search(pr_text)
     printer_name = pm.group(1) if pm else (pr_text.strip(" v∨>") or None)
@@ -209,8 +244,10 @@ def read_send_modal(im, words=None):
         printer_xy = (mx0 + mw * 0.24, my0 + mh * 0.24)
 
     # Filament mapping strip sits in the middle band of the modal
-    chip_region = (mx0 + mw * 0.01, my0 + mh * 0.33, mx1 - mw * 0.01, my0 + mh * 0.62)
-    chips = ocr_ui.extract_slot_chips(im, chip_region, scales=(2, 1, 3), row_bucket_px=60.0, dedup_px=35.0)
+    chip_region = (mx0 + mw * 0.01, my0 + mh * 0.30, mx1 - mw * 0.01, my0 + mh * 0.64)
+    chips = ocr_ui.extract_slot_chips(
+        im, chip_region, scales=(1, 2, 3), row_bucket_px=42.0, dedup_px=35.0, full_words=words,
+    )
 
     # Print Options toggles sit in the lower-middle band of the modal
     opt_region = (mx0, my0 + mh * 0.55, mx1, my0 + mh * 0.86)
@@ -221,10 +258,16 @@ def read_send_modal(im, words=None):
     footer_region = (mx0 + mw * 0.50, my0 + mh * 0.72, mx1, my1)
     cancel_btn = ocr_ui.find_word(words, r"^Cancel$", region=footer_region)
     send_btn = ocr_ui.find_word(words, r"^Send$", region=footer_region)
+    if not cancel_btn or not send_btn:
+        ftr_words = ocr_ui.ocr_crop(im, footer_region, scale=2)
+        if not cancel_btn:
+            cancel_btn = ocr_ui.find_word(ftr_words, r"^Cancel$", region=footer_region)
+        if not send_btn:
+            send_btn = ocr_ui.find_word(ftr_words, r"^Send$", region=footer_region)
 
     # Right-hand metadata card (visible outside modal on preview screen)
     full_txt = " ".join(t for t, _ in words)
-    tm = re.search(r"Time:\s*([0-9dhms ]+)", full_txt)
+    tm = re.search(r"Time:\s*(\d+[dhms](?:\s*\d+[dhms])*)", full_txt)
     wm = re.search(r"Weight:\s*(\d+(?:\.\d+)?)\s*g", full_txt)
     # Imported filename sits centered in the preview toolbar (above the modal)
     title_words = [
@@ -365,6 +408,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
         # 3. Wait for the imported plate preview screen with top-right green "Print" button
         print_btn = None
+        preview_time = None
+        preview_weight_g = None
         end = time.time() + timeout
         while time.time() < end:
             time.sleep(1.0)
@@ -378,6 +423,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             meta_ok = bool(ocr_ui.find_word(words, r"Bed\s+type:", region=meta_card))
             if cand and meta_ok:
                 print_btn = cand
+                full_txt = " ".join(t for t, _ in words)
+                tm = re.search(r"Time:\s*(\d+[dhms](?:\s*\d+[dhms])*)", full_txt)
+                wm = re.search(r"Weight:\s*(\d+(?:\.\d+)?)\s*g", full_txt)
+                preview_time = tm.group(1).strip() if tm else None
+                preview_weight_g = float(wm.group(1)) if wm else None
                 break
         if not print_btn:
             shot = bsapp.save_shot(bsapp.capture(wid), "connect-preview")
@@ -485,6 +535,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             modal_im = bsapp.capture(wid)
             modal_words = screen_status.ocr(modal_im)
             state = read_send_modal(modal_im, modal_words)
+            if not state.get("time") and preview_time:
+                state["time"] = preview_time
+            if state.get("weight_g") is None and preview_weight_g is not None:
+                state["weight_g"] = preview_weight_g
 
             out["total_time"] = state.get("time")
             out["dialog"] = {

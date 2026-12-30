@@ -71,7 +71,8 @@ def _run_action(cmd, args, dry):
         try:
             if bsapp.screen_locked():
                 raise bsapp.GuiError("Mac screen is locked; cannot drive GUI", exit_code=8)
-            with evidence.run(cmd, args, dry) as ev:
+            frame_ov = args.get("frame") if dry else None
+            with bsapp.FrameOverride(frame_ov), evidence.run(cmd, args, dry) as ev:
                 printer_name = args.get("printer_name")
                 printer_model = args.get("printer_model")
                 if cmd == "print":

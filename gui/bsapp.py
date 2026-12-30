@@ -10,17 +10,18 @@ Callers verify the effect against the printer status feed; this module never cla
 """
 import os
 import subprocess
+import threading
 import time
 
 try:
     import Quartz
-    from AppKit import NSWorkspace, NSRunningApplication, NSApplicationActivateIgnoringOtherApps
+    from AppKit import NSWorkspace, NSRunningApplication, NSApplicationActivateIgnoringOtherApps, NSScreen
     from ApplicationServices import (AXUIElementCreateApplication, AXUIElementCopyAttributeValue,
                                      AXUIElementSetAttributeValue, AXUIElementPerformAction, AXValueCreate, kAXValueCGPointType,
                                      kAXValueCGSizeType)
 except ImportError:
     Quartz = None
-    NSWorkspace = NSRunningApplication = NSApplicationActivateIgnoringOtherApps = None
+    NSWorkspace = NSRunningApplication = NSApplicationActivateIgnoringOtherApps = NSScreen = None
     AXUIElementCreateApplication = AXUIElementCopyAttributeValue = None
     AXUIElementSetAttributeValue = AXUIElementPerformAction = AXValueCreate = None
     kAXValueCGPointType = kAXValueCGSizeType = None
@@ -28,6 +29,7 @@ from PIL import Image
 
 APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"   # override to test another copy
 FRAME = (0, 30, 1920, 964)           # x, y, w, h in screen points (the visible screen); coordinates below are window points
+_FRAME_OVERRIDE = threading.local()
 STATE_DIR = os.path.expanduser("~/Library/Application Support/printer-gateway/gui")
 KEYS = {"0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, ".": 47,
         "return": 36, "escape": 53, "delete": 51, "tab": 48, "a": 0}
@@ -231,28 +233,120 @@ def windows(pid):
     return sorted(out, key=lambda d: -d["w"] * d["h"])
 
 
-def target_frame():
-    """Return display-clamped target window frame (x, y, w, h) in screen points.
+def parse_frame_override(raw):
+    """Parse a frame override from `(x, y, w, h)`, `[w, h]`, or `'x,y,w,h'` / `'w,h'` string."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        raise GuiError("invalid frame override: %r" % (raw,), exit_code=64)
+    try:
+        nums = [int(round(float(p))) for p in parts]
+    except (TypeError, ValueError):
+        raise GuiError("frame override must be numeric: %r" % (raw,), exit_code=64)
+    if len(nums) == 2:
+        nums = [FRAME[0], FRAME[1], nums[0], nums[1]]
+    if len(nums) != 4 or nums[2] < 640 or nums[3] < 480:
+        raise GuiError("frame override must be [x, y, w>=640, h>=480] (got %r)" % (nums,), exit_code=64)
+    return tuple(nums)
 
-    Preserves FRAME (0, 30, 1920, 964) on >=1920x1040 displays while clamping cleanly on
-    smaller laptop displays so pin_frame()/check_frame() never fail off-screen.
-    """
-    fx, fy, fw, fh = FRAME
+
+class FrameOverride:
+    """Thread-local frame override for live multi-resolution dry-run testing."""
+
+    def __init__(self, frame):
+        self.frame = parse_frame_override(frame) if frame is not None else None
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = getattr(_FRAME_OVERRIDE, "value", None)
+        if self.frame is not None:
+            _FRAME_OVERRIDE.value = self.frame
+        return self
+
+    def __exit__(self, *exc):
+        _FRAME_OVERRIDE.value = self._prev
+        return False
+
+
+def _visible_screen_bounds():
+    """Return usable main-display bounds (x, y, w, h) in Quartz top-left points, excluding menu bar & Dock."""
     if Quartz is None:
-        return FRAME
+        return None
     try:
         b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
         sx, sy = int(b.origin.x), int(b.origin.y)
         sw, sh = int(b.size.width), int(b.size.height)
         if sw < 400 or sh < 400:
-            return FRAME
-        x = max(sx, fx)
-        y = max(sy + 30, fy)
-        w = min(fw, max(640, sw - (x - sx)))
-        h = min(fh, max(480, sh - (y - sy) - 70))
-        return (x, y, w, h)
+            return None
+        if NSScreen is not None:
+            scr = NSScreen.mainScreen()
+            if scr is not None:
+                ff = scr.frame()
+                vf = scr.visibleFrame()
+                if abs(int(ff.size.width) - sw) <= 2 and abs(int(ff.size.height) - sh) <= 2:
+                    vx = int(round(vf.origin.x))
+                    top_bar = int(round((ff.origin.y + ff.size.height) - (vf.origin.y + vf.size.height)))
+                    vy = sy + max(0, top_bar)
+                    vw = int(round(vf.size.width))
+                    vh = int(round(vf.size.height))
+                    if vw >= 640 and vh >= 480:
+                        return (vx, vy, vw, vh)
+        return (sx, sy + 30, sw, max(480, sh - 100))
     except Exception:
-        return FRAME
+        return None
+
+
+def display_info():
+    """Return main display logical bounds, usable visible bounds, backing scale factor, and lock state."""
+    out = {"logical": None, "visible": None, "pixels": None, "scale": None, "locked": screen_locked()}
+    if Quartz is None:
+        return out
+    try:
+        did = Quartz.CGMainDisplayID()
+        b = Quartz.CGDisplayBounds(did)
+        lw, lh = int(b.size.width), int(b.size.height)
+        out["logical"] = (int(b.origin.x), int(b.origin.y), lw, lh)
+        out["visible"] = _visible_screen_bounds()
+        mode = Quartz.CGDisplayCopyDisplayMode(did)
+        if mode is not None:
+            pw = int(Quartz.CGDisplayModeGetPixelWidth(mode))
+            ph = int(Quartz.CGDisplayModeGetPixelHeight(mode))
+            out["pixels"] = (pw, ph)
+            if lw > 0:
+                out["scale"] = round(pw / float(lw), 2)
+    except Exception:
+        pass
+    return out
+
+
+def target_frame():
+    """Return display-clamped target window frame (x, y, w, h) in screen points.
+
+    Honors thread-local `FrameOverride` or `BSGUI_FRAME` env var when set, and clamps strictly
+    inside macOS `visibleFrame` (excluding menu bar and Dock on any side) so AX pinning never
+    asks for a height or width that macOS silently clamps.
+    """
+    ov = getattr(_FRAME_OVERRIDE, "value", None)
+    if ov is None:
+        env_raw = os.environ.get("BSGUI_FRAME")
+        if env_raw:
+            ov = parse_frame_override(env_raw)
+    fx, fy, fw, fh = ov if ov is not None else FRAME
+    vb = _visible_screen_bounds()
+    if vb is None:
+        return (fx, fy, fw, fh)
+    vx, vy, vw, vh = vb
+    x = max(vx, fx)
+    y = max(vy, fy)
+    max_w = max(640, (vx + vw) - x)
+    max_h = max(480, (vy + vh) - y)
+    w = min(fw, max_w)
+    h = min(fh, max_h)
+    return (x, y, w, h)
 
 
 def screen_locked():

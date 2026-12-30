@@ -89,8 +89,10 @@ def _print_plate_enabled(d):
     p = d.find(r"^Print plate$")
     if not p:
         return False
-    px = d.im.getpixel((int(p["x"]) - 40, int(p["y"])))
-    return px[1] > 130 and px[0] < 120
+    sx = max(0, min(d.im.width - 1, int(p["x"]) - 40))
+    sy = max(0, min(d.im.height - 1, int(p["y"])))
+    px = d.im.getpixel((sx, sy))
+    return ocr_ui.is_green_accent(px)
 
 
 def _toggle_coords(words, opt):
@@ -118,25 +120,21 @@ def _read_filament_chips(im, fallback_words=()):
 
     Covers both single-row (1-4 colors) and wrapped multi-row strips (5-9 colors on P3C/H3C).
     """
-    x0, y0, x1, y1 = 24, 355, min(im.width, 676), min(im.height, 495)
+    region = (im.width * 0.03, im.height * 0.50, im.width * 0.97, im.height * 0.74)
+    raw_chips = ocr_ui.extract_slot_chips(
+        im, region, scales=(1, 2, 3), row_bucket_px=36.0, dedup_px=28.0, full_words=fallback_words,
+    )
+    if raw_chips:
+        return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
     chips = []
-    if x1 > x0 and y1 > y0:
-        for t, b in ocr_ui.ocr_crop(im, (x0, y0, x1, y1), scale=3):
-            m = _SLOT_CHIP_RE.match(t)
-            cy = (b[1] + b[3]) / 2.0
-            if m and 385 < cy < 485:
-                raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-                lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-                cx = (b[0] + b[2]) / 2.0
-                chips.append((round(cy / 36.0), b[0], lbl, (cx, cy)))
-    if not chips:
-        for t, b in fallback_words:
-            m = _SLOT_CHIP_RE.match(t)
-            cy = (b[1] + b[3]) / 2.0
-            if m and 385 < cy < 485:
-                raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-                lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-                chips.append((round(cy / 36.0), b[0], lbl, ((b[0] + b[2]) / 2.0, cy)))
+    for t, b in fallback_words:
+        cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
+        m = _SLOT_CHIP_RE.match(cleaned)
+        cy = (b[1] + b[3]) / 2.0
+        if m and (im.height * 0.52) < cy < (im.height * 0.73):
+            raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
+            lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
+            chips.append((round(cy / 36.0), b[0], lbl, ((b[0] + b[2]) / 2.0, cy)))
     chips.sort()
     return [(x_ord, lbl, xy) for _, x_ord, lbl, xy in chips]
 
@@ -145,9 +143,12 @@ def read_send_dialog(w):
     im, words = _ocr_window(w["id"])
     text = " ".join(t for t, _ in words)
     chips = _read_filament_chips(im, fallback_words=words)
-    tl_xy = _toggle_coords(words, "timelapse")
-    bl_xy = _toggle_coords(words, "bed_leveling")
-    job = next((t for t, b in words if 95 < b[1] < 125 and b[0] > 200), None)
+    opt_region = (0, im.height * 0.72, im.width, im.height * 0.90)
+    tl_info = ocr_ui.find_binary_toggle(im, words, r"Timelapse", region=opt_region, x_max=im.width * 0.52, fallback=SEND["timelapse"])
+    bl_info = ocr_ui.find_binary_toggle(im, words, r"Bed\s+Level", region=opt_region, x_max=im.width, fallback=SEND["bed_leveling"])
+    tl_xy = {"on": tl_info["on"], "off": tl_info["off"]}
+    bl_xy = {"on": bl_info["on"], "off": bl_info["off"]}
+    job = next((t for t, b in words if (im.height * 0.13) < b[1] < (im.height * 0.20) and b[0] > (im.width * 0.25)), None)
     pm = _PRINTER_MODEL_RE.search(text)
     printer_name = pm.group(1) if pm else ("Bambu Labs P1S" if "P1S" in text else None)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
@@ -156,7 +157,7 @@ def read_send_dialog(w):
             "mapping": [c[1] for c in chips],
             "chip_xy": [c[2] for c in chips],
             "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
-            "timelapse": _toggle_state(im, tl_xy), "bed_leveling": _toggle_state(im, bl_xy)}
+            "timelapse": tl_info["state"], "bed_leveling": bl_info["state"]}
 
 
 def sliced_layers(path, plate=None):
@@ -384,7 +385,9 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         out["total_time"] = s["total_time"]
         with bsapp.Foreground(d.pid):
             time.sleep(0.3)
-            bsapp.click(1100, 700)
+            # Focus canvas at window-proportional safe point before clicking Print plate
+            fw, fh = (d.im.width, d.im.height) if d.im is not None else bsapp.target_frame()[2:4]
+            bsapp.click(fw * 0.55, fh * 0.55)
             time.sleep(0.3)
             bsapp.click(s["print_plate"]["x"], s["print_plate"]["y"])
             w = d.dialog("Send print job", 10)

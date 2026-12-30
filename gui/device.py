@@ -279,23 +279,30 @@ class Device:
                             box=icon.get("box") or (0, 60, 240, 110), exit_code=4)
             return self
         hdr = self.control_header()
+        ctl_box = self.control_region()
         evidence.expect(hdr is not None, "Device > Status shows its Control panel header",
                         expected="Control", observed="%s at (%d, %d)" % (hdr["text"], hdr["x"], hdr["y"]) if hdr
-                        else "not found", im=self.im, box=self.CONTROL_REGION, exit_code=3,
-                        consts={"Device.CONTROL_REGION": self.CONTROL_REGION})
+                        else "not found", im=self.im, box=ctl_box, exit_code=3,
+                        consts={"Device.control_region": ctl_box})
         return self
 
     # ------------------------------------------------------------- geometry
     # Anchors, chosen to belong to what they locate (2026-12-17, both themes, ±2 px across captures):
-    #   "Control" header (1351,96)   -> the control column; Lamp label = header + LAMP_FROM_CONTROL
+    #   "Control" header             -> the control column; Lamp label = header + LAMP_FROM_CONTROL
     #   "Lamp" label itself          -> cross-check when OCR reads it (it often doesn't in light mode)
     #   "Printing Progress" header   -> the job panel
     CONTROL_REGION = (1300, 75, 1500, 120)
     LAMP_FROM_CONTROL = (80, 293)
     ANCHOR_AGREE_PX = 12
 
+    def control_region(self):
+        """Window-width proportional search band for the Device > Status 'Control' panel header."""
+        if self.im is None:
+            return self.CONTROL_REGION
+        return (int(self.im.width * 0.40), 70, int(self.im.width * 0.92), 130)
+
     def control_header(self):
-        return self.find(r"^Control$", self.CONTROL_REGION)
+        return self.find(r"^Control$", self.control_region())
 
     def lamp_label(self):
         """The Lamp label's centre: from the Control header, confirmed by the Lamp label when it is read."""
@@ -317,7 +324,7 @@ class Device:
     def geom(self):
         lamp = self.lamp_label()
         if not lamp:
-            lamp = self.need(r"^Control$", self.CONTROL_REGION, what="the Control panel header")
+            lamp = self.need(r"^Control$", self.control_region(), what="the Control panel header")
         prog = self.need(r"Printing Progress", what="the Printing Progress header")
         lx, ly = lamp["x"], lamp["y"]
         bar_y = int(prog["y"] + 99)
@@ -497,7 +504,7 @@ class Device:
             name = str(w.get("name") or "").strip()
             if not name or name.lower() in allow:
                 continue
-            if w.get("layer", 0) == 0 and w.get("w", 0) > 1200:
+            if w.get("id") == getattr(self, "wid", None) or (w.get("layer", 0) == 0 and w.get("w", 0) >= 1000):
                 continue  # main Studio window
             if self._BLOCKING_MODAL_RE.search(name):
                 return w
