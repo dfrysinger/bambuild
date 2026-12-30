@@ -41,6 +41,9 @@ import {
 } from '../workspace/web/telemetry.js';
 import {
   computeLayerMitersFromCoords,
+  evalRoundMiterLocal,
+  makeBeadGeometry,
+  makeLeanBeadGeometry,
   _MITER_OPEN_I8,
   _MITER_I8_MAX,
   _MITER_MAX,
@@ -292,9 +295,9 @@ import {
 
   assert.equal(out[0], _MITER_OPEN_I8, 'Open start of polyline must remain open-capped');
   assert.equal(out[3], _MITER_OPEN_I8, 'Open end of polyline must remain open-capped');
-  const expectedTan90 = Math.round((1.0 / _MITER_MAX) * _MITER_I8_MAX); // tan(45 deg) = 1.0 -> 42
-  assert.equal(out[1], -expectedTan90, 'End miter of seg 0 at 90° left turn should be -42');
-  assert.equal(out[2], expectedTan90, 'Start miter of seg 1 at 90° left turn should be +42');
+  const expectedHalfAngle90 = Math.round(((Math.PI * 0.25) / _MITER_MAX) * _MITER_I8_MAX); // 45 deg half-angle -> exact 62
+  assert.equal(out[1], -expectedHalfAngle90, 'End half-angle of seg 0 at 90° left turn should be -62');
+  assert.equal(out[2], expectedHalfAngle90, 'Start half-angle of seg 1 at 90° left turn should be +62');
   assert.deepEqual([...mStart], [0, 1]);
   assert.deepEqual([...mEnd], [1, 0]);
 
@@ -332,6 +335,90 @@ import {
   const [r1, g1, b1] = heatRgb(1);
   assert(b0 > r0 && r1 > b1, 'heatRgb must transition from cool blue to hot red');
   assert.equal(pointToSegDistSq2D(5, 3, 0, 0, 10, 0), 9);
+
+  // 3e. Strategy A: Bisector-Split Round-Miter math (continuity, exact R=W/2 radius, zero overlap, cutaway flatness)
+  {
+    const segW = 0.42;
+    const segLen = 6.0;
+    // Test CW and CCW turns across extreme acute, right, and obtuse angles (30° up to 165° turns = 15° needle tips!)
+    for (const deg of [-165, -155, -135, -120, -90, -60, -45, -30, 30, 45, 60, 90, 120, 135, 155, 165]) {
+      const th = (deg * Math.PI) / 180;
+      const u0 = [1, 0], p0 = [0, 1];
+      const u1 = [Math.cos(th), Math.sin(th)];
+      const p1 = [-u1[1], u1[0]];
+      const halfA = th * 0.5;
+      const aEndA = -halfA;
+      const aStartB = halfA;
+      // Outer side of turn has sign opposite to turning direction
+      const outerPosZ = th > 0 ? -0.5 : 0.5;
+      const outerNormZ = th > 0 ? -1.0 : 1.0;
+
+      // Check exact circular arc radius r = |posZ| * segW at all intermediate k rings on Seg A
+      const rExpected = Math.abs(outerPosZ) * segW;
+      for (const posX of [0.30, 0.366667, 0.40, 0.433333, 0.50]) {
+        const res = evalRoundMiterLocal({
+          posX, posZ: outerPosZ, normZ: outerNormZ,
+          xEnd0: -0.5 * segLen, xEnd1: 0.5 * segLen, segW,
+          a0: 0, a1: aEndA,
+        });
+        const dxFromV = res.lx - 0.5 * segLen;
+        const rActual = Math.hypot(dxFromV, res.lz);
+        assert(Math.abs(rActual - rExpected) < 1e-6, `Expected exact arc radius ${rExpected} at deg=${deg}, posX=${posX}, got ${rActual}`);
+        assert(Math.abs(Math.hypot(res.normX, res.normZ) - Math.abs(outerNormZ)) < 1e-6, `Rotated arc normal length must be preserved at deg=${deg}`);
+      }
+
+      // Check exact world position & world normal match across shared bisector (k=1) between Seg A end & Seg B start
+      const ptA = evalRoundMiterLocal({
+        posX: 0.50, posZ: outerPosZ, normZ: outerNormZ,
+        xEnd0: -0.5 * segLen, xEnd1: 0.5 * segLen, segW,
+        a0: 0, a1: aEndA,
+      });
+      const ptB = evalRoundMiterLocal({
+        posX: -0.50, posZ: outerPosZ, normZ: outerNormZ,
+        xEnd0: -0.5 * segLen, xEnd1: 0.5 * segLen, segW,
+        a0: aStartB, a1: 0,
+      });
+      // Relative to shared vertex V = (0, 0): Seg A center is at -0.5*segLen*u0, Seg B center is at +0.5*segLen*u1
+      const wAx = (ptA.lx - 0.5 * segLen) * u0[0] + ptA.lz * p0[0];
+      const wAz = (ptA.lx - 0.5 * segLen) * u0[1] + ptA.lz * p0[1];
+      const wBx = (ptB.lx + 0.5 * segLen) * u1[0] + ptB.lz * p1[0];
+      const wBz = (ptB.lx + 0.5 * segLen) * u1[1] + ptB.lz * p1[1];
+      assert(Math.hypot(wAx - wBx, wAz - wBz) < 1e-6, `World bisector position mismatch at deg=${deg}: A=(${wAx},${wAz}) B=(${wBx},${wBz})`);
+
+      const nAx = ptA.normX * u0[0] + ptA.normZ * p0[0];
+      const nAz = ptA.normX * u0[1] + ptA.normZ * p0[1];
+      const nBx = ptB.normX * u1[0] + ptB.normZ * p1[0];
+      const nBz = ptB.normX * u1[1] + ptB.normZ * p1[1];
+      assert(Math.hypot(nAx - nBx, nAz - nBz) < 1e-6, `World bisector normal mismatch at deg=${deg}: A=(${nAx},${nAz}) B=(${nBx},${nBz})`);
+
+      // Cutaway end (cut1=true) must collapse cleanly to a flat end-cap at xEnd1 with unrotated normal
+      const cutA = evalRoundMiterLocal({
+        posX: 0.50, posZ: outerPosZ, normZ: outerNormZ,
+        xEnd0: -0.5 * segLen, xEnd1: 0.5 * segLen, segW,
+        a0: 0, a1: 0, cut1: true,
+      });
+      assert(Math.abs(cutA.lx - 0.5 * segLen) < 1e-6 && Math.abs(cutA.lz - outerPosZ * segW) < 1e-6);
+      assert.equal(cutA.normX, 0);
+      assert.equal(cutA.normZ, outerNormZ);
+    }
+
+    // Verify both bead builders emit finite geometries with round-miter shoulder & arc rings
+    class MiniAttr {
+      constructor(arr, itemSize) { this.array = arr; this.itemSize = itemSize; this.count = arr.length / itemSize; }
+    }
+    class MiniGeo {
+      constructor() { this.attributes = {}; this.index = null; }
+      setAttribute(name, attr) { this.attributes[name] = attr; }
+      setIndex(idx) { this.index = idx; }
+    }
+    const fakeThree = { BufferGeometry: MiniGeo, Float32BufferAttribute: MiniAttr, BufferAttribute: MiniAttr };
+    const fullGeo = makeBeadGeometry(fakeThree);
+    const leanGeo = makeLeanBeadGeometry(fakeThree);
+    const uniqueX = (g) => [...new Set(Array.from(g.attributes.position.array).filter((_, i) => i % 3 === 0).map((v) => Math.round(v * 1000) / 1000))].sort((a, b) => a - b);
+    assert.deepEqual(uniqueX(fullGeo), [-0.5, -0.433, -0.367, -0.3, 0.3, 0.367, 0.433, 0.5]);
+    assert.deepEqual(uniqueX(leanGeo), [-0.5, -0.4, -0.3, 0.3, 0.4, 0.5]);
+    assert(leanGeo.attributes.aCapX.count === leanGeo.attributes.position.count);
+  }
 }
 
 // 4. gcode_inspector.js — pure G-code tokenizer, plain-English explainer & chapter builder

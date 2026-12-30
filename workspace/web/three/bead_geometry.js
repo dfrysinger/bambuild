@@ -30,10 +30,14 @@ export function pointToSegDistSq2D(px, py, x0, y0, x1, y1) {
   return dx * dx + dy * dy;
 }
 
-// Closed 3D extruded filament stadium bead with gently arched crown & baked inter-bead groove AO.
-// Unit X length [-0.5..0.5], Y height [-0.5..0.5], Z width [-0.5..0.5].
-// Linear vertex AO multiplies cleanly with InstancedMesh instanceColor at zero runtime cost,
-// making parallel extrusion lines razor-clear even across large flat top surfaces & 2D Top view.
+// Closed 3D extruded filament stadium bead with gently arched crown, baked inter-bead groove AO,
+// and bisector-split round-miter end rings (3 arc steps per corner half -> 6 smooth facets per corner).
+// Unit X encodes end & arc parameter k = clamp((|x| - 0.30) / 0.20, 0, 1):
+//   -0.50 (start bisector, k=1) .. -0.30 (start shoulder, k=0) -> +0.30 (end shoulder, k=0) .. +0.50 (end bisector, k=1).
+// Y height [-0.5..0.5], Z width [-0.5..0.5].
+export const _ROUND_MITER_SHOULDER_X = 0.30;
+export const _ROUND_MITER_HALF_SPAN_X = 0.20;
+
 export function makeBeadGeometry(THREE) {
   const pos = [];
   const norm = [];
@@ -43,9 +47,9 @@ export function makeBeadGeometry(THREE) {
     norm.push(na[0], na[1], na[2], nb[0], nb[1], nb[2], nc[0], nc[1], nc[2]);
     col.push(ca, ca, ca, cb, cb, cb, cc, cc, cc);
   };
-  const pushSideQuad = (p0, p1) => {
-    const a = [-0.5, p0[0], p0[1]], b = [-0.5, p1[0], p1[1]];
-    const c = [ 0.5, p1[0], p1[1]], d = [ 0.5, p0[0], p0[1]];
+  const pushBandQuad = (xA, xB, p0, p1) => {
+    const a = [xA, p0[0], p0[1]], b = [xA, p1[0], p1[1]];
+    const c = [xB, p1[0], p1[1]], d = [xB, p0[0], p0[1]];
     const n0 = [0, p0[2], p0[3]], n1 = [0, p1[2], p1[3]];
     pushTri(a, b, c, n0, n1, n1, p0[4], p1[4], p1[4]);
     pushTri(a, c, d, n0, n1, n0, p0[4], p1[4], p0[4]);
@@ -69,8 +73,13 @@ export function makeBeadGeometry(THREE) {
     [ 0.34, -0.44,  0.62, -0.78, 0.52], // left outer shoulder
   ];
 
-  for (let i = 0; i < ring.length; i++) {
-    pushSideQuad(ring[i], ring[(i + 1) % ring.length]);
+  // 8 axial rings: 3 smooth round-miter steps at start + straight body + 3 smooth round-miter steps at end
+  const xRings = [-0.50, -0.433333, -0.366667, -0.30, 0.30, 0.366667, 0.433333, 0.50];
+  for (let r = 0; r < xRings.length - 1; r++) {
+    const xA = xRings[r], xB = xRings[r + 1];
+    for (let i = 0; i < ring.length; i++) {
+      pushBandQuad(xA, xB, ring[i], ring[(i + 1) % ring.length]);
+    }
   }
 
   // Solid closed end caps at x = +0.5 and x = -0.5
@@ -96,64 +105,122 @@ export function makeBeadGeometry(THREE) {
   return geo;
 }
 
-// Lean indexed closed hexagonal bead (20 tris, 28 verts vs 36 tris / 108 verts):
+// Lean indexed closed hexagonal bead with bisector-split round-miter end rings
+// (2 arc steps per corner half -> 4 smooth facets per corner, zero overlap, 100% cutaway-safe).
 // Used for base stacks and close-up hiResPatch — gives BOTH top crown AND first-layer underside
 // crisp bright centers + dark inter-bead weld valleys so inspecting Layer 1 from underneath
 // resolves every individual extruded bead just as sharply as looking from above!
 export function makeLeanBeadGeometry(THREE) {
-  const pos = [
-    // Top + side shaft at x = -0.5 (verts 0..3) & x = +0.5 (verts 4..7)
-    -0.5, -0.44, -0.48,  -0.5,  0.48, -0.36,  -0.5,  0.48,  0.36,  -0.5, -0.44,  0.48,
-     0.5, -0.44, -0.48,   0.5,  0.48, -0.36,   0.5,  0.48,  0.36,   0.5, -0.44,  0.48,
-    // Contoured 3-strip underside at x = -0.5 (verts 8..11) & x = +0.5 (verts 12..15):
-    // dark right/left bottom weld grooves + bright flat-pressed center so every bottom bead reads distinctly
-    -0.5, -0.44,  0.48,  -0.5, -0.50,  0.34,  -0.5, -0.50, -0.34,  -0.5, -0.44, -0.48,
-     0.5, -0.44,  0.48,   0.5, -0.50,  0.34,   0.5, -0.50, -0.34,   0.5, -0.44, -0.48,
-    // +X end cap (verts 16..21)
-     0.5, -0.44, -0.48,   0.5,  0.48, -0.36,   0.5,  0.48,  0.36,   0.5, -0.44,  0.48,   0.5, -0.50,  0.34,   0.5, -0.50, -0.34,
-    // -X end cap (verts 22..27)
-    -0.5, -0.44, -0.48,  -0.5,  0.48, -0.36,  -0.5,  0.48,  0.36,  -0.5, -0.44,  0.48,  -0.5, -0.50,  0.34,  -0.5, -0.50, -0.34,
+  const xRings = [-0.50, -0.40, -0.30, 0.30, 0.40, 0.50];
+  const nR = xRings.length;
+  // Top + side shaft profile [y, z, ny, nz, ao]
+  const topProf = [
+    [-0.44, -0.48,  0.00, -1.00, 0.24],
+    [ 0.48, -0.36,  0.88, -0.47, 0.94],
+    [ 0.48,  0.36,  0.88,  0.47, 0.94],
+    [-0.44,  0.48,  0.00,  1.00, 0.24],
   ];
-  const norm = [
-    0,  0.00, -1.00,   0,  0.88, -0.47,   0,  0.88,  0.47,   0,  0.00,  1.00,
-    0,  0.00, -1.00,   0,  0.88, -0.47,   0,  0.88,  0.47,   0,  0.00,  1.00,
-    0, -0.36,  0.93,   0, -0.90,  0.44,   0, -0.90, -0.44,   0, -0.36, -0.93,
-    0, -0.36,  0.93,   0, -0.90,  0.44,   0, -0.90, -0.44,   0, -0.36, -0.93,
-    1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,
-   -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
+  // Contoured 3-strip underside profile [y, z, ny, nz, ao]
+  const botProf = [
+    [-0.44,  0.48, -0.36,  0.93, 0.24],
+    [-0.50,  0.34, -0.90,  0.44, 0.96],
+    [-0.50, -0.34, -0.90, -0.44, 0.96],
+    [-0.44, -0.48, -0.36, -0.93, 0.24],
   ];
-  const aoVals = [
-    0.24, 0.94, 0.94, 0.24,
-    0.24, 0.94, 0.94, 0.24,
-    0.24, 0.96, 0.96, 0.24,
-    0.24, 0.96, 0.96, 0.24,
-    0.24, 0.94, 0.94, 0.24, 0.92, 0.92,
-    0.24, 0.94, 0.94, 0.24, 0.92, 0.92,
+  // 6-point closed cap ring [y, z, ao]
+  const capRing = [
+    [-0.44, -0.48, 0.24],
+    [ 0.48, -0.36, 0.94],
+    [ 0.48,  0.36, 0.94],
+    [-0.44,  0.48, 0.24],
+    [-0.50,  0.34, 0.92],
+    [-0.50, -0.34, 0.92],
   ];
+
+  const pos = [];
+  const norm = [];
+  const aoVals = [];
+  const idx = [];
+
+  // Emit 6 axial rings for top+side shaft (verts 0 .. nR*4 - 1)
+  const topBase = 0;
+  for (let r = 0; r < nR; r++) {
+    const xr = xRings[r];
+    for (let j = 0; j < 4; j++) {
+      const p = topProf[j];
+      pos.push(xr, p[0], p[1]);
+      norm.push(0, p[2], p[3]);
+      aoVals.push(p[4]);
+    }
+  }
+  for (let r = 0; r < nR - 1; r++) {
+    const a0 = topBase + r * 4;
+    const b0 = topBase + (r + 1) * 4;
+    for (let j = 0; j < 3; j++) {
+      idx.push(a0 + j, a0 + j + 1, b0 + j + 1, a0 + j, b0 + j + 1, b0 + j);
+    }
+  }
+
+  // Emit 6 axial rings for contoured 3-strip underside (verts nR*4 .. nR*8 - 1)
+  const botBase = nR * 4;
+  for (let r = 0; r < nR; r++) {
+    const xr = xRings[r];
+    for (let j = 0; j < 4; j++) {
+      const p = botProf[j];
+      pos.push(xr, p[0], p[1]);
+      norm.push(0, p[2], p[3]);
+      aoVals.push(p[4]);
+    }
+  }
+  for (let r = 0; r < nR - 1; r++) {
+    const a0 = botBase + r * 4;
+    const b0 = botBase + (r + 1) * 4;
+    for (let j = 0; j < 3; j++) {
+      idx.push(a0 + j, a0 + j + 1, b0 + j + 1, a0 + j, b0 + j + 1, b0 + j);
+    }
+  }
+
+  // +X end cap (6-point watertight fan at x = +0.50)
+  const capPlusBase = nR * 8;
+  for (let j = 0; j < 6; j++) {
+    const c = capRing[j];
+    pos.push(0.5, c[0], c[1]);
+    norm.push(1, 0, 0);
+    aoVals.push(c[2]);
+  }
+  idx.push(
+    capPlusBase, capPlusBase + 1, capPlusBase + 2,
+    capPlusBase, capPlusBase + 2, capPlusBase + 3,
+    capPlusBase, capPlusBase + 3, capPlusBase + 4,
+    capPlusBase, capPlusBase + 4, capPlusBase + 5,
+  );
+
+  // -X end cap (6-point watertight fan at x = -0.50)
+  const capMinusBase = capPlusBase + 6;
+  for (let j = 0; j < 6; j++) {
+    const c = capRing[j];
+    pos.push(-0.5, c[0], c[1]);
+    norm.push(-1, 0, 0);
+    aoVals.push(c[2]);
+  }
+  idx.push(
+    capMinusBase, capMinusBase + 2, capMinusBase + 1,
+    capMinusBase, capMinusBase + 3, capMinusBase + 2,
+    capMinusBase, capMinusBase + 4, capMinusBase + 3,
+    capMinusBase, capMinusBase + 5, capMinusBase + 4,
+  );
+
   const col = new Float32Array(aoVals.length * 3);
   for (let i = 0; i < aoVals.length; i++) {
     col[i * 3] = aoVals[i];
     col[i * 3 + 1] = aoVals[i];
     col[i * 3 + 2] = aoVals[i];
   }
-  const idx = [
-    // Shaft: left wall, top crown, right wall
-    0, 1, 5,   0, 5, 4,
-    1, 2, 6,   1, 6, 5,
-    2, 3, 7,   2, 7, 6,
-    // Contoured 3-strip underside: right groove bevel, flat center, left groove bevel
-    8, 9, 13,   8, 13, 12,
-    9, 10, 14,  9, 14, 13,
-    10, 11, 15, 10, 15, 14,
-    // +X cap (6-point watertight fan)
-    16, 17, 18,  16, 18, 19,  16, 19, 20,  16, 20, 21,
-    // -X cap (6-point watertight fan)
-    22, 24, 23,  22, 25, 24,  22, 26, 25,  22, 27, 26,
-  ];
-  const capXArr = new Float32Array(28);
-  // Tag +X (verts 16..21) and -X (verts 22..27) flat end caps with tiny sign sentinel for cut-face shading
-  capXArr.fill( 0.0001, 16, 22);
-  capXArr.fill(-0.0001, 22, 28);
+  const capXArr = new Float32Array(aoVals.length);
+  // Tag +X and -X flat end caps with tiny sign sentinel for cut-face shading & internal cap culling
+  capXArr.fill( 0.0001, capPlusBase, capPlusBase + 6);
+  capXArr.fill(-0.0001, capMinusBase, capMinusBase + 6);
+
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
@@ -163,20 +230,82 @@ export function makeLeanBeadGeometry(THREE) {
   return geo;
 }
 
-// Compute packed signed-int8 miter slopes (m0, m1) in [-1.25, +1.25] for a layer's XZ segments so
-// adjacent beads weld vertex-for-vertex along their exact half-angle bisector (tan(theta/2)):
+/**
+ * Pure JS reference evaluator matching GLSL `_bamEvalRoundMiter` in slice_engine.js.
+ * Used by unit tests to prove exact vertex & normal continuity across the shared bisector plane,
+ * exact R = W/2 outer curvature, zero overlap, and flat cutaway collapse.
+ */
+export function evalRoundMiterLocal({
+  posX, posZ, normZ = 0,
+  xEnd0, xEnd1, segW,
+  a0 = 0, a1 = 0,
+  cut0 = false, cut1 = false,
+  open0 = false, open1 = false,
+  weldOv = 0,
+}) {
+  const lz = posZ * segW;
+  const isStart = posX < 0;
+  const endSign = isStart ? -1 : 1;
+  const a = isStart ? a0 : a1;
+  const isCut = isStart ? cut0 : cut1;
+  const isOpen = isStart ? open0 : open1;
+  const k = Math.max(0, Math.min(1, (Math.abs(posX) - _ROUND_MITER_SHOULDER_X) / _ROUND_MITER_HALF_SPAN_X));
+  const xEnd = isStart ? xEnd0 : xEnd1;
+  const outPush = endSign * a * lz;
+
+  if (outPush > 1e-6 && Math.abs(a) > 1e-4 && !isCut && !isOpen) {
+    const r = Math.abs(lz);
+    const sZ = lz >= 0 ? 1 : -1;
+    const phi = k * Math.abs(a);
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    let lx = xEnd + endSign * r * sp;
+    let outLz = sZ * r * cp;
+    if (k > 0.99 && weldOv > 0) {
+      lx += endSign * weldOv * cp;
+      outLz += -sZ * weldOv * sp;
+    }
+    return {
+      lx,
+      lz: outLz,
+      normX: endSign * sZ * sp * normZ,
+      normZ: cp * normZ,
+    };
+  }
+  const m0 = Math.tan(Math.max(-1.44, Math.min(1.44, a0)));
+  const m1 = Math.tan(Math.max(-1.44, Math.min(1.44, a1)));
+  let x0 = xEnd0 + m0 * lz;
+  let x1 = xEnd1 + m1 * lz;
+  if (x0 > x1) {
+    const xm = 0.5 * (x0 + x1);
+    x0 = xm - 0.0005;
+    x1 = xm + 0.0005;
+  }
+  const ov = (!isCut && !isOpen && k > 0.99) ? (endSign * weldOv) : 0;
+  return {
+    lx: (isStart ? x0 : x1) + ov,
+    lz,
+    normX: 0,
+    normZ,
+  };
+}
+
+// Compute packed signed-int8 half-turn angles (a0, a1) in [-pi/2, +pi/2] for a layer's XZ segments so
+// adjacent beads weld vertex-for-vertex along their exact half-angle bisector with bounded R=W/2
+// circular outer round-miters all the way up to ~175 deg turns (5 deg needle tips!):
 //   - Fast sequential check handles >96% of extrusion steps in O(1) without allocations
 //   - Per-layer 0.14mm spatial grid (3x3 lookup) welds closed-loop Z-seams & brick boundaries,
 //     snapping <=0.12mm forward Z-seam coast/wipe gaps to their midpoint so loops close watertight!
-//   - Encodes m0 = +t at start (x=-0.5) and m1 = -t at end (x=+0.5) in [-125..+125], and reserves
+//   - Encodes a0 = +theta/2 at start (x=-0.5) and a1 = -theta/2 at end (x=+0.5) in [-125..+125], and reserves
 //     +127 (_MITER_OPEN_I8) to mark true unmatched open extrusion ends (so internal end-caps stay hidden).
-export const _MITER_MAX = 3.0;
-export const _MITER_I8_MAX = 125;
+export const _MITER_MAX = Math.PI * 0.5;
+export const _MITER_I8_MAX = 124; // Even: 90° (q=62) and 45° (q=31) quantize with zero error!
 export const _MITER_OPEN_I8 = 127;
-export const _MITER_COS_LIMIT = -0.80; // Exact vertex-welded miters up to ~143 deg; extreme hairpins stay closed-capped
-function _packMiterI8(m) {
-  const q = Math.round((m / _MITER_MAX) * _MITER_I8_MAX);
-  return q < -_MITER_I8_MAX ? -_MITER_I8_MAX : (q > _MITER_I8_MAX ? _MITER_I8_MAX : q);
+export const _MITER_COS_LIMIT = -0.996; // Exact round-miter weld up to ~175 deg turns; exact 180 deg reversals stay open-capped
+function _packMiterI8(a) {
+  const q = Math.round((Math.abs(a) / _MITER_MAX) * _MITER_I8_MAX);
+  const clamped = q > _MITER_I8_MAX ? _MITER_I8_MAX : q;
+  return a < 0 ? -clamped : clamped;
 }
 // Visual-priority height bias (5-micron Int16 steps matching hy*200 packing) so coplanar overlapping
 // Outer Wall > Inner/Overhang Wall > Top/Bottom Surface/Bridge/Gap > Infill cleanly win depth tests
@@ -188,12 +317,12 @@ export function _featHyBias(featIdx) {
   return -0.015;
 }
 
-function _miterTanFromDirs(u0x, u0z, u1x, u1z) {
+function _miterHalfAngleFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
   if (cos <= _MITER_COS_LIMIT) return null;
   const sin = u0x * u1z - u0z * u1x;
-  const t = sin / (1.0 + cos);
-  return t < -_MITER_MAX ? -_MITER_MAX : (t > _MITER_MAX ? _MITER_MAX : t);
+  const a = 0.5 * Math.atan2(sin, cos);
+  return a < -_MITER_MAX ? -_MITER_MAX : (a > _MITER_MAX ? _MITER_MAX : a);
 }
 export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null) {
   outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
@@ -230,7 +359,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
         x1Arr[i - 1] = mx; z1Arr[i - 1] = mz;
         x0Arr[i] = mx;     z0Arr[i] = mz;
       }
-      const t = _miterTanFromDirs(ux[i - 1], uz[i - 1], ux[i], uz[i]);
+      const t = _miterHalfAngleFromDirs(ux[i - 1], uz[i - 1], ux[i], uz[i]);
       if (t !== null) {
         outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
         outI8[i * 2] = _packMiterI8(t);
@@ -301,7 +430,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
         x1Arr[i] = mx;     z1Arr[i] = mz;
         x0Arr[bestJ] = mx; z0Arr[bestJ] = mz;
       }
-      const t = _miterTanFromDirs(ux[i], uz[i], ux[bestJ], uz[bestJ]);
+      const t = _miterHalfAngleFromDirs(ux[i], uz[i], ux[bestJ], uz[bestJ]);
       if (t !== null) {
         outI8[i * 2 + 1] = _packMiterI8(-t);
         outI8[bestJ * 2] = _packMiterI8(t);

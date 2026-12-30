@@ -20,7 +20,7 @@ import {
 // compact-bead (shell + interior), hiResPatch, topMesh, and topJointMesh shaders.
 export const SLICE_CUTAWAY_CONSTS = Object.freeze({
   MITER_OPEN_THRESHOLD: '0.992',
-  MITER_UNPACK_SCALE: '3.048',
+  MITER_UNPACK_SCALE: '1.608799',
   CUT_OPEN_EPS: '0.020',
   CUT_WELD_WIDTH_FACTOR: '0.50',
   CUT_WELD_EPS: '0.025',
@@ -43,12 +43,12 @@ ${GLSL_SLICE_CUTAWAY_UNIFORMS}
 float _bamViewDepth(vec3 p) {
   return -(modelViewMatrix[0].z * p.x + modelViewMatrix[1].z * p.y + modelViewMatrix[2].z * p.z + modelViewMatrix[3].z);
 }
-float _bamCutThreshold(bool isOpen, float m, float segW) {
-  return uCutNear + (isOpen ? ${SLICE_CUTAWAY_CONSTS.CUT_OPEN_EPS} : (${SLICE_CUTAWAY_CONSTS.CUT_WELD_WIDTH_FACTOR} * abs(m) * segW + ${SLICE_CUTAWAY_CONSTS.CUT_WELD_EPS}));
+float _bamCutThreshold(bool isOpen, float a, float segW) {
+  return uCutNear + (isOpen ? ${SLICE_CUTAWAY_CONSTS.CUT_OPEN_EPS} : (${SLICE_CUTAWAY_CONSTS.CUT_WELD_WIDTH_FACTOR} * sin(abs(a)) * segW + ${SLICE_CUTAWAY_CONSTS.CUT_WELD_EPS}));
 }
-vec2 _bamMiterNeighborDir(vec2 du, vec2 dp, float m) {
-  float inv = 1.0 / (1.0 + m * m);
-  return ((1.0 - m * m) * inv) * du - ((2.0 * m) * inv) * dp;
+vec2 _bamMiterNeighborDir(vec2 du, vec2 dp, float a) {
+  float twoA = 2.0 * a;
+  return cos(twoA) * du - sin(twoA) * dp;
 }
 bool _bamEvalBeadCutaway(
   vec2 p0, vec2 p1, float d0, float d1,
@@ -92,6 +92,51 @@ void _bamClampMiterBowtie(inout float x0, inout float x1) {
     float xm = 0.5 * (x0 + x1);
     x0 = xm - ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
     x1 = xm + ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
+  }
+}
+void _bamEvalRoundMiter(
+  float posX, float posZ, float normZ,
+  float xEnd0, float xEnd1, float segW,
+  float a0, float a1, bool cut0, bool cut1, bool open0, bool open1, float weldOv,
+  out float outLx, out float outLz, out float outNormX, out float outNormZ
+) {
+  float lz = posZ * segW;
+  bool isStart = (posX < 0.0);
+  float endSign = isStart ? -1.0 : 1.0;
+  float a = isStart ? a0 : a1;
+  bool isCut = isStart ? cut0 : cut1;
+  bool isOpen = isStart ? open0 : open1;
+  float k = clamp((abs(posX) - 0.30) / 0.20, 0.0, 1.0);
+  float xEnd = isStart ? xEnd0 : xEnd1;
+  float outPush = endSign * a * lz;
+  outNormX = 0.0;
+  outNormZ = normZ;
+  if (outPush > 1e-6 && abs(a) > 1e-4 && !isCut && !isOpen) {
+    // Outer side of turn: exact circular arc of radius r = |lz| centered at segment endpoint V,
+    // strictly partitioned by the shared bisector plane (zero overlap, 100% cutaway-safe).
+    float r = abs(lz);
+    float sZ = (lz >= 0.0) ? 1.0 : -1.0;
+    float phi = k * abs(a);
+    float sp = sin(phi);
+    float cp = cos(phi);
+    outLx = xEnd + endSign * r * sp;
+    outLz = sZ * r * cp;
+    outNormX = endSign * sZ * sp * normZ;
+    outNormZ = cp * normZ;
+    if (k > 0.99 && weldOv > 0.0) {
+      outLx += endSign * weldOv * cp;
+      outLz += -sZ * weldOv * sp;
+    }
+  } else {
+    // Inner side of turn (or straight/cut/open end): exact welded inner miter with bowtie protection
+    float m0 = tan(clamp(a0, -1.44, 1.44));
+    float m1 = tan(clamp(a1, -1.44, 1.44));
+    float x0 = xEnd0 + m0 * lz;
+    float x1 = xEnd1 + m1 * lz;
+    _bamClampMiterBowtie(x0, x1);
+    float ov = (!isCut && !isOpen && k > 0.99) ? (endSign * weldOv) : 0.0;
+    outLx = (isStart ? x0 : x1) + ov;
+    outLz = lz;
   }
 }
 `;
@@ -449,20 +494,33 @@ export const sliceEngineMethods = {
             `vec2 _u = vec2(1.0, 0.0);
             vec2 _perp = vec2(0.0, 1.0);
             float _segLen = 0.001;
+            float _rmLx = 0.0;
+            float _rmLz = 0.0;
             vec3 objectNormal = vec3(0.0, 1.0, 0.0);
             if (!_bamCulled) {
               vec2 _d = _p1 - _p0;
               _segLen = max(0.001, length(_d));
               _u = _d / _segLen;
               _perp = vec2(-_u.y, _u.x);
-              if (_isCutFace) {
+              float _weldOv = (uUsePatchMask < 0.5) ? ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : ${SLICE_CUTAWAY_CONSTS.WELD_OV_COARSE};
+              float _rmNx = 0.0;
+              float _rmNz = normal.z;
+              _bamEvalRoundMiter(
+                position.x, position.z, normal.z,
+                -0.5 * _segLen, 0.5 * _segLen, _segW,
+                _m0, _m1, _cut0, _cut1, _open0, _open1, _weldOv,
+                _rmLx, _rmLz, _rmNx, _rmNz
+              );
+              if (abs(aCapX) > 0.0) {
                 objectNormal = vec3(_u.x * _cutSide, 0.0, _u.y * _cutSide);
               } else {
                 // Branchless high-frequency bead-groove normal softening below Nyquist (zero warp divergence!)
-                vec3 _softN = normal;
+                vec3 _softN = vec3(_rmNx, normal.y, _rmNz);
                 float _isHorizN = step(0.5, abs(normal.y));
                 float _isSide = (1.0 - _isHorizN) * step(-0.1, normal.y) * step(0.2, abs(normal.z));
-                _softN.z = mix(_softN.z, mix(normal.z * 0.35, normal.z, _beadFade), _isHorizN);
+                float _hzScale = mix(0.35, 1.0, _beadFade);
+                _softN.x = mix(_softN.x, _softN.x * _hzScale, _isHorizN);
+                _softN.z = mix(_softN.z, _softN.z * _hzScale, _isHorizN);
                 _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
                 objectNormal = normalize(vec3(
                   _u.x * _softN.x + _perp.x * _softN.z,
@@ -477,18 +535,10 @@ export const sliceEngineMethods = {
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
               float _ly = position.y * _segHy;
-              float _lz = position.z * _segW;
-              float _weldOv = (uUsePatchMask < 0.5) ? ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : ${SLICE_CUTAWAY_CONSTS.WELD_OV_COARSE};
-              float _ov0 = (!_cut0 && !_open0) ? -_weldOv : 0.0;
-              float _ov1 = (!_cut1 && !_open1) ?  _weldOv : 0.0;
-              float _x0 = -0.5 * _segLen + _m0 * _lz;
-              float _x1 =  0.5 * _segLen + _m1 * _lz;
-              _bamClampMiterBowtie(_x0, _x1);
-              float _lx = (position.x < 0.0) ? (_x0 + _ov0) : (_x1 + _ov1);
               transformed = vec3(
-                _midXZ.x + _u.x * _lx + _perp.x * _lz,
+                _midXZ.x + _u.x * _rmLx + _perp.x * _rmLz,
                 _yMid + _ly,
-                _midXZ.y + _u.y * _lx + _perp.y * _lz
+                _midXZ.y + _u.y * _rmLx + _perp.y * _rmLz
               );
             }`
           )
@@ -498,7 +548,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v32' : (isInterior ? 'compact-bead-int-v32' : 'compact-bead-shell-v32'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v34' : (isInterior ? 'compact-bead-int-v34' : 'compact-bead-shell-v34'));
       return mat;
     };
 
@@ -737,15 +787,20 @@ export const sliceEngineMethods = {
           ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
+          '#include <beginnormal_vertex>',
+          `#include <beginnormal_vertex>
           bool _topCulled = false;
+          float _tRmLx = 0.0;
+          float _tRmLz = 0.0;
+          float _tLen = 1.0;
+          float _tW = 0.42;
           #ifdef USE_INSTANCING
             vec3 _tc = instanceMatrix[3].xyz;
             vec3 _tvx = instanceMatrix[0].xyz;
             vec3 _thx = _tvx * 0.5;
-            float _tLen = max(0.001, length(_tvx));
-            float _tW = max(0.05, length(instanceMatrix[2].xyz));
+            _tLen = max(0.001, length(_tvx));
+            float _tHy = max(0.01, length(instanceMatrix[1].xyz));
+            _tW = max(0.05, length(instanceMatrix[2].xyz));
             vec3 _tp0 = _tc - _thx;
             vec3 _tp1 = _tc + _thx;
             float _td0 = _bamViewDepth(_tp0);
@@ -768,14 +823,29 @@ export const sliceEngineMethods = {
               }
             }
             if (!_topCulled) {
-              float _tlz = position.z * _tW;
-              float _tOv0 = (!_tCut0 && !_tOpen0) ? -${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : 0.0;
-              float _tOv1 = (!_tCut1 && !_tOpen1) ?  ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : 0.0;
-              float _tx0 = (_tu0 - 0.5) * _tLen + _tm0 * _tlz;
-              float _tx1 = (_tu1 - 0.5) * _tLen + _tm1 * _tlz;
-              _bamClampMiterBowtie(_tx0, _tx1);
-              float _tlx = (position.x < 0.0) ? (_tx0 + _tOv0) : (_tx1 + _tOv1);
-              transformed.x = _tlx / _tLen;
+              float _tRmNx = 0.0;
+              float _tRmNz = normal.z;
+              _bamEvalRoundMiter(
+                position.x, position.z, normal.z,
+                (_tu0 - 0.5) * _tLen, (_tu1 - 0.5) * _tLen, _tW,
+                _tm0, _tm1, _tCut0, _tCut1, _tOpen0, _tOpen1, ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE},
+                _tRmLx, _tRmLz, _tRmNx, _tRmNz
+              );
+              if (abs(normal.x) < 0.5) {
+                // Pre-scale by (_tLen, _tHy, _tW) so Three.js's InstancedMesh inverse-scale normal transform
+                // yields the exact metric-space rotated arc normal across the bisector seam!
+                objectNormal = normalize(vec3(_tRmNx * _tLen, normal.y * _tHy, _tRmNz * _tW));
+              }
+            }
+          #endif`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          #ifdef USE_INSTANCING
+            if (!_topCulled) {
+              transformed.x = _tRmLx / _tLen;
+              transformed.z = _tRmLz / _tW;
             }
           #endif`
         )
@@ -785,7 +855,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v4';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v6';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
