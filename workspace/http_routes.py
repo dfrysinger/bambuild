@@ -577,18 +577,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_bytes(200, buf, "application/octet-stream", pre_gzip=gz_buf, cache_control=cc)
             return
         if p == "/api/telemetry/recent":
-            lim = int(qs.get("limit", ["50"])[0] or 50)
+            try:
+                lim = int(qs.get("limit", ["50"])[0] or 50)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid limit parameter"})
+                return
+            lim = max(1, min(10000, lim))
             self._send_json(200, {"ok": True, "events": hub.recent_telemetry(limit=lim)})
             return
         if p == "/api/slice/region":
             try:
+                bed_w, bed_d = hub.active_bed_mm()
                 rx0 = float(qs.get("x0", ["0"])[0])
                 ry0 = float(qs.get("y0", ["0"])[0])
-                rx1 = float(qs.get("x1", ["256"])[0])
-                ry1 = float(qs.get("y1", ["256"])[0])
+                rx1 = float(qs.get("x1", [str(bed_w)])[0])
+                ry1 = float(qs.get("y1", [str(bed_d)])[0])
                 lmin = int(qs.get("lmin", ["0"])[0])
                 lmax = int(qs.get("lmax", ["999999"])[0])
-                max_segs = int(qs.get("max_segs", ["240000"])[0])
+                max_segs = max(1, min(500_000, int(qs.get("max_segs", ["240000"])[0])))
                 inc_int = (qs.get("interior", ["1"])[0] not in ("0", "false", "no"))
                 cam_pos = None
                 cam_dir = None

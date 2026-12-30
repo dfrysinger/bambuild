@@ -840,6 +840,52 @@ class SecurityAndSafetyTest(unittest.TestCase):
             with self.assertRaises(gui_slicer.SlicerError):
                 gui_slicer._resolve_slice_engine("swap-fork")
 
+    def test_telemetry_recent_and_slice_region_bounds_and_bed_dims(self):
+        """Guard 23 / Mutation M4 killer: /api/telemetry/recent validates/clamps limit and /api/slice/region clamps max_segs & derives bed dims."""
+        # 1. Invalid integer limit returns HTTP 400 (never 500)
+        code_bad, raw_bad = self._req("GET", "/api/telemetry/recent?limit=abc")
+        self.assertEqual(code_bad, 400)
+        self.assertFalse(json.loads(raw_bad)["ok"])
+
+        # 2. Extreme limit values clamp cleanly to [1, 10000]
+        seen_limits = []
+        orig_recent = self.hub.recent_telemetry
+        try:
+            self.hub.recent_telemetry = lambda limit=50: (seen_limits.append(limit) or [])
+            c1, _ = self._req("GET", "/api/telemetry/recent?limit=9999999")
+            c2, _ = self._req("GET", "/api/telemetry/recent?limit=-5")
+            self.assertEqual(c1, 200)
+            self.assertEqual(c2, 200)
+            self.assertEqual(seen_limits, [10000, 1])
+        finally:
+            self.hub.recent_telemetry = orig_recent
+
+        # 3. /api/slice/region clamps max_segs <= 500_000 (kills M4!) and derives default x1/y1 from active printer bed
+        captured = []
+
+        def _fake_region(x0, y0, x1, y1, lmin, lmax, max_segs=240000, **kw):
+            captured.append((x0, y0, x1, y1, max_segs))
+            return b"FAKE3D"
+
+        orig_region = self.hub.slice_region_3d_payload
+        orig_bed = self.hub.active_bed_mm
+        try:
+            self.hub.slice_region_3d_payload = _fake_region
+            self.hub.active_bed_mm = lambda printer_id=None: (180.0, 180.0)
+
+            code_hi, body_hi = self._req("GET", "/api/slice/region?max_segs=999999999")
+            self.assertEqual(code_hi, 200)
+            self.assertEqual(body_hi, b"FAKE3D")
+
+            code_lo, _ = self._req("GET", "/api/slice/region?max_segs=0")
+            self.assertEqual(code_lo, 200)
+
+            self.assertEqual(captured[0], (0.0, 0.0, 180.0, 180.0, 500_000))
+            self.assertEqual(captured[1], (0.0, 0.0, 180.0, 180.0, 1))
+        finally:
+            self.hub.slice_region_3d_payload = orig_region
+            self.hub.active_bed_mm = orig_bed
+
 
 if __name__ == "__main__":
     unittest.main()

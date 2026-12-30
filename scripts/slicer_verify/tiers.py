@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 
 from bambu_core import bambu_profiles, printer_specs, slicer_engines
@@ -158,7 +159,7 @@ def slice_cached(
             fixture_info["path"], staged,
             patch=patch, plate_patch=plate_patch, object_patches=object_patches,
         )
-        tmp_out = out_3mf + ".tmp.%d" % os.getpid()
+        tmp_out = f"{out_3mf}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
         try:
             res = gui_slicer.slice_file(
                 staged,

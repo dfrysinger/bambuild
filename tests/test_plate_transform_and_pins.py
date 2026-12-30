@@ -2937,6 +2937,216 @@ class PlateTransformAndPinTests(unittest.TestCase):
         fixes = layout.compute_autofix_transforms(shifted, bed_mm=(256.0, 256.0), spacing_mm=6.0, prime_tower=pt)
         self.assertEqual(len(fixes), 1)
 
+    def test_pin_transform_uses_active_bed_center_a1_mini(self):
+        """Non-256mm bed (A1 mini 180x180, center 90.0): pins and cameras transform around (90, 90), NOT (128, 128)."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.join(td, "printers.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "a1m", "name": "A1 mini", "model": "A1_MINI"}]}, fh)
+            old_cfg = os.environ.get("BAM_PRINTERS_CONFIG")
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg
+            try:
+                hub = server.WorkspaceHub(persist_path=os.path.join(td, "sess.json"))
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                self.assertEqual(hub.active_bed_mm(), (180.0, 180.0))
+
+                hub.plates = [{"id": "pl_a1m", "file": "/tmp/a1m.3mf", "plate_num": 1, "name": "Plate 1"}]
+                hub.state["active_plate_id"] = "pl_a1m"
+
+                # Pin placed at scene (10, 0) on an A1 mini bed -> CAD (90 + 10, 90 + 0) = (100, 90),
+                # which is +10mm along +X from object center (90, 90).
+                pin = hub.add_pin({
+                    "mode": "print",
+                    "plate_id": "pl_a1m",
+                    "plate_view": "3d_model",
+                    "x": 10.0,
+                    "y": 0.0,
+                    "z": 5.0,
+                    "part_id": "p1_5_1",
+                    "camera": {"pos": [20.0, 40.0, 0.0], "target": [10.0, 5.0, 0.0], "fov": 38},
+                    "title": "A1 mini corner pin",
+                })
+                # Rotate object +90 deg CCW around its center (90, 90) and move center to (100, 110):
+                # (100 - 90, 90 - 90) = (+10, 0) rotated +90 deg -> (0, +10), plus (100, 110) = CAD (100, 120)
+                # Scene coords relative to A1 mini center (90, 90) => (10.0, 30.0)!
+                # (If 128.0 were hardcoded, dx would be (138 - 90) = +48 -> completely wrong!)
+                hub._transform_pins_for_moved_objects_locked(
+                    [{
+                        "object_id": "5",
+                        "part_ids": ["p1_5_1"],
+                        "old_bbox": [70, 70, 0, 110, 110, 10],
+                        "old_cx": 90.0,
+                        "old_cy": 90.0,
+                        "new_cx": 100.0,
+                        "new_cy": 110.0,
+                        "rot_z_deg": 90.0,
+                        "old_plate_num": 1,
+                        "new_plate_num": 1,
+                    }],
+                    "/tmp/a1m.3mf",
+                    {1: "pl_a1m"},
+                    {1: "pl_a1m"},
+                )
+                self.assertAlmostEqual(pin["x"], 10.0, places=2)
+                self.assertAlmostEqual(pin["y"], 30.0, places=2)
+                # Camera target was at CAD (100, 90) -> moves to CAD (100, 120) -> scene [10.0, 5.0, -30.0]
+                self.assertAlmostEqual(pin["camera"]["target"][0], 10.0, places=2)
+                self.assertAlmostEqual(pin["camera"]["target"][2], -30.0, places=2)
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("BAM_PRINTERS_CONFIG", None)
+                else:
+                    os.environ["BAM_PRINTERS_CONFIG"] = old_cfg
+
+    def test_presliced_gcode_3mf_undo_preserves_immutable_gcode_and_slice_version(self):
+        """P0-2 guard: pre-sliced .gcode.3mf Edit -> Flush -> Undo retains an immutable .gcode.3mf containing Metadata/plate_1.gcode."""
+        mini_gcode = (
+            "; total layer number: 2\n"
+            "; filament_type = PLA\n"
+            "; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n"
+            "G1 X110 Y110 Z0.2 F6000\n"
+            "; TYPE:Outer wall\n"
+            "G1 X140 Y110 E1.2 F1800\n"
+            "G1 X140 Y140 E2.4\n"
+            "; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; LAYER_HEIGHT: 0.2\n"
+            "G1 X110 Y140 E3.6\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            old_work = os.environ.get("BAM_WORK_DIR")
+            old_state = os.environ.get("BAM_STATE_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            try:
+                base_3mf = os.path.join(td, "presliced.gcode.3mf")
+                _make_multi_subpart_3mf(base_3mf, plate1_xy=(128.0, 128.0))
+                with zipfile.ZipFile(base_3mf, "a", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("Metadata/plate_1.gcode", mini_gcode)
+
+                hub = server.WorkspaceHub(persist_path=os.path.join(td, "sess.json"))
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.open_file(base_3mf, world="print")
+
+                pl = hub.plates[0]
+                self.assertTrue(pl["has_gcode"])
+                self.assertIsNotNone(pl["_parsed_slice"])
+                pid = pl["id"]
+                part_id = hub.print_loaded_mesh["parts"][0]["id"]
+
+                # Edit Plate 1 -> invalidates slice, stashes pre-sliced G-code into immutable disk cache
+                hub.plate_edit("transform", {
+                    "plate_id": pid,
+                    "transforms": [{"part_id": part_id, "dx_mm": 15.0, "dy_mm": 0.0}],
+                })
+                sess = next(iter(hub.plate_sessions.values()))
+                # Flush working.3mf -> strips Metadata/plate_1.gcode from working.3mf!
+                sess.flush_to_disk(wait=True)
+                with zipfile.ZipFile(sess.working_path, "r") as z:
+                    self.assertNotIn("Metadata/plate_1.gcode", z.namelist())
+                self.assertFalse(pl["has_gcode"])
+
+                # Undo -> must restore cached slice pointing to an IMMUTABLE .gcode.3mf with Metadata/plate_1.gcode intact!
+                sv_before = int(pl.get("slice_version") or 0)
+                u_res = hub.plate_edit("undo", {"plate_id": pid})
+                self.assertTrue(u_res["ok"])
+                self.assertTrue(pl["has_gcode"])
+                self.assertTrue(u_res["state"]["has_slice"])
+                self.assertGreater(int(pl.get("slice_version") or 0), sv_before)
+                self.assertEqual(u_res["state"]["slice_version"], pl["slice_version"])
+
+                cached_path = pl.get("_cached_gcode_path")
+                self.assertTrue(cached_path and os.path.isfile(cached_path))
+                self.assertNotEqual(os.path.abspath(cached_path), os.path.abspath(sess.working_path))
+                with zipfile.ZipFile(cached_path, "r") as z:
+                    self.assertIn("Metadata/plate_1.gcode", z.namelist())
+            finally:
+                if old_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = old_work
+                if old_state is None:
+                    os.environ.pop("BAM_STATE_DIR", None)
+                else:
+                    os.environ["BAM_STATE_DIR"] = old_state
+
+    def test_cross_plate_xml_undo_redo_preserves_active_plate_slice(self):
+        """Undoing/redoing a Plate 2 XML edit while viewing Plate 1 restores Plate 2's slice and leaves Plate 1 untouched."""
+        mini_gcode_p1 = (
+            "; total layer number: 1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n"
+            "G1 X110 Y110 Z0.2 F6000\n; TYPE:Outer wall\nG1 X130 Y110 E1.0 F1800\n"
+        )
+        mini_gcode_p2 = (
+            "; total layer number: 1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n"
+            "G1 X120 Y120 Z0.2 F6000\n; TYPE:Outer wall\nG1 X145 Y120 E1.5 F1800\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            old_work = os.environ.get("BAM_WORK_DIR")
+            old_state = os.environ.get("BAM_STATE_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            try:
+                src = os.path.join(td, "two_plates.gcode.3mf")
+                _make_multi_subpart_3mf(src, plate1_xy=(128.0, 128.0), plate2_xy=(307.2 + 128.0, 128.0))
+                with zipfile.ZipFile(src, "a", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("Metadata/plate_1.gcode", mini_gcode_p1)
+                    z.writestr("Metadata/plate_2.gcode", mini_gcode_p2)
+
+                hub = server.WorkspaceHub(persist_path=os.path.join(td, "sess.json"))
+                hub._schedule_save_session = lambda immediate=False: None
+                hub.broadcast = lambda *a, **kw: None
+                hub.open_file(src, world="print")
+
+                pl1 = next(x for x in hub.plates if x["plate_num"] == 1)
+                pl2 = next(x for x in hub.plates if x["plate_num"] == 2)
+                self.assertTrue(pl1["has_gcode"])
+                self.assertIsNotNone(pl1["_parsed_slice"])
+
+                # Switch to Plate 2 (loads mesh + parses Plate 2 slice) and edit Plate 2
+                hub.select_plate(pl2["id"])
+                self.assertTrue(pl2["has_gcode"])
+                self.assertIsNotNone(pl2["_parsed_slice"])
+                p2_part_id = pl2["_loaded_mesh"]["parts"][0]["id"]
+                hub.plate_edit("transform", {
+                    "plate_id": pl2["id"],
+                    "transforms": [{"part_id": p2_part_id, "dx_mm": 10.0, "dy_mm": 0.0}],
+                })
+                self.assertFalse(pl2["has_gcode"])
+
+                # Switch back to Plate 1 — Plate 1 must still be sliced
+                hub.select_plate(pl1["id"])
+                self.assertEqual(hub.state["active_plate_id"], pl1["id"])
+                self.assertTrue(pl1["has_gcode"])
+                self.assertTrue(hub.state["has_slice"])
+                p1_parsed_before = pl1["_parsed_slice"]
+
+                # Undo while viewing Plate 1 -> must restore Plate 2's cached slice AND leave Plate 1 untouched!
+                u_res = hub.plate_edit("undo", {"plate_id": pl1["id"]})
+                self.assertTrue(u_res["ok"])
+                self.assertTrue(pl2["has_gcode"], "Plate 2's cached slice must be restored on cross-plate Undo")
+                self.assertIsNotNone(pl2["_parsed_slice"])
+                self.assertTrue(pl1["has_gcode"], "Active Plate 1's slice must NOT be invalidated on cross-plate Undo")
+                self.assertIs(pl1["_parsed_slice"], p1_parsed_before)
+                self.assertIs(hub.parsed_slice, p1_parsed_before)
+                self.assertTrue(hub.state["has_slice"])
+
+                # Redo while viewing Plate 1 -> reapplies Plate 2's edit and STILL leaves Plate 1 untouched!
+                r_res = hub.plate_edit("redo", {"plate_id": pl1["id"]})
+                self.assertTrue(r_res["ok"])
+                self.assertFalse(pl2["has_gcode"])
+                self.assertTrue(pl1["has_gcode"], "Active Plate 1's slice must NOT be invalidated on cross-plate Redo")
+                self.assertIs(pl1["_parsed_slice"], p1_parsed_before)
+                self.assertTrue(hub.state["has_slice"])
+            finally:
+                if old_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = old_work
+                if old_state is None:
+                    os.environ.pop("BAM_STATE_DIR", None)
+                else:
+                    os.environ["BAM_STATE_DIR"] = old_state
+
 
 if __name__ == "__main__":
     unittest.main()

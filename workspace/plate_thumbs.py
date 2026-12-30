@@ -5,9 +5,19 @@ import io
 import math
 import os
 import struct
+import sys
+import threading
+import uuid
 import zipfile
 
 from workspace import assembly, layout
+
+EMBEDDED_PLATE_THUMB_TEMPLATES = (
+    "Metadata/plate_%d_small.png",
+    "Metadata/plate_%d.png",
+    "Metadata/plate_no_light_%d.png",
+    "Metadata/top_%d.png",
+)
 
 
 def _thumb_cache_dir():
@@ -38,15 +48,17 @@ def disk_thumb_put(cache_key, png_bytes, max_entries=200):
     """Atomically persist a rendered thumbnail PNG to disk cache with mtime LRU pruning."""
     if not png_bytes or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return
+    tmp = None
     try:
         d = _thumb_cache_dir()
         os.makedirs(d, exist_ok=True)
         h = hashlib.sha1(repr(cache_key).encode("utf-8", errors="replace")).hexdigest()
         dst = os.path.join(d, f"{h}.png")
-        tmp = f"{dst}.{os.getpid()}.tmp"
+        tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "wb") as fh:
             fh.write(png_bytes)
         os.replace(tmp, dst)
+        tmp = None
         if max_entries and max_entries > 0:
             pngs = []
             with os.scandir(d) as it:
@@ -66,8 +78,14 @@ def disk_thumb_put(cache_key, png_bytes, max_entries=200):
                         os.remove(old_path)
                     except OSError:
                         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        if tmp:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        sys.stderr.write("[plate_thumbs] disk_thumb_put failed for %s: %s\n" % (cache_key, exc))
 
 
 def read_embedded_plate_thumb(path, plate_num=1, preferred_entry=None):
@@ -78,12 +96,7 @@ def read_embedded_plate_thumb(path, plate_num=1, preferred_entry=None):
     candidates = []
     if preferred_entry:
         candidates.append(str(preferred_entry).lstrip("/"))
-    candidates.extend([
-        f"Metadata/plate_{pnum}_small.png",
-        f"Metadata/plate_{pnum}.png",
-        f"Metadata/plate_no_light_{pnum}.png",
-        f"Metadata/top_{pnum}.png",
-    ])
+    candidates.extend(tmpl % pnum for tmpl in EMBEDDED_PLATE_THUMB_TEMPLATES)
     try:
         with zipfile.ZipFile(path, "r") as z:
             names = set(z.namelist())
@@ -627,13 +640,13 @@ def render_assembly_thumb_png(asm_data, size=180):
     return render_plate_thumb_png(objs, size=size, elev_deg=30.0, z_bias=0.0)
 
 
-def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None):
+def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None, xml_overrides=None):
     """Render a zoomed-in isometric 3D PNG thumbnail directly from a .3mf/.stl/.obj file."""
     ap = os.path.abspath(os.path.expanduser(path))
-    if ap.lower().endswith(".3mf") and parts_reader is not None:
+    if ap.lower().endswith(".3mf") and parts_reader is not None and not xml_overrides:
         objs = parts_reader(ap, plate_num)
         return render_plate_thumb_png(objs, size=size)
-    asm = assembly.load(ap, plate_num=plate_num)
+    asm = assembly.load(ap, plate_num=plate_num, xml_overrides=xml_overrides)
     parts = asm.get("parts") or []
     buffers = asm.get("buffers") or {}
     visible = [p for p in parts if not p.get("hidden") and buffers.get(p.get("id"))]

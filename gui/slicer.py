@@ -316,7 +316,7 @@ def _remap_exported_plate_num(out_abs, src_pnum, dst_pnum):
         return
     src_prefix = "Metadata/plate_%d." % int(src_pnum)
     dst_prefix = "Metadata/plate_%d." % int(dst_pnum)
-    tmp_out = out_abs + ".remap.tmp"
+    tmp_out = f"{out_abs}.remap.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with zipfile.ZipFile(out_abs, "r") as zin, zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
             for info in zin.infolist():
@@ -1858,7 +1858,7 @@ def _restore_exported_filament_colours(out_abs, orig_colors):
     """Preserve input .3mf filament_colour palette when fallback system filaments were auto-injected."""
     if not orig_colors or not os.path.isfile(out_abs):
         return
-    tmp_out = out_abs + ".col.tmp"
+    tmp_out = f"{out_abs}.col.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with zipfile.ZipFile(out_abs, "r") as zin:
             if "Metadata/project_settings.config" not in zin.namelist():

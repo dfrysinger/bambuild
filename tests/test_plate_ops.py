@@ -403,6 +403,101 @@ class TestPlateOps(unittest.TestCase):
         with self.assertRaises(threemf.Unsafe3MFError):
             threemf.validate_3mf_zip(sym_path, allow_gcode_only=True)
 
+    def test_makerworld_embedded_thumb_stripped_and_dirty_xml_thumb_no_flush(self):
+        """Mutation M3 killer: editing a MakerWorld .3mf strips plate_no_light_1.png and dirty XML plate_thumb renders without flushing."""
+        from unittest import mock
+        from workspace import plate_thumbs, server as ws_server
+
+        # Create a distinct RGBA PNG marker as MakerWorld's Metadata/plate_no_light_1.png
+        stale_png = plate_thumbs.render_empty_plate_thumb_png(size=48)
+        self.assertTrue(stale_png and stale_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        mw_src = os.path.join(self.td.name, "makerworld_like.3mf")
+        with zipfile.ZipFile(self.src, "r") as zin, zipfile.ZipFile(mw_src, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                if info.filename in (
+                    "Metadata/plate_1.png",
+                    "Metadata/plate_1_small.png",
+                    "Metadata/plate_no_light_1.png",
+                    "Metadata/top_1.png",
+                ):
+                    continue
+                zout.writestr(info, zin.read(info.filename))
+            zout.writestr("Metadata/plate_no_light_1.png", stale_png)
+            zout.writestr("Metadata/top_1.png", stale_png)
+
+        old_work = os.environ.get("BAM_WORK_DIR")
+        os.environ["BAM_WORK_DIR"] = os.path.join(self.td.name, "mw_work")
+        try:
+            hub = ws_server.WorkspaceHub(persist_path=os.path.join(self.td.name, "mw_sess.json"))
+            hub._schedule_save_session = lambda immediate=False: None
+            hub.broadcast = lambda *a, **kw: None
+            hub.open_file(mw_src, world="print")
+            pid = hub.plates[0]["id"]
+            part_id = hub.print_loaded_mesh["parts"][0]["id"]
+
+            # Fast XML edit (deferred disk flush): session is dirty on XML only
+            hub.plate_edit("transform", {
+                "plate_id": pid,
+                "transforms": [{"part_id": part_id, "dx_mm": 12.0, "dy_mm": 5.0}],
+            })
+            sess = next(iter(hub.plate_sessions.values()))
+            self.assertTrue(sess.is_dirty())
+
+            # plate_thumb on dirty XML session MUST NOT force a synchronous flush_to_disk(wait=True)
+            with mock.patch.object(sess, "flush_to_disk", side_effect=AssertionError("must not flush on XML-only dirty thumb")):
+                dirty_png = hub.plate_thumb(pid)
+            self.assertTrue(dirty_png and dirty_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertNotEqual(dirty_png, stale_png)
+
+            # Now flush working.3mf to disk and verify ALL embedded plate thumbnails were stripped
+            sess.flush_to_disk(wait=True)
+            with zipfile.ZipFile(sess.working_path, "r") as z:
+                names = set(z.namelist())
+            for tmpl in plate_thumbs.EMBEDDED_PLATE_THUMB_TEMPLATES:
+                self.assertNotIn(tmpl % 1, names)
+
+            # After flush + RAM cache clear, plate_thumb must NOT return stale MakerWorld bytes
+            hub.plates[0]["_generated_thumb"] = None
+            hub.plates[0]["_generated_thumb_sig"] = None
+            post_flush_png = hub.plate_thumb(pid)
+            self.assertTrue(post_flush_png and post_flush_png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertNotEqual(post_flush_png, stale_png)
+        finally:
+            if old_work is None:
+                os.environ.pop("BAM_WORK_DIR", None)
+            else:
+                os.environ["BAM_WORK_DIR"] = old_work
+
+    def test_structural_undo_restores_geometry_rev_without_branch_collision(self):
+        """Structural Edit -> Undo restores original geometry_rev (g1), Redo restores g2, new branch advances to g3."""
+        sess = plate_ops.PlateWorkingSession(self.src, work_root=os.path.join(self.td.name, "work_geom"))
+        self.assertEqual(sess.geometry_rev, 1)
+        part_id = sess.get_plate_parts(1)[0]["id"]
+
+        # Structural edit A: duplicate part -> geometry_rev 1 -> 2
+        res_dup = sess.duplicate_parts(1, [part_id], count=1)
+        self.assertTrue(res_dup["ok"])
+        self.assertEqual(sess.geometry_rev, 2)
+
+        # Undo restores original geometry_rev == 1 (NOT monotonically incrementing to 3!)
+        u1 = sess.undo()
+        self.assertTrue(u1["ok"])
+        self.assertEqual(sess.geometry_rev, 1)
+
+        # Redo restores geometry_rev == 2
+        r1 = sess.redo()
+        self.assertTrue(r1["ok"])
+        self.assertEqual(sess.geometry_rev, 2)
+
+        # Undo back to 1, then branch with a new structural edit -> geometry_rev == 3 (never collides with abandoned g2!)
+        u2 = sess.undo()
+        self.assertTrue(u2["ok"])
+        self.assertEqual(sess.geometry_rev, 1)
+        res_p = sess.create_plate(name="Branched Plate")
+        self.assertTrue(res_p["ok"])
+        self.assertEqual(sess.geometry_rev, 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

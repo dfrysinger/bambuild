@@ -151,10 +151,12 @@ def _ensure_model_settings_xml(raw_bytes, build_items):
 
 def _strip_plate_gcode(names_to_drop, plate_nums):
     for pn in plate_nums:
-        names_to_drop.add("Metadata/plate_%d.gcode" % int(pn))
-        names_to_drop.add("Metadata/plate_%d.gcode.md5" % int(pn))
-        names_to_drop.add("Metadata/plate_%d.json" % int(pn))
-        names_to_drop.add("Metadata/plate_%d.png" % int(pn))
+        pnum = int(pn)
+        names_to_drop.add("Metadata/plate_%d.gcode" % pnum)
+        names_to_drop.add("Metadata/plate_%d.gcode.md5" % pnum)
+        names_to_drop.add("Metadata/plate_%d.json" % pnum)
+        for tmpl in plate_thumbs.EMBEDDED_PLATE_THUMB_TEMPLATES:
+            names_to_drop.add(tmpl % pnum)
 
 
 def _part_matches_ids(p, want):
@@ -357,6 +359,7 @@ class PlateWorkingSession:
             recover_pending_journal(self.working_path)
         self._io_lock = threading.RLock()
         self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes, asm_bytes)
+        self._cfg_cache = None      # (cfg_bytes, parsed_dict) memoized project_settings.config
         self._xml_sig_cache = None  # ((geometry_rev, layout_rev), sha256_hex)
         self._dirty_overrides = {}  # filename -> bytes pending write-behind flush
         self._dirty_drops = set()   # filenames to strip on flush
@@ -371,6 +374,7 @@ class PlateWorkingSession:
         self.session_uid = uuid.uuid4().hex[:8]
         self.revision = 1
         self.geometry_rev = 1       # increments ONLY on structural mesh/object/plate changes
+        self._max_geometry_rev = 1  # monotonic high-water mark so branched edits after undo never collide
         self.layout_rev = 1         # increments on every mutation (poses, visibility, bed_type, undo/redo)
         if reopen_existing:
             self._load_history_locked()
@@ -517,6 +521,7 @@ class PlateWorkingSession:
                 "session_uid": str(self.session_uid or ""),
                 "revision": int(self.revision),
                 "geometry_rev": int(self.geometry_rev),
+                "max_geometry_rev": int(max(self._max_geometry_rev, self.geometry_rev)),
                 "layout_rev": int(self.layout_rev),
                 "snap_seq": int(self._snap_seq),
                 "undo": u_out,
@@ -554,6 +559,13 @@ class PlateWorkingSession:
             self._snap_seq = max(self._snap_seq, int(data.get("snap_seq") or 0))
             self.revision = max(self.revision, int(data.get("revision") or 1))
             self.geometry_rev = max(self.geometry_rev, int(data.get("geometry_rev") or 1))
+            self._max_geometry_rev = max(
+                self._max_geometry_rev,
+                self.geometry_rev,
+                int(data.get("max_geometry_rev") or 1),
+                *(int(e.get("geometry_rev") or 1) for e in self.undo_stack if isinstance(e, dict)),
+                *(int(e.get("geometry_rev") or 1) for e in self.redo_stack if isinstance(e, dict)),
+            )
             self.layout_rev = max(self.layout_rev, int(data.get("layout_rev") or 1))
         except Exception as exc:
             sys.stderr.write("[plate_ops] ignoring unreadable undo history %s: %s\n" % (self.history_path, exc))
@@ -790,17 +802,27 @@ class PlateWorkingSession:
             self._save_history_locked()
             return entry
 
+    def bump_geometry_rev(self):
+        """Advance geometry_rev to a fresh monotonic value that never collides with undone branches."""
+        with self._io_lock:
+            self._max_geometry_rev = max(int(self._max_geometry_rev), int(self.geometry_rev)) + 1
+            self.geometry_rev = self._max_geometry_rev
+            self._xml_sig_cache = None
+            return self.geometry_rev
+
     def replace_working_file(self, src_path, label="Replace working file"):
         """Atomically replace working.3mf with an externally generated 3MF after saving an undo snapshot."""
         self._push_undo(label)
         with self._io_lock:
             os.replace(src_path, self.working_path)
             self._xml_cache = None
+            self._cfg_cache = None
+            self._xml_sig_cache = None
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
             self._remove_journal_locked()
             self.revision += 1
-            self.geometry_rev += 1
+            self.bump_geometry_rev()
             self.layout_rev += 1
             self._save_history_locked()
             return self.revision
@@ -850,6 +872,7 @@ class PlateWorkingSession:
                         "meta": current_meta,
                     })
                     self._xml_cache = (mb, msb, cfgb, asmb)
+                    self._cfg_cache = None
                     self._dirty_overrides = next_overrides
                     self._dirty_drops = next_drops
                     self.revision += 1
@@ -897,16 +920,23 @@ class PlateWorkingSession:
                         "meta": current_meta,
                     })
                     self._xml_cache = None
+                    self._cfg_cache = None
+                    self._xml_sig_cache = None
                     self._dirty_overrides.clear()
                     self._dirty_drops.clear()
                     self._remove_journal_locked()
-                    self._save_history_locked()
                     self.save_state = "saved"
                     self.save_error = None
                     self._flush_retry_count = 0
                     self.revision += 1
-                    self.geometry_rev += 1
+                    restored_grev = entry.get("geometry_rev") if isinstance(entry, dict) else None
+                    if restored_grev is not None:
+                        self.geometry_rev = int(restored_grev)
+                        self._max_geometry_rev = max(self._max_geometry_rev, self.geometry_rev)
+                    else:
+                        self.bump_geometry_rev()
                     self.layout_rev += 1
+                    self._save_history_locked()
                     result = {
                         "ok": True,
                         "kind": "file",
@@ -948,9 +978,36 @@ class PlateWorkingSession:
             self._xml_sig_cache = (rev_key, sig)
             return sig
 
+    def get_project_config(self):
+        """Return a shallow copy of the memoized parsed Metadata/project_settings.config dict (no 3dmodel XML parse)."""
+        with self._io_lock:
+            _, _, cfgb, _ = self._ensure_xml_cache_locked()
+            if self._cfg_cache is not None and self._cfg_cache[0] is cfgb:
+                return dict(self._cfg_cache[1])
+            cfg = {}
+            try:
+                loaded = json.loads(cfgb)
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except ValueError:
+                pass
+            self._cfg_cache = (cfgb, cfg)
+            return dict(cfg)
+
+    def _read_ms_and_cfg(self):
+        """Parse only Metadata/model_settings.config and return memoized project_settings.config (skips 3dmodel.model)."""
+        with self._io_lock:
+            _, msb, _, _ = self._ensure_xml_cache_locked()
+        cfg = self.get_project_config()
+        try:
+            ms_root = ET.fromstring(msb) if msb else ET.Element("config")
+        except ET.ParseError:
+            ms_root = ET.Element("config")
+        return ms_root, cfg
+
     def _read_xml_state(self):
         with self._io_lock:
-            mb, msb, cfgb, _ = self._ensure_xml_cache_locked()
+            mb, msb, _, _ = self._ensure_xml_cache_locked()
         model_root = ET.fromstring(mb)
         build_el = None
         res_el = None
@@ -962,11 +1019,7 @@ class PlateWorkingSession:
                 res_el = ch
         build_items = list(build_el) if build_el is not None else []
         ms_root = _ensure_model_settings_xml(msb, build_items)
-        cfg = {}
-        try:
-            cfg = json.loads(cfgb)
-        except ValueError:
-            pass
+        cfg = self.get_project_config()
         return model_root, res_el, build_el, ms_root, cfg
 
     def _read_asm_meta(self):
@@ -1017,6 +1070,7 @@ class PlateWorkingSession:
                 if push_undo:
                     self._push_undo_xml(label)
                 self._xml_cache = (new_mb, new_msb, new_cfgb, new_asmb)
+                self._cfg_cache = None
                 self._dirty_overrides = next_overrides
                 self._dirty_drops = next_drops
                 self.revision += 1
@@ -1034,6 +1088,7 @@ class PlateWorkingSession:
                     self._push_undo(label)
 
             self._xml_cache = (new_mb, new_msb, new_cfgb, new_asmb)
+            self._cfg_cache = None
 
             # Immediate disk commit (also merges any earlier pending deferred overrides)
             overrides = dict(self._dirty_overrides)
@@ -1055,7 +1110,9 @@ class PlateWorkingSession:
             pre_thumbs = dict(pre_rendered_thumbs or {})
             for pn, png in pre_thumbs.items():
                 if png:
-                    overrides["Metadata/plate_%d_small.png" % int(pn)] = png
+                    thumb_fn = "Metadata/plate_%d_small.png" % int(pn)
+                    overrides[thumb_fn] = png
+                    drop.discard(thumb_fn)
             if self._flush_timer is not None:
                 try:
                     self._flush_timer.cancel()
@@ -1089,7 +1146,7 @@ class PlateWorkingSession:
             self.revision += 1
             self.layout_rev += 1
             if structural:
-                self.geometry_rev += 1
+                self.bump_geometry_rev()
             return self.revision
 
     def get_plate_parts(self, plate_num, bed_mm=None):
@@ -1098,7 +1155,7 @@ class PlateWorkingSession:
 
     def get_skip_object_ids(self, plate_num):
         """Return object IDs that are hidden OR overflow-parked on `plate_num` (fast XML-only check)."""
-        _, _, _, ms_root, _ = self._read_xml_state()
+        ms_root, _ = self._read_ms_and_cfg()
         target_oids = set()
         for pl in ms_root.findall("plate"):
             if int(_get_meta(pl, "plater_id", 1)) == int(plate_num):
@@ -1121,7 +1178,7 @@ class PlateWorkingSession:
 
     def get_bed_type(self, plate_num=None):
         try:
-            _, _, _, ms_root, cfg = self._read_xml_state()
+            ms_root, cfg = self._read_ms_and_cfg()
             if plate_num is not None and ms_root is not None:
                 for i, pl in enumerate(ms_root.findall("plate"), 1):
                     if int(_get_meta(pl, "plater_id", i)) == int(plate_num):
@@ -1137,7 +1194,7 @@ class PlateWorkingSession:
     def set_bed_type(self, bed_type, defer_disk=False):
         if bed_type not in BED_TYPES:
             raise ValueError("unsupported bed_type: %s" % bed_type)
-        _, _, _, ms_root, cfg = self._read_xml_state()
+        ms_root, cfg = self._read_ms_and_cfg()
         cfg["curr_bed_type"] = bed_type
         plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
         rev = self._commit_xml(
@@ -1148,14 +1205,14 @@ class PlateWorkingSession:
 
     def get_prime_tower_cfg(self):
         try:
-            _, _, _, _, cfg = self._read_xml_state()
+            cfg = self.get_project_config()
             return layout.extract_prime_tower_cfg(cfg)
         except (OSError, zipfile.BadZipFile, ValueError, KeyError, ET.ParseError):
             return {}
 
     def set_prime_tower(self, enabled, defer_disk=False):
         on = bool(enabled)
-        _, _, _, ms_root, cfg = self._read_xml_state()
+        ms_root, cfg = self._read_ms_and_cfg()
         cfg["enable_prime_tower"] = "1" if on else "0"
         plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
         rev = self._commit_xml(

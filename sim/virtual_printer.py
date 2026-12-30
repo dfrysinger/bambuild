@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1846,9 +1847,17 @@ def start_control_http(state, vp, loop, host="127.0.0.1", port=8899, cloud_statu
             return
         p = Path(cloud_status_out)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(json.dumps(state.build_cloud_status(), indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(state.build_cloud_status(), indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):

@@ -1680,71 +1680,87 @@ class ArchGuardsTest(unittest.TestCase):
         from sim import virtual_printer as vp
         from workspace import auto_power as ws_auto_power, printers as ws_printers, video_recorder as ws_video
 
-        # 17a. Zero fixed `path + ".tmp"` (without PID/TID/UUID) in bambu_core/, cloud/, workspace/
+        # 17a / Guard 19: Zero fixed or PID-only `.tmp` paths without thread-ID / UUID across the entire repo
         def _find_fixed_tmp_violations(src_text, rel_label):
             tree = ast.parse(src_text, filename=rel_label)
             lines = src_text.splitlines()
-            uniq_re = re.compile(r"\b(?:getpid|get_ident|uuid4|uuid|mkstemp|NamedTemporaryFile|tmp_tag)\b")
+            uniq_re = re.compile(r"\b(?:get_ident|uuid4|uuid|mkstemp|NamedTemporaryFile|tmp_tag)\b")
+
+            def _has_tmp_tok(s):
+                return isinstance(s, str) and (s.endswith(".tmp") or ".tmp." in s)
+
             bad = []
             for node in ast.walk(tree):
                 lineno = getattr(node, "lineno", 0)
                 line_txt = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
-                # Pattern 1: expr + ".tmp" (e.g. dst + ".tmp")
+                # Pattern 1: expr + "...tmp..." (e.g. dst + ".tmp" or dst + ".remap.tmp")
                 if (
                     isinstance(node, ast.BinOp)
                     and isinstance(node.op, ast.Add)
                     and isinstance(node.right, ast.Constant)
-                    and isinstance(node.right.value, str)
-                    and node.right.value.endswith(".tmp")
+                    and _has_tmp_tok(node.right.value)
                 ):
                     if not uniq_re.search(ast.unparse(node)) and not uniq_re.search(line_txt):
-                        bad.append(f"{rel_label}:{lineno}: fixed tempfile concatenation: {line_txt.strip()}")
-                # Pattern 2: f"{dst}.tmp" with no unique token
+                        bad.append(f"{rel_label}:{lineno}: non-thread-unique tempfile concat: {line_txt.strip()}")
+                # Pattern 2: f"...tmp..." with no thread-unique token (PID-only is rejected!)
                 elif isinstance(node, ast.JoinedStr):
-                    vals = node.values
-                    if (
-                        vals
-                        and isinstance(vals[-1], ast.Constant)
-                        and isinstance(vals[-1].value, str)
-                        and vals[-1].value.endswith(".tmp")
-                    ):
+                    if any(isinstance(v, ast.Constant) and _has_tmp_tok(v.value) for v in node.values):
                         expr_src = ast.unparse(node)
                         if not uniq_re.search(expr_src) and not uniq_re.search(line_txt):
-                            bad.append(f"{rel_label}:{lineno}: fixed f-string tempfile: {line_txt.strip()}")
-                # Pattern 3: "%s.tmp" % dst with no unique token
+                            bad.append(f"{rel_label}:{lineno}: non-thread-unique f-string tempfile: {line_txt.strip()}")
+                # Pattern 3: "...tmp..." % ... with no thread-unique token (PID-only is rejected!)
                 elif (
                     isinstance(node, ast.BinOp)
                     and isinstance(node.op, ast.Mod)
                     and isinstance(node.left, ast.Constant)
-                    and isinstance(node.left.value, str)
-                    and node.left.value.endswith(".tmp")
+                    and _has_tmp_tok(node.left.value)
                 ):
                     expr_src = ast.unparse(node)
                     if not uniq_re.search(expr_src) and not uniq_re.search(line_txt):
-                        bad.append(f"{rel_label}:{lineno}: fixed %-formatted tempfile: {line_txt.strip()}")
+                        bad.append(f"{rel_label}:{lineno}: non-thread-unique %-formatted tempfile: {line_txt.strip()}")
+                # Pattern 4: p.with_suffix("...tmp...") or p.with_name("...tmp...")
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("with_suffix", "with_name")
+                    and node.args
+                ):
+                    arg_src = ast.unparse(node.args[0])
+                    if ".tmp" in arg_src and not uniq_re.search(arg_src) and not uniq_re.search(line_txt):
+                        bad.append(f"{rel_label}:{lineno}: non-thread-unique pathlib tempfile: {line_txt.strip()}")
             return bad
 
-        # Self-check: ensure synthetic fixed tempfiles are caught
+        # Self-check: ensure synthetic fixed and PID-only tempfiles are caught
         self.assertTrue(_find_fixed_tmp_violations('tmp = dst + ".tmp"\n', "<self-test>"))
-        self.assertTrue(_find_fixed_tmp_violations('tmp = f"{dst}.tmp"\n', "<self-test>"))
-        self.assertTrue(_find_fixed_tmp_violations('tmp = "%s.tmp" % dst\n', "<self-test>"))
+        self.assertTrue(_find_fixed_tmp_violations('tmp = f"{dst}.{os.getpid()}.tmp"\n', "<self-test>"))
+        self.assertTrue(_find_fixed_tmp_violations('tmp = out + ".tmp.%d" % os.getpid()\n', "<self-test>"))
+        self.assertTrue(_find_fixed_tmp_violations('tmp = p.with_suffix(".json.tmp")\n', "<self-test>"))
 
         tmp_violations = []
-        for root_name in ("bambu_core", "cloud", "workspace"):
+        for root_name in ("bambu_core", "cloud", "gcode_inspect", "gui", "sim", "workspace", "scripts", "bin"):
             root_dir = os.path.join(REPO_ROOT, root_name)
+            if not os.path.isdir(root_dir):
+                continue
             for dirpath, dirnames, filenames in os.walk(root_dir):
                 dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
                 for fn in sorted(filenames):
-                    if not fn.endswith(".py"):
-                        continue
                     fpath = os.path.join(dirpath, fn)
+                    is_py = fn.endswith(".py")
+                    if not is_py and root_name == "bin" and os.path.isfile(fpath):
+                        try:
+                            with open(fpath, "rb") as bfh:
+                                is_py = b"python" in bfh.readline(128)
+                        except OSError:
+                            is_py = False
+                    if not is_py:
+                        continue
                     rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
                     with open(fpath, "r", encoding="utf-8") as fh:
                         tmp_violations.extend(_find_fixed_tmp_violations(fh.read(), rel))
         self.assertEqual(
             tmp_violations,
             [],
-            "Fixed `.tmp` paths without PID/TID/UUID found:\n" + "\n".join(tmp_violations),
+            "Fixed or PID-only `.tmp` paths without thread-ID/UUID found:\n" + "\n".join(tmp_violations),
         )
 
         # 17b. SSOT alignment for CUTTER_ZONE, BUSY_STATES, rack slots, and simulator model_id/tray_now
@@ -1842,6 +1858,27 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(thumb_io_hits),
         )
 
+        # Guard 20: Forbid blocking file copy/replace, snapshot I/O, XML full-parse, and ZIP plate inspect under `with self.lock:`
+        server_lock_io_hits = _find_calls_under_lock(
+            "workspace/server.py",
+            {
+                ("shutil", "copy2"),
+                ("shutil", "copy"),
+                ("os", "replace"),
+                ("self", "_snapshot_source_for_slice_locked"),
+                ("self", "_snapshot_source_for_slice"),
+                ("self", "_resolve_profile_paths_for_mapping"),
+                ("sess", "_read_xml_state"),
+                ("assembly", "inspect_3mf_plates"),
+            },
+        )
+        self.assertEqual(
+            server_lock_io_hits,
+            [],
+            "workspace/server.py must NOT perform blocking disk/XML/snapshot I/O inside `with self.lock:`:\n"
+            + "\n".join(server_lock_io_hits),
+        )
+
     def test_guard_no_ghost_assembly_slots(self):
         """AC-1 / AC-2 ratchet: _explicit_assembly_file and loaded_assembly must never reappear in workspace/."""
         ws_dir = os.path.join(REPO_ROOT, "workspace")
@@ -1904,6 +1941,65 @@ class ArchGuardsTest(unittest.TestCase):
             "_slice_timeout_s" in sbs_src or "DEFAULT_SLICE_TIMEOUT_S" in sbs_src,
             "start_background_slice must derive timeout_s from orchestrator._slice_timeout_s / DEFAULT_SLICE_TIMEOUT_S",
         )
+
+    def test_guard21b_embedded_plate_thumb_templates_ssot(self):
+        """Guard 21b (Mutation M3 killer): EMBEDDED_PLATE_THUMB_TEMPLATES SSOT is dropped completely on plate edits."""
+        from workspace import plate_ops, plate_thumbs
+
+        expected = (
+            "Metadata/plate_%d_small.png",
+            "Metadata/plate_%d.png",
+            "Metadata/plate_no_light_%d.png",
+            "Metadata/top_%d.png",
+        )
+        self.assertEqual(plate_thumbs.EMBEDDED_PLATE_THUMB_TEMPLATES, expected)
+
+        for pnum in (1, 2):
+            drops = set()
+            plate_ops._strip_plate_gcode(drops, [pnum])
+            for tmpl in plate_thumbs.EMBEDDED_PLATE_THUMB_TEMPLATES:
+                self.assertIn(
+                    tmpl % pnum,
+                    drops,
+                    f"plate_ops._strip_plate_gcode must drop {tmpl % pnum} (from EMBEDDED_PLATE_THUMB_TEMPLATES SSOT)",
+                )
+
+    def test_guard23_no_hardcoded_bed_center_or_uncapped_region_defaults(self):
+        """Guard 23 (Mutation M4 killer): No literal 128.0 bed center in pin/pose transforms, and no hardcoded 256/uncapped max_segs in /api/slice/region."""
+        server_path = os.path.join(REPO_ROOT, "workspace", "server.py")
+        with open(server_path, "r", encoding="utf-8") as fh:
+            server_src = fh.read()
+        tree = ast.parse(server_src, filename="workspace/server.py")
+
+        checked_funcs = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_transform_pins_for_moved_objects_locked",
+                "_ensure_mesh_poses",
+            ):
+                checked_funcs[node.name] = node
+        self.assertEqual(
+            set(checked_funcs.keys()),
+            {"_transform_pins_for_moved_objects_locked", "_ensure_mesh_poses"},
+            "Expected both _transform_pins_for_moved_objects_locked and _ensure_mesh_poses in workspace/server.py",
+        )
+        for fname, fnode in checked_funcs.items():
+            fsrc = ast.get_source_segment(server_src, fnode) or ""
+            self.assertNotRegex(
+                fsrc,
+                r"\b128\.0\b",
+                f"{fname} must derive bed center via layout.bed_center_xy(...) instead of hardcoding 128.0",
+            )
+
+        routes_path = os.path.join(REPO_ROOT, "workspace", "http_routes.py")
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            routes_src = fh.read()
+        idx = routes_src.find('if p == "/api/slice/region":')
+        self.assertGreaterEqual(idx, 0, "Expected /api/slice/region handler in workspace/http_routes.py")
+        region_block = routes_src[idx:idx + 1200]
+        self.assertNotIn('["256"]', region_block, "/api/slice/region must derive default x1/y1 from active bed dims, not hardcoded '256'")
+        self.assertIn("active_bed_mm", region_block, "/api/slice/region must query hub.active_bed_mm()")
+        self.assertIn("500_000", region_block, "/api/slice/region must clamp max_segs to <= 500_000")
 
 
 if __name__ == "__main__":
