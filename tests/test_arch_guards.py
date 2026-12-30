@@ -1145,6 +1145,9 @@ class ArchGuardsTest(unittest.TestCase):
             "workspace/server.py",
             "workspace/session_store.py",
             "workspace/assembly_service.py",
+            "workspace/nav_controller.py",
+            "workspace/slice_service.py",
+            "workspace/plate_edit_service.py",
         )
 
         def _is_hub_lock(expr):
@@ -1283,6 +1286,9 @@ class ArchGuardsTest(unittest.TestCase):
             ("plate_ops", "slicer_settings_ops"),
             ("server", "session_store"),
             ("server", "assembly_service"),
+            ("server", "nav_controller"),
+            ("server", "slice_service"),
+            ("server", "plate_edit_service"),
         )
         cycle_violations = []
         for mod_a, mod_b in protected_pairs:
@@ -1858,24 +1864,62 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(thumb_io_hits),
         )
 
-        # Guard 20: Forbid blocking file copy/replace, snapshot I/O, XML full-parse, and ZIP plate inspect under `with self.lock:`
-        server_lock_io_hits = _find_calls_under_lock(
+        # Guard 20: Forbid blocking file copy/replace, snapshot I/O, XML full-parse, and ZIP plate inspect under `with self/hub.lock:`
+        # Scan both server.py AND extracted service modules so lock-held I/O protection is never weakened by extraction!
+        guard20_forbidden = {
+            ("shutil", "copy2"),
+            ("shutil", "copy"),
+            ("os", "replace"),
+            ("self", "_snapshot_source_for_slice_locked"),
+            ("self", "_snapshot_source_for_slice"),
+            ("self", "_resolve_profile_paths_for_mapping"),
+            ("hub", "_snapshot_source_for_slice_locked"),
+            ("hub", "_snapshot_source_for_slice"),
+            ("hub", "_resolve_profile_paths_for_mapping"),
+            ("slice_service", "snapshot_source_for_slice"),
+            ("slice_service", "resolve_profile_paths_for_mapping"),
+            ("sess", "_read_xml_state"),
+            ("assembly", "inspect_3mf_plates"),
+        }
+        guard20_bare_forbidden = {
+            "snapshot_source_for_slice",
+            "resolve_profile_paths_for_mapping",
+        }
+        server_lock_io_hits = []
+        for g20_rel in (
             "workspace/server.py",
-            {
-                ("shutil", "copy2"),
-                ("shutil", "copy"),
-                ("os", "replace"),
-                ("self", "_snapshot_source_for_slice_locked"),
-                ("self", "_snapshot_source_for_slice"),
-                ("self", "_resolve_profile_paths_for_mapping"),
-                ("sess", "_read_xml_state"),
-                ("assembly", "inspect_3mf_plates"),
-            },
-        )
+            "workspace/nav_controller.py",
+            "workspace/slice_service.py",
+            "workspace/plate_edit_service.py",
+        ):
+            server_lock_io_hits.extend(_find_calls_under_lock(g20_rel, guard20_forbidden))
+            # Also catch bare module-local calls (e.g. `snapshot_source_for_slice(...)` inside slice_service.py)
+            g20_full = os.path.join(REPO_ROOT, g20_rel)
+            with open(g20_full, "r", encoding="utf-8") as fh:
+                g20_tree = ast.parse(fh.read(), filename=g20_rel)
+
+            def _visit_bare(node, func_name="<module>", lock_lines=()):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_name = node.name
+                    lock_lines = ()
+                if isinstance(node, ast.With):
+                    if any(_is_lock_ctx(item.context_expr) for item in node.items):
+                        lock_lines = lock_lines + (node.lineno,)
+                if isinstance(node, ast.Call) and lock_lines:
+                    if isinstance(node.func, ast.Name) and node.func.id in guard20_bare_forbidden:
+                        server_lock_io_hits.append(
+                            f"{g20_rel}:{node.lineno} in {func_name} calls "
+                            f"{node.func.id} inside lock (line {lock_lines[-1]})"
+                        )
+                for child in ast.iter_child_nodes(node):
+                    _visit_bare(child, func_name, lock_lines)
+
+            _visit_bare(g20_tree)
+
         self.assertEqual(
             server_lock_io_hits,
             [],
-            "workspace/server.py must NOT perform blocking disk/XML/snapshot I/O inside `with self.lock:`:\n"
+            "workspace server/service modules must NOT perform blocking disk/XML/snapshot I/O inside `with self/hub.lock:`:\n"
             + "\n".join(server_lock_io_hits),
         )
 
@@ -1910,33 +1954,35 @@ class ArchGuardsTest(unittest.TestCase):
             300.0,
             "print_pipeline.DEFAULT_SLICE_TIMEOUT_S must be 300.0",
         )
-        server_path = os.path.join(REPO_ROOT, "workspace", "server.py")
-        with open(server_path, "r", encoding="utf-8") as fh:
-            server_src = fh.read()
+        for rel in ("workspace/server.py", "workspace/slice_service.py"):
+            fpath = os.path.join(REPO_ROOT, rel)
+            with open(fpath, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            bad_timeout = re.findall(r"""["']timeout_s["']\s*:\s*180(?:\.0)?\b""", src)
+            bad_slice_s = re.findall(r"""["']slice_s["']\s*:\s*180(?:\.0)?\b""", src)
+            self.assertEqual(
+                bad_timeout,
+                [],
+                f"{rel} must not hardcode timeout_s: 180 (use orchestrator._slice_timeout_s): {bad_timeout}",
+            )
+            self.assertEqual(
+                bad_slice_s,
+                [],
+                f"{rel} must not hardcode slice_s: 180 (use orchestrator._slice_timeout_s): {bad_slice_s}",
+            )
 
-        # No hardcoded 180s slice timeout literals in workspace/server.py
-        bad_timeout = re.findall(r"""["']timeout_s["']\s*:\s*180(?:\.0)?\b""", server_src)
-        bad_slice_s = re.findall(r"""["']slice_s["']\s*:\s*180(?:\.0)?\b""", server_src)
-        self.assertEqual(
-            bad_timeout,
-            [],
-            f"workspace/server.py must not hardcode timeout_s: 180 (use orchestrator._slice_timeout_s): {bad_timeout}",
-        )
-        self.assertEqual(
-            bad_slice_s,
-            [],
-            f"workspace/server.py must not hardcode slice_s: 180 (use orchestrator._slice_timeout_s): {bad_slice_s}",
-        )
-
-        # Verify start_background_slice references _slice_timeout_s or DEFAULT_SLICE_TIMEOUT_S
-        tree = ast.parse(server_src, filename="workspace/server.py")
+        # Verify start_background_slice implementation references _slice_timeout_s or DEFAULT_SLICE_TIMEOUT_S
+        slice_svc_path = os.path.join(REPO_ROOT, "workspace", "slice_service.py")
+        with open(slice_svc_path, "r", encoding="utf-8") as fh:
+            slice_svc_src = fh.read()
+        tree = ast.parse(slice_svc_src, filename="workspace/slice_service.py")
         sbs_node = None
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "start_background_slice":
                 sbs_node = node
                 break
-        self.assertIsNotNone(sbs_node, "Expected start_background_slice in workspace/server.py")
-        sbs_src = ast.get_source_segment(server_src, sbs_node) or ""
+        self.assertIsNotNone(sbs_node, "Expected start_background_slice in workspace/slice_service.py")
+        sbs_src = ast.get_source_segment(slice_svc_src, sbs_node) or ""
         self.assertTrue(
             "_slice_timeout_s" in sbs_src or "DEFAULT_SLICE_TIMEOUT_S" in sbs_src,
             "start_background_slice must derive timeout_s from orchestrator._slice_timeout_s / DEFAULT_SLICE_TIMEOUT_S",
@@ -1966,25 +2012,25 @@ class ArchGuardsTest(unittest.TestCase):
 
     def test_guard23_no_hardcoded_bed_center_or_uncapped_region_defaults(self):
         """Guard 23 (Mutation M4 killer): No literal 128.0 bed center in pin/pose transforms, and no hardcoded 256/uncapped max_segs in /api/slice/region."""
-        server_path = os.path.join(REPO_ROOT, "workspace", "server.py")
-        with open(server_path, "r", encoding="utf-8") as fh:
-            server_src = fh.read()
-        tree = ast.parse(server_src, filename="workspace/server.py")
+        edit_svc_path = os.path.join(REPO_ROOT, "workspace", "plate_edit_service.py")
+        with open(edit_svc_path, "r", encoding="utf-8") as fh:
+            edit_svc_src = fh.read()
+        tree = ast.parse(edit_svc_src, filename="workspace/plate_edit_service.py")
 
         checked_funcs = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in (
-                "_transform_pins_for_moved_objects_locked",
-                "_ensure_mesh_poses",
+                "transform_pins_for_moved_objects_locked",
+                "ensure_mesh_poses",
             ):
                 checked_funcs[node.name] = node
         self.assertEqual(
             set(checked_funcs.keys()),
-            {"_transform_pins_for_moved_objects_locked", "_ensure_mesh_poses"},
-            "Expected both _transform_pins_for_moved_objects_locked and _ensure_mesh_poses in workspace/server.py",
+            {"transform_pins_for_moved_objects_locked", "ensure_mesh_poses"},
+            "Expected both transform_pins_for_moved_objects_locked and ensure_mesh_poses in workspace/plate_edit_service.py",
         )
         for fname, fnode in checked_funcs.items():
-            fsrc = ast.get_source_segment(server_src, fnode) or ""
+            fsrc = ast.get_source_segment(edit_svc_src, fnode) or ""
             self.assertNotRegex(
                 fsrc,
                 r"\b128\.0\b",
@@ -2090,6 +2136,203 @@ class ArchGuardsTest(unittest.TestCase):
             [],
             "Duplicate '/Applications/Bambu Connect.app' literal outside gui/i18n.py:\n"
             + "\n".join(connect_literal_hits),
+        )
+
+    # ==================== GUARD 18: FULL-REPO PYTHON & ES-MODULE IMPORT CYCLE DFS ====================
+
+    def test_guard18_full_repo_python_and_js_import_cycles(self):
+        """Guard 18: Zero module cycles and zero package cycles across all Python packages,
+        and zero ES-module import cycles across all non-vendor JS files in workspace/web/."""
+
+        def _find_cycles(graph):
+            """Deterministic 3-color DFS returning all elementary cycle paths found."""
+            WHITE, GRAY, BLACK = 0, 1, 2
+            color = {n: WHITE for n in graph}
+            stack = []
+            cycles = []
+
+            def _dfs(u):
+                color[u] = GRAY
+                stack.append(u)
+                for v in sorted(graph.get(u, ())):
+                    if v not in color:
+                        continue
+                    if color[v] == GRAY:
+                        idx = stack.index(v)
+                        cycles.append(" -> ".join(stack[idx:] + [v]))
+                    elif color[v] == WHITE:
+                        _dfs(v)
+                stack.pop()
+                color[u] = BLACK
+
+            for node in sorted(graph):
+                if color[node] == WHITE:
+                    _dfs(node)
+            return cycles
+
+        # Self-check DFS on synthetic cycle so guard can never silently go blind
+        self.assertTrue(_find_cycles({"a": {"b"}, "b": {"c"}, "c": {"a"}}))
+        self.assertEqual(_find_cycles({"a": {"b"}, "b": {"c"}, "c": set()}), [])
+
+        # 18a. Full-repo Python module & package graph
+        py_pkgs = ("bambu_core", "cloud", "gcode_inspect", "gui", "sim", "workspace")
+        mod_to_path = {}
+        for pkg in py_pkgs:
+            root_dir = os.path.join(REPO_ROOT, pkg)
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    parts = rel[:-3].split("/")
+                    mod_name = ".".join(parts[:-1]) if parts[-1] == "__init__" else ".".join(parts)
+                    mod_to_path[mod_name] = fpath
+
+        self.assertGreaterEqual(len(mod_to_path), 35, f"Unexpectedly few Python modules discovered: {len(mod_to_path)}")
+
+        mod_graph = {m: set() for m in mod_to_path}
+        pkg_graph = {p: set() for p in py_pkgs}
+
+        for mod_name, fpath in sorted(mod_to_path.items()):
+            cur_pkg = mod_name.split(".", 1)[0]
+            is_pkg_init = os.path.basename(fpath) == "__init__.py"
+            pkg_parts = mod_name.split(".") if is_pkg_init else mod_name.split(".")[:-1]
+            with open(fpath, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fpath)
+
+            def _add_target(cand):
+                if not cand:
+                    return
+                if cand in mod_to_path and cand != mod_name:
+                    mod_graph[mod_name].add(cand)
+                    tgt_pkg = cand.split(".", 1)[0]
+                    if tgt_pkg != cur_pkg and tgt_pkg in pkg_graph:
+                        pkg_graph[cur_pkg].add(tgt_pkg)
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.name
+                        _add_target(name)
+                        top = name.split(".", 1)[0]
+                        if top in pkg_graph and top != cur_pkg:
+                            pkg_graph[cur_pkg].add(top)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        up = node.level - 1
+                        base_parts = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                        if node.module:
+                            base = ".".join(base_parts + node.module.split("."))
+                        else:
+                            base = ".".join(base_parts)
+                    else:
+                        base = node.module or ""
+                    if not base:
+                        continue
+                    _add_target(base)
+                    top = base.split(".", 1)[0]
+                    if top in pkg_graph and top != cur_pkg:
+                        pkg_graph[cur_pkg].add(top)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            _add_target(f"{base}.{alias.name}")
+
+        py_mod_cycles = _find_cycles(mod_graph)
+        py_pkg_cycles = _find_cycles(pkg_graph)
+        self.assertEqual(
+            py_mod_cycles,
+            [],
+            "Python module import cycle(s) detected:\n" + "\n".join(py_mod_cycles),
+        )
+        self.assertEqual(
+            py_pkg_cycles,
+            [],
+            "Python package import cycle(s) detected:\n" + "\n".join(py_pkg_cycles),
+        )
+
+        # 18b. Full-repo non-vendor JS ES-module import graph DFS
+        js_files = _iter_non_vendor_js()
+        js_reexport_re = re.compile(
+            r"""\b(?:import|export)\s+(?:[^;]+?\s+from\s+)?['"](?P<spec>\.\.?/[^'"]+)['"]""",
+            re.DOTALL,
+        )
+        js_graph = {}
+        for fpath in js_files:
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            edges = set()
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            for m in js_reexport_re.finditer(clean):
+                spec = m.group("spec").strip()
+                target = os.path.normpath(os.path.join(os.path.dirname(fpath), spec))
+                if os.path.isfile(target):
+                    t_rel = os.path.relpath(target, REPO_ROOT).replace(os.sep, "/")
+                    if t_rel != rel:
+                        edges.add(t_rel)
+            js_graph[rel] = edges
+
+        js_cycles = _find_cycles(js_graph)
+        self.assertEqual(
+            js_cycles,
+            [],
+            "Frontend JS ES-module import cycle(s) detected:\n" + "\n".join(js_cycles),
+        )
+
+    # ==================== GUARD 25: CROSS-MODULE HUB._* PRIVATE-REACH RATCHET ====================
+
+    def test_guard25_cross_module_hub_private_reach_ratchet(self):
+        """Guard 25: Ratchet cross-module `hub._*` private attribute reaches across workspace/*.py (excluding server.py)."""
+        MAX_HUB_PRIVATE_REACHES = 0
+        ws_dir = os.path.join(REPO_ROOT, "workspace")
+
+        def _count_reaches(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "hub"
+                    and node.attr.startswith("_")
+                    and not (node.attr.startswith("__") and node.attr.endswith("__"))
+                ):
+                    hits.append(f"{rel_label}:{node.lineno}: hub.{node.attr}")
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ("getattr", "setattr", "hasattr", "delattr")
+                    and len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "hub"
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                    and node.args[1].value.startswith("_")
+                    and not (node.args[1].value.startswith("__") and node.args[1].value.endswith("__"))
+                ):
+                    hits.append(f"{rel_label}:{node.lineno}: {node.func.id}(hub, {node.args[1].value!r})")
+            return hits
+
+        # Self-check so Guard 25 can never silently go blind
+        self.assertEqual(len(_count_reaches("x = hub._secret\ny = getattr(hub, '_hidden')\n", "<self-test>")), 2)
+
+        reaches = []
+        for fn in sorted(os.listdir(ws_dir)):
+            if not fn.endswith(".py") or fn == "server.py":
+                continue
+            fpath = os.path.join(ws_dir, fn)
+            rel = f"workspace/{fn}"
+            with open(fpath, "r", encoding="utf-8") as fh:
+                reaches.extend(_count_reaches(fh.read(), rel))
+
+        self.assertLessEqual(
+            len(reaches),
+            MAX_HUB_PRIVATE_REACHES,
+            f"Cross-module hub._* private reaches ({len(reaches)}) exceeded ceiling {MAX_HUB_PRIVATE_REACHES}:\n"
+            + "\n".join(reaches),
         )
 
 

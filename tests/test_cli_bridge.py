@@ -174,6 +174,39 @@ class CliBridgeTest(unittest.TestCase):
                 self.assertEqual(d["timestamp"], "1700000000")
                 self.assertTrue(os.path.isfile(cam_out))
 
+            # Assembly meta (unscoped and project-scoped)
+            rc, d = run_cli("workspace", "assembly", "meta")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/assembly/meta")
+            self.assertEqual(d["query"], "")
+
+            rc, d = run_cli("workspace", "assembly", "meta", "--project-id", "pr_deadbeef01")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/assembly/meta")
+            self.assertEqual(urllib.parse.parse_qs(d["query"]), {"project_id": ["pr_deadbeef01"]})
+
+            # Plate select (plate-only, full scoped args, and project-only assembly select)
+            rc, d = run_cli("workspace", "plate", "select", "pl_1")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/plates/select")
+            self.assertEqual(d["echo"], {"plate_id": "pl_1"})
+
+            rc, d = run_cli(
+                "workspace", "plate", "select", "pl_2",
+                "--project-id", "pr_deadbeef01", "--world", "print", "--plate-view", "3d_sliced",
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/plates/select")
+            self.assertEqual(
+                d["echo"],
+                {"plate_id": "pl_2", "project_id": "pr_deadbeef01", "world": "print", "plate_view": "3d_sliced"},
+            )
+
+            rc, d = run_cli("workspace", "plate", "select", "--project-id", "pr_deadbeef01", "--world", "assembly")
+            self.assertEqual(rc, 0)
+            self.assertEqual(d["path"], "/api/plates/select")
+            self.assertEqual(d["echo"], {"project_id": "pr_deadbeef01", "world": "assembly"})
+
             # Assembly subparts, groups read & set, hidden-subregions, transform, color
             rc, d = run_cli("workspace", "assembly", "subparts", "--part-id", "p1_0")
             self.assertEqual(rc, 0)

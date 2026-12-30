@@ -676,6 +676,33 @@ class WorkspaceStateMachineTests(unittest.TestCase):
         # Solid 60x60 quad at iso 30deg covers >2500 opaque pixels (Swiss-cheese failure had <400)
         self.assertGreater(opaque, 2000, f"Rendered sculpt thumbnail has holes (only {opaque} opaque px)")
 
+    def test_12_close_project_prunes_assembly_load_locks(self):
+        """Closing a project prunes its per-file assembly load lock while keeping locks for other open projects."""
+        with tempfile.TemporaryDirectory() as td:
+            fA = os.path.join(td, "lockA.3mf")
+            fB = os.path.join(td, "lockB.3mf")
+            _write_test_3mf(fA, "LockA")
+            _write_test_3mf(fB, "LockB")
+            hub = _make_hub()
+            stA = hub.open_file(fA, world="assembly", append_plate=False)
+            projA = stA["active_project_id"]
+            stB = hub.open_file(fB, world="assembly", append_plate=True)
+            projB = stB["active_project_id"]
+
+            # Populate per-file assembly load locks for both projects
+            hub.assembly_meta(project_id=projB)
+            hub.select_plate(project_id=projA, world="assembly")
+            hub.assembly_meta(project_id=projA)
+            with hub.lock:
+                self.assertIn(fA, hub._assembly_load_locks)
+                self.assertIn(fB, hub._assembly_load_locks)
+
+            # Close project A -> lock for fA pruned, lock for fB preserved
+            hub.close_project(projA)
+            with hub.lock:
+                self.assertNotIn(fA, hub._assembly_load_locks)
+                self.assertIn(fB, hub._assembly_load_locks)
+
 
 if __name__ == "__main__":
     unittest.main()

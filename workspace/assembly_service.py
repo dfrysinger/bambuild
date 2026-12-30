@@ -29,17 +29,17 @@ def resolve_assembly_record(hub, expected_project_id=None):
     exp_pid = str(expected_project_id or "").strip() or None
 
     def _read_active_locked():
-        asm_f, asm_pid, asm_pname, is_non_3mf = hub._active_assembly_source_locked()
+        asm_f, asm_pid, asm_pname, is_non_3mf = hub.active_assembly_source_locked()
         if not asm_f:
             return None, None, None, False, None, None
-        sess = hub._session_for_file_locked(asm_f)
+        sess = hub.session_for_file_locked(asm_f)
         xml_ov = sess.get_xml_overrides() if sess is not None else None
         cache_key = (
             asm_f,
             getattr(sess, "session_uid", "") if sess else "",
             int(sess.geometry_rev) if sess else 1,
             int(sess.layout_rev) if sess else 0,
-            "" if sess else hub._file_sig(asm_f),
+            "" if sess else hub.file_sig(asm_f),
         )
         return asm_f, asm_pid, asm_pname, (not is_non_3mf), xml_ov, cache_key
 
@@ -51,16 +51,9 @@ def resolve_assembly_record(hub, expected_project_id=None):
             return (hub.print_loaded_mesh, None, None, None, False)
         if exp_pid and str(asm_pid or "") != exp_pid:
             return ("conflict", None, None, None, False)
-        if hub._project_assembly_cache is not None and hub._project_assembly_cache[0] == cache_key:
-            return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
-        locks_map = getattr(hub, "_assembly_load_locks", None)
-        if locks_map is None:
-            per_file_lock = hub._assembly_load_lock
-        else:
-            per_file_lock = locks_map.get(asm_f)
-            if per_file_lock is None:
-                per_file_lock = threading.Lock()
-                locks_map[asm_f] = per_file_lock
+        if hub.project_assembly_cache is not None and hub.project_assembly_cache[0] == cache_key:
+            return (hub.project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
+        per_file_lock = hub.assembly_load_lock_locked(asm_f)
 
     # Per-file lock allows switching away from a slow 60MB 3MF to a fast project immediately
     # without blocking behind the abandoned parse, while deduplicating concurrent requests for the same file.
@@ -73,17 +66,17 @@ def resolve_assembly_record(hub, expected_project_id=None):
                 return (hub.print_loaded_mesh, None, None, None, False)
             if exp_pid and str(asm_pid or "") != exp_pid:
                 return ("conflict", None, None, None, False)
-            if hub._project_assembly_cache is not None and hub._project_assembly_cache[0] == cache_key:
-                return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
+            if hub.project_assembly_cache is not None and hub.project_assembly_cache[0] == cache_key:
+                return (hub.project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
         loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
         with hub.lock:
             # Final active-project check under hub.lock after off-lock load so a mid-lookup switch
             # returns HTTP 409 Conflict instead of serving stale bytes or overwriting the newly active cache!
-            cur_f, cur_pid, cur_pname, cur_non_3mf = hub._active_assembly_source_locked()
+            cur_f, cur_pid, cur_pname, cur_non_3mf = hub.active_assembly_source_locked()
             if exp_pid and str(cur_pid or "") != exp_pid:
                 return ("conflict", None, None, None, False)
             if cur_f == asm_f and cur_pid == asm_pid:
-                hub._project_assembly_cache = (cache_key, loaded)
+                hub.project_assembly_cache = (cache_key, loaded)
                 return (loaded, cur_pid, cur_pname, cur_f, not cur_non_3mf)
             return (loaded, asm_pid, asm_pname, asm_f, is_3mf)
 
@@ -100,10 +93,10 @@ def ensure_project_assembly(hub, expected_project_id=None):
 
 
 def assembly_thumb_key_locked(hub):
-    asm_f, asm_pid, _, _ = hub._active_assembly_source_locked()
+    asm_f, asm_pid, _, _ = hub.active_assembly_source_locked()
     if not asm_f:
         return None
-    sess = hub._session_for_file_locked(asm_f)
+    sess = hub.session_for_file_locked(asm_f)
     return (
         "project",
         asm_pid,
@@ -111,7 +104,7 @@ def assembly_thumb_key_locked(hub):
         str(getattr(sess, "session_uid", "") or "") if sess else "",
         int(sess.geometry_rev) if sess else 1,
         int(sess.layout_rev) if sess else 0,
-        "" if sess else hub._file_sig(asm_f),
+        "" if sess else hub.file_sig(asm_f),
     )
 
 
@@ -132,20 +125,20 @@ def assembly_thumb(hub, project_id=None):
         if use_active:
             if not hub.state.get("has_assembly_world"):
                 return None
-            sig = hub._assembly_thumb_key_locked()
+            sig = assembly_thumb_key_locked(hub)
             if sig is None:
                 return None
-            cached = hub._assembly_thumb_cache.get(sig)
+            cached = hub.get_cached_thumb("assembly", sig)
             if cached is not None:
                 return cached
         else:
-            pl = next((x for x in hub.plates if hub._plate_project_id_locked(x) == project_id), None)
+            pl = next((x for x in hub.plates if hub.plate_project_id_locked(x) == project_id), None)
             if not pl:
                 return None
             other_file = pl["file"]
             other_thumb_file = pl.get("thumb_file")
             other_cached_pl_thumb = pl.get("_generated_thumb")
-            sess = hub._session_for_file_locked(other_file)
+            sess = hub.session_for_file_locked(other_file)
             other_xml_ov = sess.get_xml_overrides() if sess is not None else None
             sig = (
                 "project",
@@ -153,9 +146,9 @@ def assembly_thumb(hub, project_id=None):
                 str(getattr(sess, "session_uid", "") or "") if sess else "",
                 int(sess.geometry_rev) if sess else 1,
                 int(sess.layout_rev) if sess else 0,
-                "" if sess else hub._file_sig(other_file),
+                "" if sess else hub.file_sig(other_file),
             )
-            cached = hub._assembly_thumb_cache.get(sig)
+            cached = hub.get_cached_thumb("assembly", sig)
             if cached is not None:
                 return cached
 
@@ -164,9 +157,7 @@ def assembly_thumb(hub, project_id=None):
     disk_png = plate_thumbs.disk_thumb_get(disk_key)
     if disk_png is not None:
         with hub.lock:
-            if len(hub._assembly_thumb_cache) >= 24:
-                hub._assembly_thumb_cache.pop(next(iter(hub._assembly_thumb_cache)))
-            hub._assembly_thumb_cache[sig] = disk_png
+            hub.put_cached_thumb("assembly", sig, disk_png, max_size=24)
         return disk_png
 
     # For heavy inactive projects (>1.5MB 3MF), serve their embedded cover/plate PNG in ~2ms
@@ -182,9 +173,9 @@ def assembly_thumb(hub, project_id=None):
             if fast_png:
                 return fast_png
 
-    with hub._thumb_render_sem:
+    with hub.thumb_render_sem:
         if use_active:
-            asm = hub._ensure_project_assembly()
+            asm = hub.ensure_project_assembly()
         else:
             try:
                 asm = assembly.load(other_file, use_assemble=True, xml_overrides=other_xml_ov)
@@ -199,9 +190,7 @@ def assembly_thumb(hub, project_id=None):
     if png:
         plate_thumbs.disk_thumb_put(disk_key, png)
         with hub.lock:
-            if len(hub._assembly_thumb_cache) >= 24:
-                hub._assembly_thumb_cache.pop(next(iter(hub._assembly_thumb_cache)))
-            hub._assembly_thumb_cache[sig] = png
+            hub.put_cached_thumb("assembly", sig, png, max_size=24)
     return png
 
 
@@ -215,11 +204,11 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
         if scope == "assembly":
             if not hub.state.get("has_assembly_world"):
                 return None
-            rev_sig = hub._assembly_thumb_key_locked()
+            rev_sig = assembly_thumb_key_locked(hub)
             if rev_sig is None:
                 return None
             ck = ("assembly", rev_sig, pids)
-            cached = hub._part_thumb_cache.get(ck)
+            cached = hub.get_cached_thumb("part", ck)
             if cached is not None:
                 return cached
             pl_mesh = None
@@ -233,7 +222,7 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
                 return None
             pl_file = pl["file"]
             pl_num = pl.get("plate_num") or 1
-            sess = hub._session_for_file_locked(pl_file)
+            sess = hub.session_for_file_locked(pl_file)
             pl_xml_ov = sess.get_xml_overrides() if sess is not None else None
             rev_sig = (
                 pl["id"],
@@ -242,10 +231,10 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
                 str(getattr(sess, "session_uid", "") or "") if sess else "",
                 int(sess.geometry_rev) if sess else 1,
                 int(sess.layout_rev) if sess else 0,
-                "" if sess else hub._file_sig(pl_file),
+                "" if sess else hub.file_sig(pl_file),
             )
             ck = ("plate", rev_sig, pids)
-            cached = hub._part_thumb_cache.get(ck)
+            cached = hub.get_cached_thumb("part", ck)
             if cached is not None:
                 return cached
             pl_mesh = pl.get("_loaded_mesh") or (
@@ -256,14 +245,12 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
     disk_png = plate_thumbs.disk_thumb_get(disk_key)
     if disk_png is not None:
         with hub.lock:
-            if len(hub._part_thumb_cache) >= 256:
-                hub._part_thumb_cache.pop(next(iter(hub._part_thumb_cache)))
-            hub._part_thumb_cache[ck] = disk_png
+            hub.put_cached_thumb("part", ck, disk_png, max_size=256)
         return disk_png
 
-    with hub._thumb_render_sem:
+    with hub.thumb_render_sem:
         if scope == "assembly":
-            src_data = hub._ensure_project_assembly()
+            src_data = hub.ensure_project_assembly()
         else:
             src_data = pl_mesh
             if src_data is None and pl_file:
@@ -280,15 +267,13 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
     if png:
         plate_thumbs.disk_thumb_put(disk_key, png)
         with hub.lock:
-            if len(hub._part_thumb_cache) >= 256:
-                hub._part_thumb_cache.pop(next(iter(hub._part_thumb_cache)))
-            hub._part_thumb_cache[ck] = png
+            hub.put_cached_thumb("part", ck, png, max_size=256)
     return png
 
 
 def assembly_subparts(hub, part_id=None):
     """Return connected triangle shells for one or all assembly parts (for semantic hide/inspection)."""
-    a = hub._ensure_project_assembly()
+    a = hub.ensure_project_assembly()
     if not a:
         return {"ok": False, "error": "no assembly loaded"}
     parts = list(a.get("parts") or ())
@@ -321,8 +306,8 @@ def resolve_assembly_moving_parts(hub, parts, refs, target_world="assembly", ski
     groups = []
     if target_world != "print" and not bool(skip_group):
         with hub.lock:
-            asm_f, _, _, is_explicit = hub._active_assembly_source_locked()
-            sess_g = hub._session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
+            asm_f, _, _, is_explicit = hub.active_assembly_source_locked()
+            sess_g = hub.session_for_file_locked(asm_f) if (asm_f and not is_explicit) else None
             if sess_g is not None:
                 groups = sess_g.get_assembly_groups()
 
@@ -371,7 +356,7 @@ def resolve_assembly_moving_parts(hub, parts, refs, target_world="assembly", ski
 def assembly_features(hub, part_id=None, hinges_for=None, world=None, plate_id=None, skip_group=False):
     """Extract planar faces, circular bolt holes, and optional 1-DOF shared hinge axes."""
     target_world = world or "assembly"
-    a = hub._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else hub._ensure_project_assembly()
+    a = hub.get_print_mesh_data(plate_id=plate_id) if target_world == "print" else hub.ensure_project_assembly()
     if not a:
         return {"ok": False, "error": "no 3D model or assembly loaded"}
     parts = list(a.get("parts") or ())
@@ -399,8 +384,8 @@ def assembly_features(hub, part_id=None, hinges_for=None, world=None, plate_id=N
         res["parts"] = feats
 
     if hinges_for:
-        h_targets = hub._resolve_assembly_moving_parts(
-            parts, hinges_for, target_world=target_world, skip_group=skip_group, strict=False,
+        h_targets = resolve_assembly_moving_parts(
+            hub, parts, hinges_for, target_world=target_world, skip_group=skip_group, strict=False,
         )
         res["hinges"] = assembly_geom.detect_hinges(
             [(p, buffers.get(p["id"])) for p in parts], [p["id"] for p in h_targets]
@@ -415,7 +400,7 @@ def assembly_mate(hub, body):
     target_world = str(body.get("world") or "assembly").strip().lower()
     plate_id = body.get("plate_id")
     skip_group = bool(body.get("skip_group"))
-    a = hub._get_print_mesh_data(plate_id=plate_id) if target_world == "print" else hub._ensure_project_assembly()
+    a = hub.get_print_mesh_data(plate_id=plate_id) if target_world == "print" else hub.ensure_project_assembly()
     if not a:
         raise ValueError("no 3D model or assembly loaded")
     parts = list(a.get("parts") or ())
@@ -460,8 +445,8 @@ def assembly_mate(hub, body):
             tfs = [tf]
             p_key = (str(p.get("object_id") or ""), int(p.get("instance_id") or 0))
             seen_keys = {p_key}
-            for gp in hub._resolve_assembly_moving_parts(
-                parts, [p["id"]], target_world=target_world, skip_group=skip_group, strict=True,
+            for gp in resolve_assembly_moving_parts(
+                hub, parts, [p["id"]], target_world=target_world, skip_group=skip_group, strict=True,
             ):
                 gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
                 if gk in seen_keys:
@@ -496,8 +481,8 @@ def assembly_mate(hub, body):
         tp_key = (str(tp.get("object_id") or ""), int(tp.get("instance_id") or 0))
         seen_keys = {mp_key}
         # Auto-carry rigid assembly group siblings along with the moving part (unless skip_group=True)
-        for gp in hub._resolve_assembly_moving_parts(
-            parts, [mp["id"]], target_world=target_world, skip_group=skip_group, exclude_keys={tp_key}, strict=True,
+        for gp in resolve_assembly_moving_parts(
+            hub, parts, [mp["id"]], target_world=target_world, skip_group=skip_group, exclude_keys={tp_key}, strict=True,
         ):
             gk = (str(gp.get("object_id") or ""), int(gp.get("instance_id") or 0))
             if gk in seen_keys:
@@ -523,8 +508,8 @@ def assembly_mate(hub, body):
         if not refs:
             raise ValueError("part_id or part_ids required for hinge_rotate")
         angle_deg = float(body.get("angle_deg") or 0.0)
-        targets = hub._resolve_assembly_moving_parts(
-            parts, refs, target_world=target_world, skip_group=skip_group, strict=True,
+        targets = resolve_assembly_moving_parts(
+            hub, parts, refs, target_world=target_world, skip_group=skip_group, strict=True,
         )
         pivot = body.get("pivot")
         axis = body.get("axis")
@@ -553,21 +538,21 @@ def sync_project_assembly_from_xml_locked(hub, sess):
     changes, and XML Undo/Redo NEVER re-parse the 3MF ZIP or trigger a mesh reload!
     Returns True if cache was updated in place, False if cache was absent or geometry_rev changed.
     """
-    if sess is None or hub._project_assembly_cache is None:
+    if sess is None or hub.project_assembly_cache is None:
         return False
-    ck, cached_asm = hub._project_assembly_cache
+    ck, cached_asm = hub.project_assembly_cache
     valid_paths = {sess.working_path, getattr(sess, "source_path", None)}
     sess_uid = getattr(sess, "session_uid", "")
     valid_uid = (len(ck) >= 5) and (
         ck[1] == sess_uid or (ck[0] == getattr(sess, "source_path", None) and ck[1] == "")
     )
     if not valid_uid or ck[0] not in valid_paths or ck[2] != int(sess.geometry_rev):
-        hub._project_assembly_cache = None
+        hub.project_assembly_cache = None
         return False
     try:
         _, _, build_el, ms_root, cfg = sess._read_xml_state()
     except Exception:
-        hub._project_assembly_cache = None
+        hub.project_assembly_cache = None
         return False
     # Build (oid, inst_idx) -> baseline build transform
     build_inst_mat = {}
@@ -639,7 +624,7 @@ def sync_project_assembly_from_xml_locked(hub, sess):
 
     cached_asm["has_bambu_assemble"] = bool(asm_inst_map)
     new_ck = (sess.working_path, getattr(sess, "session_uid", ""), int(sess.geometry_rev), int(sess.layout_rev), "")
-    hub._project_assembly_cache = (new_ck, cached_asm)
+    hub.project_assembly_cache = (new_ck, cached_asm)
     return True
 
 
@@ -651,63 +636,63 @@ def assembly_edit(hub, op, body):
     if op == "hidden_subregions":
         items = body.get("items") or []
         with hub.lock:
-            sess, pl = hub._ensure_plate_session_locked(body.get("plate_id"))
+            sess, pl = hub.ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
-            prev_snap = hub._build_assembly_prev_snap_locked(pl, pn, None)
+            prev_snap = hub.build_assembly_prev_snap_locked(pl, pn, None)
             rev_before = sess.revision
             res = sess.set_hidden_subregions(items, defer_disk=True)
             if sess.revision != rev_before:
                 sess.attach_top_undo_meta(prev_snap)
-            hub._sync_project_assembly_from_xml_locked(sess)
-            hub._sync_active_world_fields()
-            hub._bump_state_rev_locked()
+            sync_project_assembly_from_xml_locked(hub, sess)
+            hub.sync_active_world_fields()
+            hub.bump_state_rev_locked()
             st = hub.snapshot_state()
         res["state"] = st
         hub.broadcast("state", st)
-        hub._schedule_save_session()
+        hub.schedule_save_session()
         return res
     if op == "groups":
         groups = body.get("groups") or []
         with hub.lock:
-            sess, pl = hub._ensure_plate_session_locked(body.get("plate_id"))
+            sess, pl = hub.ensure_plate_session_locked(body.get("plate_id"))
             pn = int(body.get("plate_num") or pl["plate_num"])
-            prev_snap = hub._build_assembly_prev_snap_locked(pl, pn, None)
+            prev_snap = hub.build_assembly_prev_snap_locked(pl, pn, None)
             rev_before = sess.revision
             res = sess.set_assembly_groups(groups, defer_disk=True)
             if sess.revision != rev_before:
                 sess.attach_top_undo_meta(prev_snap)
-            hub._sync_project_assembly_from_xml_locked(sess)
-            hub._sync_active_world_fields()
-            hub._bump_state_rev_locked()
+            sync_project_assembly_from_xml_locked(hub, sess)
+            hub.sync_active_world_fields()
+            hub.bump_state_rev_locked()
             st = hub.snapshot_state()
         res["state"] = st
         hub.broadcast("state", st)
-        hub._schedule_save_session()
+        hub.schedule_save_session()
         return res
     transforms = body.get("transforms") or []
     reset_all = bool(body.get("reset_all"))
-    asm_cur = hub._ensure_project_assembly()
+    asm_cur = hub.ensure_project_assembly()
     known_parts = list((asm_cur or {}).get("parts") or [])
     with hub.lock:
         pins_before = copy.deepcopy(hub.state.get("pins") or [])
-        sess, pl = hub._ensure_plate_session_locked(body.get("plate_id"))
+        sess, pl = hub.ensure_plate_session_locked(body.get("plate_id"))
         pn = int(body.get("plate_num") or pl["plate_num"])
-        prev_snap = hub._build_assembly_prev_snap_locked(pl, pn, pins_before)
+        prev_snap = hub.build_assembly_prev_snap_locked(pl, pn, pins_before)
         rev_before = sess.revision
         res = sess.transform_assemble(
             transforms, known_parts=known_parts, defer_disk=True, reset_all=reset_all,
         )
         if sess.revision != rev_before:
             sess.attach_top_undo_meta(prev_snap)
-        if not hub._sync_project_assembly_from_xml_locked(sess):
-            hub._project_assembly_cache = None
-        hub._sync_active_world_fields()
-        hub._bump_state_rev_locked()
+        if not sync_project_assembly_from_xml_locked(hub, sess):
+            hub.project_assembly_cache = None
+        hub.sync_active_world_fields()
+        hub.bump_state_rev_locked()
         st = hub.snapshot_state()
     res["state"] = st
     res["assembly_meta"] = hub.assembly_meta()
     hub.broadcast("state", st)
-    hub._schedule_save_session()
+    hub.schedule_save_session()
     return res
 
 
@@ -737,15 +722,15 @@ def render_3d_view(
         bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM) if target_world == "print" else None
         pins = list(st.get("pins") or ()) if show_pins else []
     if target_world == "print":
-        asm_data = hub._get_print_mesh_data(plate_id=plate_id)
+        asm_data = hub.get_print_mesh_data(plate_id=plate_id)
         active_pid = plate_id or st.get("active_plate_id")
         pins = [p for p in pins if p.get("plate_id") == active_pid]
     else:
-        asm_data = hub._ensure_project_assembly()
+        asm_data = hub.ensure_project_assembly()
         pins = [p for p in pins if p.get("mode") == "assembly"]
     if not asm_data:
         return None
-    with hub._thumb_render_sem:
+    with hub.thumb_render_sem:
         if str(view or "").lower() == "contact_sheet":
             return plate_thumbs.render_contact_sheet_png(
                 asm_data,

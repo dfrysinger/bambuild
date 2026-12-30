@@ -247,3 +247,6 @@ def expect(ok, assumption, expected=None, observed=None, im=None, box=None, clic
         raise bsapp.GuiError("%s — expected %r, observed %r" % (assumption, expected, observed),
                              exit_code=exit_code, shot=shot_path)
     return bool(ok)
+
+
+bsapp.register_evidence_hooks(step, shot)

@@ -284,6 +284,7 @@ def register_workspace_subcommands(wsub):
     asub = asm.add_subparsers(dest="asm_cmd", required=True)
 
     p = asub.add_parser("meta", help="read full assembly part graph, bounding boxes, poses, groups, and hidden subregions")
+    p.add_argument("--project-id", help="optional project ID guard (returns 409 on mismatch)")
     p.add_argument("--port", type=int)
 
     p = asub.add_parser("subparts", help="decompose assembly part(s) into connected triangle shells for semantic hiding")
@@ -363,8 +364,11 @@ def register_workspace_subcommands(wsub):
     p.add_argument("--plate-id", help="plate ID (defaults to active plate)")
     p.add_argument("--port", type=int)
 
-    p = plsub.add_parser("select", help="activate a plate in the workspace")
-    p.add_argument("plate_id", help="plate ID (e.g. pl_1)")
+    p = plsub.add_parser("select", help="activate a plate or project assembly in the workspace")
+    p.add_argument("plate_id", nargs="?", help="plate ID (e.g. pl_1; optional when --project-id is given)")
+    p.add_argument("--project-id", help="optional project ID to activate")
+    p.add_argument("--world", choices=["print", "assembly"], help="optional target world (print or assembly)")
+    p.add_argument("--plate-view", choices=["3d_model", "3d_sliced", "overlay", "2d"], help="optional target plate view")
     p.add_argument("--port", type=int)
 
     p = plsub.add_parser("create", help="create a new blank plate in the active project")
@@ -1157,7 +1161,11 @@ def _handle_workspace_impl(a):
     if wcmd == "assembly":
         ac = a.asm_cmd
         if ac == "meta":
-            return _call_json("GET", "/api/assembly/meta", port=port, timeout=60)
+            return _call_json(
+                "GET",
+                "/api/assembly/meta" + _qs({"project_id": getattr(a, "project_id", None)}),
+                port=port, timeout=60,
+            )
         if ac == "subparts":
             return _call_json("GET", "/api/assembly/subparts" + _qs({"part_id": a.part_id}), port=port, timeout=60)
         if ac == "features":
@@ -1257,7 +1265,16 @@ def _handle_workspace_impl(a):
         if pc == "meta":
             return _call_json("GET", "/api/print/meta" + _qs({"plate_id": a.plate_id}), port=port, timeout=60)
         if pc == "select":
-            return _call_json("POST", "/api/plates/select", {"plate_id": a.plate_id}, port=port, timeout=60)
+            body = {}
+            if getattr(a, "plate_id", None):
+                body["plate_id"] = a.plate_id
+            if getattr(a, "project_id", None):
+                body["project_id"] = a.project_id
+            if getattr(a, "world", None):
+                body["world"] = a.world
+            if getattr(a, "plate_view", None):
+                body["plate_view"] = a.plate_view
+            return _call_json("POST", "/api/plates/select", body, port=port, timeout=60)
         if pc == "create":
             return _call_json("POST", "/api/plates/create", {"plate_id": a.plate_id, "name": a.name}, port=port)
         if pc == "delete":

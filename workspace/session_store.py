@@ -18,38 +18,38 @@ _SAVE_IO_LOCK = threading.Lock()
 
 
 def schedule_save_session(hub, immediate=False):
-    if not hub._persist_path or hub._restoring:
+    if not hub.persist_path or hub.restoring:
         return
     if immediate:
-        if hub._save_timer is not None:
-            hub._save_timer.cancel()
-            hub._save_timer = None
+        if hub.save_timer is not None:
+            hub.save_timer.cancel()
+            hub.save_timer = None
         hub.save_session()
         return
-    if hub._save_timer is not None:
-        hub._save_timer.cancel()
+    if hub.save_timer is not None:
+        hub.save_timer.cancel()
     t = threading.Timer(0.45, hub.save_session)
     t.daemon = True
-    hub._save_timer = t
+    hub.save_timer = t
     t.start()
 
 
 def save_session(hub, strict=False):
-    if not hub._persist_path or hub._restoring:
+    if not hub.persist_path or hub.restoring:
         return
     with hub.lock:
-        path = hub._persist_path
-        if not path or hub._restoring:
+        path = hub.persist_path
+        if not path or hub.restoring:
             return
-        hub._capture_active_plate_view_locked()
-        hub._capture_active_assembly_view_locked()
+        hub.capture_active_plate_view_locked()
+        hub.capture_active_assembly_view_locked()
         active_pl = next((x for x in hub.plates if x["id"] == hub.state.get("active_plate_id")), None)
         data = copy.deepcopy({
             "plates": [
                 {
                     "id": pl["id"],
                     "file": pl["file"],
-                    "source_file": hub._plate_source_file_locked(pl),
+                    "source_file": hub.plate_source_file_locked(pl),
                     "plate_num": pl["plate_num"],
                     "printer_id": pl.get("printer_id"),
                     "view_state": pl.get("view_state"),
@@ -84,17 +84,17 @@ def save_session(hub, strict=False):
             "hidden_parts": hub.state.get("hidden_parts"),
             "palette": hub.state.get("palette"),
             "pins": hub.state.get("pins"),
-            "pin_seq": hub._pin_seq,
-            "manual_ams_picks": hub._manual_ams_picks,
+            "pin_seq": hub.pin_seq,
+            "manual_ams_picks": hub.manual_ams_picks,
             "slicer_engine": hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID,
             "orchestrator": hub.orchestrator.export_persisted_state(),
         })
-        save_seq = int(getattr(hub, "_save_seq", 0)) + 1
-        hub._save_seq = save_seq
-    io_lock = getattr(hub, "_save_io_lock", None) or _SAVE_IO_LOCK
+        save_seq = int(hub.save_seq) + 1
+        hub.save_seq = save_seq
+    io_lock = hub.save_io_lock or _SAVE_IO_LOCK
     tmp = None
     with io_lock:
-        if save_seq < int(getattr(hub, "_last_saved_seq", 0)):
+        if save_seq < int(hub.last_saved_seq):
             return
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
@@ -103,7 +103,7 @@ def save_session(hub, strict=False):
                 json.dump(data, f, separators=(",", ":"))
             os.replace(tmp, path)
             tmp = None
-            hub._last_saved_seq = save_seq
+            hub.last_saved_seq = save_seq
         except Exception:
             if tmp:
                 try:
@@ -115,7 +115,7 @@ def save_session(hub, strict=False):
 
 
 def restore_session(hub):
-    path = hub._persist_path
+    path = hub.persist_path
     if not path or not os.path.isfile(path):
         return False
     try:
@@ -132,7 +132,7 @@ def restore_session(hub):
                 restored_eng = eng_rec["id"]
         except ValueError:
             restored_eng = slicer_engines.DEFAULT_ENGINE_ID
-    hub._restoring = True
+    hub.restoring = True
     try:
         with hub.lock:
             hub.state["recovery_warning"] = None
@@ -168,7 +168,7 @@ def restore_session(hub):
             if pf and os.path.exists(pf):
                 try:
                     saved_id = str(pl.get("id") or "")
-                    stable_id = saved_id if hub._is_stable_plate_id(saved_id) else None
+                    stable_id = saved_id if hub.is_stable_plate_id(saved_id) else None
                     saved_src = pl.get("source_file") or pf
                     # Register plate stubs lazily without parsing all 16 plates' meshes/G-code up front!
                     hub.open_file(
@@ -207,7 +207,7 @@ def restore_session(hub):
                 target_pl = hub.plates[-1]
             saved_world = data.get("world") if data.get("world") in ("print", "assembly") else "print"
             if target_pl is not None:
-                hub._commit_nav_locked(
+                hub.commit_nav_locked(
                     plate_id=target_pl["id"],
                     world=saved_world,
                     plate_view=(data.get("plate_view") if matched_saved_active else None),
@@ -257,7 +257,7 @@ def restore_session(hub):
                     remapped_pins.append(p_copy)
                 hub.state["pins"] = remapped_pins
             if isinstance(data.get("pin_seq"), int):
-                hub._pin_seq = max(hub._pin_seq, data["pin_seq"])
+                hub.pin_seq = max(hub.pin_seq, data["pin_seq"])
             if isinstance(data.get("manual_ams_picks"), dict):
                 valid_pids = {x["id"] for x in hub.plates}
                 restored_picks = {}
@@ -267,15 +267,15 @@ def restore_session(hub):
                     mapped_pid = old_plate_id_map.get(str(raw_pid), str(raw_pid))
                     if mapped_pid in valid_pids:
                         restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
-                hub._manual_ams_picks = restored_picks
-            hub._enforce_nav_invariants_locked()
-            hub._sync_active_world_fields()
-            hub._sync_camera_3d_from_world_locked()
-            hub._bump_state_rev_locked()
+                hub.manual_ams_picks = restored_picks
+            hub.enforce_nav_invariants_locked()
+            hub.sync_active_world_fields()
+            hub.sync_camera_3d_from_world_locked()
+            hub.bump_state_rev_locked()
     finally:
-        hub._restoring = False
+        hub.restoring = False
     if migrated_plate_ids:
-        hub._schedule_save_session(immediate=True)
+        hub.schedule_save_session(immediate=True)
     if isinstance(data.get("orchestrator"), dict):
         try:
             hub.orchestrator.recover_orphaned_jobs(data["orchestrator"])
@@ -283,7 +283,7 @@ def restore_session(hub):
             pass
     act_pid = hub.state.get("active_plate_id")
     if act_pid:
-        hub._sync_remembered_printer_for_plate(act_pid)
+        hub.sync_remembered_printer_for_plate(act_pid)
     return True
 
 
@@ -291,9 +291,9 @@ def record_recent_project_locked(hub, src_path, name=None, plate_count=None):
     if not src_path:
         return
     ap = os.path.abspath(os.path.expanduser(src_path))
-    pid = hub._project_id_for_source(ap)
+    pid = hub.project_id_for_source(ap)
     prev = next((r for r in hub.recent_projects if os.path.abspath(r.get("path", "")) == ap), None)
-    disp = name or hub.project_names.get(pid) or (prev.get("name") if prev else None) or hub._default_project_name(ap)
+    disp = name or hub.project_names.get(pid) or (prev.get("name") if prev else None) or hub.default_project_name(ap)
     entry = {
         "path": ap,
         "project_id": pid,
@@ -309,20 +309,20 @@ def record_recent_project_locked(hub, src_path, name=None, plate_count=None):
 
 def list_recent_projects(hub):
     with hub.lock:
-        open_srcs = {hub._plate_source_file_locked(pl) for pl in hub.plates}
+        open_srcs = {hub.plate_source_file_locked(pl) for pl in hub.plates}
         items = []
         for r in hub.recent_projects:
             ap = os.path.abspath(os.path.expanduser(r.get("path") or ""))
             if not ap:
                 continue
             exists = os.path.isfile(ap)
-            pid = r.get("project_id") or hub._project_id_for_source(ap)
+            pid = r.get("project_id") or hub.project_id_for_source(ap)
             _, det_wp = plate_ops.working_copy_path_for_source(ap) if ap.lower().endswith(".3mf") else ("", "")
             has_edits = bool(det_wp and det_wp != ap and os.path.isfile(det_wp))
             items.append({
                 "path": ap,
                 "project_id": pid,
-                "name": hub.project_names.get(pid) or r.get("name") or hub._default_project_name(ap),
+                "name": hub.project_names.get(pid) or r.get("name") or hub.default_project_name(ap),
                 "dir": os.path.dirname(ap),
                 "last_opened": r.get("last_opened"),
                 "plate_count": r.get("plate_count"),
@@ -337,7 +337,7 @@ def remove_recent_project(hub, path):
     ap = os.path.abspath(os.path.expanduser(path or ""))
     with hub.lock:
         hub.recent_projects = [r for r in hub.recent_projects if os.path.abspath(os.path.expanduser(r.get("path") or "")) != ap]
-    hub._schedule_save_session(immediate=True)
+    hub.schedule_save_session(immediate=True)
     return hub.list_recent_projects()
 
 
@@ -369,7 +369,7 @@ def fs_list(hub, raw_path=None):
         raise FileNotFoundError("folder not found: %s" % target)
 
     with hub.lock:
-        open_srcs = {hub._plate_source_file_locked(pl) for pl in hub.plates}
+        open_srcs = {hub.plate_source_file_locked(pl) for pl in hub.plates}
         favs = [dict(f) for f in hub.favorite_folders[:hub.MAX_FAVORITE_FOLDERS]]
 
     dirs = []
@@ -417,7 +417,7 @@ def fs_list(hub, raw_path=None):
     if scan_err[0] is None:
         with hub.lock:
             hub.last_browse_dir = target
-        hub._schedule_save_session(immediate=False)
+        hub.schedule_save_session(immediate=False)
 
     dirs.sort(key=lambda d: d["name"].lower())
     files.sort(key=lambda f: (-f["mtime"], f["name"].lower()))
@@ -430,7 +430,7 @@ def fs_list(hub, raw_path=None):
         "path": target,
         "parent": parent,
         "home": home,
-        "presets": hub._fs_presets(),
+        "presets": fs_presets(),
         "favorites": favs,
         "max_favorites": hub.MAX_FAVORITE_FOLDERS,
         "is_favorite": target in fav_paths,
@@ -463,7 +463,7 @@ def fs_add_favorite(hub, raw_path, label=None):
                 raise ValueError("maximum of %d favorite folders reached" % hub.MAX_FAVORITE_FOLDERS)
             hub.favorite_folders.append({"path": ap, "label": lbl})
         favs = [dict(f) for f in hub.favorite_folders]
-    hub._schedule_save_session(immediate=True)
+    hub.schedule_save_session(immediate=True)
     return {"ok": True, "favorites": favs, "max_favorites": hub.MAX_FAVORITE_FOLDERS}
 
 
@@ -475,5 +475,5 @@ def fs_remove_favorite(hub, raw_path):
             if os.path.realpath(os.path.abspath(os.path.expanduser(f.get("path") or ""))) != ap
         ]
         favs = [dict(f) for f in hub.favorite_folders]
-    hub._schedule_save_session(immediate=True)
+    hub.schedule_save_session(immediate=True)
     return {"ok": True, "favorites": favs, "max_favorites": hub.MAX_FAVORITE_FOLDERS}

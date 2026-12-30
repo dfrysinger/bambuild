@@ -28,20 +28,39 @@ except ImportError:
     kAXValueCGPointType = kAXValueCGSizeType = None
 from PIL import Image
 
-APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"   # override to test another copy
+if __package__:
+    from . import i18n
+else:
+    import i18n
+
+APP_PATH = i18n.DEFAULT_STUDIO_APP   # override to test another copy
 FRAME = (0, 30, 1920, 964)           # x, y, w, h in screen points (the visible screen); coordinates below are window points
 _FRAME_OVERRIDE = threading.local()
 STATE_DIR = os.path.expanduser("~/Library/Application Support/printer-gateway/gui")
 KEYS = {"0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, ".": 47,
         "return": 36, "escape": 53, "delete": 51, "tab": 48, "a": 0}
 
+GuiError = i18n.GuiError
 
-class GuiError(Exception):
-    """exit_code: 3 control/landmark not found (nothing done), 6 outcome unknown."""
-    def __init__(self, msg, exit_code=3, shot=None):
-        super().__init__(msg)
-        self.exit_code = exit_code
-        self.shot = shot
+_EVIDENCE_HOOKS = None  # registered by gui.evidence: (step_fn, shot_fn)
+
+
+def register_evidence_hooks(step_fn, shot_fn):
+    """Register evidence trace/screenshot hooks without creating a bsapp -> evidence import cycle."""
+    global _EVIDENCE_HOOKS
+    _EVIDENCE_HOOKS = (step_fn, shot_fn)
+
+
+def _evidence_step(what, **seen):
+    hooks = _EVIDENCE_HOOKS
+    if hooks is not None:
+        hooks[0](what, **seen)
+
+
+def _evidence_shot(name, im, **kw):
+    hooks = _EVIDENCE_HOOKS
+    if hooks is not None:
+        hooks[1](name, im, **kw)
 
 
 # ------------------------------------------------------------------ app and window
@@ -180,9 +199,8 @@ def quit_app(timeout=60, app_path=None, pid=None):
                        exit_code=6, shot=shot)
 
     if __package__:
-        from . import i18n, screen_status
+        from . import screen_status
     else:
-        import i18n
         import screen_status
     cat = i18n.studio()
     save_titles = set(cat.dialog_titles("Save", prefix="Bambu Studio - "))
@@ -233,12 +251,8 @@ def quit_app(timeout=60, app_path=None, pid=None):
             if not no:              # still drawing: never click blind
                 continue
             x, y = (no[0][0] + no[0][2]) / 2, (no[0][1] + no[0][3]) / 2
-            if __package__:
-                from . import evidence
-            else:
-                import evidence
-            evidence.step("quit: answering Save with No", attempt=answered + 1, at=(round(f[0] + x), round(f[1] + y)),
-                          owner=owner_at(f[0] + x, f[1] + y)[1])
+            _evidence_step("quit: answering Save with No", attempt=answered + 1, at=(round(f[0] + x), round(f[1] + y)),
+                           owner=owner_at(f[0] + x, f[1] + y)[1])
             click(x, y, origin=(f[0], f[1]))
             answered += 1
             time.sleep(1.0)
@@ -871,10 +885,6 @@ def click(x, y, origin=None, settle=0.15, pid=None):
     window under the click point out from under it (positions are window-relative, so moving keeps them valid;
     resizing would reflow the layout), clicks there, and puts the window back. Learned 2026-12-17: persistent
     notifications sat over Print plate and took the selftest's clicks."""
-    if __package__:
-        from . import evidence
-    else:
-        import evidence
     ox, oy = origin or target_frame()[:2]
     sx, sy = ox + x, oy + y
     pid = pid or app_pid()
@@ -908,13 +918,13 @@ def click(x, y, origin=None, settle=0.15, pid=None):
             if c2:
                 tried.append((dx, dy, c2[1]))
                 continue
-            evidence.step("click target covered; window slid aside", by=cov[1], shift=(dx, dy),
-                          point=(round(sx), round(sy)), tries=len(tried) + 1)
+            _evidence_step("click target covered; window slid aside", by=cov[1], shift=(dx, dy),
+                           point=(round(sx), round(sy)), tries=len(tried) + 1)
             _hover(nx, ny)
             _click_at(nx, ny, settle)
             return
         im = capture_screen()
-        evidence.shot("screen: click target covered by %s" % cov[1], im, points=[(sx, sy)])
+        _evidence_shot("screen: click target covered by %s" % cov[1], im, points=[(sx, sy)])
         raise GuiError("click target (%d, %d) is covered by %s and no window position cleared it (%d tried)"
                        % (sx, sy, cov[1], len(tried)), exit_code=3, shot=save_shot(im, "covered-screen"))
     finally:

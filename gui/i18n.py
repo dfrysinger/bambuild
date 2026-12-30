@@ -20,19 +20,23 @@ import subprocess
 import threading
 import unicodedata
 
-if __package__:
-    from . import bsapp
-else:
-    import bsapp
-
 try:
     import Vision
 except ImportError:
     Vision = None
 
+DEFAULT_STUDIO_APP = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
 DEFAULT_STUDIO_CONF = os.path.expanduser("~/Library/Application Support/BambuStudio/BambuStudio.conf")
 DEFAULT_CONNECT_APP = "/Applications/Bambu Connect.app"
 DEFAULT_CONNECT_DATA = os.path.expanduser("~/Library/Application Support/Bambu Connect")
+
+
+class GuiError(Exception):
+    """exit_code: 3 control/landmark not found (nothing done), 6 outcome unknown."""
+    def __init__(self, msg, exit_code=3, shot=None):
+        super().__init__(msg)
+        self.exit_code = exit_code
+        self.shot = shot
 
 _LANG_OVERRIDE = threading.local()
 _CACHE_LOCK = threading.Lock()
@@ -179,7 +183,7 @@ def resolve_vision_support(lang, sample_strings=(), vision_supported=None):
 
 # ------------------------------------------------------------------ Bambu Studio .mo discovery
 def studio_i18n_dir(app_path=None):
-    ap = os.path.abspath(os.path.expanduser(app_path or bsapp.APP_PATH))
+    ap = os.path.abspath(os.path.expanduser(app_path or DEFAULT_STUDIO_APP))
     return os.path.join(ap, "Contents", "Resources", "i18n")
 
 
@@ -505,7 +509,7 @@ class Catalog:
     def require_vision_support(self):
         """Fail closed with a clear message if the active locale's script isn't supported by macOS Vision."""
         if not self.vision_info.get("supported"):
-            raise bsapp.GuiError(
+            raise GuiError(
                 "%s UI language %r uses a script not supported by macOS Vision OCR on this Mac "
                 "(supported Vision languages: %s); switch %s to a supported language such as English"
                 % (self.app, self.lang, ", ".join(supported_vision_languages()[:12]) + "...", self.app),
