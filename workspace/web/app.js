@@ -334,6 +334,7 @@ function showLoading(title, pct = null, sub = '') {
     ctrl.setActiveStep(loadingStepFromHint(pct));
   }
   loadProgMgr.bind(APP_LOAD_KEY, claimed.fill, claimed.pct);
+  printUI?.updateAutoSlicePill?.();
 }
 
 function hideLoading({ immediate = false } = {}) {
@@ -344,6 +345,7 @@ function hideLoading({ immediate = false } = {}) {
   const hideNow = () => {
     if (!canvasProgress.release('load')) return;
     loadProgMgr.clear(APP_LOAD_KEY);
+    printUI?.updateAutoSlicePill?.();
   };
   if (immediate || !canvasProgress.isVisible()) {
     loadingHideSeq += 1;
@@ -1865,6 +1867,17 @@ async function setPlateView(pv, sync = true) {
   // Golden navigation rule: switch immediately to the target view's skeleton on frame 1 (zero wait),
   // keeping Model / Sliced / Print clickable while on-canvas progress runs asynchronously!
   if (nextPv === '3d_sliced') {
+    const activeAlreadySlicing = Boolean(printUI?.isPlateSlicing?.(state.active_plate_id));
+    if (activeAlreadySlicing) {
+      // Plate is already slicing or loading 3D toolpaths: NEVER spawn a competing APP_LOAD_KEY progress bar!
+      // Release any in-flight CAD load owner without flicker and hand #canvas-progress directly to slice:<plateId>.
+      loadProgMgr.clear(APP_LOAD_KEY);
+      canvasProgress.release('load', { hide: false });
+      enterPlateTransition('3d_sliced', { showCard: false });
+      printUI?.updateAutoSlicePill?.();
+      if (sync) pushState({ plate_view: '3d_sliced' });
+      return;
+    }
     const needWork = Boolean(!printView.slice3d && printMeta);
     const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
     const plName = activePl?.name && !/^plate\s+\d+$/i.test(activePl.name)
@@ -1954,7 +1967,7 @@ async function setPlateView(pv, sync = true) {
   }
 
   // Switching to Model view: instant frame-1 navigation; hydrate deferred CAD mesh on-canvas if needed!
-  printUI?.finishSlice3DLoad?.(state?.active_plate_id);
+  // Never kill an active slice track here — updateAutoSlicePill() smoothly hands the single track to #autoslice-pill!
   const needMeshHydrate = Boolean(printMeta && printView.partMeshes.size === 0 && (printMeta.parts || []).length > 0);
   const activePl = (state.plates || []).find((p) => p.id === state.active_plate_id);
   const plTitle = activePl?.name ? `Loading ${activePl.name}…` : 'Loading Print Plate…';
@@ -1967,6 +1980,7 @@ async function setPlateView(pv, sync = true) {
     pct: 18,
     sub: 'Loading 3D model mesh',
   });
+  printUI?.updateAutoSlicePill?.();
   if (sync) pushState({ plate_view: '3d_model' });
 
   if (needMeshHydrate) {

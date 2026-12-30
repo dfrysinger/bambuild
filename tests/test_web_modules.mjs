@@ -2460,7 +2460,8 @@ import {
 }
 
   // progress_bar.js: multi-phase slicing progress never slams to 99% and freezes during long steps
-  const { createTimeoutProgress } = await import('../workspace/web/progress_bar.js');
+  const { createTimeoutProgress, createProgressBarManager } = await import('../workspace/web/progress_bar.js');
+  const { resolveSliceProgressSurface } = await import('../workspace/web/shared/slice_progress_state.js');
   let fakeNow = 0;
   const tp = createTimeoutProgress({
     steps: [
@@ -2486,5 +2487,187 @@ import {
   tp.completeAll(fakeNow);
   fakeNow += 400;
   assert.equal(tp.tick(fakeNow), 1);
+
+// 31. Single-SSOT slice progress surface arbitration & drift regression guards
+{
+  // 31a. Sliced -> Model -> Sliced transitions on actively slicing plate NEVER show both surfaces
+  const sOnSliced = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_1', plateView: '3d_sliced' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    hasSlice: false,
+    activePlateAnim: true,
+    runningAnim: true,
+  });
+  assert.equal(sOnSliced.showCenterCard, true);
+  assert.equal(sOnSliced.showPill, false);
+  assert.equal(sOnSliced.centerTrackPlateId, 'pl_1');
+
+  // Even with stale hasSlice: true while active plate is re-slicing, center card owns it and pill stays hidden
+  const sStaleHasSlice = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_1', plateView: '3d_sliced' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    hasSlice: true,
+    activePlateAnim: true,
+    runningAnim: true,
+  });
+  assert.equal(sStaleHasSlice.showCenterCard, true);
+  assert.equal(sStaleHasSlice.showPill, false);
+
+  // Switching to Model hands off cleanly to #autoslice-pill on the same track
+  const sOnModel = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_1', plateView: '3d_model' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    hasSlice: false,
+    activePlateAnim: true,
+    runningAnim: true,
+  });
+  assert.equal(sOnModel.showCenterCard, false);
+  assert.equal(sOnModel.showPill, true);
+  assert.equal(sOnModel.pillTrackPlateId, 'pl_1');
+
+  // Switching back to Sliced while load overlay is momentarily up STILL hides #autoslice-pill (never dual bars!)
+  const sLoadCovering = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_1', plateView: '3d_sliced' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    hasSlice: false,
+    activePlateAnim: false,
+    runningAnim: true,
+    canvasLoadVisible: true,
+  });
+  assert.equal(sLoadCovering.showPill, false);
+
+  // Viewing Assembly or another plate B while plate A slices shows pill ONLY for plate A
+  const sInAssembly = resolveSliceProgressSurface({
+    nav: { world: 'assembly', plateId: 'pl_1', plateView: '3d_sliced' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    hasSlice: false,
+    activePlateAnim: true,
+    runningAnim: true,
+  });
+  assert.equal(sInAssembly.showCenterCard, false);
+  assert.equal(sInAssembly.showPill, true);
+  assert.equal(sInAssembly.pillTrackPlateId, 'pl_1');
+
+  // Plate B queued behind slicing plate A on Plate B Sliced view: center card = B queued, pill = A slicing
+  const sQueuedBehindOther = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_B', plateView: '3d_sliced' },
+    activePlateId: 'pl_B',
+    runningPlateId: 'pl_A',
+    hasSlice: false,
+    queuedForActive: true,
+    runningAnim: true,
+  });
+  assert.equal(sQueuedBehindOther.showCenterCard, true);
+  assert.equal(sQueuedBehindOther.waitingOnOtherPlate, true);
+  assert.equal(sQueuedBehindOther.showPill, true);
+  assert.equal(sQueuedBehindOther.pillTrackPlateId, 'pl_A');
+
+  // Print Drawer open on slicing plate A suppresses BOTH center card and top pill
+  const sDrawerSame = resolveSliceProgressSurface({
+    nav: { world: 'print', plateId: 'pl_1', plateView: '3d_sliced' },
+    activePlateId: 'pl_1',
+    runningPlateId: 'pl_1',
+    drawerOpen: true,
+    drawerPlateId: 'pl_1',
+    runningAnim: true,
+  });
+  assert.equal(sDrawerSame.showCenterCard, false);
+  assert.equal(sDrawerSame.showPill, false);
+
+  // Exhaustive mutual-exclusion invariant sweep: whenever runningPlateId === effActivePid,
+  // showCenterCard and showPill can NEVER BOTH be true!
+  for (const world of ['print', 'assembly']) {
+    for (const plateView of ['3d_model', '3d_sliced']) {
+      for (const hasSlice of [false, true]) {
+        for (const loading3D of [null, 'pl_1']) {
+          for (const drawerOpen of [false, true]) {
+            for (const canvasLoadVisible of [false, true]) {
+              const r = resolveSliceProgressSurface({
+                nav: { world, plateId: 'pl_1', plateView },
+                activePlateId: 'pl_1',
+                runningPlateId: 'pl_1',
+                loading3DPlateId: loading3D,
+                hasSlice,
+                activePlateAnim: true,
+                runningAnim: true,
+                drawerOpen,
+                drawerPlateId: drawerOpen ? 'pl_1' : null,
+                canvasLoadVisible,
+              });
+              assert.equal(
+                r.showCenterCard && r.showPill,
+                false,
+                `Mutual exclusion violated for same slicing plate: ${JSON.stringify({ world, plateView, hasSlice, loading3D, drawerOpen, canvasLoadVisible, r })}`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 31b. Shared-track binding invariance: binding center card & pill to slice:<plateId> yields identical %
+  const mkMockEl = () => ({
+    isConnected: true,
+    dataset: { scaleFill: '1' },
+    style: {},
+    classList: { toggle() {} },
+    textContent: '',
+  });
+  const mgr = createProgressBarManager();
+  const trackKey = 'slice:pl_1';
+  mgr.ensure(trackKey, {
+    steps: [{ id: 'slicing', timeoutMs: 300000 }, { id: 'parsing', timeoutMs: 45000 }, { id: 'load_3d', timeoutMs: 60000 }],
+    initialElapsedMs: 45000,
+  });
+  const cardFill = mkMockEl();
+  const cardPct = mkMockEl();
+  const pillFill = mkMockEl();
+  const pillPct = mkMockEl();
+  mgr.bind(trackKey, cardFill, cardPct);
+  const pct1 = parseInt(cardPct.textContent, 10);
+  assert.ok(pct1 >= 10 && pct1 <= 20, `Expected ~11% initial progress, got ${cardPct.textContent}`);
+  mgr.bind(trackKey, pillFill, pillPct);
+  const pct2 = parseInt(pillPct.textContent, 10);
+  assert.equal(cardPct.textContent, pillPct.textContent, 'Center card and pill bound to the same track must display identical %');
+  assert.ok(pct2 >= pct1, 'Switching binding to pill must never jump backwards');
+  mgr.bind(trackKey, cardFill, cardPct);
+  const pct3 = parseInt(cardPct.textContent, 10);
+  assert.ok(pct3 >= pct2, 'Re-binding center card on Sliced return must never jump backwards or reset');
+  mgr.clear(trackKey);
+
+  // 31c. Static regression guards preventing drift or dual-track regressions
+  const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const printSrc = fs.readFileSync(path.join(webDir, 'print_ui.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(webDir, 'app.js'), 'utf8');
+
+  assert.match(printSrc, /import\s*\{\s*resolveSliceProgressSurface\s*\}\s*from\s*'\.\/shared\/slice_progress_state\.js';/);
+  assert.ok(printSrc.includes('resolveSliceProgressSurface({'), 'print_ui.js must delegate surface arbitration to resolveSliceProgressSurface');
+
+  const updatePillIdx = printSrc.indexOf('function updateAutoSlicePill()');
+  assert.ok(updatePillIdx > 0);
+  const updatePillBlock = printSrc.slice(updatePillIdx, updatePillIdx + 4200);
+  assert.ok(!/run\??\.pct\b/.test(updatePillBlock), 'updateAutoSlicePill must NOT fall back to raw run.pct — both surfaces must bind to progMgr');
+
+  const finIdx = printSrc.indexOf('finishSlice3DLoad(plateId)');
+  assert.ok(finIdx > 0);
+  const finBlock = printSrc.slice(finIdx, finIdx + 450);
+  assert.ok(finBlock.includes('if (loading3DPlateId !== pid)'), 'finishSlice3DLoad must guard loading3DPlateId !== pid so switching tabs cannot kill an active slice track');
+
+  const setPvIdx = appSrc.indexOf('async function setPlateView(');
+  const nextFnIdx = appSrc.indexOf('async function switchWorld(', setPvIdx);
+  assert.ok(setPvIdx > 0 && nextFnIdx > setPvIdx);
+  const setPvBlock = appSrc.slice(setPvIdx, nextFnIdx);
+  assert.ok(setPvBlock.includes('printUI?.isPlateSlicing?.('), 'setPlateView("3d_sliced") must check printUI.isPlateSlicing before spawning APP_LOAD_KEY');
+  const modelBranchIdx = setPvBlock.indexOf('// Switching to Model view');
+  assert.ok(modelBranchIdx > 0);
+  const modelBranchBlock = setPvBlock.slice(modelBranchIdx);
+  assert.ok(!modelBranchBlock.includes('finishSlice3DLoad'), 'setPlateView("3d_model") must NOT call finishSlice3DLoad and kill active slice tracking');
+}
 
   console.log('WEB_MODULES_TESTS_PASS');

@@ -2,6 +2,7 @@
 import { createProgressBarManager } from './progress_bar.js';
 import { chevronHtml, openAccordion, closeAccordion, animateAccordionsIn, openSheet, closeSheet } from './ui_motion.js';
 import { acceptRevision, escHtml as esc, fmtDuration, safeCssColor, showToast } from './shared/utils.js';
+import { resolveSliceProgressSurface } from './shared/slice_progress_state.js';
 import { apiGet, apiPost, apiDelete } from './shared/api.js';
 import {
   normalizeVideoMode,
@@ -435,27 +436,53 @@ export function createPrintUI(ctx) {
     updateAutoSlicePill();
   }
 
+  function ensureSliceTrack(pid, runObj = null) {
+    if (!pid) return null;
+    const skey = sliceTrackKey(pid);
+    const existing = progMgr.get(skey);
+    if (existing && existing.isActive()) return skey;
+    const job = runObj || (sliceQueue.running?.plate_id === pid ? sliceQueue.running : null) || getPlateSliceJob(pid);
+    const ctrl = progMgr.ensure(skey, {
+      steps: sliceSteps(job),
+      initialElapsedMs: Math.max(0, Number(job?.elapsed_s || 0) * 1000),
+    });
+    if (job?.phase === 'parsing' && ctrl.getStatus() === 'running') {
+      ctrl.setActiveStep('parsing');
+    }
+    return skey;
+  }
+
   function updateAutoSlicePill() {
     const pill = $('autoslice-pill');
     const st = getState();
     const run = sliceQueue.running;
     const activePid = st?.active_plate_id || null;
     const runPid = run?.plate_id || null;
-    const queuedForActive = (sliceQueue.queued || []).find((q) => q.plate_id === activePid) || null;
-    const skey = runPid ? sliceTrackKey(runPid) : (activePid ? sliceTrackKey(activePid) : null);
-    const sCtrl = skey ? progMgr.get(skey) : null;
-    const activeAnim = Boolean(sCtrl && sCtrl.isActive());
-
-    // Show unified in-canvas progress card over the empty plate while slicing OR finishing 3D load on Sliced tab!
     const nav = currentNav();
     const effActivePid = nav.plateId || activePid;
-    const activePlateLoading3D = Boolean(effActivePid && loading3DPlateId === effActivePid);
+    const queuedForActive = (sliceQueue.queued || []).find((q) => q.plate_id === effActivePid) || null;
+    const runKey = runPid ? ensureSliceTrack(runPid, run) : null;
+    const skey = runKey || (effActivePid ? sliceTrackKey(effActivePid) : null);
+    const sCtrl = skey ? progMgr.get(skey) : null;
+    const runningAnim = Boolean(sCtrl && sCtrl.isActive());
     const activePlateAnim = Boolean(effActivePid && progMgr.get(sliceTrackKey(effActivePid))?.isActive());
-    const inEmptySlicedTab = Boolean(nav.world === 'print' && nav.plateView === '3d_sliced' && (!st?.has_slice || activePlateLoading3D || activePlateAnim));
-    const activePlateRunning = Boolean(run && runPid === effActivePid);
-    const showCenterCard = Boolean(inEmptySlicedTab && !drawerOpen && (activePlateRunning || activePlateLoading3D || activePlateAnim || queuedForActive || run));
+
+    const surf = resolveSliceProgressSurface({
+      nav,
+      activePlateId: activePid,
+      runningPlateId: runPid,
+      loading3DPlateId,
+      hasSlice: Boolean(st?.has_slice),
+      activePlateAnim,
+      runningAnim,
+      queuedForActive: Boolean(queuedForActive),
+      drawerOpen,
+      drawerPlateId: printCtx?.plate?.id || null,
+      canvasLoadVisible: Boolean(canvasProgress?.isVisible?.() && canvasProgress?.isOwner?.('load')),
+    });
+
     if (canvasProgress) {
-      if (showCenterCard) {
+      if (surf.showCenterCard) {
         const cp = canvasProgress.claim('slice');
         if (cp) {
           const titleEl = cp.title;
@@ -465,40 +492,32 @@ export function createPrintUI(ctx) {
           const actsEl = cp.acts;
           const prioBtn = $('btn-cp-prioritize');
           const cancelBtn = $('btn-cp-cancel');
-          const actKey = activePid ? sliceTrackKey(activePid) : skey;
+          const actKey = surf.centerTrackPlateId ? ensureSliceTrack(surf.centerTrackPlateId) : skey;
           const actCtrl = actKey ? progMgr.get(actKey) : null;
-          // Only show "Queued" when a DIFFERENT plate is actually running ahead of this one!
-          const waitingOnOtherPlate = Boolean(queuedForActive && run && runPid && runPid !== activePid && !activePlateLoading3D);
-          if (waitingOnOtherPlate) {
+          if (surf.waitingOnOtherPlate) {
             if (titleEl) titleEl.textContent = 'Queued to slice…';
             const otherPl = (st?.plates || []).find((p) => p.id === runPid);
             const otherLbl = otherPl?.name || run.plate_label || `Plate ${run.plate_num || 1}`;
-            if (subEl) subEl.textContent = `Behind ${otherLbl} (${Math.round(run.pct || 0)}%)`;
+            if (subEl) subEl.textContent = `Behind ${otherLbl}`;
             if (pctEl) pctEl.textContent = 'Queued';
             if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
             if (actsEl) actsEl.classList.remove('hidden');
-            if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = activePid || ''; }
-            if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = activePid || ''; }
+            if (prioBtn) { prioBtn.classList.remove('hidden'); prioBtn.dataset.plateId = effActivePid || ''; }
+            if (cancelBtn) { cancelBtn.classList.remove('hidden'); cancelBtn.dataset.plateId = effActivePid || ''; }
           } else {
-            const curPlate = (st?.plates || []).find((p) => p.id === activePid);
+            const curPlate = (st?.plates || []).find((p) => p.id === effActivePid);
             const lbl = curPlate ? `Slicing Plate ${curPlate.plate_num || 1}…` : 'Slicing plate…';
             if (titleEl) titleEl.textContent = lbl;
-            if (subEl) subEl.textContent = activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
+            if (subEl) subEl.textContent = surf.activePlateLoading3D ? 'Loading 3D toolpaths…' : (run?.stage || 'Starting slicer…');
             if (prioBtn) prioBtn.classList.add('hidden');
-            const hideCancel = activePlateLoading3D || (actCtrl?.getStatus() === 'completing');
+            const hideCancel = surf.activePlateLoading3D || (actCtrl?.getStatus() === 'completing');
             if (cancelBtn) {
               cancelBtn.classList.toggle('hidden', hideCancel);
-              cancelBtn.dataset.plateId = activePid || runPid || '';
+              cancelBtn.dataset.plateId = effActivePid || runPid || '';
             }
             if (actsEl) actsEl.classList.toggle('hidden', hideCancel);
-            const bindKey = actCtrl ? actKey : skey;
-            const bindCtrl = bindKey ? progMgr.get(bindKey) : null;
-            if (bindCtrl && bindKey) {
-              progMgr.bind(bindKey, fillEl, pctEl);
-            } else {
-              const f = Math.max(0.04, Math.min(1, (run?.pct || 5) / 100));
-              if (fillEl) fillEl.style.transform = `scaleX(${f.toFixed(4)})`;
-              if (pctEl) pctEl.textContent = `${Math.round(run?.pct || 5)}%`;
+            if (actKey && progMgr.get(actKey)) {
+              progMgr.bind(actKey, fillEl, pctEl);
             }
           }
         }
@@ -508,11 +527,8 @@ export function createPrintUI(ctx) {
     }
 
     if (!pill) return;
-    // Hide the floating top pill when the centered Sliced-tab card or Print Drawer is already showing the same slice
-    const drawerShowingSamePlate = Boolean(drawerOpen && runPid && printCtx?.plate?.id === runPid);
-    const show = Boolean((run || activeAnim) && !drawerShowingSamePlate && !showCenterCard);
-    pill.classList.toggle('hidden', !show);
-    if (show && run) {
+    pill.classList.toggle('hidden', !surf.showPill);
+    if (surf.showPill && run) {
       const jumpBtn = $('as-jump');
       const fill = pill.querySelector('.as-fill');
       const pct = pill.querySelector('.as-pct');
@@ -527,12 +543,9 @@ export function createPrintUI(ctx) {
         qBadge.classList.toggle('hidden', qn <= 0);
         if (qn > 0) qBadge.textContent = `+${qn}`;
       }
-      if (sCtrl && skey) {
-        progMgr.bind(skey, fill, pct);
-      } else {
-        const f = Math.max(0.04, Math.min(1, (run.pct || 5) / 100));
-        if (fill) fill.style.transform = `scaleX(${f.toFixed(4)})`;
-        if (pct) pct.textContent = `${Math.round(run.pct || 5)}%`;
+      const pillKey = surf.pillTrackPlateId ? ensureSliceTrack(surf.pillTrackPlateId, run) : skey;
+      if (pillKey && progMgr.get(pillKey)) {
+        progMgr.bind(pillKey, fill, pct);
       }
     }
   }
@@ -2370,6 +2383,16 @@ export function createPrintUI(ctx) {
       updateTopbarPrintBtn();
     },
     updateTopbarPrintBtn,
+    updateAutoSlicePill,
+    isPlateSlicing(plateId = null) {
+      const pid = plateId || currentNav().plateId || getState()?.active_plate_id || null;
+      if (!pid) return false;
+      return Boolean(
+        sliceQueue.running?.plate_id === pid
+        || loading3DPlateId === pid
+        || (sliceQueue.queued || []).some((q) => q.plate_id === pid)
+      );
+    },
     triggerSpeculativeSlice,
     async autoSliceForSlicedTab() {
       await triggerSpeculativeSlice();
@@ -2395,6 +2418,12 @@ export function createPrintUI(ctx) {
     finishSlice3DLoad(plateId) {
       const pid = plateId || loading3DPlateId;
       if (!pid) return;
+      // Guard: NEVER clear or complete an actively running slice track when switching tabs!
+      // Only finish when this plate was actually in the post-slice load_3d phase.
+      if (loading3DPlateId !== pid) {
+        updateAutoSlicePill();
+        return;
+      }
       const skey = sliceTrackKey(pid);
       const finalize = () => {
         if (loading3DPlateId === pid) loading3DPlateId = null;
