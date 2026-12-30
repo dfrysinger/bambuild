@@ -73,8 +73,8 @@ CURATED_FIELDS = [
      "type": "enum", "scopes": ["project", "object"], "aliases": ["scarf", "scarf seam"],
      "enum_options": [
          {"value": "none", "label": "None"},
-         {"value": "contour", "label": "Contour"},
-         {"value": "contour_and_hole", "label": "Contour & hole"},
+         {"value": "external", "label": "Contour"},
+         {"value": "all", "label": "Contour and hole"},
      ],
      "tooltip": "Tapered scarf ramp to hide vertical Z-seams on smooth curved walls."},
     {"key": "seam_slope_conditional", "label": "Conditional scarf", "tab": "quality", "group": "Seam", "tier": "advanced",
@@ -121,7 +121,7 @@ CURATED_FIELDS = [
          {"value": "no ironing", "label": "No ironing"},
          {"value": "top", "label": "Top surfaces"},
          {"value": "topmost", "label": "Topmost surface"},
-         {"value": "all solid", "label": "All solid layers"},
+         {"value": "solid", "label": "All solid layers"},
      ],
      "tooltip": "Pass the hot nozzle over flat top surfaces for a glossy smooth finish."},
     {"key": "ironing_pattern", "label": "Ironing pattern", "tab": "quality", "group": "Ironing", "tier": "standard",
@@ -200,7 +200,7 @@ CURATED_FIELDS = [
      "enum_options": [
          {"value": "monotonic", "label": "Monotonic"},
          {"value": "monotonicline", "label": "Monotonic line"},
-         {"value": "rectilinear", "label": "Rectilinear"},
+         {"value": "zig-zag", "label": "Rectilinear"},
          {"value": "alignedrectilinear", "label": "Aligned rectilinear"},
          {"value": "concentric", "label": "Concentric"},
          {"value": "hilbertcurve", "label": "Hilbert curve"},
@@ -212,7 +212,7 @@ CURATED_FIELDS = [
      "enum_options": [
          {"value": "monotonic", "label": "Monotonic"},
          {"value": "monotonicline", "label": "Monotonic line"},
-         {"value": "rectilinear", "label": "Rectilinear"},
+         {"value": "zig-zag", "label": "Rectilinear"},
          {"value": "concentric", "label": "Concentric"},
          {"value": "hilbertcurve", "label": "Hilbert curve"},
          {"value": "archimedeanchords", "label": "Archimedean chords"},
@@ -236,7 +236,7 @@ CURATED_FIELDS = [
          {"value": "tri-hexagon", "label": "Tri-Hexagon"},
          {"value": "honeycomb", "label": "Honeycomb"},
          {"value": "3dhoneycomb", "label": "3D Honeycomb"},
-         {"value": "rectilinear", "label": "Rectilinear"},
+         {"value": "zig-zag", "label": "Rectilinear"},
          {"value": "line", "label": "Line"},
          {"value": "concentric", "label": "Concentric"},
          {"value": "lightning", "label": "Lightning"},
@@ -312,7 +312,7 @@ CURATED_FIELDS = [
          {"value": "tree_slim", "label": "Tree slim"},
          {"value": "tree_strong", "label": "Tree strong"},
          {"value": "tree_hybrid", "label": "Tree hybrid"},
-         {"value": "organic", "label": "Organic"},
+         {"value": "tree_organic", "label": "Tree organic"},
      ]},
     {"key": "support_threshold_angle", "label": "Threshold angle", "tab": "support", "group": "Support", "tier": "essential",
      "type": "int", "unit": "°", "min": 1, "max": 85, "step": 5, "scopes": ["project", "object"],
@@ -379,7 +379,7 @@ CURATED_FIELDS = [
          {"value": "outer_only", "label": "Outer brim only"},
          {"value": "inner_only", "label": "Inner brim only"},
          {"value": "outer_and_inner", "label": "Outer & inner"},
-         {"value": "painted", "label": "Painted"},
+         {"value": "brim_ears", "label": "Mouse ear"},
      ]},
     {"key": "brim_width", "label": "Brim width", "tab": "others", "group": "Bed adhesion", "tier": "essential",
      "type": "float", "unit": "mm", "min": 0.0, "max": 30.0, "step": 1.0, "scopes": ["project", "object"],
@@ -432,9 +432,9 @@ CURATED_FIELDS = [
      "type": "enum", "scopes": ["project", "object", "part"], "aliases": ["texture", "matte texture"],
      "enum_options": [
          {"value": "none", "label": "None"},
-         {"value": "contour", "label": "Contour"},
-         {"value": "contour_and_hole", "label": "Contour & hole"},
-         {"value": "all", "label": "All walls"},
+         {"value": "external", "label": "Contour"},
+         {"value": "all", "label": "Contour and hole"},
+         {"value": "allwalls", "label": "All walls"},
      ]},
     {"key": "fuzzy_skin_thickness", "label": "Fuzzy skin thickness", "tab": "others", "group": "Fuzzy skin", "tier": "advanced",
      "type": "float", "unit": "mm", "min": 0.05, "max": 2.0, "step": 0.05, "scopes": ["project", "object", "part"],
@@ -636,7 +636,10 @@ def infer_field_from_samples(key, values, category_hint="process"):
             mark_list = True
     elif is_list and category_hint in ("filament", "machine"):
         ftype = "per_filament_array" if category_hint == "filament" else "per_extruder_array"
-        if uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
+        looks_bool_key = key.startswith("enable_") or "_enable_" in key or key.endswith("_enabled") or key.startswith("is_")
+        if uniq and set(uniq) <= {"0", "1"} and looks_bool_key:
+            elem_type = "bool"
+        elif uniq and all(re.fullmatch(r"-?\d+", u) for u in uniq):
             elem_type = "int"
         elif uniq and all(re.fullmatch(r"-?\d+(?:\.\d+)?", u) for u in uniq):
             elem_type = "float"
@@ -932,7 +935,7 @@ _CURATED_TOOLTIPS = {
 
 
 def _apply_cpp_meta(inferred, cm):
-    """Overlay parsed C++ PrintConfig.cpp metadata onto an inferred field spec."""
+    """Overlay authoritative C++ PrintConfig.cpp metadata onto an inferred field spec."""
     if not cm:
         return inferred
     co = cm.get("co_type") or ""
@@ -950,21 +953,58 @@ def _apply_cpp_meta(inferred, cm):
         inferred["tab"] = cm["tab"]
     if cm.get("tier"):
         inferred["tier"] = cm["tier"]
-    if cm.get("enum_options") and not inferred.get("enum_options"):
+    is_arr = inferred.get("type") in ("per_filament_array", "per_extruder_array")
+    # Authoritative C++ co_type ALWAYS wins over heuristic sample inference (prevents bool/int/float mismatches)
+    if cm.get("enum_options") and not is_arr:
         inferred["type"] = "enum"
         inferred["enum_options"] = cm["enum_options"]
-    elif inferred.get("type") == "string":
-        if co in ("coBool", "coBools"):
+    elif co == "coBool":
+        inferred["type"] = "bool"
+        inferred.pop("elem_type", None)
+        inferred.pop("enum_options", None)
+    elif co == "coBools":
+        if is_arr:
+            inferred["elem_type"] = "bool"
+            inferred.pop("enum_options", None)
+        else:
             inferred["type"] = "bool"
-        elif co in ("coInt", "coInts"):
+            inferred["is_list"] = True
+            inferred.pop("enum_options", None)
+    elif co == "coInt":
+        inferred["type"] = "int"
+        inferred.pop("enum_options", None)
+    elif co == "coInts":
+        if is_arr:
+            inferred["elem_type"] = "int"
+            inferred.pop("enum_options", None)
+        else:
             inferred["type"] = "int"
-        elif co in ("coFloat", "coFloats"):
+            inferred["is_list"] = True
+            inferred.pop("enum_options", None)
+    elif co == "coFloat":
+        inferred["type"] = "float"
+        inferred.pop("enum_options", None)
+    elif co == "coFloats":
+        if is_arr:
+            inferred["elem_type"] = "float"
+            inferred.pop("enum_options", None)
+        else:
             inferred["type"] = "float"
-        elif co in ("coPercent", "coPercents"):
+            inferred["is_list"] = True
+            inferred.pop("enum_options", None)
+    elif co in ("coPercent", "coPercents"):
+        if is_arr:
+            inferred["elem_type"] = "float"
+        else:
             inferred["type"] = "percent"
-            inferred.setdefault("unit", "%")
-        elif co in ("coFloatOrPercent", "coFloatsOrPercents"):
+            if co == "coPercents":
+                inferred["is_list"] = True
+        inferred.setdefault("unit", "%")
+    elif co in ("coFloatOrPercent", "coFloatsOrPercents"):
+        if not is_arr:
             inferred["type"] = "float_or_percent"
+            if co == "coFloatsOrPercents":
+                inferred["is_list"] = True
     return inferred
 
 

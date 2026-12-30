@@ -453,11 +453,16 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
             cfg[k] = v * n_slots
         else:
             cfg[k] = v
+    cfg["from"] = "project"
     cfg["printer_settings_id"] = mach_name
     cfg["print_settings_id"] = proc_name
     n_ext = len(m.get("nozzle_diameter") or ["0.4"]) if isinstance(m.get("nozzle_diameter"), list) else 1
     cfg["nozzle_volume_type"] = list(m.get("default_nozzle_volume_type") or (["Standard"] * max(1, n_ext)))
     cfg["filament_settings_id"] = [fil_name] * n_slots
+    cfg.setdefault("filament_self_index", [str(i + 1) for i in range(n_slots)])
+    cfg.setdefault("filament_extruder_id", ["1"] * n_slots)
+    cfg.setdefault("filament_extruder_variant", ["Direct Drive Standard"] * n_slots)
+    cfg.setdefault("filament_ids", ["GFL99"] * n_slots)
     if raw_cols:
         cfg["filament_colour"] = list(raw_cols)
     if raw_types:
@@ -467,6 +472,21 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     for pt_k in ("wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width"):
         if orig_cfg.get(pt_k) is not None:
             cfg[pt_k] = orig_cfg[pt_k]
+    # Preserve any explicit user overrides present in orig_cfg (excluding machine identity metadata)
+    _keep_skip = frozenset({
+        "from", "version", "type", "name", "inherits", "instantiation",
+        "printer_model", "printer_settings_id", "print_settings_id",
+        "filament_settings_id", "filament_colour", "filament_type",
+        "filament_self_index", "filament_extruder_id", "filament_extruder_variant",
+        "filament_ids", "nozzle_volume_type", "enable_prime_tower", "curr_bed_type",
+    })
+    for ok_k, ok_v in (orig_cfg or {}).items():
+        if ok_k in _keep_skip or ok_v is None:
+            continue
+        if isinstance(ok_v, list) and len(ok_v) == 1 and n_slots > 1 and isinstance(cfg.get(ok_k), list) and len(cfg[ok_k]) == n_slots:
+            cfg[ok_k] = ok_v * n_slots
+        else:
+            cfg[ok_k] = ok_v
     if orig_cfg.get("curr_bed_type"):
         cfg["curr_bed_type"] = orig_cfg["curr_bed_type"]
     elif default_bed_type:
@@ -1532,6 +1552,7 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
             break
 
     promoted_path = path
+    promoted_full_cfg = False
     if is_3mf and mach_pair and proc_pair and fil_pair and (not has_machine or not has_bambu_hdr):
         try:
             # If the .3mf already has complete machine + filament profiles and only lacks the
@@ -1566,10 +1587,11 @@ def _default_cli_presets_for_unconfigured_3mf(path, out_dir, load_settings=None,
                 if not wrote_cfg and full_cfg is not None:
                     zout.writestr("Metadata/project_settings.config", json.dumps(full_cfg, indent=2).encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED, compresslevel=1)
             promoted_path = tmp_promo
+            promoted_full_cfg = bool(full_cfg is not None)
         except Exception:
             promoted_path = path
 
-    if not settings_out and not has_machine and mach_pair and proc_pair:
+    if not settings_out and not has_machine and not promoted_full_cfg and mach_pair and proc_pair:
         flat_mach = os.path.join(out_dir, "_default_%s.json" % mach_pair[0])
         mach_p = _write_flattened_bambu_preset(sys_dir, "machine", mach_pair[0], flat_mach) or mach_pair[1]
         p_ov = {"enable_prime_tower": str(cfg.get("enable_prime_tower")) if cfg.get("enable_prime_tower") is not None else "1"}

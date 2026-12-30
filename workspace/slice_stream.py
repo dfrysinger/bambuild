@@ -58,6 +58,7 @@ _SURFACE_FEATS = frozenset((
     "Top surface",
     "Bottom surface",
     "Bridge",
+    "Internal Bridge",
     "Gap infill",
 ))
 

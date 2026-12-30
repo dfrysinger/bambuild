@@ -496,6 +496,15 @@ def update_slicer_settings(
         raise ValueError("unsupported settings scope: %r" % eff_scope)
 
     # Fail-closed validation across ALL keys before mutating XML or project config
+    settings = dict(settings)
+    # Bambu Studio 2.9+ ignores process-level `seam_slope_type` unless `override_filament_scarf_seam_setting` is 1.
+    if (
+        eff_scope == "project"
+        and "seam_slope_type" in settings
+        and "override_filament_scarf_seam_setting" not in settings
+        and settings["seam_slope_type"] not in (None, "", "none")
+    ):
+        settings["override_filament_scarf_seam_setting"] = "1"
     for k, v in settings.items():
         ks = str(k).strip()
         if not ks:

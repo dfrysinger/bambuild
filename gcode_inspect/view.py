@@ -46,6 +46,7 @@ FEATURE_COLORS = {
     "Inner wall": (184, 150, 48),
     "Overhang wall": (52, 124, 212),
     "Bridge": (44, 152, 186),
+    "Internal Bridge": (64, 168, 198),
     "Top surface": (44, 144, 128),
     "Bottom surface": (106, 102, 186),
     "Floating vertical shell": (118, 138, 162),
