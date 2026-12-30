@@ -2685,10 +2685,14 @@ import {
   assert.ok(appSrc.includes('function beginAssemblySwitchTransition('), 'app.js must define beginAssemblySwitchTransition for frame-1 Print -> Assembly switches');
   assert.ok(appSrc.includes('function beginNavigationTransition('), 'app.js must route navigateTo transitions through unified beginNavigationTransition');
   const asmTransIdx = appSrc.indexOf('function beginAssemblySwitchTransition(');
-  const asmTransBlock = appSrc.slice(asmTransIdx, asmTransIdx + 2400);
+  const navTransIdx = appSrc.indexOf('function beginNavigationTransition(', asmTransIdx);
+  assert.ok(asmTransIdx > 0 && navTransIdx > asmTransIdx);
+  const asmTransBlock = appSrc.slice(asmTransIdx, navTransIdx);
   assert.ok(asmTransBlock.includes("$('print-host')?.classList.add('hidden')"), 'beginAssemblySwitchTransition must hide #print-host on frame 1');
   assert.ok(asmTransBlock.includes("$('assembly-host')?.classList.remove('hidden')"), 'beginAssemblySwitchTransition must reveal #assembly-host on frame 1');
   assert.ok(asmTransBlock.includes('asmView.clearModel()'), 'beginAssemblySwitchTransition must clear prior project assembly geometry before loading a new project');
+  assert.ok(asmTransBlock.includes('loadProgMgr.clear(APP_LOAD_KEY)'), 'beginAssemblySwitchTransition must reset APP_LOAD_KEY progress bar when switching to a new assembly');
+  assert.ok(appSrc.includes('const prevEffBeforeReq = navStore.effectiveTarget();'), 'navigateTo must diff against navStore.effectiveTarget() so A -> B -> A mid-load immediately swaps the loading card');
 
   // 31e. Initial WebGL camera pose guard: constructor must never leave camera at (0,0,0) inside the build plate
   const avSrc = fs.readFileSync(path.join(webDir, 'assembly_view.js'), 'utf8');

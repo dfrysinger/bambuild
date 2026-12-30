@@ -1067,6 +1067,7 @@ function beginAssemblySwitchTransition(targetProjId = null) {
   asmView.resize();
   printUI?.updateAutoSlicePill?.();
   if (switchingAsmProject) {
+    loadProgMgr.clear(APP_LOAD_KEY);
     const lbl = targetProj?.name ? `Loading ${targetProj.name}…` : 'Loading Assembly…';
     showLoading(lbl, 10, 'Building assembled model');
     return true;
@@ -1082,7 +1083,7 @@ function beginNavigationTransition(partial, { prevWorld, prevProjId, prevPlateId
   if (wantWorld === 'assembly') {
     const changing = (prevWorld !== 'assembly')
       || Boolean(wantProjId && wantProjId !== prevProjId)
-      || Boolean(wantProjId && asmMeta?.project_id && asmMeta.project_id !== wantProjId);
+      || Boolean(wantProjId && (!loadedAsmKey || asmMeta?.project_id !== wantProjId));
     if (changing) {
       return beginAssemblySwitchTransition(wantProjId);
     }
@@ -1129,9 +1130,10 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
     plate_view: state.plate_view,
     has_slice: state.has_slice,
   } : null;
-  const prevWorldBeforeReq = state?.world || navStore.getCommitted().world || 'print';
-  const prevProjBeforeReq = state?.active_project_id || navStore.getCommitted().projectId || null;
-  const prevPlateBeforeReq = state?.active_plate_id || navStore.getCommitted().plateId || null;
+  const prevEffBeforeReq = navStore.effectiveTarget();
+  const prevWorldBeforeReq = prevEffBeforeReq.world || state?.world || 'print';
+  const prevProjBeforeReq = prevEffBeforeReq.projectId || state?.active_project_id || null;
+  const prevPlateBeforeReq = prevEffBeforeReq.plateId || state?.active_plate_id || null;
   const { token, coalesced } = navStore.request(partial || {}, { showUi, nonBlocking });
   renderPlateList();
   updatePlateViewControls();
@@ -2322,9 +2324,10 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
     const pk = vTag ? `asm_mesh:${CACHE_SCHEMA_VER}:${targetProjId || 'none'}:${vTag}:${pid}` : '';
     return cachedBuffer(pk, `/api/assembly/mesh/${encodeURIComponent(pid)}${projQuery}`, vTag, loadSig);
   };
+  const asmLoadLabel = st.assembly_project_name ? `Loading ${st.assembly_project_name}…` : 'Loading Assembly…';
   await asmView.loadAssembly(data, st.assembly_is_project ? null : st.palette, (done, total) => {
     if (!navStore.isCurrentLoad(myGen)) return;
-    if (showUi) showLoading('Loading Assembly…', 10 + (done / total) * 84, `${done} / ${total} parts`);
+    if (showUi) showLoading(asmLoadLabel, 10 + (done / total) * 84, `${done} / ${total} parts`);
   }, fetchPart);
   if (!navStore.isCurrentLoad(myGen)) return false;
   asmMeta = data;
@@ -2927,14 +2930,16 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
         loadOk = await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
       } else if (loadAsmFirst) {
         const fastAsmSync = Boolean(asmMeta && loadedAsmGeoKey && buildAsmGeoKey(st) === loadedAsmGeoKey && asmView.partMeshes.size > 0);
-        if (!hideOverlay && !fastAsmSync) showLoading('Loading Assembly…', 8, 'Building assembled model');
+        const asmLbl = st.assembly_project_name ? `Loading ${st.assembly_project_name}…` : 'Loading Assembly…';
+        if (!hideOverlay && !fastAsmSync) showLoading(asmLbl, 8, 'Building assembled model');
         loadOk = await loadAssemblyWorld(st, { showUi: !hideOverlay && !fastAsmSync });
       } else if (targetWorld === 'print' && needPrint) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
         loadOk = await loadPrintWorld(st, plateKey, { showUi: !hideOverlay });
       } else if (targetWorld === 'assembly' && needAsm) {
         const fastAsmSync = Boolean(asmMeta && loadedAsmGeoKey && buildAsmGeoKey(st) === loadedAsmGeoKey && asmView.partMeshes.size > 0);
-        if (!hideOverlay && !fastAsmSync) showLoading('Loading Assembly…', 8, 'Building assembled model');
+        const asmLbl = st.assembly_project_name ? `Loading ${st.assembly_project_name}…` : 'Loading Assembly…';
+        if (!hideOverlay && !fastAsmSync) showLoading(asmLbl, 8, 'Building assembled model');
         loadOk = await loadAssemblyWorld(st, { showUi: !hideOverlay && !fastAsmSync });
       }
 
