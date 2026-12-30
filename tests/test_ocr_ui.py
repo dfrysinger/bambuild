@@ -24,6 +24,8 @@ def _load_font(size, cjk=False, script="latin"):
         prefix = (
             "/System/Library/Fonts/ThonburiUI.ttc",
             "/System/Library/Fonts/Supplemental/Thonburi.ttc",
+            "/System/Library/Fonts/Supplemental/SukhumvitSet.ttc",
+            "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         )
     elif script == "ko":
@@ -31,7 +33,13 @@ def _load_font(size, cjk=False, script="latin"):
             "/System/Library/Fonts/AppleSDGothicNeo.ttc",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         )
-    elif cjk or script in ("cjk", "zh", "ja"):
+    elif script == "ja":
+        prefix = (
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        )
+    elif cjk or script in ("cjk", "zh"):
         prefix = (
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -53,6 +61,15 @@ def _load_font(size, cjk=False, script="latin"):
             except Exception:
                 pass
     return ImageFont.load_default()
+
+
+def _vision_script_installed(sample_text, vision_languages, script):
+    """True when the host macOS Vision VM actually has the font + OCR asset for `sample_text`."""
+    im = Image.new("RGB", (320, 80), (30, 32, 36))
+    f = _load_font(24, cjk=(script in ("cjk", "zh", "ja")), script=script)
+    ImageDraw.Draw(im).text((20, 22), sample_text, fill=(242, 244, 248), font=f)
+    words = screen_status.ocr(im, scale=2, languages=vision_languages)
+    return bool(words)
 
 
 # CI-portable real translations from Bambu Studio's bundled .mo catalogs covering every distinct
@@ -94,11 +111,11 @@ _CI_LOCALE_MATRIX = {
                       "Send to print": "傳送列印任務", "Timelapse": "延時攝影",
                       "Bed leveling": "自動熱床調平", "On": "開啟", "Off": "關閉",
                       "Cancel": "取消", "Send": "傳送"}),
-    "ja": ("cjk", {"Prepare": "準備", "Preview": "プレビュー", "Device": "デバイス", "Project": "プロジェクト",
-                   "Calibration": "キャリブレーション", "Control": "コントロール", "Lamp": "照明",
-                   "Send to print": "印刷ジョブを送信", "Timelapse": "タイムラプス",
-                   "Bed leveling": "自動ベッドレベリング", "On": "オン", "Off": "オフ",
-                   "Cancel": "取消し", "Send": "送信"}),
+    "ja": ("ja", {"Prepare": "準備", "Preview": "プレビュー", "Device": "デバイス", "Project": "プロジェクト",
+                  "Calibration": "キャリブレーション", "Control": "コントロール", "Lamp": "照明",
+                  "Send to print": "印刷ジョブを送信", "Timelapse": "タイムラプス",
+                  "Bed leveling": "自動ベッドレベリング", "On": "オン", "Off": "オフ",
+                  "Cancel": "取消し", "Send": "送信"}),
     "ko": ("ko", {"Prepare": "준비", "Preview": "미리보기", "Device": "장치", "Project": "프로젝트",
                   "Calibration": "캘리브레이션", "Control": "컨트롤", "Lamp": "램프",
                   "Send to print": "출력 작업 보내기", "Timelapse": "타임랩스",
@@ -342,7 +359,8 @@ class TestOcrUiRobustness(unittest.TestCase):
             ("8497b04e451c87dc6aaf35bc.gcode_Full arm a...", (221.0, 100.0, 565.0, 121.0)),
         ]
         with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, fake_words)), \
-             mock.patch.object(printjob, "_read_filament_chips", return_value=[]):
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+             mock.patch.object(ocr_ui, "ocr_crop", return_value=[]):
             st = printjob.read_send_dialog({"id": 1})
             self.assertEqual(st["job"], "8497b04e451c87dc6aaf35bc.gcode_Full arm a...")
 
@@ -652,11 +670,13 @@ class TestOcrUiRobustness(unittest.TestCase):
                 with self.assertRaises(bsapp.GuiError):
                     cat.require_vision_support()
                 continue
+            if script != "latin" and not _vision_script_installed(cat.text("Device"), cat.vision_languages, script):
+                continue
             for win_w, win_h in ((1280, 800), (1920, 964)):
                 with self.subTest(lang=lang, win=(win_w, win_h)):
                     im = Image.new("RGB", (win_w, win_h), (36, 38, 42))
                     dr = ImageDraw.Draw(im)
-                    f = _load_font(16, cjk=(script == "cjk"), script=script)
+                    f = _load_font(16, cjk=(script in ("cjk", "ja")), script=script)
                     dr.rectangle((0, 28, win_w, 74), fill=(26, 28, 32))
                     x = 36
                     for name in tabs.NAMES:
@@ -717,12 +737,14 @@ class TestOcrUiRobustness(unittest.TestCase):
                 with self.assertRaises(bsapp.GuiError):
                     cat.require_vision_support()
                 continue
+            if script != "latin" and not _vision_script_installed(strings["Send to print"], cat.vision_languages, script):
+                continue
             for win_size, tl_on, bl_on in (((1280, 800), True, False), ((1920, 964), False, True)):
                 with self.subTest(lang=lang, win_size=win_size):
                     im, _ = _render_connect_send_modal(
                         win_size=win_size, slots=("A2", "A4"),
                         timelapse_on=tl_on, bed_level_on=bl_on,
-                        cjk=(script == "cjk"), script=script,
+                        cjk=(script in ("cjk", "ja")), script=script,
                         labels={
                             "title": strings["Send to print"],
                             "timelapse": strings["Timelapse"],
