@@ -357,6 +357,7 @@ class PlateWorkingSession:
             recover_pending_journal(self.working_path)
         self._io_lock = threading.RLock()
         self._xml_cache = None      # (model_bytes, ms_bytes, cfg_bytes, asm_bytes)
+        self._xml_sig_cache = None  # ((geometry_rev, layout_rev), sha256_hex)
         self._dirty_overrides = {}  # filename -> bytes pending write-behind flush
         self._dirty_drops = set()   # filenames to strip on flush
         self._flush_timer = None
@@ -929,6 +930,23 @@ class PlateWorkingSession:
 
     def redo(self, current_meta=None, defer_disk=False):
         return self._apply_history_step(False, current_meta=current_meta, defer_disk=defer_disk)
+
+    def xml_content_sig(self):
+        """Content-addressed SHA-256 of slicer-relevant in-memory XML (identical across edit + undo)."""
+        with self._io_lock:
+            rev_key = (int(self.geometry_rev), int(self.layout_rev))
+            if self._xml_sig_cache is not None and self._xml_sig_cache[0] == rev_key:
+                return self._xml_sig_cache[1]
+            mb, msb, cfgb, _ = self._ensure_xml_cache_locked()
+            h = hashlib.sha256()
+            h.update(mb or b"")
+            h.update(b"\x00")
+            h.update(msb or b"")
+            h.update(b"\x00")
+            h.update(cfgb or b"")
+            sig = h.hexdigest()[:20]
+            self._xml_sig_cache = (rev_key, sig)
+            return sig
 
     def _read_xml_state(self):
         with self._io_lock:

@@ -563,6 +563,72 @@ class WorkspaceStateMachineTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work
 
+    def test_10_content_addressed_slice_cache_survives_edit_and_undo(self):
+        """Moving a part (or changing a slicer setting) and undoing produces the exact same slice key and restores the slice in 0 ms without reslicing."""
+        with tempfile.TemporaryDirectory() as td:
+            orig_work = os.environ.get("BAM_WORK_DIR")
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            try:
+                fA = os.path.join(td, "helmet.3mf")
+                _write_test_3mf(fA, "Helmet", 0.0)
+                hub = _make_hub()
+                st0 = hub.open_file(fA, world="print")
+                pl = hub.plates[0]
+                pid = pl["id"]
+                sess, pl = hub._ensure_plate_session_locked(pid)
+                part_id = hub.print_meta(pid)["parts"][0]["id"]
+
+                # Simulate an already-sliced plate with parsed layers + packed 3D cache
+                fake_parsed = {"layer_nums": [1, 2, 3], "bbox": [0, 0, 20, 20], "layers": {1: {"segs": []}}}
+                fake_s3d = b"S3D_PACKED_BYTES"
+                with hub.lock:
+                    pl["has_gcode"] = True
+                    pl["_parsed_slice"] = fake_parsed
+                    pl["_slice_3d_cache"] = fake_s3d
+                    pl["prediction_s"] = 1234
+                    pl["weight_g"] = 42.5
+                    hub.parsed_slice = fake_parsed
+                    hub._slice_3d_cache = fake_s3d
+                    hub.state["has_slice"] = True
+                    sig_before = hub._slice_source_sig_locked(pl["file"])
+                    key_before = hub._default_slice_key_for_plate(pl)
+
+                # 1. Move part -> invalidates slice and changes content-addressed sig
+                res_mv = hub.plate_edit("transform", {
+                    "plate_id": pid,
+                    "transforms": [{"part_id": part_id, "dx_mm": 12.0, "dy_mm": 5.0}],
+                })
+                self.assertTrue(res_mv["ok"])
+                self.assertFalse(res_mv["state"]["has_slice"])
+                with hub.lock:
+                    sig_moved = hub._slice_source_sig_locked(pl["file"])
+                self.assertNotEqual(sig_moved, sig_before)
+
+                # 2. Undo move -> exact same content-addressed sig & slice key, and slice restored immediately in 0 ms!
+                res_un = hub.plate_edit("undo", {"plate_id": pid})
+                self.assertTrue(res_un["ok"])
+                self.assertTrue(res_un["state"]["has_slice"], "Undoing back to sliced state must immediately restore has_slice=True")
+                with hub.lock:
+                    self.assertEqual(hub._slice_source_sig_locked(pl["file"]), sig_before)
+                    self.assertEqual(hub._default_slice_key_for_plate(pl), key_before)
+                    self.assertIs(pl["_parsed_slice"], fake_parsed)
+                    self.assertEqual(pl["_slice_3d_cache"], fake_s3d)
+
+                # 3. Change a slicer setting, then Undo -> restores the exact same slice immediately with zero reslice!
+                res_set = hub.update_slicer_settings({"plate_id": pid, "settings": {"sparse_infill_density": "30%"}})
+                self.assertTrue(res_set["ok"])
+                self.assertFalse(res_set["state"]["has_slice"])
+                res_un_set = hub.plate_edit("undo", {"plate_id": pid})
+                self.assertTrue(res_un_set["ok"])
+                self.assertTrue(res_un_set["state"]["has_slice"], "Undoing slicer setting must restore cached slice immediately")
+                with hub.lock:
+                    self.assertEqual(hub._slice_source_sig_locked(pl["file"]), sig_before)
+            finally:
+                if orig_work is None:
+                    os.environ.pop("BAM_WORK_DIR", None)
+                else:
+                    os.environ["BAM_WORK_DIR"] = orig_work
+
 
 if __name__ == "__main__":
     unittest.main()

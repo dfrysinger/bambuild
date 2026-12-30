@@ -202,6 +202,13 @@ class PrintOrchestrator:
         with self.lock:
             return self._get_slice_cache_locked(key)
 
+    def put_cached_slice(self, key, res):
+        """Store a slice result package in the LRU RAM cache under `key`."""
+        if not key or not isinstance(res, dict):
+            return
+        with self.lock:
+            self._put_slice_cache_locked(key, res)
+
     def is_active_slice_key(self, scope, key, fallback_scope=None):
         """Return True if `key` matches (or no active key is tracked for) `scope`."""
         if not key:

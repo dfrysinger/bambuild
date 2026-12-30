@@ -1359,11 +1359,77 @@ class WorkspaceHub:
             return None
 
     def _slice_source_sig_locked(self, fpath):
-        base = self._file_sig(fpath)
-        if not base:
-            return ""
         sess = self._session_for_file_locked(fpath)
-        return f"{base}:l{sess.layout_rev}" if sess else base
+        if sess is not None:
+            pl_match = next((x for x in self.plates if x.get("file") == fpath), None)
+            src_key = self.plate_source_map.get(fpath, fpath)
+            if pl_match is not None and not pl_match.get("_base_file_sig"):
+                pl_match["_base_file_sig"] = self._file_sig(src_key) or self._file_sig(fpath)
+            base = (pl_match.get("_base_file_sig") if pl_match else None) or self._file_sig(src_key) or self._file_sig(fpath)
+            if not base:
+                return ""
+            try:
+                xml_sig = sess.xml_content_sig()
+            except Exception:
+                xml_sig = f"l{sess.layout_rev}"
+            return f"{base}:g{int(sess.geometry_rev)}:x{xml_sig}"
+        return self._file_sig(fpath)
+
+    def _stash_plate_slices_for_undo_locked(self, targets):
+        """Cache any currently parsed plate slices under their pre-edit content-addressed key so Undo restores them in 0 ms."""
+        for x in (targets or ()):
+            parsed = x.get("_parsed_slice")
+            if not x.get("has_gcode") or parsed is None:
+                continue
+            try:
+                skey = self._default_slice_key_for_plate(x)
+            except Exception:
+                skey = None
+            if not skey:
+                continue
+            summary = self.slice_summaries.get((x["file"], x["plate_num"])) or {
+                "time_s": x.get("prediction_s"),
+                "total_g": x.get("weight_g"),
+            }
+            self.orchestrator.put_cached_slice(skey, {
+                "file": x.get("_cached_gcode_path") or x.get("file"),
+                "cli": x.get("_cached_cli_res"),
+                "summary": summary,
+                "_parsed": parsed,
+                "_lint": x.get("_lint_report"),
+                "_slice_3d_cache": x.get("_slice_3d_cache"),
+                "_slice_3d_ranges": x.get("_slice_3d_ranges"),
+            })
+
+    def _restore_cached_slice_for_plate_locked(self, x):
+        """If `x`'s current content-addressed slice_key hits RAM cache (e.g. after Undo/Redo), restore its parsed slice immediately."""
+        try:
+            skey = self._default_slice_key_for_plate(x)
+        except Exception:
+            skey = None
+        if not skey:
+            return False
+        pkg = self.orchestrator.get_cached_slice(skey)
+        if not isinstance(pkg, dict) or not pkg.get("_parsed"):
+            return False
+        parsed = pkg["_parsed"]
+        summary = pkg.get("summary") or {}
+        x["_parsed_slice"] = parsed
+        x["_lint_report"] = pkg.get("_lint")
+        x["_cached_gcode_path"] = pkg.get("file")
+        x["_cached_cli_res"] = pkg.get("cli")
+        x["_layer_cache"] = {}
+        x["_slice_3d_cache"] = pkg.get("_slice_3d_cache")
+        if pkg.get("_slice_3d_ranges") is not None:
+            x["_slice_3d_ranges"] = pkg.get("_slice_3d_ranges")
+        x["has_gcode"] = True
+        if summary.get("time_s") is not None:
+            x["prediction_s"] = summary["time_s"]
+        if summary.get("total_g") is not None:
+            x["weight_g"] = summary["total_g"]
+        if summary:
+            self.slice_summaries[(x["file"], x["plate_num"])] = summary
+        return True
 
     def _default_slice_key_for_plate(self, pl):
         if not pl or not pl.get("file") or not os.path.isfile(pl["file"]):
@@ -3436,6 +3502,7 @@ class WorkspaceHub:
         keep = bool(body.get("keep_overrides", True))
         with self.lock:
             sess, pl = self._ensure_plate_session_locked(body.get("plate_id"))
+            self._stash_plate_slices_for_undo_locked([x for x in self.plates if x.get("file") == sess.working_path])
             res = sess.apply_process_preset(
                 preset_id, resolved, keep_overrides=keep, defer_disk=True, schema_defaults=sdefs,
             )
@@ -3477,6 +3544,7 @@ class WorkspaceHub:
         )
         sdefs = slicer_catalog.get_engine_probed_process_defaults(active_eng)
         with self.lock:
+            self._stash_plate_slices_for_undo_locked([x for x in self.plates if x.get("file") == sess.working_path])
             res = sess.update_slicer_settings(
                 settings, object_id=object_id, scope=scope, plate_num=pn,
                 part_id=part_id, preset_defaults=pdefs, filament_defaults=fdefs,
@@ -3562,6 +3630,7 @@ class WorkspaceHub:
                 {"mesh": self._clone_mesh_meta_snapshot(prev_mesh), "pins": pins_before, "plate_num": pn}
                 if prev_mesh is not None else None
             )
+            self._stash_plate_slices_for_undo_locked([x for x in self.plates if x.get("file") == sess.working_path])
             rev_before = sess.revision
             res = sess.set_parts_filament(
                 targets, hex_color, material=material, filament_name=filament_name,
@@ -4302,20 +4371,30 @@ class WorkspaceHub:
                         new_mesh["_buffers_stale"] = False
             pl["_loaded_mesh"] = new_mesh
         active_target = next((x for x in targets if x["id"] == self.state.get("active_plate_id")), None)
+        for x in targets:
+            self._restore_cached_slice_for_plate_locked(x)
         if active_target is not None:
             if new_mesh is not None and active_target["id"] == pl["id"]:
                 self.print_loaded_mesh = new_mesh
-            self.parsed_slice = None
-            self.lint_report = None
+            restored_parsed = active_target.get("_parsed_slice")
+            self.parsed_slice = restored_parsed
+            self.lint_report = active_target.get("_lint_report")
             self.layer_cache = active_target["_layer_cache"]
-            self._slice_3d_cache = None
+            self._slice_3d_cache = active_target.get("_slice_3d_cache")
             self.state["print_file"] = active_target["file"]
             self.state["plate"] = active_target["plate_num"]
-            self.state["has_slice"] = False
-            self.state["layer"] = None
-            self.state["seg_in_layer"] = None
-            self.state["gcode_open"] = False
-            self.state["plate_view"] = "3d_model"
+            self.state["has_slice"] = restored_parsed is not None
+            if restored_parsed is not None:
+                lnums = (restored_parsed.get("layer_nums") or []) if isinstance(restored_parsed, dict) else []
+                self.state["layer"] = lnums[-1] if lnums else 1
+                self.state["seg_in_layer"] = None
+                if isinstance(restored_parsed, dict) and restored_parsed.get("bbox"):
+                    self.state["viewport_2d"] = {"bbox": [round(v, 2) for v in restored_parsed["bbox"]]}
+            else:
+                self.state["layer"] = None
+                self.state["seg_in_layer"] = None
+                self.state["gcode_open"] = False
+                self.state["plate_view"] = "3d_model"
             self.state["has_assembly"] = bool(active_target.get("has_mesh", True)) or (self.print_loaded_mesh is not None)
         self._sync_active_world_fields()
         self._bump_state_rev_locked()
@@ -4671,6 +4750,8 @@ class WorkspaceHub:
                     )
                     if prev_mesh is not None:
                         self._ensure_mesh_poses(prev_mesh)
+                    if op not in ("undo", "redo"):
+                        self._stash_plate_slices_for_undo_locked([x for x in self.plates if x.get("file") == sess.working_path])
 
                     if op == "transform":
                         known_parts = self._known_parts_from_mesh(prev_mesh)
