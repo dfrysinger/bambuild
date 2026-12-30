@@ -85,8 +85,9 @@ _BATCH_SKIP_KEYS = frozenset({
     "filament_pre_cooling_temperature",  # sentinel -1 unless dual-extruder cooling enabled
 })
 
-# Keys that are known to be normalized or clamped by slicers during CONFIG_BLOCK emission
-_NORMALIZE_NUMERIC_RE_KEYS = frozenset({
+# Keys that are explicitly allowlisted as normalized or clamped by slicers during CONFIG_BLOCK emission.
+# Any OTHER key that is dropped or mismatched in CONFIG_BLOCK fails Tier 1 closed!
+_ALLOWED_COERCION_KEYS = frozenset({
     "sparse_infill_density", "infill_wall_overlap", "seam_slope_start_height", "ironing_flow",
 })
 
@@ -284,7 +285,7 @@ def run_tier1_plumbing(
     cache_dir=None,
     max_workers=3,
 ):
-    """Tier 1: Automated batched plumbing & CONFIG_BLOCK round-trip across ALL schema keys + 4-scope cascade."""
+    """Tier 1: Automated batched plumbing & CONFIG_BLOCK round-trip across ALL schema keys + 3-scope cascade."""
     schema = slicer_catalog.reconcile_schema(printer_model=printer_model, slicer_engine=engine["id"])
     cube = fix_map["cube_20mm"]
     base_res = slice_cached(cube, engine, printer_model=printer_model, use_cache=use_cache, cache_dir=cache_dir)
@@ -337,10 +338,36 @@ def run_tier1_plumbing(
                 act = cb.get(k)
                 if _values_match_config_block(mv, act):
                     b_pass.append(k)
-                else:
-                    # Some settings are clamped/coerced by dependent slicer presets; record as mismatch
+                elif act is None:
+                    b_fail.append({
+                        "key": k,
+                        "expected": mv,
+                        "actual": None,
+                        "baseline": base_cb.get(k),
+                        "error": "dropped_from_config_block",
+                    })
+                elif k in _ALLOWED_COERCION_KEYS:
                     b_warn.append({"key": k, "expected": mv, "actual": act, "baseline": base_cb.get(k)})
-            return {"ok": True, "passed": b_pass, "warned": b_warn, "failed": b_fail, "unknown_features": sig["unknown_features"]}
+                else:
+                    reason = (
+                        "unchanged_from_baseline"
+                        if _values_match_config_block(base_cb.get(k), act)
+                        else "config_block_mismatch"
+                    )
+                    b_fail.append({
+                        "key": k,
+                        "expected": mv,
+                        "actual": act,
+                        "baseline": base_cb.get(k),
+                        "error": "%s (expected=%r, actual=%r)" % (reason, mv, act),
+                    })
+            return {
+                "ok": len(b_fail) == 0,
+                "passed": b_pass,
+                "warned": b_warn,
+                "failed": b_fail,
+                "unknown_features": sig["unknown_features"],
+            }
 
         # Batch crashed the slicer! Bisect down to isolate the exact offending key(s)
         if len(batch) == 1:
@@ -376,29 +403,57 @@ def run_tier1_plumbing(
             for fk, cnt in r["unknown_features"].items():
                 unknown_feats[fk] = unknown_feats.get(fk, 0) + cnt
 
-    # 4-Scope Cascade Check on multi_object_plate: Project wall_loops=2, Object 1 wall_loops=5 -> more inner walls than baseline
-    scope_check = {"ok": True, "skipped": False}
+    # 3-Scope Cascade Check on multi_object_plate: project (wall_loops=2), plate (print_sequence=by object),
+    # and object (object 3 wall_loops=6) overrides must each take measurable effect.
+    scope_check = {"ok": True, "skipped": bool(key_filter), "tested_scopes": []}
     if not key_filter:
         mo = fix_map["multi_object_plate"]
-        mo_base = slice_cached(mo, engine, printer_model=printer_model, patch={"wall_loops": "2"}, use_cache=use_cache, cache_dir=cache_dir)
-        mo_obj = slice_cached(
+        mo_base = slice_cached(
             mo, engine, printer_model=printer_model,
-            patch={"wall_loops": "2"}, object_patches={"3": {"wall_loops": "6"}},
+            patch={"wall_loops": "2"},
             use_cache=use_cache, cache_dir=cache_dir,
         )
-        if mo_base["ok"] and mo_obj["ok"]:
+        mo_plate = slice_cached(
+            mo, engine, printer_model=printer_model,
+            patch={"wall_loops": "2"},
+            plate_patch={"print_sequence": "by object"},
+            use_cache=use_cache, cache_dir=cache_dir,
+        )
+        mo_obj = slice_cached(
+            mo, engine, printer_model=printer_model,
+            patch={"wall_loops": "2"},
+            object_patches={"3": {"wall_loops": "6"}},
+            use_cache=use_cache, cache_dir=cache_dir,
+        )
+        if mo_base["ok"] and mo_plate["ok"] and mo_obj["ok"]:
             sb = contracts.extract_gcode_signals(mo_base["path"])
+            sp = contracts.extract_gcode_signals(mo_plate["path"])
             so = contracts.extract_gcode_signals(mo_obj["path"])
-            sc_ok = so["inner_wall_segs"] > sb["inner_wall_segs"]
+            proj_ok = _values_match_config_block("2", sb["config_block"].get("wall_loops"))
+            plate_ok = (
+                _values_match_config_block("by object", sp["config_block"].get("print_sequence"))
+                or (sp["layer_count"] != sb["layer_count"])
+            )
+            obj_ok = so["inner_wall_segs"] > sb["inner_wall_segs"]
             scope_check = {
-                "ok": sc_ok,
+                "ok": proj_ok and plate_ok and obj_ok,
+                "skipped": False,
+                "tested_scopes": ["project", "plate", "object"],
+                "project_ok": proj_ok,
+                "plate_ok": plate_ok,
+                "object_ok": obj_ok,
+                "baseline_layer_count": sb["layer_count"],
+                "plate_override_layer_count": sp["layer_count"],
+                "plate_override_print_sequence": sp["config_block"].get("print_sequence"),
                 "baseline_inner_walls": sb["inner_wall_segs"],
                 "object_override_inner_walls": so["inner_wall_segs"],
             }
         else:
             scope_check = {
                 "ok": False,
-                "error": mo_base.get("error") or mo_obj.get("error"),
+                "skipped": False,
+                "tested_scopes": ["project", "plate", "object"],
+                "error": mo_base.get("error") or mo_plate.get("error") or mo_obj.get("error"),
             }
 
     return {
@@ -521,32 +576,102 @@ def run_tier2_gcode_effects(
     }
 
 
-def _unpack_s3d_v5(buf):
-    """Unpack slice_stream.pack_slice_3d binary header & sample segment fields for fidelity checks."""
-    hdr = struct.unpack_from("<4sIIIIIIfff", buf, 0)
-    magic, version, n_layers, n_segs, n_feats, n_fils, flags, min_x, min_y, max_z = hdr
-    assert magic == b"S3D5", "unexpected magic %r" % (magic,)
-    off = 40
-    # layer table: n_layers * (offset:I, count:I, z:f, h:f) = 16 bytes each
-    off += n_layers * 16
-    # segs: n_segs * 24 bytes (<hhhhhhBBBBBBH -> wait, let's check exact stride from remainder)
-    # Instead of coupling to byte layout, read via build_slice_layer_3d_payload JSON + header counts!
+def _unpack_s3d_payload(buf):
+    """Unpack and validate `slice_stream.pack_slice_3d()` binary payload framing and segment records."""
+    if not isinstance(buf, (bytes, bytearray, memoryview)) or len(buf) < 8:
+        raise ValueError("s3d buffer too short (%d bytes)" % (len(buf) if buf is not None else 0))
+    hdr_len = struct.unpack_from("<I", buf, 0)[0]
+    if hdr_len < 2 or 4 + hdr_len > len(buf):
+        raise ValueError("invalid s3d header length %d for buffer size %d" % (hdr_len, len(buf)))
+    hdr = json.loads(bytes(buf[4:4 + hdr_len]).decode("utf-8"))
+    seg_total = int(hdr.get("seg_total") or 0)
+    seam_total = int(hdr.get("seam_total") or 0)
+    layers = hdr.get("layers") or []
+    is_i16 = hdr.get("coords_fmt") == "i16_001"
+    coord_stride = 8 if is_i16 else 16
+    off_coords = 4 + hdr_len
+    off_attrs = off_coords + seg_total * coord_stride
+    off_dims = off_attrs + seg_total * 4
+    off_env = off_dims + seg_total * 4
+    off_seams = off_env + seg_total * 4
+    expected_len = off_seams + seam_total * 16
+    if len(buf) != expected_len:
+        raise ValueError("s3d byte length mismatch: got %d, expected %d" % (len(buf), expected_len))
+
+    scarf_segs = 0
+    zoff_segs = 0
+    invalid_dims = 0
+    unpack_dims = struct.Struct("<HH").unpack_from
+    for i in range(seg_total):
+        w_code, h_code = unpack_dims(buf, off_dims + i * 4)
+        if (w_code & 0x3FFF) == 0 or (h_code & 0xFF) == 0:
+            invalid_dims += 1
+        if (w_code & 0x8000) != 0:
+            scarf_segs += 1
+        if ((h_code >> 8) & 0xFF) != 0:
+            zoff_segs += 1
+
     return {
-        "version": version,
-        "layers": n_layers,
-        "segs": n_segs,
-        "feats": n_feats,
-        "fils": n_fils,
-        "flags": flags,
-        "min_x": round(min_x, 3),
-        "min_y": round(min_y, 3),
-        "max_z": round(max_z, 3),
+        "header": hdr,
+        "layers": len(layers),
+        "seg_total": seg_total,
+        "seam_total": seam_total,
+        "scarf_segs": scarf_segs,
+        "zoff_segs": zoff_segs,
+        "invalid_dims": invalid_dims,
+        "bytes": len(buf),
+    }
+
+
+def _unpack_layer_3d_payload(buf):
+    """Unpack `slice_stream.build_slice_layer_3d_payload()` binary bytes into decoded segments."""
+    if not isinstance(buf, (bytes, bytearray, memoryview)) or len(buf) < 8:
+        raise ValueError("layer 3d payload missing or too short")
+    hdr_len = struct.unpack_from("<I", buf, 0)[0]
+    if hdr_len < 2 or 4 + hdr_len > len(buf):
+        raise ValueError("invalid layer 3d header length %d for buffer size %d" % (hdr_len, len(buf)))
+    hdr = json.loads(bytes(buf[4:4 + hdr_len]).decode("utf-8"))
+    cnt = int(hdr.get("count") or 0)
+    off_coords = 4 + hdr_len
+    off_attrs = off_coords + cnt * 16
+    off_dims = off_attrs + cnt * 4
+    off_env = off_dims + cnt * 4
+    expected_len = off_env + cnt * 4
+    if len(buf) != expected_len:
+        raise ValueError("layer 3d byte length mismatch: got %d, expected %d" % (len(buf), expected_len))
+
+    z_lay = float(hdr.get("z") or 0.2)
+    coords = []
+    ztops = []
+    widths = []
+    invalid_dims = 0
+    unpack_f4 = struct.Struct("<ffff").unpack_from
+    unpack_u2u2 = struct.Struct("<HH").unpack_from
+    for i in range(cnt):
+        x0, y0, x1, y1 = unpack_f4(buf, off_coords + i * 16)
+        w_code, h_code = unpack_u2u2(buf, off_dims + i * 4)
+        w_raw = w_code & 0x3FFF
+        h_raw = h_code & 0xFF
+        if w_raw == 0 or h_raw == 0:
+            invalid_dims += 1
+        z_off = ((h_code >> 8) & 0xFF) / 200.0
+        coords.extend([x0, y0, x1, y1])
+        ztops.append(z_lay - z_off)
+        widths.append(w_raw / 100.0)
+
+    return {
+        "header": hdr,
+        "count": cnt,
+        "coords": coords,
+        "ztops": ztops,
+        "widths": widths,
+        "invalid_dims": invalid_dims,
         "bytes": len(buf),
     }
 
 
 def run_tier3_buffer_fidelity(tier2_out, *, repo_root=None):
-    """Tier 3: Headless slice_stream s3d_v5 packing + Node bead_geometry.js fidelity checks."""
+    """Tier 3: Headless slice_stream s3d_v5_i16 binary unpacking + Node bead_geometry.js fidelity checks."""
     root = repo_root or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     items = [r for r in (tier2_out.get("results") or []) if r.get("path") and os.path.isfile(r["path"])]
     if not items:
@@ -560,25 +685,58 @@ def run_tier3_buffer_fidelity(tier2_out, *, repo_root=None):
         parsed = contracts.extract_gcode_signals(r["path"])["parsed"]
         packed = slice_stream.pack_slice_3d(parsed)
         s3d_bytes = packed[0] if isinstance(packed, tuple) else packed
-        if not s3d_bytes or len(s3d_bytes) < 40:
+        ranges = packed[1] if isinstance(packed, tuple) and len(packed) > 1 else None
+        if not s3d_bytes or len(s3d_bytes) < 8:
             errs.append("empty_s3d_buffer")
             per_item[cid] = {"id": cid, "ok": False, "errors": errs}
             continue
+        s3d_info = None
+        try:
+            s3d_info = _unpack_s3d_payload(s3d_bytes)
+            if s3d_info["layers"] <= 0:
+                errs.append("empty_s3d_layers")
+            if s3d_info["seg_total"] <= 0:
+                errs.append("empty_s3d_segments")
+            if s3d_info["invalid_dims"] > 0:
+                errs.append("invalid_s3d_dims=%d" % s3d_info["invalid_dims"])
+        except Exception as exc:
+            errs.append("s3d_unpack_failed:%s" % exc)
+
         meta = slice_stream.build_slice_meta(parsed)
-        if not meta.get("layers"):
+        if not meta or not meta.get("layers"):
             errs.append("empty_slice_meta_layers")
 
-        # Inspect middle layer 3D payloads directly (exact JSON/binary sent to Three.js)
+        # Unpack the ACTUAL binary single-layer 3D payload sent to Three.js (never treat bytes as dict!)
         layers_map = parsed.get("layers") or {}
         lnums = sorted(layers_map.keys())
         mid_lnum = lnums[len(lnums) // 2] if lnums else 1
-        lay_payload = slice_stream.build_slice_layer_3d_payload(parsed, mid_lnum)
-        segs_raw = (lay_payload.get("segs") or []) if isinstance(lay_payload, dict) else []
-        if not segs_raw and len(lnums) > 1:
-            lay_payload = slice_stream.build_slice_layer_3d_payload(parsed, lnums[0])
-            segs_raw = (lay_payload.get("segs") or []) if isinstance(lay_payload, dict) else []
+        lay_payload = slice_stream.build_slice_layer_3d_payload(parsed, mid_lnum, ranges=ranges)
+        lay_info = None
+        if lay_payload is not None:
+            try:
+                lay_info = _unpack_layer_3d_payload(lay_payload)
+            except Exception as exc:
+                errs.append("layer_3d_unpack_failed:%s" % exc)
+        if (lay_info is None or lay_info["count"] == 0) and len(lnums) > 1:
+            for cand_ln in lnums:
+                alt_payload = slice_stream.build_slice_layer_3d_payload(parsed, cand_ln, ranges=ranges)
+                if alt_payload is None:
+                    continue
+                try:
+                    alt_info = _unpack_layer_3d_payload(alt_payload)
+                except Exception as exc:
+                    errs.append("layer_3d_unpack_failed:%s" % exc)
+                    break
+                if alt_info["count"] > 0:
+                    lay_info = alt_info
+                    mid_lnum = cand_ln
+                    break
+        if lay_info is None or lay_info["count"] <= 0:
+            errs.append("empty_layer_3d_payload")
+        elif lay_info["invalid_dims"] > 0:
+            errs.append("invalid_layer_3d_dims=%d" % lay_info["invalid_dims"])
 
-        # Verify non-planar Z moves survive slice_stream._simplify_layer_segs()!
+        # Verify non-planar Z moves survive BOTH slice_stream._simplify_layer_segs() AND packed s3d_bytes!
         if r.get("nonplanar_segs", 0) > 0:
             kept_np = 0
             for ln in lnums:
@@ -586,26 +744,30 @@ def run_tier3_buffer_fidelity(tier2_out, *, repo_root=None):
                 kept_np += sum(1 for s in simp if abs(float(s[9])) > 1e-4)
             if kept_np == 0:
                 errs.append("nonplanar_z_flattened_by_simplifier")
+            if s3d_info is not None and (s3d_info["scarf_segs"] + s3d_info["zoff_segs"]) == 0:
+                errs.append("nonplanar_z_missing_from_s3d_bytes")
 
         # Verify unknown features didn't silently vanish
         if r.get("unknown_features"):
             errs.append("unmapped_features:%s" % ",".join(sorted(r["unknown_features"].keys())))
 
-        # Prepare flat segment coords & Z tops for headless Node bead_geometry.js check
-        coords = []
-        ztops = []
-        lay_obj = layers_map.get(mid_lnum) or {}
-        lay_segs = lay_obj.get("segs") or []
-        for s in lay_segs[:600]:
-            coords.extend([float(s[0]), float(s[1]), float(s[2]), float(s[3])])
-            ztops.append(float(s[13]) if len(s) > 13 else float(lay_obj.get("z") or 0.2))
-        bead_cases.append({"id": cid, "coords": coords, "ztops": ztops})
+        # Feed decoded binary layer-3D coords/ztops/widths directly into headless Node bead_geometry.js check
+        max_sample = 600
+        if lay_info is not None and lay_info["count"] > 0:
+            n_samp = min(max_sample, lay_info["count"])
+            coords = lay_info["coords"][:n_samp * 4]
+            ztops = lay_info["ztops"][:n_samp]
+            widths = lay_info["widths"][:n_samp]
+        else:
+            coords, ztops, widths = [], [], []
+        bead_cases.append({"id": cid, "coords": coords, "ztops": ztops, "widths": widths})
         per_item[cid] = {
             "id": cid,
             "ok": len(errs) == 0,
             "s3d_bytes": len(s3d_bytes),
+            "s3d_segments": s3d_info["seg_total"] if s3d_info else 0,
             "layer_count": len(lnums),
-            "mid_layer_segs": len(lay_segs),
+            "mid_layer_segs": lay_info["count"] if lay_info else 0,
             "errors": errs,
         }
 
@@ -632,6 +794,7 @@ def run_tier3_buffer_fidelity(tier2_out, *, repo_root=None):
                     continue
                 rec["bead_segments"] = nr.get("segments")
                 rec["bead_miters"] = nr.get("miter_values")
+                rec["bead_weld_rate"] = nr.get("weld_rate")
                 if not nr.get("ok"):
                     rec["ok"] = False
                     rec["errors"].extend(nr.get("errors") or ["bead_geometry_failed"])
@@ -707,6 +870,44 @@ def _pick_free_port():
         return s.getsockname()[1]
 
 
+def _extract_heater_targets(st):
+    """Extract (nozzle_target, bed_target) from PrinterManager.get_status() (nested or flat)."""
+    if not isinstance(st, dict):
+        return (None, None)
+    temps = st.get("temperatures") if isinstance(st.get("temperatures"), dict) else {}
+    noz = st.get("nozzle_target")
+    if noz is None:
+        noz = temps.get("nozzle_target")
+    bed = st.get("bed_target")
+    if bed is None:
+        bed = temps.get("bed_target")
+    return (noz, bed)
+
+
+def _heaters_confirmed_off(st):
+    """Return True iff every reported heater target in status telemetry is 0°C."""
+    noz, bed = _extract_heater_targets(st)
+    temps = st.get("temperatures") if isinstance(st, dict) and isinstance(st.get("temperatures"), dict) else {}
+    noz_r = temps.get("nozzle_right_target")
+    for val in (noz, bed, noz_r):
+        if val is None:
+            continue
+        try:
+            if float(val) != 0.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _is_printer_busy(st):
+    """Return (is_busy, gcode_state_upper) checking both explicit `busy` flag and active gcode states."""
+    if not isinstance(st, dict):
+        return (False, "")
+    gs = str(st.get("state") or st.get("gcode_state") or "").upper()
+    return (bool(st.get("busy")) or gs in ("RUNNING", "PAUSE", "PREPARE")), gs
+
+
 def run_tier5_printer_delivery(
     engine,
     sliced_3mf_path,
@@ -717,6 +918,8 @@ def run_tier5_printer_delivery(
     allow_power_on=False,
     restore_power=False,
     cancel_timeout_s=90.0,
+    wake_timeout_s=90.0,
+    cool_timeout_s=25.0,
 ):
     """Tier 5: End-to-End printer delivery verification.
 
@@ -825,16 +1028,28 @@ def run_tier5_printer_delivery(
                 stop_res = pm.control_print(pr, "stop")
                 time.sleep(0.3)
                 final_snap = pm.get_status(pr, include_plug=False)
+                stop_ok = bool(stop_res.get("ok"))
+                heaters_off = _heaters_confirmed_off(final_snap)
+                noz_t, bed_t = _extract_heater_targets(final_snap)
                 return {
                     "tier": 5,
                     "mode": "ephemeral_virtual_lan",
                     "engine": engine["id"],
-                    "ok": bool(send_res.get("ok")) and accepted and int(st_snap.get("print_error") or 0) == 0,
+                    "ok": (
+                        bool(send_res.get("ok"))
+                        and accepted
+                        and int(st_snap.get("print_error") or 0) == 0
+                        and stop_ok
+                        and heaters_off
+                    ),
                     "accepted": accepted,
                     "print_error": int(st_snap.get("print_error") or 0),
                     "stage_reached": st_snap.get("state") or st_snap.get("gcode_state"),
                     "final_state": final_snap.get("state") or final_snap.get("gcode_state"),
-                    "stop_ok": bool(stop_res.get("ok")),
+                    "final_nozzle_target": noz_t,
+                    "final_bed_target": bed_t,
+                    "heaters_off": heaters_off,
+                    "stop_ok": stop_ok,
                     "elapsed_s": round(time.monotonic() - t0, 2),
                 }
             finally:
@@ -851,17 +1066,18 @@ def run_tier5_printer_delivery(
     transport = pr.get("transport") or ("lan" if pr.get("host") and not pr.get("gateway_url") else "gateway")
     expected_path = "lan_ftps_mqtt" if transport == "lan" else ("bambu_connect" if is_orca else "bambu_studio_gui")
 
-    # Safety check: never touch a busy printer!
+    # Safety check: never touch a busy printer! (checks BOTH `busy` flag and `gcode_state`/`state`)
     st0 = pm.get_status(pr, include_plug=True)
-    gstate0 = str(st0.get("state") or st0.get("gcode_state") or "").upper()
-    if gstate0 in ("RUNNING", "PAUSE", "PREPARE"):
+    is_busy0, gstate0 = _is_printer_busy(st0)
+    if is_busy0:
         return {
             "tier": 5,
             "ok": False,
             "aborted_busy": True,
             "printer_id": printer_id,
             "gcode_state": gstate0,
-            "error": "printer %s is currently %s — refusing to interrupt active print" % (printer_id, gstate0),
+            "busy": bool(st0.get("busy")),
+            "error": "printer %s is currently busy (%s) — refusing to interrupt active print" % (printer_id, gstate0 or "busy"),
         }
 
     # Dry-run mode for real hardware unless --hardware-live is explicitly passed
@@ -869,29 +1085,45 @@ def run_tier5_printer_delivery(
     effective_dry_run = (not hardware_live) and (not is_lan_loopback)
 
     powered_on_by_test = False
+    send_attempted = False
+    aborted_busy_after_wake = False
     t0 = time.monotonic()
-    if not st0.get("online"):
-        if not allow_power_on:
-            return {
-                "tier": 5,
-                "ok": False,
-                "printer_id": printer_id,
-                "error": "printer %s is offline (pass --allow-power-on to wake smart plug)" % printer_id,
-            }
-        pwr = pm.set_plug(pr, True)
-        if not pwr.get("ok"):
-            return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "failed to power on plug: %s" % pwr}
-        powered_on_by_test = True
-        wake_deadline = time.monotonic() + 90.0
-        while time.monotonic() < wake_deadline:
-            st0 = pm.get_status(pr, include_plug=True)
-            if st0.get("online"):
-                break
-            time.sleep(2.0)
-        if not st0.get("online"):
-            return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "printer did not come online after wake"}
 
     try:
+        if not st0.get("online"):
+            if not allow_power_on:
+                return {
+                    "tier": 5,
+                    "ok": False,
+                    "printer_id": printer_id,
+                    "error": "printer %s is offline (pass --allow-power-on to wake smart plug)" % printer_id,
+                }
+            pwr = pm.set_plug(pr, True)
+            if not pwr.get("ok"):
+                return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "failed to power on plug: %s" % pwr}
+            powered_on_by_test = True
+            wake_deadline = time.monotonic() + float(wake_timeout_s)
+            while time.monotonic() < wake_deadline:
+                st0 = pm.get_status(pr, include_plug=True)
+                if st0.get("online"):
+                    break
+                time.sleep(min(2.0, max(0.01, wake_deadline - time.monotonic())))
+            if not st0.get("online"):
+                return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "printer did not come online after wake"}
+            is_busy_w, gstate_w = _is_printer_busy(st0)
+            if is_busy_w:
+                aborted_busy_after_wake = True
+                return {
+                    "tier": 5,
+                    "ok": False,
+                    "aborted_busy": True,
+                    "printer_id": printer_id,
+                    "gcode_state": gstate_w,
+                    "busy": bool(st0.get("busy")),
+                    "error": "printer %s came online busy (%s) — refusing to interrupt active print" % (printer_id, gstate_w or "busy"),
+                }
+
+        send_attempted = True
         send_res = pm.send_print(
             pr,
             sliced_3mf_path,
@@ -931,7 +1163,7 @@ def run_tier5_printer_delivery(
                 accepted = True
                 stage_reached = gs or "ACTIVE"
                 break
-            time.sleep(1.0)
+            time.sleep(min(1.0, max(0.01, poll_deadline - time.monotonic())))
 
         cancel_t = round(time.monotonic() - t0, 2)
         stop_res = pm.control_print(pr, "stop")
@@ -939,35 +1171,41 @@ def run_tier5_printer_delivery(
         pm.set_nozzle_temp(pr, 0)
         pm.set_bed_temp(pr, 0)
         final_st = {}
-        cool_deadline = time.monotonic() + 25.0
-        while time.monotonic() < cool_deadline:
+        cool_deadline = time.monotonic() + float(cool_timeout_s)
+        while True:
             final_st = pm.get_status(pr, include_plug=False)
             gs_f = str(final_st.get("state") or final_st.get("gcode_state") or "").upper()
-            if gs_f in ("IDLE", "FAILED", "FINISH", "") and float(final_st.get("nozzle_target") or 0) <= 1.0 and float(final_st.get("bed_target") or 0) <= 1.0:
+            if gs_f in ("IDLE", "FAILED", "FINISH", "") and _heaters_confirmed_off(final_st):
                 break
-            time.sleep(1.0)
+            if time.monotonic() >= cool_deadline:
+                break
+            time.sleep(min(1.0, max(0.01, cool_deadline - time.monotonic())))
 
+        stop_ok = bool(stop_res.get("ok"))
+        heaters_off = _heaters_confirmed_off(final_st)
+        final_noz_t, final_bed_t = _extract_heater_targets(final_st)
         return {
             "tier": 5,
             "mode": "lan_live" if is_lan_loopback else "hardware_live_pre_extrusion_cancel",
             "printer_id": printer_id,
             "engine": engine["id"],
             "expected_path": expected_path,
-            "ok": bool(send_res.get("ok")) and accepted and print_err == 0,
+            "ok": bool(send_res.get("ok")) and accepted and print_err == 0 and stop_ok and heaters_off,
             "accepted": accepted,
             "stage_reached": stage_reached,
             "print_error": print_err,
             "cancel_sent_s": cancel_t,
-            "stop_ok": bool(stop_res.get("ok")),
+            "stop_ok": stop_ok,
+            "heaters_off": heaters_off,
             "final_state": final_st.get("state") or final_st.get("gcode_state"),
-            "final_nozzle_target": final_st.get("nozzle_target"),
-            "final_bed_target": final_st.get("bed_target"),
+            "final_nozzle_target": final_noz_t,
+            "final_bed_target": final_bed_t,
             "powered_on_by_test": powered_on_by_test,
             "elapsed_s": round(time.monotonic() - t0, 2),
         }
     finally:
         # Fail-safe thermal & stop cleanup even on unexpected exception
-        if not effective_dry_run:
+        if send_attempted and not effective_dry_run:
             try:
                 pm.control_print(pr, "stop")
             except Exception:
@@ -977,7 +1215,7 @@ def run_tier5_printer_delivery(
                 pm.set_bed_temp(pr, 0)
             except Exception:
                 pass
-        if powered_on_by_test and restore_power:
+        if powered_on_by_test and restore_power and not aborted_busy_after_wake:
             try:
                 pm.set_plug(pr, False)
             except Exception:

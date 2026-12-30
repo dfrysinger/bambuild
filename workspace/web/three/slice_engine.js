@@ -10,6 +10,12 @@ import {
   makeBeadGeometry,
   makeLeanBeadGeometry,
   makeJointCapGeometry,
+  _ROUND_MITER_SHOULDER_X,
+  _ROUND_MITER_HALF_SPAN_X,
+  _ROUND_MITER_TAN_CLAMP,
+  _ROUND_MITER_BOWTIE_HALF_GAP,
+  _MITER_MAX,
+  _MITER_I8_MAX,
   _MITER_OPEN_I8,
   _MITER_COS_LIMIT,
   _featHyBias,
@@ -19,15 +25,18 @@ import {
 // Single canonical GLSL cutaway, depth-handoff, and 3D brick-mask contract shared across
 // compact-bead (shell + interior), hiResPatch, topMesh, and topJointMesh shaders.
 export const SLICE_CUTAWAY_CONSTS = Object.freeze({
-  MITER_OPEN_THRESHOLD: '0.992',
-  MITER_UNPACK_SCALE: '1.608799',
+  MITER_OPEN_THRESHOLD: ((_MITER_OPEN_I8 - 1) / 127).toFixed(6),
+  MITER_UNPACK_SCALE: ((127 * _MITER_MAX) / _MITER_I8_MAX).toFixed(6),
+  ROUND_MITER_SHOULDER_X: _ROUND_MITER_SHOULDER_X.toFixed(6),
+  ROUND_MITER_HALF_SPAN_X: _ROUND_MITER_HALF_SPAN_X.toFixed(6),
+  ROUND_MITER_TAN_CLAMP: _ROUND_MITER_TAN_CLAMP.toFixed(6),
   CUT_OPEN_EPS: '0.020',
   CUT_WELD_WIDTH_FACTOR: '0.50',
   CUT_WELD_EPS: '0.025',
   CUT_TRIM_MAX_T: '0.995',
   WELD_OV_FINE: '0.004',
   WELD_OV_COARSE: '0.010',
-  BOWTIE_HALF_GAP: '0.0005',
+  BOWTIE_HALF_GAP: _ROUND_MITER_BOWTIE_HALF_GAP.toFixed(6),
   JOINT_CUT_EPS: '0.005',
   CUT_NEAR_PAD: 0.65,
 });
@@ -87,11 +96,11 @@ bool _bamEvalBeadCutaway(
   }
   return false;
 }
-void _bamClampMiterBowtie(inout float x0, inout float x1) {
+void _bamClampMiterBowtie(inout float x0, inout float x1, float xEnd0, float xEnd1) {
   if (x0 > x1) {
     float xm = 0.5 * (x0 + x1);
-    x0 = xm - ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
-    x1 = xm + ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP};
+    x0 = max(xEnd0, xm - ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP});
+    x1 = min(xEnd1, xm + ${SLICE_CUTAWAY_CONSTS.BOWTIE_HALF_GAP});
   }
 }
 void _bamEvalRoundMiter(
@@ -106,7 +115,7 @@ void _bamEvalRoundMiter(
   float a = isStart ? a0 : a1;
   bool isCut = isStart ? cut0 : cut1;
   bool isOpen = isStart ? open0 : open1;
-  float k = clamp((abs(posX) - 0.30) / 0.20, 0.0, 1.0);
+  float k = clamp((abs(posX) - ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_SHOULDER_X}) / ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_HALF_SPAN_X}, 0.0, 1.0);
   float xEnd = isStart ? xEnd0 : xEnd1;
   float outPush = endSign * a * lz;
   outNormX = 0.0;
@@ -128,12 +137,12 @@ void _bamEvalRoundMiter(
       outLz += -sZ * weldOv * sp;
     }
   } else {
-    // Inner side of turn (or straight/cut/open end): exact welded inner miter with bowtie protection
-    float m0 = tan(clamp(a0, -1.44, 1.44));
-    float m1 = tan(clamp(a1, -1.44, 1.44));
-    float x0 = xEnd0 + m0 * lz;
-    float x1 = xEnd1 + m1 * lz;
-    _bamClampMiterBowtie(x0, x1);
+    // Inner side of turn (or straight/cut/open end): exact welded inner miter with S-curve & bowtie protection
+    float m0 = (cut0 || open0) ? 0.0 : tan(clamp(a0, -${SLICE_CUTAWAY_CONSTS.ROUND_MITER_TAN_CLAMP}, ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_TAN_CLAMP}));
+    float m1 = (cut1 || open1) ? 0.0 : tan(clamp(a1, -${SLICE_CUTAWAY_CONSTS.ROUND_MITER_TAN_CLAMP}, ${SLICE_CUTAWAY_CONSTS.ROUND_MITER_TAN_CLAMP}));
+    float x0 = clamp(xEnd0 + m0 * lz, xEnd0, xEnd1);
+    float x1 = clamp(xEnd1 + m1 * lz, xEnd0, xEnd1);
+    _bamClampMiterBowtie(x0, x1, xEnd0, xEnd1);
     float ov = (!isCut && !isOpen && k > 0.99) ? (endSign * weldOv) : 0.0;
     outLx = (isStart ? x0 : x1) + ov;
     outLz = lz;
@@ -271,6 +280,7 @@ export const sliceEngineMethods = {
       s.seamMesh.dispose?.();
     }
     if (s.topSeamMesh) {
+      s.topSeamMesh.geometry?.dispose();
       s.topSeamMesh.material?.dispose();
       s.topSeamMesh.dispose?.();
     }
@@ -548,7 +558,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v34' : (isInterior ? 'compact-bead-int-v34' : 'compact-bead-shell-v34'));
+      mat.customProgramCacheKey = () => (isPatch ? 'compact-bead-patch-v35' : (isInterior ? 'compact-bead-int-v35' : 'compact-bead-shell-v35'));
       return mat;
     };
 
@@ -855,7 +865,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v6';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v7';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);

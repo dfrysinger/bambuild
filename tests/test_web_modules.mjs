@@ -418,6 +418,80 @@ import {
     assert.deepEqual(uniqueX(fullGeo), [-0.5, -0.433, -0.367, -0.3, 0.3, 0.367, 0.433, 0.5]);
     assert.deepEqual(uniqueX(leanGeo), [-0.5, -0.4, -0.3, 0.3, 0.4, 0.5]);
     assert(leanGeo.attributes.aCapX.count === leanGeo.attributes.position.count);
+
+    // 3f. Short-segment S-curve bowtie non-inversion (M10 / P1-8)
+    // Previously with segLen=0.20, segW=0.42, a0=-pi/4, a1=-pi/4:
+    //   posZ=+0.5 gave outLx(+0.30) = -0.11 < -0.10 = outLx(-0.30) (bowtie inversion!).
+    for (const a of [-Math.PI / 4, Math.PI / 4, -Math.PI / 3, Math.PI / 3]) {
+      const sLen = 0.20;
+      const sW = 0.42;
+      const xE0 = -0.5 * sLen;
+      const xE1 = 0.5 * sLen;
+      for (const posZ of [-0.5, 0.5]) {
+        const nz = posZ > 0 ? 1.0 : -1.0;
+        const pStart = evalRoundMiterLocal({ posX: -0.30, posZ, normZ: nz, xEnd0: xE0, xEnd1: xE1, segW: sW, a0: a, a1: a });
+        const pEnd = evalRoundMiterLocal({ posX: 0.30, posZ, normZ: nz, xEnd0: xE0, xEnd1: xE1, segW: sW, a0: a, a1: a });
+        assert(
+          pEnd.lx >= pStart.lx - 1e-9,
+          `S-curve bowtie inversion for a=${a}, posZ=${posZ}: outLx(+0.30)=${pEnd.lx} < outLx(-0.30)=${pStart.lx}`,
+        );
+        // Full axial ring monotonicity from -0.50 -> -0.30 -> +0.30 -> +0.50
+        const rings = [-0.50, -0.40, -0.30, 0.30, 0.40, 0.50].map((px) =>
+          evalRoundMiterLocal({ posX: px, posZ, normZ: nz, xEnd0: xE0, xEnd1: xE1, segW: sW, a0: a, a1: a }).lx
+        );
+        for (let ri = 1; ri < rings.length; ri++) {
+          assert(
+            rings[ri] >= rings[ri - 1] - 1e-9,
+            `Axial ring inversion at idx=${ri} for a=${a}, posZ=${posZ}: ${rings.join(', ')}`,
+          );
+        }
+      }
+    }
+
+    // 3g. Split-SSOT shader constants & topSeamMesh.geometry VRAM disposal guard (P1-8)
+    const sliceEngineSrc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web/three/slice_engine.js'),
+      'utf8',
+    );
+    for (const sym of [
+      '_ROUND_MITER_SHOULDER_X',
+      '_ROUND_MITER_HALF_SPAN_X',
+      '_ROUND_MITER_TAN_CLAMP',
+      '_ROUND_MITER_BOWTIE_HALF_GAP',
+      '_MITER_MAX',
+      '_MITER_I8_MAX',
+      '_MITER_OPEN_I8',
+    ]) {
+      assert.match(
+        sliceEngineSrc,
+        new RegExp(`import\\s*\\{[\\s\\S]*?\\b${sym}\\b[\\s\\S]*?\\}\\s*from\\s*'\\./bead_geometry\\.js'`),
+        `slice_engine.js must import ${sym} from ./bead_geometry.js`,
+      );
+    }
+    assert.doesNotMatch(
+      sliceEngineSrc,
+      /abs\(posX\)\s*-\s*0\.30\s*\)\s*\/\s*0\.20/,
+      'slice_engine.js GLSL must interpolate shoulder/half-span constants, not hardcode 0.30 / 0.20',
+    );
+    assert.doesNotMatch(
+      sliceEngineSrc,
+      /MITER_UNPACK_SCALE:\s*'1\.608799'/,
+      'slice_engine.js must derive MITER_UNPACK_SCALE from imported _MITER_MAX/_MITER_I8_MAX',
+    );
+    assert.doesNotMatch(
+      sliceEngineSrc,
+      /MITER_OPEN_THRESHOLD:\s*'0\.992'/,
+      'slice_engine.js must derive MITER_OPEN_THRESHOLD from imported _MITER_OPEN_I8',
+    );
+    const dispIdx = sliceEngineSrc.indexOf('_disposeSlice3DMeshes()');
+    const clearIdx = sliceEngineSrc.indexOf('clearSlice3D(', dispIdx);
+    assert(dispIdx > 0 && clearIdx > dispIdx);
+    const dispBlock = sliceEngineSrc.slice(dispIdx, clearIdx);
+    assert.match(
+      dispBlock,
+      /if\s*\(s\.topSeamMesh\)\s*\{[\s\S]*?s\.topSeamMesh\.geometry\?\.dispose\(\);[\s\S]*?s\.topSeamMesh\.material\?\.dispose\(\);/,
+      '_disposeSlice3DMeshes must dispose both topSeamMesh.geometry and topSeamMesh.material',
+    );
   }
 }
 

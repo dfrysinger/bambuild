@@ -37,6 +37,8 @@ export function pointToSegDistSq2D(px, py, x0, y0, x1, y1) {
 // Y height [-0.5..0.5], Z width [-0.5..0.5].
 export const _ROUND_MITER_SHOULDER_X = 0.30;
 export const _ROUND_MITER_HALF_SPAN_X = 0.20;
+export const _ROUND_MITER_TAN_CLAMP = 1.44;
+export const _ROUND_MITER_BOWTIE_HALF_GAP = 0.0005;
 
 export function makeBeadGeometry(THREE) {
   const pos = [];
@@ -272,14 +274,14 @@ export function evalRoundMiterLocal({
       normZ: cp * normZ,
     };
   }
-  const m0 = Math.tan(Math.max(-1.44, Math.min(1.44, a0)));
-  const m1 = Math.tan(Math.max(-1.44, Math.min(1.44, a1)));
-  let x0 = xEnd0 + m0 * lz;
-  let x1 = xEnd1 + m1 * lz;
+  const m0 = (cut0 || open0) ? 0 : Math.tan(Math.max(-_ROUND_MITER_TAN_CLAMP, Math.min(_ROUND_MITER_TAN_CLAMP, a0)));
+  const m1 = (cut1 || open1) ? 0 : Math.tan(Math.max(-_ROUND_MITER_TAN_CLAMP, Math.min(_ROUND_MITER_TAN_CLAMP, a1)));
+  let x0 = Math.max(xEnd0, Math.min(xEnd1, xEnd0 + m0 * lz));
+  let x1 = Math.max(xEnd0, Math.min(xEnd1, xEnd1 + m1 * lz));
   if (x0 > x1) {
     const xm = 0.5 * (x0 + x1);
-    x0 = xm - 0.0005;
-    x1 = xm + 0.0005;
+    x0 = Math.max(xEnd0, xm - _ROUND_MITER_BOWTIE_HALF_GAP);
+    x1 = Math.min(xEnd1, xm + _ROUND_MITER_BOWTIE_HALF_GAP);
   }
   const ov = (!isCut && !isOpen && k > 0.99) ? (endSign * weldOv) : 0;
   return {
