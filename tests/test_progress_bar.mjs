@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createTimeoutProgress, createProgressBarManager } from '../workspace/web/progress_bar.js';
 
-// 1. Single-step linear fill to timeout T (e.g., Printer Boot 100s)
+// 1. Single-step curve: linear through 75%, proportional 25% asymptotic tail, capped at 95% while running
 {
   let t = 0;
   const ctrl = createTimeoutProgress({
@@ -10,19 +10,44 @@ import { createTimeoutProgress, createProgressBarManager } from '../workspace/we
     nowFn: () => t,
   });
   let prev = ctrl.getProgress();
+  let p50 = 0;
+  let p75 = 0;
   for (let i = 1; i <= 90; i++) {
     t = i * 1000;
     const p = ctrl.tick(t);
     assert(p > prev, `Progress must strictly increase at ${i}s: ${p} <= ${prev}`);
+    if (i === 50) p50 = p;
+    if (i === 75) p75 = p;
     prev = p;
   }
-  // At 50s of 100s, should be ~0.50; at 90s of 100s, should be ~0.90
-  assert(Math.abs(prev - 0.90) < 0.02, `Expected ~0.90 at 90/100s, got ${prev}`);
+  // Linear phase through 75% of budget (tailFloor = 25% = 25s kicks in after 75s)
+  assert(Math.abs(p50 - 0.505) < 0.01, `Expected ~0.505 at 50/100s, got ${p50}`);
+  assert(Math.abs(p75 - 0.758) < 0.01, `Expected ~0.758 at 75/100s, got ${p75}`);
+  // Asymptotic tail at 90s: rem clamped to 25s so progress eases smoothly to ~0.869 (< 0.90)
+  assert(Math.abs(prev - 0.8686) < 0.005, `Expected ~0.8686 at 90/100s, got ${prev}`);
 
-  // Even past timeout before server error arrives, still gently moves forward without stalling
+  // Past timeout before completion/error arrives: still advances monotonically below the 95% cap
   t = 105_000;
   const pLate = ctrl.tick(t);
-  assert(pLate > prev && pLate < 1.0, `Expected gentle monotonic tail, got ${pLate}`);
+  assert(pLate > prev && pLate < 0.95, `Expected gentle monotonic tail below 0.95 cap, got ${pLate}`);
+
+  // Far past timeout: caps strictly at 0.95 while running (never freezes at 99% or hits 1.0 early)
+  let pCap = pLate;
+  for (let i = 106; i <= 250; i++) {
+    t = i * 1000;
+    const p = ctrl.tick(t);
+    assert(p >= pCap && p <= 0.95, `Progress must stay monotonic and <=0.95 at ${i}s, got ${p}`);
+    pCap = p;
+  }
+  assert.equal(pCap, 0.95, `Expected running asymptote cap at 0.95, got ${pCap}`);
+  assert.equal(ctrl.getStatus(), 'running');
+
+  // Completing from the 95% cap smoothly animates to 1.0
+  ctrl.completeAll(t);
+  assert.equal(ctrl.getStatus(), 'completing');
+  const pFinish = ctrl.tick(t + 400);
+  assert.equal(pFinish, 1.0);
+  assert.equal(ctrl.getStatus(), 'done');
 }
 
 // 2. Multi-step [100s, 50s]: NO jump on Step 1 completion, smooth speedup on Step 2
@@ -78,6 +103,52 @@ import { createTimeoutProgress, createProgressBarManager } from '../workspace/we
   mgr.bind('slice:pl_16', pillFill, pillPct); // duplicate bind
   assert.equal(pillPct.textContent, cardPct.textContent, 'Switching views must show the exact same progress %');
   assert(parseInt(pillPct.textContent, 10) >= 69, `Progress must never jump backward, got ${pillPct.textContent}`);
+}
+
+// 4. Step timeout clamping, initialElapsedMs caps, 4s budget floor, and setActiveStep zero-jump
+{
+  let t = 0;
+  // Sub-250ms step timeout clamps up to 250ms; remainingBudgetMs enforces 4000ms floor
+  const tiny = createTimeoutProgress({
+    steps: [{ id: 'fast', timeoutMs: 50 }],
+    nowFn: () => t,
+  });
+  assert.equal(tiny.getRemainingBudgetMs(), 4000, 'Short step budget must floor at 4000ms');
+
+  // Empty/invalid steps list falls back to a default 30_000ms wait step
+  const fallback = createTimeoutProgress({ steps: [{ id: 'bad', timeoutMs: 0 }], nowFn: () => t });
+  assert.equal(fallback.getRemainingBudgetMs(), 30_000, 'Invalid steps must fall back to 30000ms');
+
+  // initialElapsedMs clamps initial progress into [0, 0.96]
+  const over = createTimeoutProgress({
+    steps: [{ id: 's', timeoutMs: 100_000 }],
+    initialElapsedMs: 250_000,
+    nowFn: () => t,
+  });
+  assert.equal(over.getProgress(), 0.96, 'Oversized initialElapsedMs must clamp to 0.96');
+  const under = createTimeoutProgress({
+    steps: [{ id: 's', timeoutMs: 100_000 }],
+    initialElapsedMs: -5_000,
+    nowFn: () => t,
+  });
+  assert.equal(under.getProgress(), 0, 'Negative initialElapsedMs must clamp to 0');
+
+  // setActiveStep skips prior steps without jumping progress and shrinks remaining budget
+  const multi = createTimeoutProgress({
+    steps: [
+      { id: 'slicing', timeoutMs: 300_000 },
+      { id: 'parsing', timeoutMs: 45_000 },
+      { id: 'load_3d', timeoutMs: 60_000 },
+    ],
+    nowFn: () => t,
+  });
+  t = 30_000;
+  const pBefore = multi.tick(t);
+  const remBefore = multi.getRemainingBudgetMs();
+  multi.setActiveStep('parsing', t);
+  assert.equal(multi.getProgress(), pBefore, 'setActiveStep must not jump progress');
+  assert(multi.getRemainingBudgetMs() < remBefore, 'setActiveStep must drop completed step from remaining budget');
+  assert.equal(multi.getRemainingBudgetMs(), 105_000);
 }
 
 console.log('PROGRESS_BAR_TESTS_PASS');

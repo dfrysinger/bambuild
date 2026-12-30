@@ -663,6 +663,7 @@ class TestOcrUiRobustness(unittest.TestCase):
     def test_real_vision_ocr_multilingual_studio_tabs_and_device_control(self):
         # Sweeps all script families supported by the host macOS Vision framework across BOTH narrow
         # (1280x800) and desktop (1920x964) window widths — CI-portable on GitHub Actions `macos-latest`.
+        non_latin_tested = []
         for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
             cat = i18n.Catalog("Bambu Studio", lang, strings)
             if not cat.vision_info.get("supported"):
@@ -672,6 +673,8 @@ class TestOcrUiRobustness(unittest.TestCase):
                 continue
             if script != "latin" and not _vision_script_installed(cat.text("Device"), cat.vision_languages, script):
                 continue
+            if script != "latin":
+                non_latin_tested.append(lang)
             for win_w, win_h in ((1280, 800), (1920, 964)):
                 with self.subTest(lang=lang, win=(win_w, win_h)):
                     im = Image.new("RGB", (win_w, win_h), (36, 38, 42))
@@ -709,6 +712,12 @@ class TestOcrUiRobustness(unittest.TestCase):
                     self.assertIsNotNone(lamp)
                     self.assertAlmostEqual(lamp["x"], float(ctl_x0 + 105), delta=14.0)
 
+        self.assertGreaterEqual(
+            len(non_latin_tested),
+            3,
+            f"Expected >=3 non-Latin locales to execute under macOS Vision OCR, got {non_latin_tested}",
+        )
+
         # Verify real Chinese Bambu Studio icon-glued tab tokens (no space between icon glyph & CJK text)
         cat_zh = i18n.Catalog("Bambu Studio", "zh_CN", _CI_LOCALE_MATRIX["zh_CN"][1])
         im_zh = Image.new("RGB", (1920, 100), (26, 28, 32))
@@ -728,6 +737,7 @@ class TestOcrUiRobustness(unittest.TestCase):
     def test_real_vision_ocr_multilingual_send_modals_across_languages(self):
         # Sweeps all script families supported by the host macOS Vision framework across BOTH narrow
         # (1280x800) and desktop (1920x964) window sizes — CI-portable on GitHub Actions `macos-latest`.
+        non_latin_tested = []
         for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
             cat = i18n.Catalog("Bambu Connect", lang, dict(strings, **{
                 "Auto Bed Leveling": strings["Bed leveling"],
@@ -739,6 +749,8 @@ class TestOcrUiRobustness(unittest.TestCase):
                 continue
             if script != "latin" and not _vision_script_installed(strings["Send to print"], cat.vision_languages, script):
                 continue
+            if script != "latin":
+                non_latin_tested.append(lang)
             for win_size, tl_on, bl_on in (((1280, 800), True, False), ((1920, 964), False, True)):
                 with self.subTest(lang=lang, win_size=win_size):
                     im, _ = _render_connect_send_modal(
@@ -762,6 +774,12 @@ class TestOcrUiRobustness(unittest.TestCase):
                     self.assertEqual(st["bed_leveling"], "on" if bl_on else "off")
                     self.assertIsNotNone(st["cancel_xy"])
                     self.assertIsNotNone(st["send_xy"])
+
+        self.assertGreaterEqual(
+            len(non_latin_tested),
+            3,
+            f"Expected >=3 non-Latin locales to execute under macOS Vision OCR, got {non_latin_tested}",
+        )
 
 
 if __name__ == "__main__":

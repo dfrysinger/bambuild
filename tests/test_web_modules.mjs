@@ -2419,6 +2419,104 @@ import {
   nav.request({ projectId: 'proj_C', world: 'assembly' });
   assert.equal(asmSlow.signal.aborted, true, 'nav.request() to a new project must abort in-flight assembly load on frame 1');
   assert.equal(nav.isCurrentLoad(asmSlow.gen), false, 'nav.request() must immediately invalidate superseded loadGen');
+
+  // Stale-token settlement fence (M6): token !== desired.token MUST return { action: 'ignored' }
+  // and MUST NOT mutate committed, clear desired, or emit target changes.
+  {
+    const { isNewerServerSnapshot } = await import('../workspace/web/shared/nav_store.js');
+    const staleEvents = [];
+    const navFence = createNavStore({
+      onTargetChanged: (prev, next) => staleEvents.push({ prev, next }),
+    });
+    const stInit = {
+      server_boot_id: 'boot-1', state_rev: 10,
+      nav: { world: 'print', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+    };
+    navFence.commitServerState(stInit);
+
+    // Request B then coalesce C; settling B advances desired.token to disp.token (rendering rB.token stale)
+    const rB = navFence.request({ projectId: 'proj_B', world: 'assembly' });
+    navFence.request({ projectId: 'proj_C', world: 'assembly' });
+    const stRespB = {
+      server_boot_id: 'boot-1', state_rev: 11,
+      nav: { world: 'assembly', project_id: 'proj_B', plate_id: 'pl_B1', plate_view: '3d_model' },
+    };
+    const disp = navFence.settleRequest(rB.token, { ok: true, state: stRespB });
+    assert.equal(disp.action, 'dispatch_queued');
+    assert.notEqual(disp.token, rB.token);
+
+    const eventsBeforeStale = staleEvents.length;
+    const committedBeforeStale = { ...navFence.getCommitted() };
+    const desiredBeforeStale = navFence.getDesired();
+
+    // Late duplicate success, late error, and bogus token MUST all be ignored without side effects
+    for (const staleCall of [
+      () => navFence.settleRequest(rB.token, { ok: true, state: stRespB }),
+      () => navFence.settleRequest(rB.token, { ok: false, error: new Error('late-timeout') }),
+      () => navFence.settleRequest(disp.token + 99, { ok: true, state: stRespB }),
+    ]) {
+      const res = staleCall();
+      assert.deepEqual(res, { action: 'ignored' });
+      assert.equal(navFence.isPending(), true, 'Stale settleRequest must not clear desired');
+      assert.equal(navFence.getDesired(), desiredBeforeStale, 'Stale settleRequest must preserve active desired');
+      assert.deepEqual(navFence.getCommitted(), committedBeforeStale, 'Stale settleRequest must not mutate committed');
+      assert.equal(navFence.effectiveTarget().projectId, 'proj_C');
+      assert.equal(staleEvents.length, eventsBeforeStale, 'Stale settleRequest must not fire onTargetChanged');
+    }
+
+    // Active token still settles cleanly to proj_C
+    const stRespC = {
+      server_boot_id: 'boot-1', state_rev: 12,
+      nav: { world: 'assembly', project_id: 'proj_C', plate_id: 'pl_C1', plate_view: '3d_model' },
+    };
+    const settledC = navFence.settleRequest(disp.token, { ok: true, state: stRespC });
+    assert.equal(settledC.action, 'commit');
+    assert.equal(navFence.isPending(), false);
+    assert.equal(navFence.getCommitted().projectId, 'proj_C');
+
+    // Settling again when desired === null MUST also be ignored without mutating committed
+    const eventsIdle = staleEvents.length;
+    assert.deepEqual(navFence.settleRequest(disp.token, { ok: true, state: stRespB }), { action: 'ignored' });
+    assert.equal(navFence.getCommitted().projectId, 'proj_C');
+    assert.equal(staleEvents.length, eventsIdle);
+
+    // Boot-epoch & revision fencing: retiring boot-1 rejects higher-rev boot-1 snapshots everywhere
+    const stBoot2 = {
+      server_boot_id: 'boot-2', state_rev: 0,
+      nav: { world: 'print', project_id: 'proj_D', plate_id: 'pl_D1', plate_view: '3d_model' },
+    };
+    assert.equal(navFence.shouldAcceptServerState(stBoot2), true);
+    navFence.commitServerState(stBoot2);
+    assert.equal(navFence.getCommitted().projectId, 'proj_D');
+
+    const stRetiredBoot1 = {
+      server_boot_id: 'boot-1', state_rev: 999,
+      nav: { world: 'assembly', project_id: 'proj_A', plate_id: 'pl_A1', plate_view: '3d_model' },
+    };
+    assert.equal(navFence.shouldAcceptServerState(stRetiredBoot1), false, 'Retired boot-1 must be rejected even at rev 999');
+
+    // While a new request is in flight on boot-2, retired boot-1 SSE is ignored and cannot poison deferred state
+    const rE = navFence.request({ projectId: 'proj_E', world: 'assembly' });
+    assert.equal(navFence.shouldAcceptServerState(stRetiredBoot1), false);
+    assert.equal(navFence.getDeferredState(), null, 'Retired boot snapshot must not enter deferredServerState');
+
+    // Same-boot older/equal rev SSE cannot recover an error over committed boot-2 rev 0; strictly newer boot-2 rev 1 can
+    const stBoot2Old = {
+      server_boot_id: 'boot-2', state_rev: 0,
+      nav: { world: 'assembly', project_id: 'proj_X', plate_id: 'pl_X1', plate_view: '3d_model' },
+    };
+    assert.equal(navFence.shouldAcceptServerState(stBoot2Old), false);
+    const sFailSameRev = navFence.settleRequest(rE.token, { ok: false, error: new Error('503') });
+    assert.equal(sFailSameRev.action, 'revert', 'Equal-rev deferred snapshot must not override committed state on error');
+    assert.equal(navFence.getCommitted().projectId, 'proj_D');
+
+    // Pure snapshot comparator checks: retired boot, new unretired boot, same-boot strict rev monotonicity
+    const retired = new Set(['boot-1']);
+    assert.equal(isNewerServerSnapshot(stRetiredBoot1, stBoot2, retired), false);
+    assert.equal(isNewerServerSnapshot({ server_boot_id: 'boot-3', state_rev: 0 }, stBoot2, retired), true);
+    assert.equal(isNewerServerSnapshot({ server_boot_id: 'boot-2', state_rev: 1 }, stBoot2, retired), true);
+    assert.equal(isNewerServerSnapshot({ server_boot_id: 'boot-2', state_rev: 0 }, stBoot2, retired), false);
+  }
 }
 
 // 30. Static regression guards for Workspace Navigation & Per-View State Machine (AC-1, AC-6, AC-7, AC-8)
