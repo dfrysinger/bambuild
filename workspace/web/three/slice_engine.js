@@ -661,7 +661,7 @@ export const sliceEngineMethods = {
     let tmpCap = Math.max(64, maxLaySegs);
     let lx0 = new Float32Array(tmpCap), lz0 = new Float32Array(tmpCap);
     let lx1 = new Float32Array(tmpCap), lz1 = new Float32Array(tmpCap);
-    let lyM = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2);
+    let lyM = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2), lFeat = new Uint8Array(tmpCap);
     for (let li = 0; li < nLayers; li++) {
       const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
@@ -672,7 +672,7 @@ export const sliceEngineMethods = {
         tmpCap = cnt;
         lx0 = new Float32Array(tmpCap); lz0 = new Float32Array(tmpCap);
         lx1 = new Float32Array(tmpCap); lz1 = new Float32Array(tmpCap);
-        lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2);
+        lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap);
       }
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
@@ -692,8 +692,9 @@ export const sliceEngineMethods = {
         const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const segZTop = lay.z - zOff;
         lyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
+        lFeat[si] = attrs[c4];
       }
-      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit);
+      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat);
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -788,12 +789,13 @@ export const sliceEngineMethods = {
       clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     topMat.onBeforeCompile = (shader) => {
-      bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear']);
+      bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY']);
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
           attribute vec2 aMiter;
+          uniform float uProjScaleY;
           ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
@@ -804,6 +806,7 @@ export const sliceEngineMethods = {
           float _tRmLz = 0.0;
           float _tLen = 1.0;
           float _tW = 0.42;
+          float _tBeadFade = 1.0;
           #ifdef USE_INSTANCING
             vec3 _tc = instanceMatrix[3].xyz;
             vec3 _tvx = instanceMatrix[0].xyz;
@@ -833,6 +836,13 @@ export const sliceEngineMethods = {
               }
             }
             if (!_topCulled) {
+              // Distance-based Nyquist anti-moire mipmapping matching lower layers:
+              // 100% untouched crisp bead edges up close (>=3.6 px/bead), smoothly flattens sub-pixel shimmer when zoomed out!
+              float _tViewDepth = (_td0 + _td1) * 0.5;
+              float _tIsHoriz = step(0.30, abs(normal.y));
+              float _tPitchMm = mix(_tHy, _tW, _tIsHoriz);
+              float _tPxPerBead = (_tPitchMm / max(1.0, _tViewDepth)) * uProjScaleY;
+              _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead);
               float _tRmNx = 0.0;
               float _tRmNz = normal.z;
               _bamEvalRoundMiter(
@@ -842,9 +852,13 @@ export const sliceEngineMethods = {
                 _tRmLx, _tRmLz, _tRmNx, _tRmNz
               );
               if (abs(normal.x) < 0.5) {
+                float _tIsHorizN = step(0.5, abs(normal.y));
+                float _tHzScale = mix(0.35, 1.0, _tBeadFade);
+                float _sNx = mix(_tRmNx, _tRmNx * _tHzScale, _tIsHorizN);
+                float _sNz = mix(_tRmNz, _tRmNz * _tHzScale, _tIsHorizN);
                 // Pre-scale by (_tLen, _tHy, _tW) so Three.js's InstancedMesh inverse-scale normal transform
                 // yields the exact metric-space rotated arc normal across the bisector seam!
-                objectNormal = normalize(vec3(_tRmNx * _tLen, normal.y * _tHy, _tRmNz * _tW));
+                objectNormal = normalize(vec3(_sNx * _tLen, normal.y * _tHy, _sNz * _tW));
               }
             }
           #endif`
@@ -856,6 +870,14 @@ export const sliceEngineMethods = {
             if (!_topCulled) {
               transformed.x = _tRmLx / _tLen;
               transformed.z = _tRmLz / _tW;
+              #ifdef USE_COLOR
+                vec3 _tAo = mix(vec3(0.74), color.rgb, _tBeadFade);
+                #ifdef USE_INSTANCING_COLOR
+                  vColor.rgb = _tAo * instanceColor.rgb;
+                #else
+                  vColor.rgb = _tAo;
+                #endif
+              #endif
             }
           #endif`
         )
@@ -865,7 +887,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v7';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v8';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
@@ -1341,7 +1363,7 @@ export const sliceEngineMethods = {
         const cOy = src.coordOy || 0;
         const tx0 = new Float32Array(cnt), tz0 = new Float32Array(cnt);
         const tx1 = new Float32Array(cnt), tz1 = new Float32Array(cnt);
-        const tyM = new Float32Array(cnt);
+        const tyM = new Float32Array(cnt), tFeat = src.attrs ? new Uint8Array(cnt) : null;
         const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1361,9 +1383,10 @@ export const sliceEngineMethods = {
           const zOff = ((hRaw >> 8) & 0xff) / 200.0;
           const segZTop = lay.z - zOff;
           tyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
+          if (tFeat) tFeat[si] = src.attrs[c4];
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
-        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE);
+        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat);
 
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1609,6 +1632,7 @@ export const sliceEngineMethods = {
     const px0 = new Float32Array(cnt), pz0 = new Float32Array(cnt);
     const px1 = new Float32Array(cnt), pz1 = new Float32Array(cnt);
     const pyM = new Float32Array(cnt);
+    const pFeat = new Uint8Array(cnt);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     const colorFnSrc = s._colorFnSrc;
     const patchSrc = { attrs, dims, env, scarfU8: null };
@@ -1635,6 +1659,7 @@ export const sliceEngineMethods = {
       const fiP = attrs[c4];
       const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + _featHyBias(fiP));
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
+      pFeat[k] = fiP;
       seg1[c4 + 0] = clampI16(Math.round(yMid * 100));
       seg1[c4 + 1] = clampI16(Math.round(w * 200));
       seg1[c4 + 2] = clampI16(Math.round(hy * 200));
@@ -1668,7 +1693,10 @@ export const sliceEngineMethods = {
           pz1.subarray(pStart, pEnd),
           pyM.subarray(pStart, pEnd),
           pLen,
-          miter.subarray(pStart * 2, pEnd * 2)
+          miter.subarray(pStart * 2, pEnd * 2),
+          null,
+          null,
+          pFeat.subarray(pStart, pEnd)
         );
       } else {
         miter[pStart * 2] = _MITER_OPEN_I8;

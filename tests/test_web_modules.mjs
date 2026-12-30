@@ -330,6 +330,42 @@ import {
   assert.equal(hpOut[1], _MITER_OPEN_I8, '180° hairpin end must stay open-capped');
   assert.equal(hpOut[2], _MITER_OPEN_I8, '180° hairpin start must stay open-capped');
 
+  // 3c-1. Cross-feature isolation: a Top surface bead ending 0.106mm from a Gap infill segment
+  // must NEVER weld or pull endpoints sideways (regression for Layer 35 top-surface cracks).
+  {
+    const cfX0 = new Float32Array([0, 10.0]);
+    const cfZ0 = new Float32Array([0, 0.106]);
+    const cfX1 = new Float32Array([10, 10.0]);
+    const cfZ1 = new Float32Array([0, 2.0]);
+    const cfY = new Float32Array([6.9, 6.9]);
+    const cfFeat = new Uint8Array([3, 5]); // Top surface (3) vs Gap infill (5)
+    const cfOut = new Int8Array(4);
+    computeLayerMitersFromCoords(cfX0, cfZ0, cfX1, cfZ1, cfY, 2, cfOut, null, null, cfFeat);
+    assert.equal(cfX1[0], 10, 'Top surface x1 must not be pulled toward Gap infill');
+    assert.equal(cfZ1[0], 0, 'Top surface z1 must not be pulled sideways toward Gap infill');
+    assert.equal(cfZ0[1], Math.fround(0.106), 'Gap infill z0 must not be pulled toward Top surface');
+    assert.equal(cfOut[1], _MITER_OPEN_I8, 'Top surface end must remain open-capped across feature boundary');
+    assert.equal(cfOut[2], _MITER_OPEN_I8, 'Gap infill start must remain open-capped across feature boundary');
+  }
+
+  // 3c-2. Lateral pull guard within the same feature: two parallel same-feature strokes separated
+  // laterally by 0.09mm (perpendicular to travel) must NOT snap sideways in Pass 2, while forward
+  // closed-loop Z-seam gaps (Test 3b above) continue to weld watertight.
+  {
+    const lpX0 = new Float32Array([0, 10.0]);
+    const lpZ0 = new Float32Array([0, 0.09]);
+    const lpX1 = new Float32Array([10, 20.0]);
+    const lpZ1 = new Float32Array([0, 0.09]);
+    const lpY = new Float32Array([6.9, 6.9]);
+    const lpFeat = new Uint8Array([3, 3]);
+    const lpOut = new Int8Array(4);
+    computeLayerMitersFromCoords(lpX0, lpZ0, lpX1, lpZ1, lpY, 2, lpOut, null, null, lpFeat);
+    assert.equal(lpZ1[0], 0, 'Same-feature bead end must not be yanked laterally off-axis');
+    assert.equal(lpZ0[1], Math.fround(0.09), 'Same-feature bead start must not be yanked laterally off-axis');
+    assert.equal(lpOut[1], _MITER_OPEN_I8, 'Laterally offset endpoint must stay open-capped');
+    assert.equal(lpOut[2], _MITER_OPEN_I8, 'Laterally offset start must stay open-capped');
+  }
+
   // 3d. Pure math helpers sanity
   const [r0, g0, b0] = heatRgb(0);
   const [r1, g1, b1] = heatRgb(1);
@@ -2972,6 +3008,20 @@ import {
   assert.ok(camInitBlock.includes('this.camera.position.copy(') && camInitBlock.includes('this.camera.lookAt('), 'AssemblyView constructor must initialize camera to a 3/4 isometric pose, never default (0,0,0)');
   assert.ok(avSrc.includes('fitCameraToWorldBbox(') && avSrc.includes('fitBuildPlate('), 'AssemblyView must provide fitCameraToWorldBbox and fitBuildPlate for zero-jump pre-load framing');
   assert.ok(appSrc.includes('printView.fitCameraToWorldBbox?.('), 'app.js must pre-frame camera from plate bbox before meshes finish streaming');
+
+  // 31f. Slice miter feature-isolation & top-layer anti-moiré guards
+  const seSrc = fs.readFileSync(path.join(webDir, 'three/slice_engine.js'), 'utf8');
+  const miterCalls = seSrc.match(/computeLayerMitersFromCoords\([\s\S]*?\);/g) || [];
+  assert.equal(miterCalls.length, 3, 'Expected 3 computeLayerMitersFromCoords call sites in slice_engine.js');
+  for (const call of miterCalls) {
+    assert.ok(
+      /,\s*(lFeat|tFeat|pFeat\.subarray\(pStart,\s*pEnd\))\s*\);/.test(call),
+      `Every computeLayerMitersFromCoords call in slice_engine.js must pass featArr: ${call}`
+    );
+  }
+  assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
+  assert.ok(seSrc.includes('float _tBeadFade = 1.0;') && seSrc.includes('_tBeadFade = smoothstep('), 'topMat must attenuate sub-pixel bead AO/normal modulation via _tBeadFade');
+  assert.ok(seSrc.includes('vColor.rgb = _tAo * instanceColor.rgb;'), 'topMat anti-moiré AO blend must preserve instanceColor.rgb');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

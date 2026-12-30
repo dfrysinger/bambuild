@@ -326,7 +326,7 @@ function _miterHalfAngleFromDirs(u0x, u0z, u1x, u1z) {
   const a = 0.5 * Math.atan2(sin, cos);
   return a < -_MITER_MAX ? -_MITER_MAX : (a > _MITER_MAX ? _MITER_MAX : a);
 }
-export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null) {
+export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null, featArr = null) {
   outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
   if (outMatchedStart) outMatchedStart.fill(0, 0, cnt);
   if (outMatchedEnd) outMatchedEnd.fill(0, 0, cnt);
@@ -346,10 +346,13 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
       valid[i] = 1;
     }
   }
-  const tolSq = 0.06 * 0.06;
+  // Tight polyline-touch tolerance (0.025mm covers exact float32 & i16_001 0.01mm rounding without
+  // ever snapping across real travel moves or pulling straight infill beads crooked!).
+  const tolSq = 0.025 * 0.025;
   // Pass 1: fast sequential polyline neighbor check (covers >96% of joints with zero Map lookups)
   for (let i = 1; i < cnt; i++) {
     if (!valid[i - 1] || !valid[i]) continue;
+    if (featArr && featArr[i] !== featArr[i - 1]) continue;
     if (yArr && Math.abs(yArr[i] - yArr[i - 1]) > 0.04) continue;
     const dx = x0Arr[i] - x1Arr[i - 1];
     const dz = z0Arr[i] - z1Arr[i - 1];
@@ -371,8 +374,10 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     }
   }
   // Pass 2: spatial endpoint hash with 0.14mm grid & 3x3 lookup for remaining open ends
-  // (guarantees finding every closed-loop Z-seam & brick-boundary join within 0.12mm!)
+  // (closes same-feature closed-loop Z-seam forward coast/wipe gaps within 0.12mm and exact brick
+  // boundaries <=0.025mm, while NEVER welding across different features or pulling beads sideways!)
   const seamTolSq = 0.12 * 0.12;
+  const maxSeamLat = 0.025;
   const invCell = 1.0 / 0.14;
   const startsMap = new Map();
   const cellKey = (gx, gz) => (gx + 65536) * 131072 + (gz + 65536);
@@ -387,6 +392,18 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     else cur.push(i);
   }
   if (startsMap.size === 0) return;
+  const canSeamMatch = (i, j, dx, dz, d2) => {
+    if (d2 <= tolSq) return true;
+    const cos = ux[i] * ux[j] + uz[i] * uz[j];
+    if (cos <= -0.26) return false;
+    // Closed-loop Z-seam coast/wipe gaps are predominantly forward along seg i's tangent,
+    // never a sideways pull that tilts a flat top-surface bead and tears open a visible crack!
+    const fwd = dx * ux[i] + dz * uz[i];
+    if (fwd <= 0) return false;
+    const lat = Math.abs(-dx * uz[i] + dz * ux[i]);
+    if (lat > maxSeamLat) return false;
+    return true;
+  };
   for (let i = 0; i < cnt; i++) {
     if (!valid[i] || matchedEnd[i]) continue;
     const ex = x1Arr[i];
@@ -400,26 +417,27 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
         const cur = startsMap.get(cellKey(gx + ox, gz + oz));
         if (cur === undefined) continue;
         if (typeof cur === 'number') {
-          if (cur !== i && !matchedStart[cur] && (!yArr || Math.abs(yArr[cur] - yArr[i]) <= 0.04)) {
+          if (cur !== i && !matchedStart[cur]
+              && (!featArr || featArr[cur] === featArr[i])
+              && (!yArr || Math.abs(yArr[cur] - yArr[i]) <= 0.04)) {
             const dx = x0Arr[cur] - ex;
             const dz = z0Arr[cur] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) {
-              const cos = ux[i] * ux[cur] + uz[i] * uz[cur];
-              if (d2 <= tolSq || cos > -0.26) { bestD2 = d2; bestJ = cur; }
+            if (d2 <= bestD2 && canSeamMatch(i, cur, dx, dz, d2)) {
+              bestD2 = d2; bestJ = cur;
             }
           }
         } else {
           for (let b = 0; b < cur.length; b++) {
             const j = cur[b];
             if (j === i || matchedStart[j]) continue;
+            if (featArr && featArr[j] !== featArr[i]) continue;
             if (yArr && Math.abs(yArr[j] - yArr[i]) > 0.04) continue;
             const dx = x0Arr[j] - ex;
             const dz = z0Arr[j] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) {
-              const cos = ux[i] * ux[j] + uz[i] * uz[j];
-              if (d2 <= tolSq || cos > -0.26) { bestD2 = d2; bestJ = j; }
+            if (d2 <= bestD2 && canSeamMatch(i, j, dx, dz, d2)) {
+              bestD2 = d2; bestJ = j;
             }
           }
         }
