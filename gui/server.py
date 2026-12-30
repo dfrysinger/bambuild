@@ -23,12 +23,13 @@ import traceback
 import urllib.parse
 
 if __package__:
-    from . import bambu_connect, bsapp, device, evidence, printjob
+    from . import bambu_connect, bsapp, device, evidence, i18n, printjob
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import bambu_connect  # noqa: E402
     import bsapp          # noqa: E402
     import device         # noqa: E402
+    import i18n           # noqa: E402
     import printjob       # noqa: E402
     import evidence       # noqa: E402
 
@@ -69,10 +70,10 @@ def _run_action(cmd, args, dry):
         ev = None
         target_app = "bambu_studio"
         try:
-            if bsapp.screen_locked():
-                raise bsapp.GuiError("Mac screen is locked; cannot drive GUI", exit_code=8)
+            bsapp.ensure_unlocked()
             frame_ov = args.get("frame") if dry else None
-            with bsapp.FrameOverride(frame_ov), evidence.run(cmd, args, dry) as ev:
+            lang_ov = args.get("lang") if dry else None
+            with bsapp.FrameOverride(frame_ov), i18n.LangOverride(lang_ov), evidence.run(cmd, args, dry) as ev:
                 printer_name = args.get("printer_name")
                 printer_model = args.get("printer_model")
                 if cmd == "print":

@@ -25,7 +25,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 if __package__:
-    from . import bsapp, cloud, evidence, i18n, screen_status, tabs
+    from . import bsapp, cloud, evidence, i18n, ocr_ui, screen_status, tabs
 else:
     import bsapp
     import cloud
@@ -33,6 +33,7 @@ else:
         from gui import cloud
     import evidence
     import i18n
+    import ocr_ui
     import tabs
     import screen_status
 
@@ -325,7 +326,15 @@ class Device:
         return (int(self.im.width * 0.40), 70, int(self.im.width * 0.92), 130)
 
     def control_header(self):
-        return self.find(self._cat().exact_re("Control"), self.control_region())
+        cat = self._cat()
+        pat = cat.exact_re("Control")
+        reg = self.control_region()
+        hit = self.find(pat, reg)
+        if hit or self.im is None:
+            return hit
+        # Full-window Vision occasionally drops isolated headers on large frames; cropped fallback recovers cleanly.
+        cw = ocr_ui.ocr_crop(self.im, reg, scale=2, languages=cat.vision_languages)
+        return ocr_ui.find_word(cw, pat, region=reg)
 
     def lamp_label(self):
         """The Lamp label's centre: from the Control header left edge, confirmed by the Lamp label when read."""

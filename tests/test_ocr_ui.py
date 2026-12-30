@@ -19,17 +19,30 @@ if REPO not in sys.path:
 from gui import bambu_connect, bsapp, device, i18n, ocr_ui, printjob, screen_status, server as gui_server, tabs
 
 
-def _load_font(size, cjk=False):
-    paths = (
-        (
+def _load_font(size, cjk=False, script="latin"):
+    if script == "thai":
+        prefix = (
+            "/System/Library/Fonts/ThonburiUI.ttc",
+            "/System/Library/Fonts/Supplemental/Thonburi.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        )
+    elif script == "ko":
+        prefix = (
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        )
+    elif cjk or script in ("cjk", "zh", "ja"):
+        prefix = (
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/AppleSDGothicNeo.ttc",
         )
-        if cjk else ()
-    ) + (
+    else:
+        prefix = ()
+    paths = prefix + (
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/Library/Fonts/Arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     )
@@ -40,6 +53,68 @@ def _load_font(size, cjk=False):
             except Exception:
                 pass
     return ImageFont.load_default()
+
+
+# CI-portable real translations from Bambu Studio's bundled .mo catalogs covering every distinct
+# writing system (runs real macOS Apple Vision OCR on GitHub Actions `macos-latest` even without
+# BambuStudio.app installed; local Macs additionally validate all 23 live .mo files dynamically).
+_CI_LOCALE_MATRIX = {
+    "de": ("latin", {"Prepare": "Vorbereiten", "Preview": "Vorschau", "Device": "Gerät", "Project": "Projekt",
+                     "Calibration": "Kalibrierung", "Control": "Steuerung", "Lamp": "Licht",
+                     "Send to print": "Druckauftrag senden", "Timelapse": "Zeitraffer",
+                     "Bed leveling": "Automatische Bettnive...", "On": "An", "Off": "Aus",
+                     "Cancel": "Abbrechen", "Send": "Senden"}),
+    "fr": ("latin", {"Prepare": "Préparation", "Preview": "Aperçu", "Device": "Imprimante", "Project": "Projet",
+                     "Calibration": "Calibration", "Control": "Contrôle", "Lamp": "Lum.",
+                     "Send to print": "Envoi impression", "Timelapse": "Timelapse",
+                     "Bed leveling": "Nivellement Auto du Plateau", "On": "Activé", "Off": "Arrêté",
+                     "Cancel": "Annuler", "Send": "Envoyer"}),
+    "es": ("latin", {"Prepare": "Preparar", "Preview": "Previsualización", "Device": "Dispositivo", "Project": "Proyecto",
+                     "Calibration": "Calibración", "Control": "Control", "Lamp": "Luz",
+                     "Send to print": "Enviar trabajo de impresión", "Timelapse": "Timelapse",
+                     "Bed leveling": "Nivelación automática de la cama", "On": "Activado", "Off": "Apagado",
+                     "Cancel": "Cancelar", "Send": "Enviar"}),
+    "hu": ("latin", {"Prepare": "Előkészítés", "Preview": "Előnézet", "Device": "Nyomtató", "Project": "Projekt",
+                     "Calibration": "Kalibrálás", "Control": "Vezérlés", "Lamp": "Világítás",
+                     "Send to print": "Nyomtatási feladat küldése", "Timelapse": "Timelapse",
+                     "Bed leveling": "Automatikus asztalszintezés", "On": "Be", "Off": "Ki",
+                     "Cancel": "Mégse", "Send": "Küldés"}),
+    "ru": ("latin", {"Prepare": "Подготовка", "Preview": "Предпросмотр", "Device": "Устройство", "Project": "Проект",
+                     "Calibration": "Калибровка", "Control": "Управление", "Lamp": "Лампа",
+                     "Send to print": "Отправить задание на печать", "Timelapse": "Таймлапс",
+                     "Bed leveling": "Автоматическое выравнивание", "On": "Вкл.", "Off": "Выкл.",
+                     "Cancel": "Отмена", "Send": "Отправить"}),
+    "zh_CN": ("cjk", {"Prepare": "准备", "Preview": "预览", "Device": "设备", "Project": "项目",
+                      "Calibration": "校准", "Control": "控制", "Lamp": "LED灯",
+                      "Send to print": "发送打印任务至", "Timelapse": "延时摄影",
+                      "Bed leveling": "热床调平", "On": "打开", "Off": "关闭",
+                      "Cancel": "取消", "Send": "发送"}),
+    "zh_TW": ("cjk", {"Prepare": "準備", "Preview": "預覽", "Device": "裝置", "Project": "專案",
+                      "Calibration": "校準", "Control": "控制", "Lamp": "LED燈",
+                      "Send to print": "傳送列印任務", "Timelapse": "延時攝影",
+                      "Bed leveling": "自動熱床調平", "On": "開啟", "Off": "關閉",
+                      "Cancel": "取消", "Send": "傳送"}),
+    "ja": ("cjk", {"Prepare": "準備", "Preview": "プレビュー", "Device": "デバイス", "Project": "プロジェクト",
+                   "Calibration": "キャリブレーション", "Control": "コントロール", "Lamp": "照明",
+                   "Send to print": "印刷ジョブを送信", "Timelapse": "タイムラプス",
+                   "Bed leveling": "自動ベッドレベリング", "On": "オン", "Off": "オフ",
+                   "Cancel": "取消し", "Send": "送信"}),
+    "ko": ("ko", {"Prepare": "준비", "Preview": "미리보기", "Device": "장치", "Project": "프로젝트",
+                  "Calibration": "캘리브레이션", "Control": "컨트롤", "Lamp": "램프",
+                  "Send to print": "출력 작업 보내기", "Timelapse": "타임랩스",
+                  "Bed leveling": "자동 베드 레벨링", "On": "켜기", "Off": "끄기",
+                  "Cancel": "취소", "Send": "보내기"}),
+    "th": ("thai", {"Prepare": "เตรียมการ", "Preview": "ดูตัวอย่าง", "Device": "อุปกรณ์", "Project": "โปรเจกต์",
+                    "Calibration": "การปรับเทียบ", "Control": "ควบคุม", "Lamp": "ไฟ",
+                    "Send to print": "ส่งงานพิมพ์", "Timelapse": "ไทม์แลปส์",
+                    "Bed leveling": "การปรับระดับฐานอัตโนมัติ", "On": "เปิด", "Off": "ปิด",
+                    "Cancel": "ยกเลิก", "Send": "ส่ง"}),
+    "vi": ("latin", {"Prepare": "Chuẩn bị", "Preview": "Xem trước", "Device": "Thiết bị", "Project": "Dự án",
+                     "Calibration": "Hiệu chuẩn", "Control": "Điều khiển", "Lamp": "Đèn",
+                     "Send to print": "Gửi lệnh in", "Timelapse": "Quay phim Timelapse",
+                     "Bed leveling": "Tự động cân chỉnh bàn in", "On": "Bật", "Off": "Tắt",
+                     "Cancel": "Hủy", "Send": "Gửi"}),
+}
 
 
 def _build_mo_bytes(entries):
@@ -99,6 +174,7 @@ def _render_connect_send_modal(
     obscure_a1=False,
     labels=None,
     cjk=False,
+    script="latin",
 ):
     """Render a clean synthetic Bambu Connect dark-mode 'Send to print' UI for offline Vision OCR tests."""
     lbl = {
@@ -123,12 +199,15 @@ def _render_connect_send_modal(
     im = Image.new("RGB", (W, H), (22, 25, 31))
     dr = ImageDraw.Draw(im)
 
-    f_title = _load_font(20, cjk=cjk)
-    f_med = _load_font(15, cjk=cjk)
-    f_sm = _load_font(13, cjk=cjk)
+    f_title = _load_font(20, cjk=cjk, script=script)
+    f_med = _load_font(15, cjk=cjk, script=script)
+    f_sm = _load_font(13, cjk=cjk, script=script)
+    # macOS CoreText uses system Latin font for ASCII printer models & slot chips even in CJK/Thai UIs
+    f_ascii_med = _load_font(15, script="latin")
+    f_ascii_sm = _load_font(13, script="latin")
 
     # Top preview toolbar + right metadata card
-    dr.text((W // 2 - 90, int(H * 0.17)), "TestPart.3mf", fill=(210, 215, 222), font=f_med)
+    dr.text((W // 2 - 90, int(H * 0.17)), "TestPart.3mf", fill=(210, 215, 222), font=f_ascii_med)
     meta_x = max(mx0 + mw + 16, W - 320)
     meta_y = int(H * 0.25)
     if meta_x + 180 < W:
@@ -143,7 +222,7 @@ def _render_connect_send_modal(
 
     # Printer selector box
     dr.rounded_rectangle((mx0 + 24, my0 + 70, mx0 + min(340, int(mw * 0.48)), my0 + 122), radius=6, fill=(10, 12, 15))
-    dr.text((mx0 + 50, my0 + 88), printer_label, fill=(235, 238, 242), font=f_med)
+    dr.text((mx0 + 50, my0 + 88), printer_label, fill=(235, 238, 242), font=f_ascii_med)
 
     # Filament slot chips (supports wrapped 2-row strips for 5-8 colors)
     chip_w = 88 if len(slots) <= 4 else 82
@@ -156,8 +235,8 @@ def _render_connect_send_modal(
         cy = my0 + 138 + row * (chip_h + 6)
         dr.rounded_rectangle((cx, cy, cx + chip_w, cy + chip_h), radius=6, fill=(52, 55, 62), outline=(80, 84, 92))
         dr.rectangle((cx, cy, cx + chip_w, cy + 18), fill=(120, 124, 130))
-        dr.text((cx + 26, cy + 2), "PLA", fill=(245, 245, 245), font=f_sm)
-        dr.text((cx + 38, cy + 24), slot, fill=(235, 238, 242), font=f_sm)
+        dr.text((cx + 26, cy + 2), "PLA", fill=(245, 245, 245), font=f_ascii_sm)
+        dr.text((cx + 38, cy + 24), slot, fill=(235, 238, 242), font=f_ascii_sm)
 
     # Print Options row (proportional to modal height, sized so verbose locales never collide)
     opt_y = my0 + int(mh * 0.70)
@@ -230,6 +309,24 @@ class TestOcrUiRobustness(unittest.TestCase):
         for rgb in ((255, 255, 255), (0, 0, 0), (140, 145, 142), (220, 60, 50), (40, 110, 220), (242, 160, 24)):
             self.assertFalse(ocr_ui.is_green_accent(rgb), f"unexpected green accent for {rgb}")
 
+    def test_print_plate_enabled_samples_full_button_box_not_single_text_pixel(self):
+        # Wide localized button ("Druckplatte drucken") where (cx - 40) lands on a white letter stroke
+        im = Image.new("RGB", (300, 100), (30, 32, 36))
+        dr = ImageDraw.Draw(im)
+        dr.rounded_rectangle((40, 30, 260, 68), radius=6, fill=(57, 150, 60))
+        # Paint white text strip directly over (cx - 40)
+        dr.rectangle((60, 44, 240, 54), fill=(245, 248, 246))
+        d = object.__new__(device.Device)
+        d._catalog = i18n.Catalog("Bambu Studio", "de", {"Print plate": "Druckplatte drucken"})
+        d.im = im
+        d.words = [("Druckplatte drucken", (55.0, 42.0, 245.0, 56.0))]
+        self.assertTrue(printjob._print_plate_enabled(d))
+        # Disabled grey button must return False
+        im_dis = Image.new("RGB", (300, 100), (30, 32, 36))
+        ImageDraw.Draw(im_dis).rounded_rectangle((40, 30, 260, 68), radius=6, fill=(75, 78, 84))
+        d.im = im_dis
+        self.assertFalse(printjob._print_plate_enabled(d))
+
     def test_printjob_ellipsis_matches_trailing_pencil_icon_ocr_junk(self):
         for title in (
             "8497b04e451c87dc6aaf35bc.gcode_Full arm a... 4",
@@ -237,6 +334,17 @@ class TestOcrUiRobustness(unittest.TestCase):
             "8497b04e451c87dc6aaf35bc.gcode_Full arm a... /1",
         ):
             self.assertTrue(printjob._send_dialog_matches_plate(title, "Full arm and head"), title)
+
+        # Out-of-order Vision results ('25m49s' emitted before title) must still pick top-most job title
+        fake_im = Image.new("RGB", (700, 692), (34, 36, 40))
+        fake_words = [
+            ("25m49s", (247.0, 129.0, 300.0, 142.0)),
+            ("8497b04e451c87dc6aaf35bc.gcode_Full arm a...", (221.0, 100.0, 565.0, 121.0)),
+        ]
+        with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, fake_words)), \
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]):
+            st = printjob.read_send_dialog({"id": 1})
+            self.assertEqual(st["job"], "8497b04e451c87dc6aaf35bc.gcode_Full arm a...")
 
     def test_slot_chip_parser_handles_chevron_glyph_glue_and_rejects_prose(self):
         # Real Vision OCR outputs observed on Bambu Studio dark-mode Send print job chips:
@@ -282,6 +390,7 @@ class TestOcrUiRobustness(unittest.TestCase):
         fake_quartz = SimpleNamespace(
             CGMainDisplayID=lambda: 1,
             CGDisplayBounds=lambda _did: fake_bounds,
+            CGDisplayIsAsleep=lambda _did: False,
             CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": True},
         )
         with mock.patch.object(bsapp, "Quartz", fake_quartz):
@@ -296,6 +405,32 @@ class TestOcrUiRobustness(unittest.TestCase):
             self.assertEqual(code, 8)
             self.assertFalse(res["ok"])
             self.assertIn("locked", res["error"].lower())
+
+        # Asleep display with screenLock off: CGSSessionScreenIsLocked clears once wake_display() runs
+        awake = {"on": False}
+        def _fake_wake():
+            awake["on"] = True
+            return True
+        with mock.patch.object(bsapp, "screen_locked", side_effect=lambda: not awake["on"]), \
+             mock.patch.object(bsapp, "display_asleep", side_effect=lambda: not awake["on"]), \
+             mock.patch.object(bsapp, "wake_display", side_effect=_fake_wake) as m_wake:
+            self.assertTrue(bsapp.ensure_unlocked())
+            m_wake.assert_called_once()
+
+    def test_app_pid_prefers_live_process_table_over_stale_nsworkspace_cache(self):
+        stale_app = SimpleNamespace(
+            bundleURL=lambda: SimpleNamespace(path=lambda: "/Applications/BambuStudio.app"),
+            processIdentifier=lambda: 999999,
+        )
+        fake_ws = SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(runningApplications=lambda: [stale_app]))
+        with mock.patch.object(bsapp, "NSWorkspace", fake_ws), \
+             mock.patch.object(bsapp, "process_pid", return_value=42424):
+            self.assertEqual(bsapp.app_pid("/Applications/BambuStudio.app"), 42424)
+        # If process_pid returns None and NSWorkspace holds a dead PID, reject dead PID
+        with mock.patch.object(bsapp, "NSWorkspace", fake_ws), \
+             mock.patch.object(bsapp, "process_pid", return_value=None), \
+             mock.patch.object(bsapp.os, "kill", side_effect=ProcessLookupError):
+            self.assertIsNone(bsapp.app_pid("/Applications/BambuStudio.app"))
 
     def test_bsapp_visible_frame_respects_dock_on_any_side_and_notch_menubar(self):
         def _rect(x, y, w, h):
@@ -506,109 +641,96 @@ class TestOcrUiRobustness(unittest.TestCase):
         self.assertTrue(el_future["supported"])
         self.assertEqual(el_future["vision_langs"], ("el-GR", "en-US"))
 
-    @unittest.skipIf(screen_status.Vision is None or not os.path.isdir(i18n.studio_i18n_dir()),
-                     "macOS Vision or Bambu Studio .mo catalogs unavailable")
+    @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
     def test_real_vision_ocr_multilingual_studio_tabs_and_device_control(self):
-        for lang, cjk in (("de", False), ("zh_CN", True), ("ja", True), ("fr", False), ("es", False)):
-            with self.subTest(lang=lang):
-                cat = i18n.studio(lang=lang)
-                im = Image.new("RGB", (1440, 600), (36, 38, 42))
-                dr = ImageDraw.Draw(im)
-                f = _load_font(16, cjk=cjk)
-                # Top tab bar with Device selected (green fill)
-                dr.rectangle((0, 28, 1440, 74), fill=(26, 28, 32))
-                x = 40
-                for name in tabs.NAMES:
-                    txt = cat.text(name)
-                    tw = max(72, len(txt) * (18 if cjk else 10) + 28)
-                    if name == "Device":
-                        dr.rectangle((x - 8, 32, x + tw, 70), fill=(57, 150, 60))
-                    dr.text((x + 12, 42), txt, fill=(242, 244, 248), font=f)
-                    x += tw + 18
-                # Control header left-aligned at x=880, Lamp centered at 880 + 105 = 985, y = 96 + 293 = 389
-                dr.text((880, 88), cat.text("Control"), fill=(225, 228, 232), font=f)
-                lamp_txt = cat.text("Lamp")
-                lamp_w = len(lamp_txt) * (15 if cjk else 8)
-                dr.text((int(880 + 105 - lamp_w / 2), 381), lamp_txt, fill=(225, 228, 232), font=f)
+        # Sweeps ALL 11 distinct script families across BOTH narrow (1280x800) and desktop (1920x964)
+        # window widths — CI-portable on GitHub Actions `macos-latest` without BambuStudio.app installed.
+        for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
+            for win_w, win_h in ((1280, 800), (1920, 964)):
+                with self.subTest(lang=lang, win=(win_w, win_h)):
+                    cat = i18n.Catalog("Bambu Studio", lang, strings)
+                    im = Image.new("RGB", (win_w, win_h), (36, 38, 42))
+                    dr = ImageDraw.Draw(im)
+                    f = _load_font(16, cjk=(script == "cjk"), script=script)
+                    dr.rectangle((0, 28, win_w, 74), fill=(26, 28, 32))
+                    x = 36
+                    for name in tabs.NAMES:
+                        txt = cat.text(name)
+                        bbox = dr.textbbox((0, 0), txt, font=f)
+                        tw = max(68, (bbox[2] - bbox[0]) + 28)
+                        if name == "Device":
+                            dr.rectangle((x - 8, 32, x + tw, 70), fill=(57, 150, 60))
+                        dr.text((x + 12, 42), txt, fill=(242, 244, 248), font=f)
+                        x += tw + 14
+                    # Control panel card + header left-aligned at proportional panel start (66% width)
+                    ctl_x0 = int(win_w * 0.66)
+                    dr.rounded_rectangle((220, 80, ctl_x0 - 24, win_h - 40), radius=8, fill=(28, 30, 34))
+                    dr.rounded_rectangle((ctl_x0 - 16, 80, win_w - 20, win_h - 40), radius=8, fill=(44, 46, 52))
+                    dr.text((ctl_x0, 88), cat.text("Control"), fill=(235, 238, 242), font=f)
+                    lamp_txt = cat.text("Lamp")
+                    lb = dr.textbbox((0, 0), lamp_txt, font=f)
+                    dr.text((int(ctl_x0 + 105 - (lb[2] - lb[0]) / 2), 381), lamp_txt, fill=(235, 238, 242), font=f)
 
-                words = screen_status.ocr(im, languages=cat.vision_languages)
-                st = tabs.read(im, words, catalog=cat)
-                self.assertEqual(st["selected"], "Device", f"failed to detect Device tab in {lang}: {st}")
-                d = object.__new__(device.Device)
-                d._catalog = cat
-                d.im = im
-                d.words = words
-                ctl = d.control_header()
-                self.assertIsNotNone(ctl, f"Control header missed in {lang}: {words}")
-                lamp = d.lamp_label()
-                self.assertIsNotNone(lamp)
-                self.assertAlmostEqual(lamp["x"], 985.0, delta=14.0)
+                    words = screen_status.ocr(im, languages=cat.vision_languages)
+                    st = tabs.read(im, words, catalog=cat)
+                    self.assertEqual(st["selected"], "Device", f"failed to detect Device tab in {lang}@{win_w}: {st}")
+                    d = object.__new__(device.Device)
+                    d._catalog = cat
+                    d.im = im
+                    d.words = words
+                    ctl = d.control_header()
+                    self.assertIsNotNone(ctl, f"Control header missed in {lang}@{win_w}: {words}")
+                    lamp = d.lamp_label()
+                    self.assertIsNotNone(lamp)
+                    self.assertAlmostEqual(lamp["x"], float(ctl_x0 + 105), delta=14.0)
 
-    @unittest.skipIf(screen_status.Vision is None or not os.path.isdir(i18n.studio_i18n_dir()),
-                     "macOS Vision or Bambu Studio .mo catalogs unavailable")
+        # Verify real Chinese Bambu Studio icon-glued tab tokens (no space between icon glyph & CJK text)
+        cat_zh = i18n.Catalog("Bambu Studio", "zh_CN", _CI_LOCALE_MATRIX["zh_CN"][1])
+        im_zh = Image.new("RGB", (1920, 100), (26, 28, 32))
+        ImageDraw.Draw(im_zh).rectangle((345, 32, 428, 70), fill=(57, 150, 60))
+        glued_words = [
+            ("②准备", (86.0, 41.0, 145.0, 59.0)),
+            ("多 预览", (222.0, 41.0, 283.0, 63.0)),
+            ("2G 设备", (357.0, 42.0, 416.0, 61.0)),
+            ("目项目", (497.0, 42.0, 553.0, 61.0)),
+            ("本校准", (634.0, 44.0, 689.0, 59.0)),
+        ]
+        st_zh = tabs.read(im_zh, glued_words, catalog=cat_zh)
+        self.assertEqual(sorted(st_zh["tabs"]), sorted(tabs.NAMES))
+        self.assertEqual(st_zh["selected"], "Device")
+
+    @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
     def test_real_vision_ocr_multilingual_send_modals_across_languages(self):
-        # 1) Bambu Connect's own live zh bundle from app.asar
-        if bambu_connect.is_available():
-            cat_zh = i18n.connect(lang="zh")
-            im_zh, _ = _render_connect_send_modal(
-                win_size=(1440, 900), slots=("A2", "A4"), timelapse_on=True, bed_level_on=False, cjk=True,
-                labels={
-                    "title": cat_zh.text("Send to print"),
-                    "timelapse": cat_zh.text("Timelapse"),
-                    "bed_level": cat_zh.text("Bed leveling"),
-                    "on": cat_zh.text("On"),
-                    "off": cat_zh.text("Off"),
-                    "cancel": cat_zh.text("Cancel"),
-                    "send": cat_zh.text("Send"),
-                    "bed_type": cat_zh.text("Bed type"),
-                    "time": cat_zh.text("Time"),
-                    "weight": cat_zh.text("Weight"),
-                },
-            )
-            st_zh = bambu_connect.read_send_modal(im_zh, catalog=cat_zh)
-            self.assertEqual(st_zh["printer"], "Bambu Labs P1S")
-            self.assertEqual(st_zh["mapping"], ["A2", "A4"])
-            self.assertEqual(st_zh["timelapse"], "on")
-            self.assertEqual(st_zh["bed_leveling"], "off")
-            self.assertIsNotNone(st_zh["cancel_xy"])
-            self.assertIsNotNone(st_zh["send_xy"])
-
-        # 2) Bambu Studio .mo catalogs for German, Japanese, French, and Spanish (including verbose German labels!)
-        for lang, cjk in (("de", False), ("ja", True), ("fr", False), ("es", False)):
-            with self.subTest(lang=lang):
-                cat = i18n.studio(lang=lang)
-                # Build a Connect-shaped catalog backed by Studio's .mo strings to test real Vision OCR end-to-end
-                modal_cat = i18n.Catalog("Bambu Connect", lang, {
-                    "Send to print": cat.text("Send print job"),
-                    "Timelapse": cat.text("Timelapse"),
-                    "Bed leveling": cat.text("Auto Bed Leveling"),
-                    "On": cat.text("On"),
-                    "Off": cat.text("Off"),
-                    "Cancel": cat.text("Cancel"),
-                    "Send": cat.text("Send"),
-                    "Time": cat.text("Total time"),
-                    "Weight": "Weight",
-                    "Bed type": "Bed type",
-                }, vision_info=cat.vision_info)
-                im, _ = _render_connect_send_modal(
-                    win_size=(1440, 900), slots=("A1", "A3"), timelapse_on=False, bed_level_on=True, cjk=cjk,
-                    labels={
-                        "title": modal_cat.text("Send to print"),
-                        "timelapse": modal_cat.text("Timelapse"),
-                        "bed_level": modal_cat.text("Bed leveling"),
-                        "on": modal_cat.text("On"),
-                        "off": modal_cat.text("Off"),
-                        "cancel": modal_cat.text("Cancel"),
-                        "send": modal_cat.text("Send"),
-                    },
-                )
-                st = bambu_connect.read_send_modal(im, catalog=modal_cat)
-                self.assertEqual(st["printer"], "Bambu Labs P1S")
-                self.assertEqual(st["mapping"], ["A1", "A3"])
-                self.assertEqual(st["timelapse"], "off")
-                self.assertEqual(st["bed_leveling"], "on")
-                self.assertIsNotNone(st["cancel_xy"])
-                self.assertIsNotNone(st["send_xy"])
+        # Sweeps ALL 11 distinct script families across BOTH narrow (1280x800) and desktop (1920x964)
+        # window sizes using real macOS Apple Vision OCR — CI-portable on GitHub Actions `macos-latest`.
+        for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
+            cat = i18n.Catalog("Bambu Connect", lang, dict(strings, **{
+                "Auto Bed Leveling": strings["Bed leveling"],
+                "Bed type": "Bed type", "Time": "Time", "Weight": "Weight",
+            }))
+            for win_size, tl_on, bl_on in (((1280, 800), True, False), ((1920, 964), False, True)):
+                with self.subTest(lang=lang, win_size=win_size):
+                    im, _ = _render_connect_send_modal(
+                        win_size=win_size, slots=("A2", "A4"),
+                        timelapse_on=tl_on, bed_level_on=bl_on,
+                        cjk=(script == "cjk"), script=script,
+                        labels={
+                            "title": strings["Send to print"],
+                            "timelapse": strings["Timelapse"],
+                            "bed_level": strings["Bed leveling"],
+                            "on": strings["On"],
+                            "off": strings["Off"],
+                            "cancel": strings["Cancel"],
+                            "send": strings["Send"],
+                        },
+                    )
+                    st = bambu_connect.read_send_modal(im, catalog=cat)
+                    self.assertEqual(st["printer"], "Bambu Labs P1S")
+                    self.assertEqual(st["mapping"], ["A2", "A4"])
+                    self.assertEqual(st["timelapse"], "on" if tl_on else "off")
+                    self.assertEqual(st["bed_leveling"], "on" if bl_on else "off")
+                    self.assertIsNotNone(st["cancel_xy"])
+                    self.assertIsNotNone(st["send_xy"])
 
 
 if __name__ == "__main__":

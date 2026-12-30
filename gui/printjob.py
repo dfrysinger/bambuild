@@ -95,10 +95,16 @@ def _print_plate_enabled(d):
     p = d.find(cat.exact_re("Print plate"))
     if not p:
         return False
-    sx = max(0, min(d.im.width - 1, int(p["x"]) - 40))
-    sy = max(0, min(d.im.height - 1, int(p["y"])))
-    px = d.im.getpixel((sx, sy))
-    return ocr_ui.is_green_accent(px)
+    # Sample the button fill across the padded OCR box rather than one hardcoded (x - 40) pixel,
+    # which lands on white letter strokes in longer localized labels (de/es/ru/ko).
+    x0, y0, x1, y1 = [int(v) for v in p["box"]]
+    green_px = sum(
+        1
+        for x in range(max(0, x0 - 12), min(d.im.width, x1 + 12), 3)
+        for y in range(max(0, y0 - 8), min(d.im.height, y1 + 8), 2)
+        if ocr_ui.is_green_accent(d.im.getpixel((x, y))[:3])
+    )
+    return green_px >= 20
 
 
 def _toggle_coords(words, opt):
@@ -158,13 +164,16 @@ def read_send_dialog(w, catalog=None):
         fallback=SEND["timelapse"], on_re=on_re, off_re=off_re, languages=cat.vision_languages,
     )
     bl_info = ocr_ui.find_binary_toggle(
-        im, words, cat.pattern("Auto Bed Leveling", "Bed Leveling", "Bed Level"),
+        im, words, cat.prefix_re("Auto Bed Leveling", "Bed Leveling", "Bed Level"),
         region=opt_region, x_max=im.width, fallback=SEND["bed_leveling"],
         on_re=on_re, off_re=off_re, languages=cat.vision_languages,
     )
     tl_xy = {"on": tl_info["on"], "off": tl_info["off"]}
     bl_xy = {"on": bl_info["on"], "off": bl_info["off"]}
-    job = next((t for t, b in words if (im.height * 0.13) < b[1] < (im.height * 0.20) and b[0] > (im.width * 0.25)), None)
+    title_cands = sorted(
+        ((b[1], b[0], t) for t, b in words if (im.height * 0.12) < b[1] < (im.height * 0.18) and b[0] > (im.width * 0.25)),
+    )
+    job = title_cands[0][2] if title_cands else None
     pm = _PRINTER_MODEL_RE.search(text)
     printer_name = pm.group(1) if pm else ("Bambu Labs P1S" if "P1S" in text else None)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],

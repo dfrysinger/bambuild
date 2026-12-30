@@ -51,12 +51,13 @@ class LangOverride:
     def __enter__(self):
         cur = dict(getattr(_LANG_OVERRIDE, "values", None) or {})
         self._prev = dict(cur)
-        if self.app == "all":
-            cur["studio"] = self.lang
-            cur["connect"] = self.lang
-        else:
-            cur[self.app] = self.lang
-        _LANG_OVERRIDE.values = cur
+        if self.lang:
+            if self.app == "all":
+                cur["studio"] = self.lang
+                cur["connect"] = self.lang
+            else:
+                cur[self.app] = self.lang
+            _LANG_OVERRIDE.values = cur
         return self
 
     def __exit__(self, *exc):
@@ -402,7 +403,9 @@ def _connect_localstorage_language(data_dir=None):
         for fp in files[:6]:
             with open(fp, "rb") as fh:
                 raw = fh.read(256 * 1024)
+            # Bambu Connect stores its UI language under localStorage key "LANGUAGE" (e.g. "en"/"zh")
             for pat in (
+                rb'LANGUAGE[^\x20-\x7e]{1,8}([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)',
                 rb'i18nextLng[^\x20-\x7e]{0,8}([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)',
                 rb'"language"\s*:\s*"([A-Za-z]{2}(?:[-_][A-Za-z]{2,4})?)"',
             ):
@@ -484,11 +487,15 @@ class Catalog:
                 seen.add(key)
                 out.append(s)
             # Vision OCR on low-contrast UI fills (e.g. white-on-green tabs) occasionally drops Latin
-            # diacritics (Gerät -> Gerat, Contrôle -> Controle), so always include the accent-stripped form.
-            plain = _strip_accents(s)
-            if plain and plain.lower() not in seen:
-                seen.add(plain.lower())
-                out.append(plain)
+            # diacritics (Gerät -> Gerat, Contrôle -> Controle) or trailing periods (Вкл. -> Вкл, Lum. -> Lum).
+            extras_norm = [_strip_accents(s)]
+            if s.endswith(".") and len(s) >= 3:
+                extras_norm.append(s.rstrip("."))
+                extras_norm.append(_strip_accents(s.rstrip(".")))
+            for plain in extras_norm:
+                if plain and plain.lower() not in seen:
+                    seen.add(plain.lower())
+                    out.append(plain)
         return out
 
     def pattern(self, msgid, *extras):
@@ -496,13 +503,43 @@ class Catalog:
         parts = [_flex_escape(v) for v in self.variants(msgid, *extras)]
         return "(?:" + "|".join(parts) + ")" if parts else re.escape(str(msgid))
 
+    def prefix_re(self, msgid, *extras, min_chars=12):
+        """Like `pattern()`, also matching UI-ellipsized prefixes of long labels (e.g. 'Automatische Bettnive...')."""
+        parts = []
+        seen = set()
+        for v in self.variants(msgid, *extras):
+            esc = _flex_escape(v)
+            if esc not in seen:
+                seen.add(esc)
+                parts.append(esc)
+            if len(v) > min_chars + 3:
+                pref = _flex_escape(v[:min_chars].rstrip())
+                if pref:
+                    ell = pref + r"[^\n]{0,20}(?:\.{2,}|…)"
+                    if ell not in seen:
+                        seen.add(ell)
+                        parts.append(ell)
+        return "(?:" + "|".join(parts) + ")" if parts else re.escape(str(msgid))
+
     def exact_re(self, msgid, *extras):
         """Full-token regex `^(?:...)$` matching active locale or English fallback."""
         return "^" + self.pattern(msgid, *extras) + "$"
 
     def suffix_re(self, msgid, *extras):
-        """Suffix regex `(?:^|\\s)(?:...)$` tolerating a leading icon glyph OCR'd before the word."""
-        return r"(?:^|\s)" + self.pattern(msgid, *extras) + "$"
+        """Suffix regex tolerating a leading icon glyph OCR'd before the word.
+
+        In Latin scripts Vision separates the tab/button icon with whitespace ('Ea Device'),
+        whereas in non-spaced scripts (CJK, Hangul, Thai) Vision glues a 1-2 char icon glyph
+        directly onto the label with no space ('②准备', '目项目', '本校准').
+        """
+        parts = []
+        for v in self.variants(msgid, *extras):
+            esc = _flex_escape(v)
+            if any(ord(ch) > 0x058F for ch in v):
+                parts.append(r"(?:^|\s|.{1,2})" + esc + "$")
+            else:
+                parts.append(r"(?:^|\s)" + esc + "$")
+        return "(?:" + "|".join(parts) + ")" if parts else r"(?:^|\s)" + re.escape(str(msgid)) + "$"
 
     def dialog_titles(self, msgid, prefix="", *extras):
         """Candidate window/dialog titles (localized first, then English fallback)."""

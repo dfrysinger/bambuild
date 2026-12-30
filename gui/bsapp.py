@@ -63,13 +63,30 @@ def _bundle_executable(app_path):
 
 
 def app_pid(app_path=None):
+    """Return the live GUI PID for `app_path`.
+
+    Always prefers `process_pid()` (kernel process table via `ps`) over
+    `NSWorkspace.sharedWorkspace().runningApplications()`, because `NSWorkspace`'s cached app
+    list goes stale in long-running daemons without an active `NSRunLoop` (returning a dead PID
+    forever after Bambu Studio or Bambu Connect restarts).
+    """
     eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    pid = process_pid(app_path=eff_path)
+    if pid:
+        return pid
     if NSWorkspace is not None:
         for a in NSWorkspace.sharedWorkspace().runningApplications():
             b = a.bundleURL()
             if b is not None and os.path.abspath(b.path()) == eff_path:
-                return a.processIdentifier()
-    return process_pid(app_path=eff_path)
+                cand = a.processIdentifier()
+                if cand is None or cand <= 0:
+                    continue
+                try:
+                    os.kill(cand, 0)
+                    return cand
+                except OSError:
+                    continue
+    return None
 
 
 _CLI_SLICER_FLAGS = (
@@ -206,7 +223,9 @@ def ensure_running(timeout=120, app_path=None):
     end = time.time() + timeout
     while time.time() < end:
         pid = app_pid(app_path=eff_path)
-        if pid and main_window(pid):
+        mw = main_window(pid) if pid else None
+        # Wait for the real main window (>=800x500), not the tiny splash screen during cold start
+        if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
             time.sleep(3 if eff_path != os.path.abspath(APP_PATH) else 5)
             return pid
         time.sleep(1)
@@ -441,7 +460,31 @@ def restore_window(pid, app_path=None):
 
 def display_asleep():
     """True when the main display is asleep (screen off, not necessarily locked)."""
-    return bool(Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()))
+    if Quartz is None:
+        return False
+    try:
+        return bool(Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()))
+    except Exception:
+        return False
+
+
+def ensure_unlocked(wake_settle_s=2.0):
+    """Wake an asleep display before judging lock state, then fail closed if still locked.
+
+    macOS reports `CGSSessionScreenIsLocked=True` whenever the display is asleep even when
+    Lock Screen / askForPassword is OFF. Waking an asleep display via `caffeinate -u` clears
+    the flag immediately on unlocked Macs, while truly password-locked Macs stay locked.
+    """
+    if not screen_locked():
+        return True
+    if display_asleep():
+        wake_display()
+        end = time.time() + wake_settle_s
+        while time.time() < end and screen_locked():
+            time.sleep(0.2)
+    if screen_locked():
+        raise GuiError("Mac screen is locked; cannot drive GUI", exit_code=8)
+    return True
 
 
 def wake_display(hold_s=15, timeout=5.0):
@@ -543,14 +586,36 @@ def wait_for_pause(pause=None, max_wait=600):
     raise GuiError("the Mac was in continuous use for %d s; did not take focus" % max_wait, exit_code=8)
 
 
+def _top_window_pid():
+    """Owner PID of the topmost on-screen layer-0 app window (live WindowServer Z-order, never stale)."""
+    if Quartz is None:
+        return None
+    try:
+        for w in Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID,
+        ):
+            if w.get("kCGWindowLayer") != 0:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            if b.get("Width", 0) >= 100 and b.get("Height", 0) >= 100:
+                return w.get("kCGWindowOwnerPID")
+    except Exception:
+        pass
+    return None
+
+
 def front_pid():
-    """PID of the focused app, from Accessibility (NSWorkspace.frontmostApplication goes stale without a run loop)."""
+    """PID of the focused app, from Accessibility -> live WindowServer Z-order (never stale NSWorkspace)."""
     from ApplicationServices import AXUIElementCreateSystemWide, AXUIElementGetPid
     err, app = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
     if err == 0 and app is not None:
         err, p = AXUIElementGetPid(app, None)
-        if err == 0:
+        if err == 0 and p:
             return p
+    top = _top_window_pid()
+    if top:
+        return top
     fa = NSWorkspace.sharedWorkspace().frontmostApplication()
     return fa.processIdentifier() if fa is not None else None
 
@@ -559,11 +624,25 @@ def is_front(pid):
     return front_pid() == pid
 
 
+def _bundle_path_for_pid(pid):
+    """Resolve `.app` bundle path for `pid` from `ps` (never goes stale without an NSRunLoop)."""
+    try:
+        comm = subprocess.run(["/bin/ps", "-p", str(int(pid)), "-o", "comm="],
+                              capture_output=True, text=True, timeout=2).stdout.strip()
+        m = re.match(r"^(.+?\.app)/Contents/", comm)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def activate(pid, timeout=4.0):
     """Bring the app forward. NSRunningApplication.activate is refused unless the caller is frontmost
-    (cooperative activation, macOS 14+), so fall back to Accessibility: AXFrontmost + AXRaise."""
+    (cooperative activation, macOS 14+), so fall back to Accessibility: AXFrontmost + AXRaise, and finally
+    LaunchServices `open -a <bundle>` (needed for cold-started Electron apps in no-runloop daemons)."""
     ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
-    if ra is not None:       # None while the app is quitting (e.g. holding a Save dialog): AX below still works
+    if ra is not None:       # None while the app is quitting or when NSRunLoop hasn't refreshed
         ra.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
     end = time.time() + (timeout / 2 if ra is not None else 0)
     while time.time() < end:
@@ -580,6 +659,19 @@ def activate(pid, timeout=4.0):
         if is_front(pid):
             return True
         time.sleep(0.025)
+    bundle_path = _bundle_path_for_pid(pid)
+    if not bundle_path and ra is not None and ra.bundleURL() is not None:
+        bundle_path = str(ra.bundleURL().path() or "")
+    if bundle_path:
+        try:
+            subprocess.run(["/usr/bin/open", "-a", bundle_path], check=False, timeout=5)
+            end2 = time.time() + 2.0
+            while time.time() < end2:
+                if is_front(pid) or _top_window_pid() == pid:
+                    return True
+                time.sleep(0.05)
+        except Exception:
+            pass
     return False
 
 
@@ -589,9 +681,11 @@ class Foreground:
         self.pid = pid
 
     def __enter__(self):
-        if screen_locked():
+        if screen_locked() and not display_asleep():
             raise GuiError("Mac screen is locked; cannot bring GUI forward", exit_code=8)
-        wait_for_pause()
+        if not display_asleep():
+            wait_for_pause()
+        ensure_unlocked()
         wake_display()
         self.prev = _front_app()
         self.cursor = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))

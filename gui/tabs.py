@@ -47,10 +47,18 @@ def read(im, words, catalog=None):
                     tabs[n] = {"text": t, "box": tuple(b), "x": cx, "y": cy}
 
     _scan(words)
-    # White text on the green selected tab (especially short accented labels like German "Gerät")
-    # can drop from full-window OCR; one tiny cropped pass over the tab bar recovers it cleanly.
+    # White text on the green selected tab (e.g. German "Gerät", Korean "장치") can drop from
+    # full-window OCR; first try the tab bar strip, and if the green pill itself was missed,
+    # crop tightly around the green-accent span (avoids 30:1 ultra-wide ribbon drop-outs).
     if len(tabs) < len(NAMES):
         _scan(ocr_ui.ocr_crop(im, bar, scale=2, languages=cat.vision_languages))
+    if len(tabs) < len(NAMES):
+        mid_y = (bar[1] + bar[3]) // 2
+        gxs = [x for x in range(bar[0], min(im.width, bar[2]), 3)
+               if ocr_ui.is_green_accent(im.getpixel((x, mid_y))[:3])]
+        if gxs:
+            pill = (max(0, min(gxs) - 12), bar[1], min(im.width, max(gxs) + 12), bar[3])
+            _scan(ocr_ui.ocr_crop(im, pill, scale=2, languages=cat.vision_languages))
     evidence.expect(len(tabs) >= MIN_LABELS, "the top tab bar is visible (>= %d of its labels read)" % MIN_LABELS,
                     expected=list(NAMES), observed=sorted(tabs), im=im, box=bar, exit_code=3,
                     consts={"tabs.BAR": bar, "tabs.MIN_LABELS": MIN_LABELS, "lang": cat.lang})

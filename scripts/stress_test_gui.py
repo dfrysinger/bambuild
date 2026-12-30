@@ -32,7 +32,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-from gui import bsapp
+from gui import bambu_connect, bsapp, i18n
 
 DEFAULT_BSGUI_URL = os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011"
 RESOLUTION_MATRIX = (
@@ -41,6 +41,15 @@ RESOLUTION_MATRIX = (
     (0, 30, 1512, 982),
     (0, 30, 1920, 964),
 )
+# Representative set hitting every distinct writing system & locale behavior in Bambu Studio
+SCRIPT_FAMILY_LANGS = ("de", "fr", "es", "hu", "ru", "zh_CN", "zh_TW", "ja", "ko", "th", "vi", "el")
+_CONF_LOCALE_MAP = {
+    "cs": "cs_CZ", "de": "de_DE", "el": "el_GR", "en": "en_US", "es": "es_ES",
+    "fr": "fr_FR", "hu": "hu_HU", "id": "id_ID", "it": "it_IT", "ja": "ja_JP",
+    "ko": "ko_KR", "nl": "nl_NL", "pl": "pl_PL", "pt_BR": "pt_BR", "ro": "ro_RO",
+    "ru": "ru_RU", "sv": "sv_SE", "th": "th_TH", "tr": "tr_TR", "uk": "uk_UA",
+    "vi": "vi_VN", "zh_CN": "zh_CN", "zh_TW": "zh_TW",
+}
 
 
 def call_bsgui(url, cmd, args, timeout=180.0):
@@ -197,15 +206,153 @@ def run_soak(url, bs_file, orca_file, rounds, seed, printer_name, printer_model,
                     evidence=res.get("evidence"), shot=res.get("shot"))
 
 
+def _parse_frame_list(spec):
+    if not spec:
+        return [(0, 30, 1280, 800), (0, 30, 1920, 964)]
+    out = []
+    for part in str(spec).split(","):
+        p = part.strip().lower()
+        if not p:
+            continue
+        if "x" in p:
+            w, h = p.split("x", 1)
+            out.append((0, 30, int(w), int(h)))
+        else:
+            raise ValueError(f"invalid frame spec {p!r}; expected WxH (e.g. 1280x800)")
+    return out or [(0, 30, 1280, 800), (0, 30, 1920, 964)]
+
+
+def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer_name, printer_model, results):
+    """Live non-destructive language x window-size sweep on Bambu Studio and Bambu Connect.
+
+    Backs up `BambuStudio.conf`, switches Bambu Studio through each language and window size,
+    verifies unsupported non-Latin locales (e.g. Greek `el`) fail closed cleanly, sweeps
+    Bambu Connect in `zh` across the same window sizes, and restores both apps to English in `finally:`.
+    """
+    frames = _parse_frame_list(lang_frames_spec)
+    avail_studio = i18n.studio_available_languages()
+    if langs_spec == "all":
+        studio_langs = [l for l in avail_studio if l != "en"]
+    elif langs_spec == "scripts":
+        studio_langs = [l for l in SCRIPT_FAMILY_LANGS if l in avail_studio]
+    else:
+        studio_langs = [s.strip() for s in str(langs_spec).split(",") if s.strip()]
+
+    conf_p = os.path.expanduser(os.environ.get("BSGUI_STUDIO_CONF") or i18n.DEFAULT_STUDIO_CONF)
+    if bs_file and studio_langs and os.path.isfile(conf_p):
+        with open(conf_p, "r", encoding="utf-8") as fh:
+            orig_conf_raw = fh.read()
+        orig_cfg = json.loads(orig_conf_raw)
+        try:
+            for idx, lang in enumerate(studio_langs):
+                conf_code = _CONF_LOCALE_MAP.get(lang, lang)
+                cat = i18n.studio(lang=lang)
+                bsapp.quit_app(timeout=30)
+                time.sleep(1.5)
+                cfg = json.loads(orig_conf_raw)
+                cfg.setdefault("app", {})["language"] = conf_code
+                with open(conf_p, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, indent=4)
+                bsapp.ensure_running(timeout=90)
+                time.sleep(3.0)
+
+                if not cat.vision_info.get("supported"):
+                    _, res, dt = call_bsgui(url, "light", {
+                        "on": True, "printer_name": printer_name, "printer_model": printer_model,
+                    })
+                    ok_fail_closed = (not res.get("ok")) and ("not supported" in str(res.get("error") or "").lower())
+                    _record(results, f"lang:{lang}:bambu_studio:fail_closed", ok_fail_closed, dt,
+                            detail=res.get("error"))
+                    continue
+
+                slot = ("A1", "A2", "A3", "A4")[idx % 4]
+                tl = bool(idx % 2 == 0)
+                bl = not tl
+                for frame in frames:
+                    flabel = f"{frame[2]}x{frame[3]}"
+                    _, res_l, dt_l = call_bsgui(url, "light", {
+                        "on": True, "printer_name": printer_name, "printer_model": printer_model,
+                        "frame": list(frame),
+                    })
+                    _record(results, f"lang:{lang}:{flabel}:studio:light", res_l.get("ok"), dt_l,
+                            detail=res_l.get("error") or f"would_click={res_l.get('would_click')}",
+                            evidence=res_l.get("evidence"), shot=res_l.get("shot"))
+                    _, res_p, dt_p = call_bsgui(url, "print", {
+                        "file": os.path.abspath(bs_file), "plate": 1, "mapping": [slot],
+                        "timelapse": tl, "bed_leveling": bl, "pre_sliced": True,
+                        "printer_name": printer_name, "printer_model": printer_model,
+                        "frame": list(frame),
+                    })
+                    _record(results, f"lang:{lang}:{flabel}:studio:print", res_p.get("ok"), dt_p,
+                            detail=res_p.get("error") or str(res_p.get("dialog")),
+                            evidence=res_p.get("evidence"), shot=res_p.get("shot"))
+        finally:
+            try:
+                bsapp.quit_app(timeout=30)
+            except Exception:
+                pass
+            time.sleep(1.5)
+            with open(conf_p, "w", encoding="utf-8") as fh:
+                fh.write(orig_conf_raw)
+            try:
+                bsapp.ensure_running(timeout=90)
+            except Exception:
+                pass
+
+    # Bambu Connect live Chinese (`zh`) across all requested window sizes (then restore English)
+    if orca_file and bambu_connect.is_available() and "zh" in i18n.connect_available_languages():
+        app_c = bambu_connect.connect_app_path()
+        try:
+            subprocess.run(["/usr/bin/osascript", "-e", 'tell application "Bambu Connect" to quit'],
+                           check=False, timeout=10)
+            for _ in range(20):
+                if not bsapp.app_pid(app_c):
+                    break
+                time.sleep(0.5)
+            subprocess.run(["/usr/bin/open", "-g", "-a", app_c, "--args",
+                            "-AppleLanguages", "(zh-Hans)", "--lang=zh-CN"], check=True)
+            for _ in range(30):
+                pid_c = bsapp.app_pid(app_c)
+                mw_c = bsapp.main_window(pid_c) if pid_c else None
+                if mw_c and mw_c[1]["Width"] >= 800:
+                    break
+                time.sleep(0.5)
+            time.sleep(4.0)
+            for frame in frames:
+                flabel = f"{frame[2]}x{frame[3]}"
+                _, res_c, dt_c = call_bsgui(url, "print", {
+                    "file": os.path.abspath(orca_file), "plate": 1, "mapping": ["A2"],
+                    "timelapse": True, "bed_leveling": False, "slicer_engine": "orca_slicer",
+                    "printer_name": printer_name, "printer_model": printer_model,
+                    "frame": list(frame), "lang": "zh",
+                })
+                _record(results, f"lang:zh:{flabel}:connect:print", res_c.get("ok"), dt_c,
+                        detail=res_c.get("error") or str(res_c.get("dialog")),
+                        evidence=res_c.get("evidence"), shot=res_c.get("shot"))
+        finally:
+            subprocess.run(["/usr/bin/osascript", "-e", 'tell application "Bambu Connect" to quit'],
+                           check=False, timeout=10)
+            for _ in range(20):
+                if not bsapp.app_pid(app_c):
+                    break
+                time.sleep(0.5)
+            try:
+                bsapp.ensure_running(app_path=app_c)
+            except Exception:
+                pass
+
+
 def main():
     ap = argparse.ArgumentParser(description="Live non-destructive (--dry-run) GUI OCR QA stress harness")
     ap.add_argument("--bsgui-url", default=DEFAULT_BSGUI_URL)
-    ap.add_argument("--suite", choices=("resolutions", "dirty-state", "multicolor", "soak", "all"), default="all")
+    ap.add_argument("--suite", choices=("resolutions", "dirty-state", "multicolor", "soak", "languages", "all"), default="all")
     ap.add_argument("--bs-file", help="Pre-sliced Bambu Studio .gcode.3mf")
     ap.add_argument("--orca-file", help="Pre-sliced OrcaSlicer .gcode.3mf")
     ap.add_argument("--mc-bs-file", help="Multi-color pre-sliced Bambu Studio .gcode.3mf")
     ap.add_argument("--mc-orca-file", help="Multi-color pre-sliced OrcaSlicer .gcode.3mf")
     ap.add_argument("--mc-mapping", default="A4,A3,A1", help="Comma-separated slots for multicolor suite")
+    ap.add_argument("--langs", default="scripts", help="Languages for --suite languages: 'scripts', 'all', or CSV (e.g. de,zh_CN,ja)")
+    ap.add_argument("--lang-frames", default="1280x800,1920x964", help="Comma-separated WxH frames for --suite languages")
     ap.add_argument("--rounds", type=int, default=4, help="Number of soak rounds")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--printer-name", default="Bambu Labs P1S")
@@ -222,6 +369,8 @@ def main():
             "displayplacer": shutil.which("displayplacer"),
             "bambu_studio_app": bsapp.APP_PATH,
             "bambu_connect_app": os.environ.get("BAM_BAMBU_CONNECT_APP") or "/Applications/Bambu Connect.app",
+            "studio_languages": i18n.studio_available_languages(),
+            "connect_languages": i18n.connect_available_languages(),
         }, indent=2))
         return 0
 
@@ -234,6 +383,8 @@ def main():
         run_multicolor(a.bsgui_url, a.mc_bs_file, a.mc_orca_file, a.mc_mapping, a.printer_name, a.printer_model, results)
     if a.suite in ("soak", "all"):
         run_soak(a.bsgui_url, a.bs_file, a.orca_file, a.rounds, a.seed, a.printer_name, a.printer_model, results)
+    if a.suite == "languages":
+        run_languages(a.bsgui_url, a.bs_file, a.orca_file, a.langs, a.lang_frames, a.printer_name, a.printer_model, results)
 
     passed = sum(1 for r in results if r["ok"])
     times = sorted(r["elapsed_s"] for r in results)

@@ -31,3 +31,23 @@ jobs:
         env:
           BAM_SKIP_LIVE_CLI: "1"
         run: python bin/run-tests
+
+  macos-vision-ocr:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Vision OCR & imaging dependencies
+        run: pip install pillow pyobjc-framework-Vision pyobjc-framework-Quartz pyobjc-framework-Cocoa
+
+      - name: Run macOS Apple Vision OCR, multi-resolution, perturbation & multi-language QA suite
+        env:
+          PYTHONPATH: .
+        run: |
+          python tests/test_ocr_ui.py
+          python tests/test_screens.py
