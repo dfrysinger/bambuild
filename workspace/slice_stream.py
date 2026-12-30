@@ -686,9 +686,20 @@ def ensure_region_grid(p):
     slab_li0 = [10**9] * gn
     slab_li1 = [-1] * gn
     li_to_bz = [0] * len(layer_nums)
+    default_lh = 0.2
+    for ln in layer_nums:
+        h0 = layers[ln].get("height")
+        if h0 and h0 >= 0.06:
+            default_lh = h0
+            break
+    scarf_top_ids = {}
 
     for li, ln in enumerate(layer_nums):
         ld = layers[ln]
+        lh_est = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+        st_ids = _extract_scarf_top_ids(ld["segs"], lh_est)
+        if st_ids:
+            scarf_top_ids[li] = st_ids
         bz = (li * gn) // len(layer_nums)
         if bz < 0:
             bz = 0
@@ -759,6 +770,7 @@ def ensure_region_grid(p):
         "slab_li0": slab_li0,
         "slab_li1": slab_li1,
         "li_to_bz": li_to_bz,
+        "scarf_top_ids": scarf_top_ids,
     }
 
 
@@ -1250,10 +1262,11 @@ def build_slice_region_3d_payload(
         tot = 0
         if bdict is None:
             return out_map, 0
+        scarf_tops_map = grid.get("scarf_top_ids") or {}
         for li_k, segs_k in bdict.items():
             if li_k < li_lo or li_k > li_hi:
                 continue
-            ss = _simplify_layer_segs(segs_k, tol, 4.0) if tol > 0.0 else segs_k
+            ss = _simplify_layer_segs(segs_k, tol, 4.0, scarf_tops_map.get(li_k)) if tol > 0.0 else segs_k
             if ss:
                 out_map[li_k] = ss
                 tot += len(ss)
@@ -1328,8 +1341,10 @@ def build_slice_region_3d_payload(
     pack_u2 = struct.Struct("<H").pack_into
 
     idx = 0
+    scarf_tops_by_li = grid.get("scarf_top_ids") or {}
     for li, ld, segs in per_layer:
         lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+        layer_scarf_tops = scarf_tops_by_li.get(li) or ()
         for s in segs:
             if idx >= cnt:
                 break
@@ -1345,9 +1360,12 @@ def build_slice_region_3d_payload(
             attrs[aoff + 3] = fl_u8
             w_mm = s[SEG_W] or 0.42
             is_scarf = abs(s[SEG_DZ]) > 1e-4
+            is_scarf_top = (not is_scarf) and (id(s) in layer_scarf_tops)
             w_code = max(1, min(16383, int(round(w_mm * 100.0))))
             if is_scarf:
                 w_code |= 0x8000
+            elif is_scarf_top:
+                w_code |= 0x4000
             denom = w_mm * s[SEG_SPEED]
             h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
             if denom > 1e-4 and s[SEG_FLOW] > 1e-4:

@@ -41,6 +41,7 @@ import {
 } from '../workspace/web/telemetry.js';
 import {
   computeLayerMitersFromCoords,
+  computeScarfProgressU8,
   evalRoundMiterLocal,
   makeBeadGeometry,
   makeLeanBeadGeometry,
@@ -393,6 +394,30 @@ import {
     assert.equal(lpZ0[1], Math.fround(0.09), 'Same-feature bead start must not be yanked laterally off-axis');
     assert.equal(lpOut[1], _MITER_OPEN_I8, 'Laterally offset endpoint must stay open-capped');
     assert.equal(lpOut[2], _MITER_OPEN_I8, 'Laterally offset start must stay open-capped');
+  }
+
+  // 3c-3. SSOT computeScarfProgressU8 across base stack, raw top layer, and multi-layer hiResPatch
+  {
+    // Two layers in a hiResPatch: layer 10 has a 2-seg scarf floor (0x8000), layer 11 has a 2-seg scarf top (0x4000)
+    const scCoords = new Float32Array([
+      0, 0, 2, 0,   // seg 0: layer 10 scarf floor
+      2, 0, 4, 0,   // seg 1: layer 10 scarf floor
+      0, 0, 2, 0,   // seg 2: layer 11 scarf top
+      2, 0, 4, 0,   // seg 3: layer 11 scarf top
+      10, 0, 12, 0, // seg 4: layer 11 normal wall
+    ]);
+    const scDims = new Uint16Array([
+      0x8000 | 42, 40,
+      0x8000 | 42, 40,
+      0x4000 | 42, 40,
+      0x4000 | 42, 40,
+      42, 40,
+    ]);
+    const scLay = new Uint16Array([10, 10, 11, 11, 11]);
+    const resPatch = computeScarfProgressU8(scCoords, scDims, 5, { layerIdx: scLay });
+    assert.ok(resPatch[0] > 0 && resPatch[1] > resPatch[0], 'Layer 10 scarf floor ramp must progress monotonically');
+    assert.ok(resPatch[2] > 0 && resPatch[3] > resPatch[2], 'Layer 11 scarf top ramp must progress monotonically');
+    assert.equal(resPatch[4], 0, 'Non-scarf segment must remain 0');
   }
 
   // 3d. Pure math helpers sanity
@@ -3057,6 +3082,12 @@ import {
   assert.ok(miterFnIdx > 0 && nextExportIdx > miterFnIdx);
   const miterFnBody = bgSrc.slice(miterFnIdx, nextExportIdx);
   assert.ok(!/\b(?:x0Arr|z0Arr|x1Arr|z1Arr|yArr)\s*\[[^\]]+\]\s*=/.test(miterFnBody), 'computeLayerMitersFromCoords must be strictly read-only on all input coordinate arrays');
+  assert.ok(!seSrc.includes('scarfU8: null'), 'slice_engine.js must never hardcode scarfU8: null on hiResPatch (breaks lower-layer scarf coloring on zoom)');
+  const ssPySrc = fs.readFileSync(path.resolve(webDir, '../slice_stream.py'), 'utf8');
+  const regFnIdx = ssPySrc.indexOf('def build_slice_region_3d_payload(');
+  assert.ok(regFnIdx > 0);
+  const regFnSrc = ssPySrc.slice(regFnIdx);
+  assert.ok(regFnSrc.includes('0x4000') && regFnSrc.includes('scarf_top_ids'), 'build_slice_region_3d_payload must preserve scarf_top_ids (0x4000) so close-up lower layers keep scarf colors');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

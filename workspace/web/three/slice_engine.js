@@ -20,6 +20,7 @@ import {
   _MITER_COS_LIMIT,
   _featHyBias,
   computeLayerMitersFromCoords,
+  computeScarfProgressU8,
 } from './bead_geometry.js';
 
 // Single canonical GLSL cutaway, depth-handoff, and 3D brick-mask contract shared across
@@ -976,39 +977,12 @@ export const sliceEngineMethods = {
     const topSegJointCount = new Int32Array(maxLaySegs);
 
     // Compact 1-byte scarf progress per segment (0 = not scarf, 1..255 = normalized 0..1 gradient)
-    const scarfU8 = new Uint8Array(n);
-    const computeScarfRuns = (flagMask) => {
-      for (const lay of hdr.layers) {
-        const end = lay.start + lay.count;
-        let i = lay.start;
-        while (i < end) {
-          if ((dims[i * 2] & flagMask) === 0) { i += 1; continue; }
-          const run = [];
-          let cumLen = 0;
-          let prevX = null, prevY = null;
-          while (i < end && (dims[i * 2] & flagMask) !== 0) {
-            const c4 = i * 4;
-            const x0 = coordScale ? (coordOx + coords[c4] * coordScale) : coords[c4];
-            const y0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
-            const x1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
-            const y1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
-            if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
-            const segLen = Math.hypot(x1 - x0, y1 - y0);
-            run.push({ idx: i, mid: cumLen + segLen * 0.5 });
-            cumLen += segLen;
-            prevX = x1; prevY = y1;
-            i += 1;
-          }
-          const denom = cumLen > 1e-4 ? cumLen : 1;
-          for (const item of run) {
-            const t = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
-            scarfU8[item.idx] = 1 + Math.round(t * 254);
-          }
-        }
-      }
-    };
-    computeScarfRuns(0x8000);
-    computeScarfRuns(0x4000);
+    const scarfU8 = computeScarfProgressU8(coords, dims, n, {
+      layers: hdr.layers,
+      coordScale,
+      coordOx,
+      coordOy,
+    });
 
     // Refined small 3D Z-seam dots for regular seams (pearl-ivory, 0.32mm) & true open gaps (red, 0.44mm).
     let seamMesh = null;
@@ -1201,30 +1175,7 @@ export const sliceEngineMethods = {
     const attrs = new Uint8Array(arrayBuffer, offAttrs, cnt * 4);
     const dims = new Uint16Array(arrayBuffer, offDims, cnt * 2);
     const env = new Uint16Array(arrayBuffer, offEnv, cnt * 2);
-    const scarfU8 = new Uint8Array(cnt);
-    const markRuns = (flagMask) => {
-      let i = 0;
-      while (i < cnt) {
-        if ((dims[i * 2] & flagMask) === 0) { i += 1; continue; }
-        const run = [];
-        let cumLen = 0, prevX = null, prevY = null;
-        while (i < cnt && (dims[i * 2] & flagMask) !== 0) {
-          const c4 = i * 4;
-          const x0 = coords[c4], y0 = coords[c4 + 1], x1 = coords[c4 + 2], y1 = coords[c4 + 3];
-          if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
-          const sl = Math.hypot(x1 - x0, y1 - y0);
-          run.push({ idx: i, mid: cumLen + sl * 0.5 });
-          cumLen += sl; prevX = x1; prevY = y1; i += 1;
-        }
-        const denom = cumLen > 1e-4 ? cumLen : 1;
-        for (const it of run) {
-          const t = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, it.mid / denom));
-          scarfU8[it.idx] = 1 + Math.round(t * 254);
-        }
-      }
-    };
-    markRuns(0x8000);
-    markRuns(0x4000);
+    const scarfU8 = computeScarfProgressU8(coords, dims, cnt);
     const prevCount = s.rawActiveLayer?.layer === layerNum ? s.rawActiveLayer.count : (curLay.count || 0);
     const wasAtEnd = (s.segInLayer == null || s.segInLayer >= prevCount);
     const frac = prevCount > 0 ? Math.max(0, Math.min(1, (s.segInLayer ?? prevCount) / prevCount)) : 1;
@@ -1635,7 +1586,8 @@ export const sliceEngineMethods = {
     const pFeat = new Uint8Array(cnt);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     const colorFnSrc = s._colorFnSrc;
-    const patchSrc = { attrs, dims, env, scarfU8: null };
+    const patchScarfU8 = computeScarfProgressU8(coords, dims, cnt, { layerIdx: layIdx });
+    const patchSrc = { attrs, dims, env, scarfU8: patchScarfU8 };
 
     for (let k = 0; k < cnt; k++) {
       const li = layIdx[k];
@@ -1741,7 +1693,7 @@ export const sliceEngineMethods = {
     this.slice3dGroup.add(mesh);
     const meta = (qMeta && typeof qMeta === 'object' && !Array.isArray(qMeta)) ? qMeta : { camPos: qMeta };
     s.hiResPatch = {
-      mesh, hdr: phdr, attrs, dims, env, count: cnt,
+      mesh, hdr: phdr, attrs, dims, env, scarfU8: patchScarfU8, count: cnt,
       camPos: meta.camPos || null,
       camDir: meta.camDir || null,
       visSpan: meta.visSpan || null,
@@ -2286,7 +2238,7 @@ export const sliceEngineMethods = {
     if (hiResPatch && hiResPatch.count > 0) {
       const colAttr = hiResPatch.mesh.geometry.attributes.aCol;
       const arr = colAttr.array;
-      const patchSrc = { attrs: hiResPatch.attrs, dims: hiResPatch.dims, env: hiResPatch.env, scarfU8: null };
+      const patchSrc = { attrs: hiResPatch.attrs, dims: hiResPatch.dims, env: hiResPatch.env, scarfU8: hiResPatch.scarfU8 || null };
       for (let k = 0; k < hiResPatch.count; k++) {
         const rgb = colorFnSrc(patchSrc, k);
         const o4 = k * 4;

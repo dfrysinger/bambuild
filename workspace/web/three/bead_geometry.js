@@ -321,6 +321,66 @@ export function _featHyBias(featIdx) {
   return -0.015;
 }
 
+/**
+ * Single SSOT scarf-seam ramp gradient encoder shared by full-stack base chunks,
+ * unsimplified active top layers, and close-up high-res region patches.
+ * Returns a Uint8Array(count) where 0 = non-scarf and 1..255 = normalized 0..1 progress
+ * along each contiguous scarf floor (0x8000) or scarf top (0x4000) ramp run per layer.
+ */
+export function computeScarfProgressU8(coords, dims, count, {
+  layers = null,
+  layerIdx = null,
+  coordScale = 0,
+  coordOx = 0,
+  coordOy = 0,
+} = {}) {
+  const scarfU8 = new Uint8Array(count);
+  if (count <= 0 || !coords || !dims) return scarfU8;
+  const markRange = (start, end, flagMask) => {
+    let i = start;
+    while (i < end) {
+      if ((dims[i * 2] & flagMask) === 0) { i += 1; continue; }
+      const run = [];
+      let cumLen = 0;
+      let prevX = null, prevY = null;
+      const runLay = layerIdx ? layerIdx[i] : -1;
+      while (i < end && (dims[i * 2] & flagMask) !== 0 && (!layerIdx || layerIdx[i] === runLay)) {
+        const c4 = i * 4;
+        const x0 = coordScale ? (coordOx + coords[c4] * coordScale) : coords[c4];
+        const y0 = coordScale ? (coordOy + coords[c4 + 1] * coordScale) : coords[c4 + 1];
+        const x1 = coordScale ? (coordOx + coords[c4 + 2] * coordScale) : coords[c4 + 2];
+        const y1 = coordScale ? (coordOy + coords[c4 + 3] * coordScale) : coords[c4 + 3];
+        if (prevX !== null && Math.hypot(x0 - prevX, y0 - prevY) > 2.5) break;
+        const sl = Math.hypot(x1 - x0, y1 - y0);
+        run.push({ idx: i, mid: cumLen + sl * 0.5 });
+        cumLen += sl;
+        prevX = x1;
+        prevY = y1;
+        i += 1;
+      }
+      const denom = cumLen > 1e-4 ? cumLen : 1;
+      for (let k = 0; k < run.length; k++) {
+        const item = run[k];
+        const t = run.length === 1 ? 0.5 : Math.max(0, Math.min(1, item.mid / denom));
+        scarfU8[item.idx] = 1 + Math.round(t * 254);
+      }
+    }
+  };
+  for (const flagMask of [0x8000, 0x4000]) {
+    if (layers && layers.length) {
+      for (let li = 0; li < layers.length; li++) {
+        const lay = layers[li];
+        const st = lay.start || 0;
+        const en = Math.min(count, st + (lay.count || 0));
+        if (en > st) markRange(st, en, flagMask);
+      }
+    } else {
+      markRange(0, count, flagMask);
+    }
+  }
+  return scarfU8;
+}
+
 function _miterHalfAngleFromDirs(u0x, u0z, u1x, u1z) {
   const cos = u0x * u1x + u0z * u1z;
   if (cos <= _MITER_COS_LIMIT) return null;
