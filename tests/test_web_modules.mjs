@@ -2689,6 +2689,13 @@ import {
   assert.ok(asmTransBlock.includes("$('print-host')?.classList.add('hidden')"), 'beginAssemblySwitchTransition must hide #print-host on frame 1');
   assert.ok(asmTransBlock.includes("$('assembly-host')?.classList.remove('hidden')"), 'beginAssemblySwitchTransition must reveal #assembly-host on frame 1');
   assert.ok(asmTransBlock.includes('asmView.clearModel()'), 'beginAssemblySwitchTransition must clear prior project assembly geometry before loading a new project');
+
+  // 31e. Initial WebGL camera pose guard: constructor must never leave camera at (0,0,0) inside the build plate
+  const avSrc = fs.readFileSync(path.join(webDir, 'assembly_view.js'), 'utf8');
+  const camInitIdx = avSrc.indexOf('this.camera = new THREE.PerspectiveCamera(');
+  assert.ok(camInitIdx > 0);
+  const camInitBlock = avSrc.slice(camInitIdx, camInitIdx + 650);
+  assert.ok(camInitBlock.includes('this.camera.position.copy(') && camInitBlock.includes('this.camera.lookAt('), 'AssemblyView constructor must initialize camera to a 3/4 isometric pose, never default (0,0,0)');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

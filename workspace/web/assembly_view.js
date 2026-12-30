@@ -181,7 +181,12 @@ export class AssemblyView {
     this.scene.background = new THREE.Color(BACKDROPS.studio.bg);
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.2, 5000);
     this.camera.up.set(0, 1, 0);
-    this.controls = { target: new THREE.Vector3(), update() {} };
+    this.controls = { target: new THREE.Vector3(0, 12, 0), update() {} };
+    // Initialize camera to a clean 3/4 isometric view matching fitCamera('iso') so cold loads and
+    // refreshes NEVER flash a distorted edge-on (0,0,0) view inside the build plate before meshes load!
+    const initIsoDir = new THREE.Vector3(0.75, 0.58, 0.85).normalize();
+    this.camera.position.copy(this.controls.target).addScaledVector(initIsoDir, isMobScreen ? 860 : 500);
+    this.camera.lookAt(this.controls.target);
 
     // Studio 3-point lighting + dynamic under-plate inspection lighting so inspecting layer 1
     // from beneath the build plate is crisp, bright, and true-to-color with a subtle glass-plate cue!
@@ -2499,6 +2504,12 @@ export class AssemblyView {
   setCameraState(cam) {
     if (!cam) return;
     this._anim = null;
+    if (Array.isArray(cam.pos) && cam.pos.length === 3 && Array.isArray(cam.target) && cam.target.length === 3) {
+      const dx = Number(cam.pos[0]) - Number(cam.target[0]);
+      const dy = Number(cam.pos[1]) - Number(cam.target[1]);
+      const dz = Number(cam.pos[2]) - Number(cam.target[2]);
+      if (!Number.isFinite(dx + dy + dz) || (dx * dx + dy * dy + dz * dz) < 1e-4) return;
+    }
     if (Array.isArray(cam.pos) && cam.pos.length === 3) {
       this.camera.position.set(cam.pos[0], cam.pos[1], cam.pos[2]);
     }
