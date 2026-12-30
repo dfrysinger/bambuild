@@ -643,12 +643,17 @@ class TestOcrUiRobustness(unittest.TestCase):
 
     @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
     def test_real_vision_ocr_multilingual_studio_tabs_and_device_control(self):
-        # Sweeps ALL 11 distinct script families across BOTH narrow (1280x800) and desktop (1920x964)
-        # window widths — CI-portable on GitHub Actions `macos-latest` without BambuStudio.app installed.
+        # Sweeps all script families supported by the host macOS Vision framework across BOTH narrow
+        # (1280x800) and desktop (1920x964) window widths — CI-portable on GitHub Actions `macos-latest`.
         for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
+            cat = i18n.Catalog("Bambu Studio", lang, strings)
+            if not cat.vision_info.get("supported"):
+                # Older macOS VMs (e.g. macOS 15 without Thai Vision) must fail closed cleanly
+                with self.assertRaises(bsapp.GuiError):
+                    cat.require_vision_support()
+                continue
             for win_w, win_h in ((1280, 800), (1920, 964)):
                 with self.subTest(lang=lang, win=(win_w, win_h)):
-                    cat = i18n.Catalog("Bambu Studio", lang, strings)
                     im = Image.new("RGB", (win_w, win_h), (36, 38, 42))
                     dr = ImageDraw.Draw(im)
                     f = _load_font(16, cjk=(script == "cjk"), script=script)
@@ -701,13 +706,17 @@ class TestOcrUiRobustness(unittest.TestCase):
 
     @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
     def test_real_vision_ocr_multilingual_send_modals_across_languages(self):
-        # Sweeps ALL 11 distinct script families across BOTH narrow (1280x800) and desktop (1920x964)
-        # window sizes using real macOS Apple Vision OCR — CI-portable on GitHub Actions `macos-latest`.
+        # Sweeps all script families supported by the host macOS Vision framework across BOTH narrow
+        # (1280x800) and desktop (1920x964) window sizes — CI-portable on GitHub Actions `macos-latest`.
         for lang, (script, strings) in _CI_LOCALE_MATRIX.items():
             cat = i18n.Catalog("Bambu Connect", lang, dict(strings, **{
                 "Auto Bed Leveling": strings["Bed leveling"],
                 "Bed type": "Bed type", "Time": "Time", "Weight": "Weight",
             }))
+            if not cat.vision_info.get("supported"):
+                with self.assertRaises(bsapp.GuiError):
+                    cat.require_vision_support()
+                continue
             for win_size, tl_on, bl_on in (((1280, 800), True, False), ((1920, 964), False, True)):
                 with self.subTest(lang=lang, win_size=win_size):
                     im, _ = _render_connect_send_modal(

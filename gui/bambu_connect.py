@@ -290,11 +290,36 @@ def read_send_modal(im, words=None, catalog=None):
     cancel_btn = ocr_ui.find_word(words, cancel_re, region=footer_region)
     send_btn = ocr_ui.find_word(words, send_re, region=footer_region)
     if not cancel_btn or not send_btn:
-        ftr_words = ocr_ui.ocr_crop(im, footer_region, scale=2, languages=vlangs)
-        if not cancel_btn:
-            cancel_btn = ocr_ui.find_word(ftr_words, cancel_re, region=footer_region)
-        if not send_btn:
-            send_btn = ocr_ui.find_word(ftr_words, send_re, region=footer_region)
+        for sc in (2, 3, 1):
+            ftr_words = ocr_ui.ocr_crop(im, footer_region, scale=sc, languages=vlangs)
+            if not cancel_btn:
+                cancel_btn = ocr_ui.find_word(ftr_words, cancel_re, region=footer_region)
+            if not send_btn:
+                send_btn = ocr_ui.find_word(ftr_words, send_re, region=footer_region)
+            if cancel_btn and send_btn:
+                break
+    # Short white-on-green CJK Send buttons (e.g. Japanese '送信') can drop from wide footer crops;
+    # crop tightly around the green Send button fill in the footer to recover OCR cleanly.
+    if not send_btn:
+        fx0, fy0, fx1, fy1 = [int(round(v)) for v in footer_region]
+        gpts = [
+            (x, y)
+            for x in range(max(0, fx0), min(im.width, fx1), 3)
+            for y in range(max(0, fy0), min(im.height, fy1), 3)
+            if ocr_ui.is_green_accent(im.getpixel((x, y))[:3])
+        ]
+        if len(gpts) >= 12:
+            gbox = (
+                max(0, min(p[0] for p in gpts) - 6),
+                max(0, min(p[1] for p in gpts) - 6),
+                min(im.width, max(p[0] for p in gpts) + 6),
+                min(im.height, max(p[1] for p in gpts) + 6),
+            )
+            for sc in (3, 2):
+                gw = ocr_ui.ocr_crop(im, gbox, scale=sc, languages=vlangs)
+                send_btn = ocr_ui.find_word(gw, send_re, region=gbox)
+                if send_btn:
+                    break
 
     # Right-hand metadata card (visible outside modal on preview screen)
     full_txt = " ".join(t for t, _ in words)

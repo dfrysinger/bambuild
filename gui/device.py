@@ -172,7 +172,7 @@ class Device:
     # ------------------------------------------------------------- capture and anchors
     def refresh(self):
         self.im = bsapp.capture(self.wid)
-        self.words = screen_status.ocr(self.im, languages=self._cat().vision_languages)
+        self.words = ocr_ui._call_ocr(self.im, scale=2, languages=self._cat().vision_languages)
         screen_status.cache_set(self.im, self.words)
         return self.im
 
@@ -865,10 +865,11 @@ class Device:
         if dry_run:
             return {"dry_run": True, "state": st, "would_click": g["stop"], "then": "Cancel print > Yes"}
         cat = self._cat()
+        stop_titles = cat.dialog_titles("Cancel print")
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(*g["stop"])
-            d = self.dialog(cat.dialog_titles("Cancel print"))
+            d = self.dialog(stop_titles[0] if len(stop_titles) == 1 else stop_titles)
             if not d:
                 raise bsapp.GuiError("stop confirmation did not appear", exit_code=3)
             yes_xy = self._find_in_window(d, cat.exact_re("Yes"), (d["w"] - 92, d["h"] - 32),
@@ -1136,7 +1137,7 @@ class Device:
             time.sleep(0.3)
             bsapp.click(s["xy"][0], s["xy"][1] + 21)
         titles = self._cat().dialog_titles("Materials Setting", "", "AMS Materials Setting")
-        w = self.dialog(titles)
+        w = self.dialog(titles[0] if len(titles) == 1 else titles)
         if not w:
             raise bsapp.GuiError("Materials Setting did not open for %s" % slot_label, exit_code=3,
                                  shot=bsapp.save_shot(bsapp.capture(self.wid), "matdlg"))
@@ -1145,7 +1146,7 @@ class Device:
 
     def _read_slot_dialog(self, w):
         im = bsapp.capture(w["id"])
-        words = screen_status.ocr(im, languages=self._cat().vision_languages)
+        words = ocr_ui._call_ocr(im, scale=2, languages=self._cat().vision_languages)
 
         def within(box):
             return " ".join(t for t, b in sorted(words, key=lambda e: e[1][0])
@@ -1162,7 +1163,7 @@ class Device:
             im = bsapp.capture(w["id"])
             if im is not None:
                 hits = []
-                for t, (x0, y0, x1, y1) in screen_status.ocr(im, languages=self._cat().vision_languages):
+                for t, (x0, y0, x1, y1) in ocr_ui._call_ocr(im, scale=2, languages=self._cat().vision_languages):
                     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                     if region and not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
                         continue
@@ -1194,8 +1195,9 @@ class Device:
             time.sleep(0.2)
             bsapp.click(*xy, origin=(w["x"], w["y"]))
         titles = cat.dialog_titles("Materials Setting", "", "AMS Materials Setting")
+        dlg_arg = titles[0] if len(titles) == 1 else titles
         end = time.time() + 6
-        while time.time() < end and self.dialog(titles, 0.2):
+        while time.time() < end and self.dialog(dlg_arg, 0.2):
             time.sleep(0.3)
 
     def ams_get(self, slot):
@@ -1217,7 +1219,8 @@ class Device:
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
             bsapp.click(*self.MAT["arrow"], origin=(w["x"], w["y"]))
-            pk = self.dialog(cat.dialog_titles("Select Filament"))
+            sf_titles = cat.dialog_titles("Select Filament")
+            pk = self.dialog(sf_titles[0] if len(sf_titles) == 1 else sf_titles)
             if not pk:
                 raise bsapp.GuiError("filament picker did not open", exit_code=3)
             time.sleep(0.6)
@@ -1228,7 +1231,7 @@ class Device:
 
             def locate(pattern, x0, x1):
                 im = bsapp.capture(pk["id"])
-                for t, b in screen_status.ocr(im, languages=cat.vision_languages):
+                for t, b in ocr_ui._call_ocr(im, scale=2, languages=cat.vision_languages):
                     cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
                     if x0 <= cx <= x1 and t.strip().lower() == pattern.lower():
                         return cx, cy

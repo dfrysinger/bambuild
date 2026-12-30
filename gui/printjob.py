@@ -55,7 +55,7 @@ def _find_popup_slot_in_image(im, slot):
 
 def _ocr_window(wid, languages=None):
     im = bsapp.capture(wid)
-    return im, screen_status.ocr(im, languages=languages)
+    return im, ocr_ui._call_ocr(im, scale=2, languages=languages)
 
 
 def open_file(d, path, timeout=90):
@@ -64,6 +64,7 @@ def open_file(d, path, timeout=90):
         raise bsapp.GuiError("no such file: %s" % path, exit_code=64)
     cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
     save_titles = cat.dialog_titles("Save", prefix="Bambu Studio - ")
+    save_arg = save_titles[0] if len(save_titles) == 1 else save_titles
     loading_titles = set(cat.dialog_titles("Loading..."))
     print_plate_re = cat.exact_re("Print plate")
     stem = os.path.basename(path).split(".")[0]
@@ -71,7 +72,7 @@ def open_file(d, path, timeout=90):
     end = time.time() + timeout
     while time.time() < end:
         time.sleep(1.0)
-        save = d.dialog(save_titles, 0.1)
+        save = d.dialog(save_arg, 0.1)
         if save:
             no_xy = d._find_in_window(save, cat.exact_re("No"), (524, 138),
                                       region=(0, save["h"] * 0.5, save["w"], save["h"]),
@@ -253,16 +254,17 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     evidence.step("expecting job", stem=stem, plate_name=plate_name, sliced_layers=layers, before=before)
     cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
     send_titles = cat.dialog_titles("Send print job")
+    send_arg = send_titles[0] if len(send_titles) == 1 else send_titles
     end = time.time() + timeout
-    while d.dialog(send_titles, 0.1) and time.time() < end:
+    while d.dialog(send_arg, 0.1) and time.time() < end:
         im = bsapp.capture(w["id"])
         if im is not None:
-            txt = " ".join(t for t, _ in screen_status.ocr(im, languages=cat.vision_languages))
+            txt = " ".join(t for t, _ in ocr_ui._call_ocr(im, scale=2, languages=cat.vision_languages))
             err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|insufficient)[^.]*", txt, re.I)
             evidence.expect(not err, "the send dialog shows no error while sending", expected="no error",
                             observed=err.group(0) if err else None, im=im, exit_code=6)
         time.sleep(2)
-    still_open = d.dialog(send_titles, 0.1)
+    still_open = d.dialog(send_arg, 0.1)
     evidence.expect(not still_open, "the send dialog closes after Send", expected="closed",
                     observed=("still open after %ds" % timeout) if still_open else "closed", exit_code=6)
     r = None
@@ -402,6 +404,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
         cat = d._cat() if hasattr(d, "_cat") else i18n.studio()
         send_titles = cat.dialog_titles("Send print job")
+        send_arg = send_titles[0] if len(send_titles) == 1 else send_titles
         out.update(open_file(d, open_path))
         p_btn = d.find(cat.exact_re("Print plate"))
         evidence.expect(p_btn is not None and _print_plate_enabled(d),
@@ -420,7 +423,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             bsapp.click(fw * 0.55, fh * 0.55)
             time.sleep(0.3)
             bsapp.click(s["print_plate"]["x"], s["print_plate"]["y"])
-            w = d.dialog(send_titles, 10)
+            w = d.dialog(send_arg, 10)
             if not w:
                 raise bsapp.GuiError("Send print job did not open", exit_code=3,
                                      shot=bsapp.save_shot(bsapp.capture(d.wid), "send"))
@@ -492,7 +495,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             if dry_run:
                 bsapp.key("escape")
                 time.sleep(0.8)
-                if d.dialog(send_titles, 1):
+                if d.dialog(send_arg, 1):
                     raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
