@@ -20,13 +20,14 @@ if _REPO not in sys.path:
 from bambu_core import printer_specs
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, screen_status, slicer
+    from . import bsapp, cloud, device, evidence, ocr_ui, screen_status, slicer
 else:
     import bsapp
     import cloud
     if not hasattr(cloud, "read"):
         from gui import cloud
     import device
+    import ocr_ui
     import screen_status
     import slicer
     import evidence
@@ -36,35 +37,19 @@ SEND = {"timelapse": {"on": (275, 564), "off": (318, 564)},
         "send": (631, 648), "chip0": (80, 410)}
 # Legacy fallback popup positions for 1x 4-slot AMS; dynamic OCR lookup handles A1..D4, A1..A9, R1..R9, HT1..HT8, Ext.
 MAP_POPUP = {"A1": (50, 100), "A2": (113, 100), "A3": (166, 100), "A4": (225, 100), "Ext": (47, 180)}
-_SLOT_CHIP_RE = re.compile(r"\s*(HT[\s-]?[1-8]|R[1-9]|A[1-9]|[B-D][1-4]|Ext)\b", re.I)
-_PRINTER_MODEL_RE = re.compile(r"\b(Bambu\s+Labs?\s+(?:A1\s*mini|A1|A2L|P1P|P1S|P2S|P3C|X1\s*Carbon|X1E|X1C|X1|X2D|H2S|H2D(?:\s*Pro)?|H2C|H3C)|P1S|P1P|P2S|P3C|X1C|X1E|H2D|H2C|H2S|H3C|A1\s*mini|A1)\b", re.I)
+_SLOT_CHIP_RE = ocr_ui.SLOT_CHIP_RE
+_PRINTER_MODEL_RE = ocr_ui.PRINTER_MODEL_RE
 APP = bsapp.APP_PATH
 
 
 def normalize_slot_label(slot):
     """Validate and canonicalize an AMS mapping slot (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext)."""
-    try:
-        return printer_specs.normalize_bsgui_slot(slot)
-    except ValueError:
-        raise bsapp.GuiError(
-            "mapping entries must be A1..A9, B1..D4, R1..R9, HT1..HT8, or Ext (got %r)" % slot,
-            exit_code=64,
-        )
+    return ocr_ui.normalize_slot_label(slot)
 
 
 def _find_popup_slot_in_image(im, slot):
-    """Dynamically locate `slot` inside a filament mapping popup capture via OCR (1x + 2x upscale)."""
-    want = normalize_slot_label(slot)
-    if want.startswith("HT"):
-        pat = re.compile(r"^\s*HT[\s-]?%s\s*$" % re.escape(want[2:]), re.I)
-    else:
-        pat = re.compile(r"^\s*%s\s*$" % re.escape(want), re.I)
-    for scale in (1, 2):
-        probe = im if scale == 1 else im.resize((im.width * scale, im.height * scale), Image.Resampling.LANCZOS)
-        for t, b in screen_status.ocr(probe):
-            if pat.fullmatch(t.strip()):
-                return ((b[0] + b[2]) / (2.0 * scale), (b[1] + b[3]) / (2.0 * scale))
-    return None
+    """Dynamically locate `slot` inside a filament mapping popup capture via single-pass OCR."""
+    return ocr_ui.find_popup_slot(im, slot, scales=(1, 2))
 
 
 def _ocr_window(wid):
@@ -124,35 +109,26 @@ def _toggle_coords(words, opt):
 
 
 def _toggle_state(im, coords):
-    """Which half of an On/Off toggle carries the green selection border."""
-    def green(xy):
-        x, y = int(xy[0]), int(xy[1])
-        px = [im.getpixel((i, j)) for i in range(max(0, x - 22), min(im.width, x + 22))
-              for j in range(max(0, y - 13), min(im.height, y + 14))]
-        return sum(1 for p in px if p[1] > 100 and p[1] > p[0] + 40 and p[1] > p[2] + 40)
-    return "on" if green(coords["on"]) > green(coords["off"]) else "off"
+    """Which half of an On/Off toggle carries the green selection accent."""
+    return ocr_ui.binary_toggle_state(im, coords, rx=22, ry=13)
 
 
 def _read_filament_chips(im, fallback_words=()):
-    """Read AMS slot chips (A1..A9, B1..D4, HT1..HT8, Ext) from a 3x upscaled crop of the filament strip.
+    """Read AMS slot chips (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext) from a single-pass upscaled crop.
 
-    Full-dialog Vision OCR (700x692) frequently drops tiny ~12px slot labels next to the
-    spool icon and dropdown caret; cropping & upscaling the strip reads them reliably.
     Covers both single-row (1-4 colors) and wrapped multi-row strips (5-9 colors on P3C/H3C).
     """
-    chips = []
     x0, y0, x1, y1 = 24, 355, min(im.width, 676), min(im.height, 495)
+    chips = []
     if x1 > x0 and y1 > y0:
-        scale = 3
-        strip = im.crop((x0, y0, x1, y1)).resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.Resampling.LANCZOS)
-        for t, b in screen_status.ocr(strip):
+        for t, b in ocr_ui.ocr_crop(im, (x0, y0, x1, y1), scale=3):
             m = _SLOT_CHIP_RE.match(t)
-            cy = y0 + (b[1] + b[3]) / (2.0 * scale)
+            cy = (b[1] + b[3]) / 2.0
             if m and 385 < cy < 485:
                 raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
                 lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-                cx = x0 + (b[0] + b[2]) / (2.0 * scale)
-                chips.append((round(cy / 36.0), x0 + b[0] / scale, lbl, (cx, cy)))
+                cx = (b[0] + b[2]) / 2.0
+                chips.append((round(cy / 36.0), b[0], lbl, (cx, cy)))
     if not chips:
         for t, b in fallback_words:
             m = _SLOT_CHIP_RE.match(t)
@@ -192,8 +168,8 @@ def sliced_layers(path, plate=None):
 
 
 def _strip_ellipsis(text):
-    """If `text` is UI-ellipsized (e.g. 'foo_P3C Replaceme...'), return the text before the ellipsis; else None."""
-    m = re.search(r"(.+?)(?:\.{2,}|…)\s*[^\w]*$", (text or "").strip())
+    """If `text` is UI-ellipsized (e.g. 'foo_P3C Replaceme... 4'), return the text before the ellipsis; else None."""
+    m = re.search(r"(.+?)(?:\.{2,}|…)(?:\s*\S{1,3})?\s*$", (text or "").strip())
     return m.group(1) if m else None
 
 

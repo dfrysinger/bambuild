@@ -14,10 +14,11 @@ import re
 import time
 
 if __package__:
-    from . import bsapp, evidence
+    from . import bsapp, evidence, ocr_ui
 else:
     import bsapp
     import evidence
+    import ocr_ui
 
 NAMES = ("Prepare", "Preview", "Device", "Project", "Calibration")
 BAR = (0, 28, 900, 75)          # window points; the bar spans the window but the tabs sit at the left
@@ -25,7 +26,7 @@ MIN_LABELS = 3                  # fewer = not the main window, a dialog covers i
 
 
 def _green(p):
-    return p[1] > 110 and p[1] > p[0] + 50 and p[1] > p[2] + 40
+    return ocr_ui.is_green_accent(p)
 
 
 def read(im, words):

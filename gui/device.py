@@ -163,9 +163,8 @@ class Device:
     # ------------------------------------------------------------- capture and anchors
     def refresh(self):
         self.im = bsapp.capture(self.wid)
-        screen_status._CACHE.clear()
         self.words = screen_status.ocr(self.im)
-        screen_status._CACHE[id(self.im)] = self.words
+        screen_status.cache_set(self.im, self.words)
         return self.im
 
     def find(self, pattern, region=None, exact=False):

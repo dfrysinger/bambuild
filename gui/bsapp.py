@@ -231,8 +231,43 @@ def windows(pid):
     return sorted(out, key=lambda d: -d["w"] * d["h"])
 
 
+def target_frame():
+    """Return display-clamped target window frame (x, y, w, h) in screen points.
+
+    Preserves FRAME (0, 30, 1920, 964) on >=1920x1040 displays while clamping cleanly on
+    smaller laptop displays so pin_frame()/check_frame() never fail off-screen.
+    """
+    fx, fy, fw, fh = FRAME
+    if Quartz is None:
+        return FRAME
+    try:
+        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        sx, sy = int(b.origin.x), int(b.origin.y)
+        sw, sh = int(b.size.width), int(b.size.height)
+        if sw < 400 or sh < 400:
+            return FRAME
+        x = max(sx, fx)
+        y = max(sy + 30, fy)
+        w = min(fw, max(640, sw - (x - sx)))
+        h = min(fh, max(480, sh - (y - sy) - 70))
+        return (x, y, w, h)
+    except Exception:
+        return FRAME
+
+
+def screen_locked():
+    """True when the macOS GUI session screen is locked (CGSSessionScreenIsLocked)."""
+    if Quartz is None:
+        return False
+    try:
+        info = Quartz.CGSessionCopyCurrentDictionary()
+        return bool(info and info.get("CGSSessionScreenIsLocked"))
+    except Exception:
+        return False
+
+
 def pin_frame(pid):
-    """Move/resize the main window to FRAME through Accessibility (window chrome is AX-visible)."""
+    """Move/resize the main window to target_frame() through Accessibility (window chrome is AX-visible)."""
     app = AXUIElementCreateApplication(pid)
     err, wins = AXUIElementCopyAttributeValue(app, "AXWindows", None)
     if err or not wins:
@@ -244,13 +279,13 @@ def pin_frame(pid):
         if sub == "AXStandardWindow" and (target is None):
             target = w
     target = target or wins[0]
-    x, y, w, h = FRAME
+    x, y, w, h = target_frame()
     AXUIElementSetAttributeValue(target, "AXPosition", AXValueCreate(kAXValueCGPointType, Quartz.CGPoint(x, y)))
     AXUIElementSetAttributeValue(target, "AXSize", AXValueCreate(kAXValueCGSizeType, Quartz.CGSize(w, h)))
 
 
 def _frame_ok(b, tol=3):
-    return all(abs(a - f) <= tol for a, f in zip((b["X"], b["Y"], b["Width"], b["Height"]), FRAME))
+    return all(abs(a - f) <= tol for a, f in zip((b["X"], b["Y"], b["Width"], b["Height"]), target_frame()))
 
 
 def restore_window(pid, app_path=None):
@@ -454,14 +489,16 @@ class Foreground:
         self.pid = pid
 
     def __enter__(self):
+        if screen_locked():
+            raise GuiError("Mac screen is locked; cannot bring GUI forward", exit_code=8)
         wait_for_pause()
         wake_display()
         self.prev = _front_app()
         self.cursor = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
         if not activate(self.pid):
-            if display_asleep():
-                raise GuiError("could not wake display to bring Bambu Studio forward (Mac screen locked?)")
-            raise GuiError("could not bring Bambu Studio forward")
+            if screen_locked() or display_asleep():
+                raise GuiError("could not wake display to bring app forward (Mac screen locked?)", exit_code=8)
+            raise GuiError("could not bring app forward")
         time.sleep(0.1)
         return self
 
@@ -596,7 +633,7 @@ def click(x, y, origin=None, settle=0.15, pid=None):
         from . import evidence
     else:
         import evidence
-    ox, oy = origin or FRAME[:2]
+    ox, oy = origin or target_frame()[:2]
     sx, sy = ox + x, oy + y
     pid = pid or app_pid()
     _hover(sx, sy)

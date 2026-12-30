@@ -67,7 +67,10 @@ def _run_action(cmd, args, dry):
     with lock:
         state["busy"] = cmd
         ev = None
+        target_app = "bambu_studio"
         try:
+            if bsapp.screen_locked():
+                raise bsapp.GuiError("Mac screen is locked; cannot drive GUI", exit_code=8)
             with evidence.run(cmd, args, dry) as ev:
                 printer_name = args.get("printer_name")
                 printer_model = args.get("printer_model")
@@ -77,6 +80,7 @@ def _run_action(cmd, args, dry):
                         or bambu_connect.is_orca_artifact(args.get("file"), slicer_engine=args.get("slicer_engine"))
                     )
                     if use_connect:
+                        target_app = "bambu_connect"
                         r = bambu_connect.send(
                             args["file"],
                             timelapse=args.get("timelapse", False),
@@ -115,9 +119,10 @@ def _run_action(cmd, args, dry):
         finally:
             state["busy"] = None
 
-        # A popover left open when the app loses focus becomes a zombie that only a restart clears (2026-12-17,
-        # the speed slider). Clean it up while STILL holding `lock` so no queued /action can interleave.
-        if not dry and (cmd == "speed" or code != 0):
+        # A popover left open when Bambu Studio loses focus becomes a zombie that only a restart clears
+        # (2026-12-17, the speed slider). Clean it up while STILL holding `lock` — only when this action
+        # actually targeted Bambu Studio (never touch Bambu Studio after a Bambu Connect action).
+        if not dry and target_app == "bambu_studio" and (cmd == "speed" or code != 0):
             try:
                 d = device.Device.__new__(device.Device)
                 d.pid = bsapp.app_pid()

@@ -1,15 +1,18 @@
 """Fully automated cloud print driver for Bambu Connect (OrcaSlicer .gcode.3mf -> Cloud printer).
 
-Uses the same Vision OCR + WindowServer capture + Accessibility/HID primitives as `gui/printjob.py`
-(`gui/bsapp.py`, `gui/screen_status.py`, `gui/evidence.py`, `gui/cloud.py`) to drive the official
-`/Applications/Bambu Connect.app` end-to-end without modifying or spoofing OrcaSlicer G-code:
+Uses the shared Vision OCR + anchor-relative geometry toolkit (`gui/ocr_ui.py`), WindowServer
+capture + Accessibility/HID primitives (`gui/bsapp.py`), evidence bundles (`gui/evidence.py`),
+and Bambu Cloud MQTT verification (`gui/cloud.py`) to drive `/Applications/Bambu Connect.app`
+end-to-end without modifying or spoofing OrcaSlicer G-code:
 
   1. Ensure the `.gcode.3mf` includes `Metadata/plate_N.png` (copying OrcaSlicer's own
      `plate_no_light_N.png` when `--min-save` omits `plate_N.png`, leaving G-code & MD5 untouched).
   2. Open the file via Bambu Lab's documented `bambu-connect://import-file?path=...&name=...&version=1.0.0`.
   3. Confirm the "Import file" modal ("Import Gcode 3MF") and wait for the plate preview card.
-  4. Click "Print" to open the "Send to print" modal, verify/select target printer, apply AMS slot
-     mappings, set Timelapse and Bed leveling toggles, and read back every setting via OCR.
+  4. Click "Print" to open the "Send to print" modal, derive the modal bounding box dynamically
+     from its own OCR anchors (no hardcoded 1920x964 pixel assumptions), verify/select target
+     printer, apply AMS slot mappings, set Timelapse and Bed leveling toggles, and read back
+     every setting via OCR.
   5. In `dry_run=True`, click Cancel and return the verified readback. In live mode, click Send and
      verify the print actually started on the printer via Bambu Cloud MQTT (`gui/cloud.py`).
 """
@@ -25,7 +28,7 @@ import zipfile
 from PIL import Image
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, printjob, screen_status, slicer
+    from . import bsapp, cloud, device, evidence, ocr_ui, printjob, screen_status, slicer
 else:
     import bsapp
     import cloud
@@ -33,13 +36,12 @@ else:
         from gui import cloud
     import device
     import evidence
+    import ocr_ui
     import printjob
     import screen_status
     import slicer
 
 DEFAULT_CONNECT_APP = "/Applications/Bambu Connect.app"
-_SLOT_CHIP_RE = printjob._SLOT_CHIP_RE
-_PRINTER_MODEL_RE = printjob._PRINTER_MODEL_RE
 
 
 def connect_app_path():
@@ -150,160 +152,102 @@ def stage_with_thumbnail(src_path, plate_num=1):
     return dst, td, safe
 
 
-def _box_center(box):
-    return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+def _send_modal_box(words, im_size=None):
+    """Derive Bambu Connect's 'Send to print' modal bounding box dynamically from its OCR anchors."""
+    return ocr_ui.derive_modal_box(
+        words, r"^Send to print$", r"^Send$",
+        im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
+    )
 
 
-def _find_word(words, pattern, region=None):
-    """Find first OCR hit matching regex `pattern`, optionally constrained to (x0, y0, x1, y1)."""
-    rx = re.compile(pattern, re.I)
-    for t, b in words:
-        if not rx.search(t.strip()):
-            continue
-        if region:
-            cx, cy = _box_center(b)
-            if not (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
-                continue
-        return {"text": t.strip(), "box": b, "x": (b[0] + b[2]) / 2.0, "y": (b[1] + b[3]) / 2.0}
-    return None
+def _import_modal_box(words, im_size=None):
+    """Derive Bambu Connect's 'Import file' confirmation modal box dynamically from its OCR anchors."""
+    # Constrain header away from the top-left 'Import file' tab (which sits near x < 180, y < 140)
+    centered = [w for w in words if w[1][0] > 180 and w[1][1] > 150]
+    return ocr_ui.derive_modal_box(
+        centered, r"^Import file$", r"Import\s+Gcode\s+3MF",
+        im_size=im_size, pad_left=35.0, pad_right=45.0, pad_top=30.0, pad_bottom=45.0,
+    )
 
 
-def _ocr_crop(im, box, scale=3):
-    """OCR a cropped region (x0, y0, x1, y1) at `scale`x upscale and map boxes back to full-image coords."""
-    x0, y0, x1, y1 = [int(round(v)) for v in box]
-    x0, y0 = max(0, x0), max(0, y0)
-    x1, y1 = min(im.width, x1), min(im.height, y1)
-    if x1 <= x0 or y1 <= y0:
-        return []
-    crop = im.crop((x0, y0, x1, y1))
-    if scale > 1:
-        crop = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
-    out = []
-    for t, b in screen_status.ocr(crop):
-        out.append((t, (x0 + b[0] / scale, y0 + b[1] / scale, x0 + b[2] / scale, y0 + b[3] / scale)))
-    return out
-
-
-def _connect_toggle_state(im, on_xy, off_xy):
-    """Detect whether On or Off is active (green text/highlight on dark background)."""
-    def green_score(xy):
-        x, y = int(round(xy[0])), int(round(xy[1]))
-        cnt = 0
-        for i in range(max(0, x - 20), min(im.width, x + 20)):
-            for j in range(max(0, y - 12), min(im.height, y + 12)):
-                r, g, b = im.getpixel((i, j))
-                if g > 95 and g > r + 28 and g > b + 22:
-                    cnt += 1
-        return cnt
-    return "on" if green_score(on_xy) > green_score(off_xy) else "off"
-
-
-def _connect_toggle_coords(im, words, opt):
-    """Locate On/Off button centers for Timelapse or Bed leveling in Bambu Connect's Send to print modal."""
-    pat = r"Timelapse" if opt == "timelapse" else r"Bed\s+level"
-    lbl = _find_word(words, pat, region=(540, 520, 1180, 650))
-    if not lbl:
-        return None
-    cy = lbl["y"]
-    # Search horizontally to the right of the label within this option's half of the modal
-    x_min = lbl["box"][2] + 5
-    x_max = 955 if opt == "timelapse" else 1360
-    crop_words = _ocr_crop(im, (x_min, cy - 22, x_max, cy + 22), scale=3)
-    ons = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for t, b in crop_words if re.fullmatch(r"On", t.strip(), re.I)]
-    offs = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for t, b in crop_words if re.fullmatch(r"Off", t.strip(), re.I)]
-    if ons and offs:
-        return {"on": ons[0], "off": offs[0]}
-    # On dark mode, green text can occasionally drop from OCR on one side; infer sibling 38px away.
-    if ons and not offs:
-        return {"on": ons[0], "off": (ons[0][0] + 38.0, ons[0][1])}
-    if offs and not ons:
-        return {"on": (offs[0][0] - 38.0, offs[0][1]), "off": offs[0]}
-    return None
-
-
-def _read_connect_filament_chips(im):
-    """Read AMS slot chips (A1..D4, HT1..HT8, Ext) from Bambu Connect's Send to print filament strip."""
-    # Filament cards sit below the printer dropdown (y ~ 435..540) inside the centered modal (x ~ 560..1360)
-    for scale in (2, 1, 3):
-        crop_words = _ocr_crop(im, (560, 440, 1360, 540), scale=scale)
-        chips = []
-        seen_x = []
-        for t, b in crop_words:
-            # OCR sometimes reads a spool icon fragment right before the slot code (e.g. "1A1" or "| A1")
-            cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
-            m = _SLOT_CHIP_RE.match(cleaned)
-            if not m:
-                continue
-            raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-            lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
-            cx, cy = _box_center(b)
-            if any(abs(cx - px) < 35 and abs(cy - py) < 35 for px, py in seen_x):
-                continue
-            seen_x.append((cx, cy))
-            chips.append((round(cy / 60.0), b[0], lbl, (cx, cy)))
-        if chips:
-            chips.sort()
-            return [(lbl, xy) for _, _, lbl, xy in chips]
-    return []
-
-
-def _find_connect_popup_slot(im, slot):
-    """Find `slot` inside Bambu Connect's in-DOM AMS slot popover (below the filament chip strip)."""
-    want = printjob.normalize_slot_label(slot)
-    if want.startswith("HT"):
-        pat = re.compile(r"^\s*HT[\s-]?%s\s*$" % re.escape(want[2:]), re.I)
+def _find_connect_popup_slot(im, slot, modal_box=None):
+    """Locate `slot` inside Bambu Connect's in-DOM AMS popover using anchor-relative bounds."""
+    if modal_box:
+        mx0, my0, mx1, my1 = modal_box
+        mw, mh = mx1 - mx0, my1 - my0
+        pop_region = (max(0.0, mx0 - mw * 0.25), my0 + mh * 0.48, min(float(im.width), mx1 + mw * 0.15), min(float(im.height), my1 + mh * 0.55))
     else:
-        pat = re.compile(r"^\s*%s\s*$" % re.escape(want), re.I)
-    # Popover opens below the chip row (y ~ 530..880, x ~ 420..1460)
-    for scale in (2, 3):
-        for t, b in _ocr_crop(im, (420, 530, 1460, 880), scale=scale):
-            cleaned = re.sub(r"^[^A-Za-z]+|[^A-Za-z0-9]+$", "", t.strip())
-            if pat.fullmatch(t.strip()) or pat.fullmatch(cleaned):
-                return _box_center(b)
-    # Fallback: if the desired slot is currently selected, its green checkmark badge can obscure "A1" OCR;
-    # locate the tile immediately left of A2 (82px step) when A1 is requested.
-    if want == "A1":
-        a2 = _find_connect_popup_slot(im, "A2")
-        if a2:
-            return (a2[0] - 82.0, a2[1])
-    return None
+        pop_region = (im.width * 0.18, im.height * 0.50, im.width * 0.82, im.height * 0.94)
+    return ocr_ui.find_popup_slot(im, slot, region=pop_region, scales=(2, 1, 3), a1_step_x=82.0)
 
 
 def read_send_modal(im, words=None):
-    """Parse Bambu Connect's 'Send to print' modal state via Vision OCR + toggle color readback."""
+    """Parse Bambu Connect's 'Send to print' modal state via anchor-relative Vision OCR."""
     if words is None:
         words = screen_status.ocr(im)
-    # Printer selector box sits inside modal upper-left (x ~ 580..910, y ~ 365..430)
-    pr_words = _ocr_crop(im, (580, 365, 910, 430), scale=2)
+
+    mbox = _send_modal_box(words, im_size=(im.width, im.height))
+    if mbox is None:
+        # Fallback to centered viewport proportions if footer anchor wasn't read yet
+        mbox = (im.width * 0.28, im.height * 0.30, im.width * 0.72, im.height * 0.74)
+    mx0, my0, mx1, my1 = mbox
+    mw, mh = mx1 - mx0, my1 - my0
+
+    # Printer selector sits in the upper-left band of the modal (below title, above filament strip)
+    pr_region = (mx0 + mw * 0.02, my0 + mh * 0.15, mx0 + mw * 0.52, my0 + mh * 0.34)
+    pr_words = ocr_ui.ocr_crop(im, pr_region, scale=2)
     pr_text = " ".join(t.strip() for t, _ in pr_words)
-    pm = _PRINTER_MODEL_RE.search(pr_text)
+    pm = ocr_ui.PRINTER_MODEL_RE.search(pr_text)
     printer_name = pm.group(1) if pm else (pr_text.strip(" v∨>") or None)
+    if pr_words:
+        px0 = min(b[0] for _, b in pr_words)
+        py0 = min(b[1] for _, b in pr_words)
+        px1 = max(b[2] for _, b in pr_words)
+        py1 = max(b[3] for _, b in pr_words)
+        printer_xy = ((px0 + px1) / 2.0, (py0 + py1) / 2.0)
+    else:
+        printer_xy = (mx0 + mw * 0.24, my0 + mh * 0.24)
 
-    chips = _read_connect_filament_chips(im)
-    tl_xy = _connect_toggle_coords(im, words, "timelapse")
-    bl_xy = _connect_toggle_coords(im, words, "bed_leveling")
+    # Filament mapping strip sits in the middle band of the modal
+    chip_region = (mx0 + mw * 0.01, my0 + mh * 0.33, mx1 - mw * 0.01, my0 + mh * 0.62)
+    chips = ocr_ui.extract_slot_chips(im, chip_region, scales=(2, 1, 3), row_bucket_px=60.0, dedup_px=35.0)
 
-    # Right-hand metadata card (always visible behind modal)
+    # Print Options toggles sit in the lower-middle band of the modal
+    opt_region = (mx0, my0 + mh * 0.55, mx1, my0 + mh * 0.86)
+    tl_info = ocr_ui.find_binary_toggle(im, words, r"Timelapse", region=opt_region, x_max=mx0 + mw * 0.52, sibling_dx=38.0)
+    bl_info = ocr_ui.find_binary_toggle(im, words, r"Bed\s+level", region=opt_region, x_max=mx1, sibling_dx=38.0)
+
+    # Footer Cancel and Send buttons in the bottom-right quadrant of the modal
+    footer_region = (mx0 + mw * 0.50, my0 + mh * 0.72, mx1, my1)
+    cancel_btn = ocr_ui.find_word(words, r"^Cancel$", region=footer_region)
+    send_btn = ocr_ui.find_word(words, r"^Send$", region=footer_region)
+
+    # Right-hand metadata card (visible outside modal on preview screen)
     full_txt = " ".join(t for t, _ in words)
     tm = re.search(r"Time:\s*([0-9dhms ]+)", full_txt)
     wm = re.search(r"Weight:\s*(\d+(?:\.\d+)?)\s*g", full_txt)
-    # Imported filename sits centered near y=164..186
-    title_words = [t.strip() for t, b in words if 150 <= b[1] <= 195 and 600 <= b[0] <= 1300]
+    # Imported filename sits centered in the preview toolbar (above the modal)
+    title_words = [
+        t.strip() for t, b in words
+        if im.height * 0.14 <= b[1] <= im.height * 0.22 and im.width * 0.30 <= b[0] <= im.width * 0.70
+    ]
     job_title = " ".join(title_words).rstrip(" v∨~").strip() or None
-
-    cancel_btn = _find_word(words, r"^Cancel$", region=(1150, 620, 1290, 690))
-    send_btn = _find_word(words, r"^Send$", region=(1250, 620, 1380, 690))
 
     return {
         "job": job_title,
         "time": tm.group(1).strip() if tm else None,
         "weight_g": float(wm.group(1)) if wm else None,
         "printer": printer_name,
+        "printer_xy": printer_xy,
+        "modal_box": mbox,
         "mapping": [c[0] for c in chips],
         "chip_xy": [c[1] for c in chips],
-        "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
-        "timelapse": _connect_toggle_state(im, tl_xy["on"], tl_xy["off"]) if tl_xy else None,
-        "bed_leveling": _connect_toggle_state(im, bl_xy["on"], bl_xy["off"]) if bl_xy else None,
+        "toggle_xy": {
+            "timelapse": {"on": tl_info["on"], "off": tl_info["off"]} if tl_info else None,
+            "bed_leveling": {"on": bl_info["on"], "off": bl_info["off"]} if bl_info else None,
+        },
+        "timelapse": tl_info["state"] if tl_info else None,
+        "bed_leveling": bl_info["state"] if bl_info else None,
         "cancel_xy": (cancel_btn["x"], cancel_btn["y"]) if cancel_btn else None,
         "send_xy": (send_btn["x"], send_btn["y"]) if send_btn else None,
     }
@@ -313,10 +257,10 @@ def _dismiss_stale_modals(pid, wid):
     """If an old 'Import file' or 'Send to print' modal is open in Bambu Connect, click Cancel."""
     im = bsapp.capture(wid)
     words = screen_status.ocr(im)
-    has_modal = bool(_find_word(words, r"^(Send to print|Import file)$", region=(500, 300, 1250, 480)))
-    if not has_modal:
+    mbox = _send_modal_box(words, (im.width, im.height)) or _import_modal_box(words, (im.width, im.height))
+    if not mbox:
         return
-    cancel = _find_word(words, r"^Cancel$", region=(880, 500, 1350, 720))
+    cancel = ocr_ui.find_word(words, r"^Cancel$", region=mbox)
     if cancel:
         with bsapp.Foreground(pid):
             time.sleep(0.2)
@@ -378,7 +322,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     eff_plate = int(plate or 1)
     names = slicer.plate_names(ap)
     layers = printjob.sliced_layers(ap, eff_plate)
-    norm_mapping = [printjob.normalize_slot_label(s) for s in (mapping or [])]
+    norm_mapping = [ocr_ui.normalize_slot_label(s) for s in (mapping or [])]
 
     staged_path, temp_dir, display_name = stage_with_thumbnail(ap, plate_num=eff_plate)
     out = {"file": ap, "transport": "bambu_connect"}
@@ -406,9 +350,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             time.sleep(0.7)
             im = bsapp.capture(wid)
             words = screen_status.ocr(im)
-            import_btn = _find_word(words, r"Import\s+Gcode\s+3MF", region=(960, 480, 1260, 640))
-            if import_btn:
-                break
+            imbox = _import_modal_box(words, (im.width, im.height))
+            if imbox:
+                import_btn = ocr_ui.find_word(words, r"Import\s+Gcode\s+3MF", region=imbox)
+                if import_btn:
+                    break
         if not import_btn:
             shot = bsapp.save_shot(bsapp.capture(wid), "connect-import-modal")
             raise bsapp.GuiError("Bambu Connect Import file modal did not appear", exit_code=6, shot=shot)
@@ -424,12 +370,12 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             time.sleep(1.0)
             im = bsapp.capture(wid)
             words = screen_status.ocr(im)
-            # Make sure Import modal has closed and top-right Print button + metadata card appeared
-            still_import = _find_word(words, r"Import\s+Gcode\s+3MF", region=(960, 480, 1260, 640))
-            if still_import:
+            if _import_modal_box(words, (im.width, im.height)):
                 continue
-            cand = _find_word(words, r"^Print$", region=(1750, 130, 1915, 225))
-            meta_ok = bool(_find_word(words, r"Bed\s+type:", region=(1480, 220, 1890, 430)))
+            top_right = (im.width * 0.78, im.height * 0.10, im.width, im.height * 0.30)
+            meta_card = (im.width * 0.65, im.height * 0.18, im.width, im.height * 0.55)
+            cand = ocr_ui.find_word(words, r"^Print$", region=top_right)
+            meta_ok = bool(ocr_ui.find_word(words, r"Bed\s+type:", region=meta_card))
             if cand and meta_ok:
                 print_btn = cand
                 break
@@ -449,7 +395,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 time.sleep(0.8)
                 im = bsapp.capture(wid)
                 words = screen_status.ocr(im)
-                if _find_word(words, r"^Send to print$", region=(520, 290, 820, 380)) and _find_word(words, r"^Send$", region=(1240, 610, 1380, 700)):
+                if _send_modal_box(words, (im.width, im.height)):
                     modal_im, modal_words = im, words
                     break
             if modal_im is None:
@@ -461,18 +407,21 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             modal_words = screen_status.ocr(modal_im)
             state = read_send_modal(modal_im, modal_words)
 
-            # Verify target printer (select from dropdown if mismatched)
+            # Verify target printer (open dropdown via OCR-anchored printer_xy if mismatched)
             if printer_name and state.get("printer") and not device.printer_names_match(
                 printer_name, state["printer"], expected_model=printer_model
             ):
-                bsapp.click(720, 397, pid=pid)
+                px, py = state["printer_xy"]
+                bsapp.click(px, py, pid=pid)
                 time.sleep(0.8)
                 dd_im = bsapp.capture(wid)
-                dd_words = _ocr_crop(dd_im, (570, 425, 920, 760), scale=2)
+                mx0, my0, mx1, my1 = state["modal_box"]
+                mw = mx1 - mx0
+                dd_words = ocr_ui.ocr_crop(dd_im, (mx0, py + 15, mx0 + mw * 0.55, min(dd_im.height, py + 360)), scale=2)
                 picked = None
                 for t, b in dd_words:
                     if device.printer_names_match(printer_name, t, expected_model=printer_model):
-                        picked = _box_center(b)
+                        picked = ocr_ui.box_center(b)
                         break
                 if picked:
                     bsapp.click(picked[0], picked[1], pid=pid)
@@ -510,10 +459,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 bsapp.click(cx, cy, pid=pid)
                 time.sleep(0.8)
                 pop_im = bsapp.capture(wid)
-                slot_xy = _find_connect_popup_slot(pop_im, slot)
+                slot_xy = _find_connect_popup_slot(pop_im, slot, modal_box=state["modal_box"])
                 if slot_xy is None:
                     shot = bsapp.save_shot(pop_im, "connect-ams-popup")
-                    bsapp.click(580, 335, pid=pid)  # dismiss popover
+                    mx0, my0, _, _ = state["modal_box"]
+                    bsapp.click(mx0 + 35, my0 + 25, pid=pid)  # dismiss popover on modal header
                     time.sleep(0.3)
                     if state.get("cancel_xy"):
                         bsapp.click(*state["cancel_xy"], pid=pid)
@@ -539,7 +489,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             out["total_time"] = state.get("time")
             out["dialog"] = {
                 k: v for k, v in state.items()
-                if k not in ("chip_xy", "toggle_xy", "cancel_xy", "send_xy")
+                if k not in ("chip_xy", "toggle_xy", "cancel_xy", "send_xy", "printer_xy", "modal_box")
             }
 
             bad = [o for o, v in want.items() if state.get(o) != v]
@@ -574,8 +524,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     raise bsapp.GuiError("Cancel button not found in Bambu Connect Send modal", exit_code=6)
                 bsapp.click(*state["cancel_xy"], pid=pid)
                 time.sleep(0.8)
-                chk_words = screen_status.ocr(bsapp.capture(wid))
-                if _find_word(chk_words, r"^Send to print$", region=(520, 290, 820, 380)):
+                chk_im = bsapp.capture(wid)
+                if _send_modal_box(screen_status.ocr(chk_im), (chk_im.width, chk_im.height)):
                     raise bsapp.GuiError("could not close Bambu Connect Send modal after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
@@ -590,7 +540,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             time.sleep(1.5)
             im = bsapp.capture(wid)
             words = screen_status.ocr(im)
-            if not _find_word(words, r"^Send to print$", region=(520, 290, 820, 380)):
+            if not _send_modal_box(words, (im.width, im.height)):
                 break
             txt = " ".join(t for t, _ in words)
             err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|offline)[^.]*", txt, re.I)
