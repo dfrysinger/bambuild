@@ -2469,6 +2469,54 @@ export class AssemblyView {
     }
   }
 
+  _presetDirection(preset = 'iso') {
+    if (preset === 'front') return new THREE.Vector3(0, 0.02, 1);
+    if (preset === 'back') return new THREE.Vector3(0, 0.02, -1);
+    if (preset === 'right' || preset === 'side') return new THREE.Vector3(1, 0.02, 0);
+    if (preset === 'left') return new THREE.Vector3(-1, 0.02, 0);
+    if (preset === 'top') return new THREE.Vector3(0, 1, 0.02);
+    if (preset === 'bottom') return new THREE.Vector3(0, -1, 0.02);
+    return new THREE.Vector3(0.75, 0.58, 0.85);
+  }
+
+  fitCameraToWorldBbox(bbox, preset = 'iso', animate = false) {
+    if (!Array.isArray(bbox) || bbox.length < 6) return false;
+    const minx = Number(bbox[0]);
+    const miny = Number(bbox[1]);
+    const minz = Number(bbox[2]);
+    const maxx = Number(bbox[3]);
+    const maxy = Number(bbox[4]);
+    const maxz = Number(bbox[5]);
+    if (![minx, miny, minz, maxx, maxy, maxz].every(Number.isFinite)) return false;
+    this.resize();
+    const cx = this.buildPlateMode ? (this._bedMm[0] * 0.5) : ((minx + maxx) * 0.5);
+    const cy = this.buildPlateMode ? (this._bedMm[1] * 0.5) : ((miny + maxy) * 0.5);
+    const cz = this.buildPlateMode ? 0.0 : minz;
+    const center = new THREE.Vector3(
+      ((minx + maxx) * 0.5) - cx,
+      ((minz + maxz) * 0.5) - cz,
+      -(((miny + maxy) * 0.5) - cy),
+    );
+    const size = new THREE.Vector3(
+      Math.max(0, maxx - minx),
+      Math.max(0, maxz - minz),
+      Math.max(0, maxy - miny),
+    );
+    this.framePoint(center, {
+      spanMm: Math.max(20, size.length() * 1.1),
+      dir: this._presetDirection(preset),
+      dur: 280,
+      animate,
+    });
+    return true;
+  }
+
+  fitBuildPlate(preset = 'iso', animate = false) {
+    const bw = Number(this._bedMm?.[0]) || 256;
+    const bh = Number(this._bedMm?.[1]) || 256;
+    return this.fitCameraToWorldBbox([0, 0, 0, bw, bh, 16], preset, animate);
+  }
+
   fitCamera(preset = 'iso', animate = false) {
     this.resize();
     const box = this._allContentBox();
@@ -2478,16 +2526,9 @@ export class AssemblyView {
     box.getSize(size);
     box.getCenter(center);
 
-    let offset = new THREE.Vector3(0.75, 0.58, 0.85);
-    if (preset === 'front') offset = new THREE.Vector3(0, 0.02, 1);
-    else if (preset === 'back') offset = new THREE.Vector3(0, 0.02, -1);
-    else if (preset === 'right' || preset === 'side') offset = new THREE.Vector3(1, 0.02, 0);
-    else if (preset === 'left') offset = new THREE.Vector3(-1, 0.02, 0);
-    else if (preset === 'top') offset = new THREE.Vector3(0, 1, 0.02);
-    else if (preset === 'bottom') offset = new THREE.Vector3(0, -1, 0.02);
     this.framePoint(center, {
       spanMm: Math.max(20, size.length() * 1.1),
-      dir: offset,
+      dir: this._presetDirection(preset),
       dur: 280,
       animate,
     });

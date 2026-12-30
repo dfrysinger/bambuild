@@ -1016,6 +1016,8 @@ class WorkspaceHub:
             lint_count = len(pl_findings)
             lint_sev = worst_sev if pl_findings else ("clean" if pl.get("has_gcode") else "unsliced")
             pl_viols = self._plate_violations_cached_locked(pl, bed_mm, excl_mm, max_z_mm=max_z_mm)
+            lm = pl.get("_loaded_mesh")
+            pl_bbox = lm.get("bbox") if isinstance(lm, dict) and lm.get("bbox") else pl.get("bbox")
             out.append({
                 "id": pl["id"],
                 "project_id": proj_id,
@@ -1032,6 +1034,7 @@ class WorkspaceHub:
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
+                "bbox": pl_bbox,
                 "preview_parts": self._plate_preview_parts_locked(pl),
                 "pin_count": pin_counts.get(pl["id"], 0),
                 "lint_count": lint_count,

@@ -982,10 +982,6 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   if (targetPl?.bed_type) {
     printView.setBedType?.(targetPl.bed_type);
   }
-  if (targetPl?.camera_print?.pos) {
-    printView.setCameraState(targetPl.camera_print);
-  }
-  printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
   const autoLbl = label || (
     targetPl?.name && !/^plate\s+\d+$/i.test(targetPl.name)
       ? `Loading ${targetPl.name}…`
@@ -1000,6 +996,15 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
     pct: 10,
     sub: 'Preparing plate',
   });
+  // Frame camera AFTER enterPlateTransition unhides & resizes #print-host so aspect ratio is exact on frame 1!
+  if (targetPl?.camera_print?.pos) {
+    printView.setCameraState(targetPl.camera_print);
+  } else if (targetPl?.bbox) {
+    printView.fitCameraToWorldBbox?.(targetPl.bbox, 'iso', false);
+  } else {
+    printView.fitBuildPlate?.('iso', false);
+  }
+  printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
 }
 
 function beginAssemblySwitchTransition(targetProjId = null) {
@@ -2477,8 +2482,20 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       && (pm.parts || []).every((p) => printView.partMeshes.has(p.id))
     );
     const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
+    let preFittedToMetaBbox = false;
     if (targetSavedCam && !userMovedCam() && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow))) {
       printView.setCameraState(targetSavedCam);
+    } else if (!targetSavedCam && !userMovedCam() && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow)) && pm?.bbox) {
+      // Frame exact final camera position BEFORE downloading part meshes so parts materialize in place with ZERO jump!
+      const alreadyFramedSameBbox = Boolean(
+        activePl?.bbox && activePl.bbox.length >= 6 && pm.bbox.length >= 6
+        && activePl.bbox.every((v, i) => Math.abs(Number(v) - Number(pm.bbox[i])) < 0.5)
+      );
+      if (alreadyFramedSameBbox) {
+        preFittedToMetaBbox = true;
+      } else {
+        preFittedToMetaBbox = Boolean(printView.fitCameraToWorldBbox?.(pm.bbox, 'iso', workspaceBooted));
+      }
     }
 
     let showedMeshReloadBar = false;
@@ -2520,7 +2537,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
             const span = wantSliceNow ? 30 : 74;
             showLoading(plTitle, 20 + (done / total) * span, total > 1 ? `Plate mesh ${done} / ${total}` : 'Loading plate mesh');
           }
-        }, fetchPart, { skipFit: Boolean(targetSavedCam || userMovedCam()) });
+        }, fetchPart, { skipFit: Boolean(targetSavedCam || userMovedCam() || preFittedToMetaBbox) });
       } finally {
         if (showedMeshReloadBar && !showUi && !wantSliceNow) hideLoading();
       }
@@ -2602,7 +2619,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         const savedPrintCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
         if (savedPrintCam) {
           printView.setCameraState(savedPrintCam);
-        } else {
+        } else if (!preFittedToMetaBbox) {
           printView.fitCamera('iso', false);
         }
       } else {
@@ -2832,13 +2849,24 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
         if (printMeta) printMeta.prime_tower = st.prime_tower;
         printView.setPrimeTower?.(st.prime_tower);
       }
+      const activeBootPl = (st.plates || []).find((p) => p.id === st.active_plate_id) || null;
       const bootCam = targetWorld === 'print'
-        ? (st.camera_print?.pos ? st.camera_print : (st.camera_3d?.pos ? st.camera_3d : null))
+        ? (st.camera_print?.pos ? st.camera_print : (activeBootPl?.camera_print?.pos ? activeBootPl.camera_print : (st.camera_3d?.pos ? st.camera_3d : null)))
         : (st.camera_assembly?.pos ? st.camera_assembly : null);
-      if (targetWorld === 'print' && bootCam) printView.setCameraState(bootCam);
-      if (targetWorld === 'assembly' && bootCam) asmView.setCameraState(bootCam);
-      if (targetWorld === 'print') printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
+      // Mount world & resize renderer FIRST so camera.aspect matches the true viewport BEFORE framing & revealing canvas!
       await switchWorld(targetWorld, false, { skipLoad: true });
+      if (targetWorld === 'print') {
+        if (bootCam) {
+          printView.setCameraState(bootCam);
+        } else if (activeBootPl?.bbox) {
+          printView.fitCameraToWorldBbox?.(activeBootPl.bbox, 'iso', false);
+        } else {
+          printView.fitBuildPlate?.('iso', false);
+        }
+        printLoadCamSeq = printView.getUserCameraSeq?.() ?? 0;
+      } else if (targetWorld === 'assembly' && bootCam) {
+        asmView.setCameraState(bootCam);
+      }
       dismissLaunchCurtain();
     } else if (targetWorld === 'print') {
       if (st.bed_mm || st.exclude_mm || st.plate_family) {

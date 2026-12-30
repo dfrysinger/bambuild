@@ -2696,6 +2696,8 @@ import {
   assert.ok(camInitIdx > 0);
   const camInitBlock = avSrc.slice(camInitIdx, camInitIdx + 650);
   assert.ok(camInitBlock.includes('this.camera.position.copy(') && camInitBlock.includes('this.camera.lookAt('), 'AssemblyView constructor must initialize camera to a 3/4 isometric pose, never default (0,0,0)');
+  assert.ok(avSrc.includes('fitCameraToWorldBbox(') && avSrc.includes('fitBuildPlate('), 'AssemblyView must provide fitCameraToWorldBbox and fitBuildPlate for zero-jump pre-load framing');
+  assert.ok(appSrc.includes('printView.fitCameraToWorldBbox?.('), 'app.js must pre-frame camera from plate bbox before meshes finish streaming');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');
