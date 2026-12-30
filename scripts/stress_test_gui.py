@@ -258,10 +258,15 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
 
     conf_p = os.path.expanduser(os.environ.get("BSGUI_STUDIO_CONF") or i18n.DEFAULT_STUDIO_CONF)
     if bs_file and studio_langs and os.path.isfile(conf_p):
-        with open(conf_p, "r", encoding="utf-8") as fh:
-            orig_conf_raw = fh.read()
         bak_p = conf_p + ".bak"
-        _atomic_write_text(bak_p, orig_conf_raw)
+        if os.path.isfile(bak_p):
+            # Preserve existing backup from an interrupted earlier run rather than overwriting it!
+            with open(bak_p, "r", encoding="utf-8") as fh:
+                orig_conf_raw = fh.read()
+        else:
+            with open(conf_p, "r", encoding="utf-8") as fh:
+                orig_conf_raw = fh.read()
+            _atomic_write_text(bak_p, orig_conf_raw)
         try:
             for idx, lang in enumerate(studio_langs):
                 conf_code = _CONF_LOCALE_MAP.get(lang, lang)
@@ -317,12 +322,18 @@ def run_languages(url, bs_file, orca_file, langs_spec, lang_frames_spec, printer
                         restore_raw = bfh.read()
                 except OSError:
                     pass
-            _atomic_write_text(conf_p, restore_raw)
+            restored_ok = False
             try:
-                if os.path.isfile(bak_p):
-                    os.remove(bak_p)
+                _atomic_write_text(conf_p, restore_raw)
+                restored_ok = True
             except OSError:
                 pass
+            if restored_ok:
+                try:
+                    if os.path.isfile(bak_p):
+                        os.remove(bak_p)
+                except OSError:
+                    pass
             try:
                 bsapp.ensure_running(timeout=90)
             except Exception:

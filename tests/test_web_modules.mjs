@@ -2604,6 +2604,31 @@ import {
     assert.equal(dispDrop.partial.plateId, undefined, 'Switching projectId in coalesced tap must drop stale plateId');
     assert.equal(navDropPl.effectiveTarget().plateId, null);
 
+    // Coalescing plate/project change drops stale plateView when incoming partial omits plateView
+    const navDropView = createNavStore();
+    navDropView.commitServerState({
+      server_boot_id: 'boot-1', state_rev: 1,
+      nav: { world: 'print', project_id: 'P1', plate_id: 'pl_A', plate_view: '3d_model' },
+    });
+    const rView1 = navDropView.request({ plateId: 'pl_A', plateView: '3d_sliced', world: 'print' });
+    navDropView.request({ plateId: 'pl_B', world: 'print' });
+    const dispView = navDropView.settleRequest(rView1.token, { ok: false, error: new Error('cancelled') });
+    assert.equal(dispView.action, 'dispatch_queued');
+    assert.equal(dispView.partial.plateId, 'pl_B');
+    assert.equal(dispView.partial.plateView, undefined, 'Switching plateId must not bleed Plate A plateView onto Plate B');
+
+    const navDropProjView = createNavStore();
+    navDropProjView.commitServerState({
+      server_boot_id: 'boot-1', state_rev: 1,
+      nav: { world: 'print', project_id: 'P1', plate_id: 'pl_A', plate_view: '3d_model' },
+    });
+    const rProjV1 = navDropProjView.request({ projectId: 'P1', plateId: 'pl_A', plateView: '3d_sliced', world: 'print' });
+    navDropProjView.request({ projectId: 'P2', world: 'print' });
+    const dispProjV = navDropProjView.settleRequest(rProjV1.token, { ok: false, error: new Error('cancelled') });
+    assert.equal(dispProjV.action, 'dispatch_queued');
+    assert.equal(dispProjV.partial.projectId, 'P2');
+    assert.equal(dispProjV.partial.plateView, undefined, 'Switching projectId must drop stale plateView when omitted');
+
     // Boot-epoch & revision fencing: retiring boot-1 rejects higher-rev boot-1 snapshots everywhere
     const stBoot2 = {
       server_boot_id: 'boot-2', state_rev: 0,

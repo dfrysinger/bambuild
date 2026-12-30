@@ -107,10 +107,11 @@ def slice_key_hash(skey):
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def prune_disk_slice_cache(max_entries=12, max_bytes=600 * 1024 * 1024):
+def prune_disk_slice_cache(max_entries=12, max_bytes=600 * 1024 * 1024, keep_paths=None):
     cdir = slice_disk_cache_dir()
     if not os.path.isdir(cdir):
         return
+    keep = {os.path.abspath(p) for p in (keep_paths or ()) if p}
     entries = []
     total_bytes = 0
     try:
@@ -127,8 +128,11 @@ def prune_disk_slice_cache(max_entries=12, max_bytes=600 * 1024 * 1024):
     except OSError:
         return
     entries.sort(key=lambda x: x[0])  # oldest first
-    while entries and (len(entries) > max_entries or total_bytes > max_bytes):
-        _, sz, gp, jp = entries.pop(0)
+    evictable = [e for e in entries if os.path.abspath(e[2]) not in keep]
+    live_count = len(entries)
+    while evictable and (live_count > max_entries or total_bytes > max_bytes):
+        _, sz, gp, jp = evictable.pop(0)
+        live_count -= 1
         total_bytes -= sz
         for p in (gp, jp):
             try:
@@ -152,8 +156,11 @@ def save_disk_slice_cache(skey, gcode_path, cli_res, plate_num):
         tmp_j = f"{dst_j}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         if os.path.abspath(gcode_path) != os.path.abspath(dst_g):
             shutil.copy2(gcode_path, tmp_g)
+            os.utime(tmp_g, None)
             os.replace(tmp_g, dst_g)
             tmp_g = None
+        else:
+            os.utime(dst_g, None)
         meta = {
             "slice_key": list(skey) if isinstance(skey, (list, tuple)) else skey,
             "plate_num": int(plate_num or 1),
@@ -164,8 +171,8 @@ def save_disk_slice_cache(skey, gcode_path, cli_res, plate_num):
             json.dump(meta, f, separators=(",", ":"), default=str)
         os.replace(tmp_j, dst_j)
         tmp_j = None
-        prune_disk_slice_cache()
-        return dst_g
+        prune_disk_slice_cache(keep_paths={dst_g})
+        return dst_g if os.path.isfile(dst_g) else None
     except OSError:
         for tp in (tmp_g, tmp_j):
             if tp:
@@ -174,6 +181,60 @@ def save_disk_slice_cache(skey, gcode_path, cli_res, plate_num):
                         os.unlink(tp)
                 except OSError:
                     pass
+        return None
+
+
+def undo_stash_dir():
+    return os.path.join(slice_disk_cache_dir(), "undo_stash")
+
+
+def _preserve_working_for_undo(gsrc, preserved_by_key=None):
+    """Preserve a mutable working.3mf into undo_stash/ via O(1) hardlink (copy fallback on cross-FS).
+
+    Shares ONE linked artifact per (working_path, dev, ino, mtime_ns, size) across all plates
+    stashed in the same edit, without polluting the exact-request disk slice cache.
+    """
+    if not gsrc or not os.path.isfile(gsrc):
+        return None
+    try:
+        st = os.stat(gsrc)
+    except OSError:
+        return None
+    abs_src = os.path.abspath(gsrc)
+    fkey = (abs_src, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    if preserved_by_key is not None and fkey in preserved_by_key:
+        existing = preserved_by_key[fkey]
+        if existing and os.path.isfile(existing):
+            return existing
+    udir = undo_stash_dir()
+    digest = hashlib.sha256(
+        f"{abs_src}|{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+    ).hexdigest()[:20]
+    dst = os.path.join(udir, f"stash_{digest}.gcode.3mf")
+    tmp = None
+    try:
+        os.makedirs(udir, exist_ok=True)
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > 0):
+            tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                os.link(gsrc, tmp)
+            except OSError:
+                shutil.copy2(gsrc, tmp)
+                os.utime(tmp, None)
+            os.replace(tmp, dst)
+            tmp = None
+        if os.path.isfile(dst):
+            if preserved_by_key is not None:
+                preserved_by_key[fkey] = dst
+            return dst
+        return None
+    except OSError:
+        if tmp:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
         return None
 
 
@@ -220,6 +281,7 @@ def slice_source_sig_locked(hub, fpath):
 
 def stash_plate_slices_for_undo_locked(hub, targets):
     """Cache any currently parsed plate slices under their pre-edit content-addressed key so Undo restores them in 0 ms."""
+    preserved_by_key = {}
     for x in (targets or ()):
         if not x.get("has_gcode"):
             continue
@@ -238,11 +300,12 @@ def stash_plate_slices_for_undo_locked(hub, targets):
                 or (sess_x is not None and os.path.abspath(gsrc) == os.path.abspath(sess_x.working_path))
             )
         )
-        if is_mutable_working and os.path.isfile(gsrc):
-            persisted = save_disk_slice_cache(skey, gsrc, x.get("_cached_cli_res"), x["plate_num"])
-            if persisted:
-                gsrc = persisted
-                x["_cached_gcode_path"] = persisted
+        if is_mutable_working:
+            persisted = _preserve_working_for_undo(gsrc, preserved_by_key) if os.path.isfile(gsrc) else None
+            if not persisted:
+                continue
+            gsrc = persisted
+            x["_cached_gcode_path"] = persisted
         if parsed is None:
             continue
         summary = hub.slice_summaries.get((x["file"], x["plate_num"])) or {
@@ -432,32 +495,55 @@ def resolve_profile_paths_for_mapping(hub, mapping, printer_id, project_cfg=None
     return paths if any_custom else []
 
 
-def snapshot_source_for_slice(src_path, print_sig):
-    """Snapshot mutable working.3mf to a content-keyed immutable path so edits never race CLI slicing.
+def stage_snapshot_source_for_slice(src_path, print_sig):
+    """Stage mutable working.3mf into a private temp file outside hub.lock before promoting to snap_path.
 
-    Runs outside `hub.lock`. Uses zero-copy hardlink (`os.link`) when on the same filesystem
-    (safe because working.3mf is always replaced atomically via os.replace), falling back to shutil.copy2.
+    Returns (snap_path, tmp_snap). If snap_path already exists, tmp_snap is None.
     """
     snap_dir = os.path.join(tempfile.gettempdir(), "bambuild-slices", "src_snaps")
     os.makedirs(snap_dir, exist_ok=True)
     digest = hashlib.sha256(("%s|%s" % (os.path.abspath(src_path), print_sig or "")).encode("utf-8")).hexdigest()[:24]
     snap_path = os.path.join(snap_dir, "snap_%s.3mf" % digest)
-    if not os.path.isfile(snap_path):
-        tmp_snap = f"{snap_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    if os.path.isfile(snap_path):
+        return snap_path, None
+    tmp_snap = f"{snap_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
         try:
-            try:
-                os.link(src_path, tmp_snap)
-            except OSError:
-                shutil.copy2(src_path, tmp_snap)
-            os.replace(tmp_snap, snap_path)
-        except Exception:
-            try:
-                if os.path.exists(tmp_snap):
-                    os.unlink(tmp_snap)
-            except OSError:
-                pass
-            raise
+            os.link(src_path, tmp_snap)
+        except OSError:
+            shutil.copy2(src_path, tmp_snap)
+        return snap_path, tmp_snap
+    except Exception:
+        discard_staged_snapshot(tmp_snap)
+        raise
+
+
+def promote_staged_snapshot(snap_path, tmp_snap):
+    """Atomically promote a lock-verified staged snapshot into its content-keyed snap_path."""
+    if tmp_snap is None:
+        return snap_path
+    try:
+        os.replace(tmp_snap, snap_path)
+    except Exception:
+        discard_staged_snapshot(tmp_snap)
+        raise
     return snap_path
+
+
+def discard_staged_snapshot(tmp_snap):
+    if not tmp_snap:
+        return
+    try:
+        if os.path.exists(tmp_snap):
+            os.unlink(tmp_snap)
+    except OSError:
+        pass
+
+
+def snapshot_source_for_slice(src_path, print_sig):
+    """Snapshot mutable working.3mf to a content-keyed immutable path so edits never race CLI slicing."""
+    snap_path, tmp_snap = stage_snapshot_source_for_slice(src_path, print_sig)
+    return promote_staged_snapshot(snap_path, tmp_snap)
 
 
 def execute_slice_request(hub, slice_req, progress_cb):
@@ -870,51 +956,75 @@ def derive_canonical_mapping(hub, pl, parts, printer_id, status=None, mesh=None)
 
 
 def start_background_slice(hub, body):
-    with hub.lock:
-        pl0 = hub.active_plate_record_locked(body.get("plate_id"))
-        if not pl0:
-            raise ValueError("no active plate to slice")
-        sess0 = hub.session_for_file_locked(pl0["file"])
-    if sess0 and sess0.is_dirty():
-        sess0.flush_to_disk(wait=True)
-    with hub.lock:
-        pl = hub.active_plate_record_locked(body.get("plate_id"))
-        if not pl:
-            raise ValueError("no active plate to slice")
-        f = pl["file"]
-        pn = pl["plate_num"]
-        pl_id = pl["id"]
-        raw_nm = str(pl.get("name") or "").strip()
-        proj_id_sl = hub.plate_project_id_locked(pl)
-        src_sl = hub.plate_source_file_locked(pl)
-        proj_nm_sl = hub.project_display_name_locked(proj_id_sl, src_sl, fallback_plate_name=raw_nm)
-        if proj_nm_sl:
-            pl_label = f"{proj_nm_sl} · Plate {pn}"
-        else:
-            pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
-        src_key = hub.plate_source_map.get(f, f)
-        sess = hub.plate_sessions.get(src_key)
-        skip_objs = sess.get_skip_object_ids(pn) if sess else []
-        bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
-        proj_cfg = None
-        if sess is not None:
-            try:
-                proj_cfg = sess.get_project_config()
-            except Exception:
+    snap_src = None
+    ctx = None
+    for _ in range(4):
+        sess_to_flush = None
+        with hub.lock:
+            pl = hub.active_plate_record_locked(body.get("plate_id"))
+            if not pl:
+                raise ValueError("no active plate to slice")
+            f = pl["file"]
+            sess = hub.session_for_file_locked(f)
+            if sess is not None and sess.is_dirty():
+                sess_to_flush = sess
+            else:
+                pn = pl["plate_num"]
+                pl_id = pl["id"]
+                raw_nm = str(pl.get("name") or "").strip()
+                proj_id_sl = hub.plate_project_id_locked(pl)
+                src_sl = hub.plate_source_file_locked(pl)
+                proj_nm_sl = hub.project_display_name_locked(proj_id_sl, src_sl, fallback_plate_name=raw_nm)
+                if proj_nm_sl:
+                    pl_label = f"{proj_nm_sl} · Plate {pn}"
+                else:
+                    pl_label = f"Plate {pn}" + (f" · {raw_nm}" if raw_nm and not raw_nm.lower().startswith("plate ") else "")
+                skip_objs = sess.get_skip_object_ids(pn) if sess else []
+                bed_type = sess.get_bed_type(plate_num=pn) if sess else ((pl.get("_loaded_mesh") or {}).get("bed_type") or "Textured PEI Plate")
                 proj_cfg = None
-        print_sig = slice_source_sig_locked(hub, f)
-        printer_id = body.get("printer_id") or hub.orchestrator.selected_printer_id
-        pr = hub.printer_mgr.get(printer_id)
-        printer_model = str((pr or {}).get("model") or "").strip().upper()
-        bed_mm = list((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
-        excl_mm = list(layout.resolve_exclude_mm((pr or {}).get("exclude_mm")))
-        timelapse = bool(body.get("timelapse", False))
-        mesh = pl.get("_loaded_mesh") or (hub.print_loaded_mesh if hub.state.get("active_plate_id") == pl_id else None)
-        parts = (mesh or {}).get("parts") or []
-        pt_slice = hub.prime_tower_for_plate_locked(pl, mesh, bed_mm=tuple(bed_mm))
-        client_mapping = body.get("mapping") or []
-        slicer_eng = str(body.get("slicer_engine") or hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
-    snap_src = snapshot_source_for_slice(f, print_sig)
+                if sess is not None:
+                    try:
+                        proj_cfg = sess.get_project_config()
+                    except Exception:
+                        proj_cfg = None
+                print_sig = slice_source_sig_locked(hub, f)
+                file_sig0 = hub.file_sig(f)
+                printer_id = body.get("printer_id") or hub.orchestrator.selected_printer_id
+                pr = hub.printer_mgr.get(printer_id)
+                printer_model = str((pr or {}).get("model") or "").strip().upper()
+                bed_mm = list((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+                excl_mm = list(layout.resolve_exclude_mm((pr or {}).get("exclude_mm")))
+                timelapse = bool(body.get("timelapse", False))
+                mesh = pl.get("_loaded_mesh") or (hub.print_loaded_mesh if hub.state.get("active_plate_id") == pl_id else None)
+                parts = (mesh or {}).get("parts") or []
+                pt_slice = hub.prime_tower_for_plate_locked(pl, mesh, bed_mm=tuple(bed_mm))
+                client_mapping = body.get("mapping") or []
+                slicer_eng = str(body.get("slicer_engine") or hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
+                ctx = (pl, f, pn, pl_id, pl_label, skip_objs, bed_type, proj_cfg, print_sig, file_sig0,
+                       printer_id, printer_model, bed_mm, excl_mm, timelapse, mesh, parts, pt_slice, client_mapping, slicer_eng)
+        if sess_to_flush is not None:
+            sess_to_flush.flush_to_disk(wait=True)
+            continue
+        f_snap = ctx[1]
+        sig_snap = ctx[8]
+        fsig_snap = ctx[9]
+        snap_path, tmp_snap = stage_snapshot_source_for_slice(f_snap, sig_snap)
+        with hub.lock:
+            sess_now = hub.session_for_file_locked(f_snap)
+            verified = (
+                not (sess_now is not None and sess_now.is_dirty())
+                and slice_source_sig_locked(hub, f_snap) == sig_snap
+                and hub.file_sig(f_snap) == fsig_snap
+            )
+        if verified:
+            snap_src = promote_staged_snapshot(snap_path, tmp_snap)
+            break
+        discard_staged_snapshot(tmp_snap)
+        ctx = None
+    if ctx is None or not snap_src:
+        raise RuntimeError("plate source changed concurrently while preparing slice snapshot")
+    (pl, f, pn, pl_id, pl_label, skip_objs, bed_type, proj_cfg, print_sig, _fsig,
+     printer_id, printer_model, bed_mm, excl_mm, timelapse, mesh, parts, pt_slice, client_mapping, slicer_eng) = ctx
     mapping = client_mapping if client_mapping else derive_canonical_mapping(hub, pl, parts, printer_id, mesh=mesh)
     prof_paths = resolve_profile_paths_for_mapping(hub, mapping, printer_id, project_cfg=proj_cfg)
     skey = print_pipeline.build_slice_key(

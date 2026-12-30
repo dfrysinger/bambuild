@@ -670,6 +670,7 @@ const printView = new AssemblyView($('print-host'), {
 
 let deferredCamPushTimer = null;
 let lastLoadedRevKey = '';
+let supersededSseLoadCard = false;
 
 navStore = createNavStore({
   onTargetChanged: (prev, next) => {
@@ -685,6 +686,9 @@ navStore = createNavStore({
       || prev.plateId !== next.plateId
     );
     if (structuralChange) {
+      if (canvasProgress.isOwner('load')) {
+        supersededSseLoadCard = true;
+      }
       navStore.abortLoads();
       asmView.cancelLoad();
       printView.cancelLoad();
@@ -743,6 +747,9 @@ sseSync = createSseSyncController({
       || curEff.plateId !== nextTarget.plateId
     );
     if (structuralChange) {
+      if (canvasProgress.isOwner('load')) {
+        supersededSseLoadCard = true;
+      }
       navStore.abortLoads();
       asmView.cancelLoad();
       printView.cancelLoad();
@@ -3032,7 +3039,10 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
         printUI?.setPlateLoading?.(false);
         updatePlateViewControls();
       }
-      if (loadOk !== false && isTargetStillCurrent() && fgLoadDepth === 0 && (!hideOverlay || hadNavPending || hadNavCard)) hideLoading();
+      if (loadOk !== false && isTargetStillCurrent() && fgLoadDepth === 0 && (!hideOverlay || hadNavPending || hadNavCard || supersededSseLoadCard)) {
+        supersededSseLoadCard = false;
+        hideLoading();
+      }
       releaseSuppress();
     }
 

@@ -885,9 +885,15 @@ def _extract_heater_targets(st):
 
 
 def _heaters_confirmed_off(st):
-    """Return True iff every reported heater target in status telemetry is 0°C."""
+    """Return True iff printer is connected and both nozzle & bed targets are explicitly 0°C."""
+    if not isinstance(st, dict):
+        return False
+    if st.get("connected") is False or st.get("online") is False:
+        return False
     noz, bed = _extract_heater_targets(st)
-    temps = st.get("temperatures") if isinstance(st, dict) and isinstance(st.get("temperatures"), dict) else {}
+    if noz is None or bed is None:
+        return False
+    temps = st.get("temperatures") if isinstance(st.get("temperatures"), dict) else {}
     noz_r = temps.get("nozzle_right_target")
     for val in (noz, bed, noz_r):
         if val is None:
@@ -1098,10 +1104,13 @@ def run_tier5_printer_delivery(
                     "printer_id": printer_id,
                     "error": "printer %s is offline (pass --allow-power-on to wake smart plug)" % printer_id,
                 }
-            pwr = pm.set_plug(pr, True)
-            if not pwr.get("ok"):
-                return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "failed to power on plug: %s" % pwr}
-            powered_on_by_test = True
+            initial_plug = str(st0.get("plug_state") or "").strip().upper()
+            if initial_plug != "ON":
+                pwr = pm.set_plug(pr, True)
+                if not pwr.get("ok"):
+                    return {"tier": 5, "ok": False, "printer_id": printer_id, "error": "failed to power on plug: %s" % pwr}
+            if initial_plug == "OFF":
+                powered_on_by_test = True
             wake_deadline = time.monotonic() + float(wake_timeout_s)
             while time.monotonic() < wake_deadline:
                 st0 = pm.get_status(pr, include_plug=True)

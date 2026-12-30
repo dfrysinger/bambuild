@@ -551,7 +551,8 @@ class Device:
         sp = re.search(r"(\d+)\s*%", self.text(g["speed_region"]))
         x0, y0, x1, y1 = g["progress_region"]
         job_skip = re.compile(
-            r"(?:%s)|%%|min|(?:%s)|\d+\.\d+\s*g$|^\d+$|N/A|^(?:%s)$|^(?:%s)|^(?:%s)" % (
+            r"(?:%s)\s*[:：]?\s*(?:\d+\s*/|N/A)|^(?:%s)\s*[:：]?$|%%|\d+\s*min\b|(?:%s)|\d+\.\d+\s*g$|^\d+$|N/A|^(?:%s)$|^(?:%s)|^(?:%s)" % (
+                layer_lbl,
                 layer_lbl,
                 cat.pattern("Estimated finish time: ", "Estimated finish time", "Estimated"),
                 cat.pattern("Printing"),

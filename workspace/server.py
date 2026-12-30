@@ -1342,22 +1342,18 @@ class WorkspaceHub:
         need_flush = False
         thumb_sig = fsig
         if sess_dirty:
-            raw_ov = pl_sess.get_xml_overrides()
+            raw_ov, geo_dirty, geo_rev, xsig = pl_sess.get_xml_overrides_and_sig()
             xml_only_keys = {
                 "3D/3dmodel.model",
                 "Metadata/model_settings.config",
                 "Metadata/project_settings.config",
                 plate_ops.ASSEMBLY_META_ENTRY,
             }
-            if getattr(pl_sess, "geometry_dirty", False) or any(k not in xml_only_keys for k in raw_ov):
+            if geo_dirty or any(k not in xml_only_keys for k in raw_ov):
                 need_flush = True
             else:
                 xml_ov = raw_ov
-                try:
-                    xsig = pl_sess.xml_content_sig()
-                except Exception:
-                    xsig = f"l{pl_sess.layout_rev}"
-                thumb_sig = f"{fsig}:g{int(pl_sess.geometry_rev)}:x{xsig}"
+                thumb_sig = f"{fsig}:g{geo_rev}:x{xsig}"
         if cached and not need_flush and cached_sig == thumb_sig:
             return cached
         if not sess_dirty:
@@ -2023,13 +2019,21 @@ class WorkspaceHub:
             ranges=ranges,
         )
 
+    def _telemetry_log_path(self):
+        explicit = getattr(self, "telemetry_log_path", None)
+        if explicit:
+            return explicit
+        st_dir = os.environ.get("BAM_STATE_DIR")
+        if st_dir:
+            return os.path.join(st_dir, "client-telemetry.jsonl")
+        return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "client-telemetry.jsonl")
+
     def record_telemetry(self, payload):
         """Append client crash / WebGL / perf event to local JSONL ring log."""
         if not isinstance(payload, dict):
             return {"ok": False}
-        log_dir = os.path.join(os.path.expanduser("~"), ".cache", "bambuild")
-        os.makedirs(log_dir, exist_ok=True)
-        log_path = os.path.join(log_dir, "client-telemetry.jsonl")
+        log_path = self._telemetry_log_path()
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
         rec = dict(payload)
         rec["server_ts"] = round(time.time(), 3)
         line = json.dumps(rec, separators=(",", ":"), default=str) + "\n"
@@ -2043,7 +2047,7 @@ class WorkspaceHub:
         return {"ok": True}
 
     def recent_telemetry(self, limit=50):
-        log_path = os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "client-telemetry.jsonl")
+        log_path = self._telemetry_log_path()
         if not os.path.isfile(log_path):
             return []
         try:
@@ -3830,7 +3834,7 @@ class WorkspaceHub:
 
                     mapping = body.get("mapping") or []
                     prof_args = (mapping, printer_id, proj_cfg)
-                    snap_args = (f, print_sig)
+                    snap_args = (f, print_sig, self._file_sig(f))
                     req = {
                         "plate_id": pl["id"],
                         "plate_label": f"Plate {pn}",
@@ -3855,13 +3859,25 @@ class WorkspaceHub:
             if sess_to_flush is not None:
                 sess_to_flush.flush_to_disk(wait=True)
                 continue
-            break
+            f_snap, sig_snap, fsig_snap = snap_args
+            snap_path, tmp_snap = slice_service.stage_snapshot_source_for_slice(f_snap, sig_snap)
+            with self.lock:
+                sess_now = self._session_for_file_locked(f_snap)
+                verified = (
+                    not (sess_now is not None and sess_now.is_dirty())
+                    and self._slice_source_sig_locked(f_snap) == sig_snap
+                    and self._file_sig(f_snap) == fsig_snap
+                )
+            if verified:
+                req["source_3mf"] = slice_service.promote_staged_snapshot(snap_path, tmp_snap)
+                break
+            slice_service.discard_staged_snapshot(tmp_snap)
+            req = None
         if req is None:
-            raise RuntimeError("plate session remained dirty while preparing print job")
+            raise RuntimeError("plate source changed concurrently while preparing print job")
         req["resolved_filament_profiles"] = self._resolve_profile_paths_for_mapping(
             prof_args[0], prof_args[1], project_cfg=prof_args[2],
         )
-        req["source_3mf"] = self._snapshot_source_for_slice(snap_args[0], snap_args[1])
         opts = body.get("options") or {}
         if isinstance(opts.get("video"), dict):
             vm, _ = print_pipeline.compute_video_mode(

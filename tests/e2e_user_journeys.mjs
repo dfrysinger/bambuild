@@ -29,6 +29,29 @@ const VIDEO_DIR = process.env.VIDEO_DIR ? path.resolve(process.env.VIDEO_DIR) : 
 const JOURNEY_FILTER = process.env.JOURNEYS
   ? new Set(process.env.JOURNEYS.split(',').map((s) => s.trim()).filter(Boolean))
   : null;
+const matchedJourneyFilters = new Set();
+
+function canonicalizePath(targetPath) {
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const realBase = fs.existsSync(cur) ? fs.realpathSync(cur) : cur;
+  return tail.length ? path.join(realBase, ...tail) : realBase;
+}
+
+if (VIDEO_DIR) {
+  const realRepo = fs.realpathSync(REPO_ROOT);
+  const realVideoDir = canonicalizePath(VIDEO_DIR);
+  const rel = path.relative(realRepo, realVideoDir);
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    throw new Error(`VIDEO_DIR must be outside repository (${realRepo}); got ${realVideoDir}`);
+  }
+}
 
 function resolveExecutable(preferred, fallback) {
   if (preferred && fs.existsSync(preferred)) return preferred;
@@ -94,44 +117,53 @@ if (VIDEO_DIR) {
 
 const tmpWebmDir = VIDEO_DIR ? fs.mkdtempSync(path.join(os.tmpdir(), 'bam-e2e-webm-')) : '';
 
-const harnessProc = spawn(PYTHON_BIN, [HARNESS_PATH], {
-  stdio: ['ignore', 'pipe', 'pipe'],
-  env: { ...process.env },
-});
-harnessProc.stderr.on('data', (chunk) => process.stderr.write(`[harness] ${chunk}`));
+let harnessProc = null;
+let browser = null;
+let BASE_URL = '';
+let CTL_URL = '';
+let PROJ_ALPINE = null;
+let PROJ_HUMMINGBIRD = null;
+let PROJ_CRANE = null;
+let ALPINE_P1 = '';
+let ALPINE_P2 = '';
+let cleanupPromise = null;
 
-const readyInfo = await new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error('Harness startup timed out after 30s')), 30000);
-  const rl = readline.createInterface({ input: harnessProc.stdout });
-  rl.on('line', (line) => {
-    try {
-      const parsed = JSON.parse(line);
-      if (parsed.ok && parsed.ws_port) {
-        clearTimeout(timer);
-        resolve(parsed);
+async function cleanupResources() {
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
+    if (browser) {
+      const b = browser;
+      browser = null;
+      try { await b.close(); } catch (_) {}
+    }
+    if (harnessProc) {
+      const p = harnessProc;
+      harnessProc = null;
+      if (p.exitCode === null && !p.killed) {
+        try { p.kill('SIGTERM'); } catch (_) {}
+        await new Promise((r) => {
+          const t = setTimeout(() => {
+            try { if (p.exitCode === null) p.kill('SIGKILL'); } catch (_) {}
+            r();
+          }, 4000);
+          p.once('exit', () => { clearTimeout(t); r(); });
+        });
       }
-    } catch (_) {}
+    }
+    if (tmpWebmDir) {
+      try { fs.rmSync(tmpWebmDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  })();
+  return cleanupPromise;
+}
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.once(sig, () => {
+    cleanupResources().finally(() => {
+      process.exit(sig === 'SIGINT' ? 130 : 143);
+    });
   });
-  harnessProc.on('exit', (code) => {
-    clearTimeout(timer);
-    reject(new Error(`Harness exited early with code ${code}`));
-  });
-});
-
-const BASE_URL = `http://127.0.0.1:${readyInfo.ws_port}`;
-const CTL_URL = `http://127.0.0.1:${readyInfo.ctl_port}`;
-
-const projectsByName = new Map(readyInfo.projects.map((p) => [p.name, p]));
-const PROJ_ALPINE = projectsByName.get('Alpine Helmet');
-const PROJ_HUMMINGBIRD = projectsByName.get('Hummingbird Sculpt');
-const PROJ_CRANE = projectsByName.get('Crane Base');
-
-assert(PROJ_ALPINE && PROJ_ALPINE.plates.length === 2, `Expected Alpine Helmet with 2 plates: ${JSON.stringify(readyInfo.projects)}`);
-assert(PROJ_HUMMINGBIRD && PROJ_HUMMINGBIRD.plates.length >= 1, 'Expected Hummingbird Sculpt project');
-assert(PROJ_CRANE && PROJ_CRANE.plates.length >= 1, 'Expected Crane Base project');
-
-const ALPINE_P1 = PROJ_ALPINE.plates.find((p) => p.plate_num === 1).id;
-const ALPINE_P2 = PROJ_ALPINE.plates.find((p) => p.plate_num === 2).id;
+}
 
 async function apiGet(urlPath) {
   const r = await fetch(`${BASE_URL}${urlPath}`, { cache: 'no-store' });
@@ -167,19 +199,7 @@ async function waitAllPrintersOnline() {
   throw new Error(`Virtual printers did not all connect in time: ${JSON.stringify(last.printers)}`);
 }
 
-await waitAllPrintersOnline();
-
 // ==================== BROWSER & VIDEO HELPERS ====================
-
-const browser = await chromium.launch({
-  headless: true,
-  args: [
-    '--use-gl=angle',
-    '--use-angle=swiftshader',
-    '--enable-webgl',
-    '--ignore-gpu-blocklist',
-  ],
-});
 
 async function assertCanvasNonBlank(page, canvasSelector, label) {
   const loc = page.locator(canvasSelector).first();
@@ -341,8 +361,20 @@ function transcodeVerifyAndExtractFrames(journeyId, webmPath) {
   return { mp4Path, receiptPath, receipt, framePaths };
 }
 
+function matchesJourneyFilter(journeyId) {
+  if (!JOURNEY_FILTER) return true;
+  let matched = false;
+  for (const token of JOURNEY_FILTER) {
+    if (journeyId === token || journeyId.startsWith(`${token}_`)) {
+      matchedJourneyFilters.add(token);
+      matched = true;
+    }
+  }
+  return matched;
+}
+
 async function runJourney(journeyId, fn) {
-  if (JOURNEY_FILTER && !JOURNEY_FILTER.has(journeyId)) {
+  if (!matchesJourneyFilter(journeyId)) {
     return null;
   }
   const startedAt = Date.now();
@@ -409,7 +441,57 @@ async function runJourney(journeyId, fn) {
 
 const journeyResults = [];
 
+harnessProc = spawn(PYTHON_BIN, [HARNESS_PATH], {
+  stdio: ['ignore', 'pipe', 'pipe'],
+  env: { ...process.env },
+});
+harnessProc.stderr.on('data', (chunk) => process.stderr.write(`[harness] ${chunk}`));
+
 try {
+  const readyInfo = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Harness startup timed out after 30s')), 30000);
+    const rl = readline.createInterface({ input: harnessProc.stdout });
+    rl.on('line', (line) => {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed.ok && parsed.ws_port) {
+          clearTimeout(timer);
+          resolve(parsed);
+        }
+      } catch (_) {}
+    });
+    harnessProc.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Harness exited early with code ${code}`));
+    });
+  });
+
+  BASE_URL = `http://127.0.0.1:${readyInfo.ws_port}`;
+  CTL_URL = `http://127.0.0.1:${readyInfo.ctl_port}`;
+
+  const projectsByName = new Map(readyInfo.projects.map((p) => [p.name, p]));
+  PROJ_ALPINE = projectsByName.get('Alpine Helmet');
+  PROJ_HUMMINGBIRD = projectsByName.get('Hummingbird Sculpt');
+  PROJ_CRANE = projectsByName.get('Crane Base');
+
+  assert(PROJ_ALPINE && PROJ_ALPINE.plates.length === 2, `Expected Alpine Helmet with 2 plates: ${JSON.stringify(readyInfo.projects)}`);
+  assert(PROJ_HUMMINGBIRD && PROJ_HUMMINGBIRD.plates.length >= 1, 'Expected Hummingbird Sculpt project');
+  assert(PROJ_CRANE && PROJ_CRANE.plates.length >= 1, 'Expected Crane Base project');
+
+  ALPINE_P1 = PROJ_ALPINE.plates.find((p) => p.plate_num === 1).id;
+  ALPINE_P2 = PROJ_ALPINE.plates.find((p) => p.plate_num === 2).id;
+
+  await waitAllPrintersOnline();
+
+  browser = await chromium.launch({
+    headless: true,
+    args: [
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+    ],
+  });
   // ---------------------------------------------------------------------------
   // J1: Rapid Assembly / Project / Plate Switching (Mid-load Interrupts)
   // ---------------------------------------------------------------------------
@@ -1182,6 +1264,12 @@ try {
   });
   if (r7) journeyResults.push(r7);
 
+  if (JOURNEY_FILTER) {
+    const unmatched = [...JOURNEY_FILTER].filter((t) => !matchedJourneyFilters.has(t));
+    assert(unmatched.length === 0, `JOURNEYS filter matched nothing for: ${unmatched.join(', ')}`);
+  }
+  assert(journeyResults.length > 0, 'No journeys executed');
+
   console.log(JSON.stringify({
     ok: true,
     passed_count: journeyResults.length,
@@ -1189,13 +1277,5 @@ try {
     journeys: journeyResults,
   }, null, 2));
 } finally {
-  await browser.close();
-  harnessProc.kill('SIGTERM');
-  await new Promise((r) => {
-    const t = setTimeout(r, 4000);
-    harnessProc.once('exit', () => { clearTimeout(t); r(); });
-  });
-  if (tmpWebmDir) {
-    try { fs.rmSync(tmpWebmDir, { recursive: true, force: true }); } catch (_) {}
-  }
+  await cleanupResources();
 }

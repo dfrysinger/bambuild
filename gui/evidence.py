@@ -44,11 +44,17 @@ GUI_DIR = os.path.dirname(os.path.abspath(__file__))
 _current = contextvars.ContextVar("evidence_run", default=None)
 
 
+_SKIP_WRAPPER_FUNCS = frozenset({"_evidence_step", "_evidence_shot"})
+
+
 def _where(depth=2):
-    """file:line function of the first caller outside this module."""
+    """file:line function of the first caller outside this module (skipping bsapp evidence wrappers)."""
     for fr in inspect.stack()[depth:]:
-        if os.path.abspath(fr.filename) != os.path.abspath(__file__):
-            return "%s:%d %s()" % (os.path.relpath(fr.filename, os.path.dirname(GUI_DIR)), fr.lineno, fr.function)
+        if os.path.abspath(fr.filename) == os.path.abspath(__file__):
+            continue
+        if fr.function in _SKIP_WRAPPER_FUNCS:
+            continue
+        return "%s:%d %s()" % (os.path.relpath(fr.filename, os.path.dirname(GUI_DIR)), fr.lineno, fr.function)
     return None
 
 

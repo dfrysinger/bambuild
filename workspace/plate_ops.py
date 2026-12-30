@@ -1123,6 +1123,10 @@ class PlateWorkingSession:
             self._dirty_overrides.clear()
             self._dirty_drops.clear()
             self._remove_journal_locked()
+            self.revision += 1
+            self.layout_rev += 1
+            if structural:
+                self.bump_geometry_rev()
             self._save_history_locked()
             self.save_state = "saved"
             self.save_error = None
@@ -1143,10 +1147,6 @@ class PlateWorkingSession:
                 if thumb_overrides:
                     _atomic_rewrite_3mf(self.working_path, self.working_path, thumb_overrides)
 
-            self.revision += 1
-            self.layout_rev += 1
-            if structural:
-                self.bump_geometry_rev()
             return self.revision
 
     def get_plate_parts(self, plate_num, bed_mm=None):
@@ -1191,12 +1191,27 @@ class PlateWorkingSession:
             pass
         return "Textured PEI Plate"
 
+    def _all_plate_nums(self, ms_root):
+        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        if plate_nums:
+            return plate_nums
+        found = set()
+        try:
+            with zipfile.ZipFile(self.working_path, "r") as zf:
+                for nm in zf.namelist():
+                    m = re.match(r"^Metadata/plate_(\d+)(?:\.gcode|_small\.png|\.png|\.json)$", nm)
+                    if m:
+                        found.add(int(m.group(1)))
+        except (OSError, zipfile.BadZipFile):
+            pass
+        return sorted(found) if found else [1]
+
     def set_bed_type(self, bed_type, defer_disk=False):
         if bed_type not in BED_TYPES:
             raise ValueError("unsupported bed_type: %s" % bed_type)
         ms_root, cfg = self._read_ms_and_cfg()
         cfg["curr_bed_type"] = bed_type
-        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        plate_nums = self._all_plate_nums(ms_root)
         rev = self._commit_xml(
             "Change plate to %s" % bed_type, cfg=cfg, invalidate_plates=plate_nums,
             refresh_thumbs=() if defer_disk else None, defer_disk=defer_disk, structural=False,
@@ -1214,7 +1229,7 @@ class PlateWorkingSession:
         on = bool(enabled)
         ms_root, cfg = self._read_ms_and_cfg()
         cfg["enable_prime_tower"] = "1" if on else "0"
-        plate_nums = [int(_get_meta(pl, "plater_id", i)) for i, pl in enumerate(ms_root.findall("plate"), 1)]
+        plate_nums = self._all_plate_nums(ms_root)
         rev = self._commit_xml(
             "Enable prime tower" if on else "Disable prime tower",
             cfg=cfg, invalidate_plates=plate_nums,
@@ -2294,6 +2309,18 @@ class PlateWorkingSession:
         """Return a snapshot of dirty in-memory XML overrides for immediate read-back before disk flush."""
         with self._io_lock:
             return dict(self._dirty_overrides)
+
+    def get_xml_overrides_and_sig(self):
+        """Atomically capture dirty XML overrides, geometry_dirty, geometry_rev, and xml_content_sig under _io_lock."""
+        with self._io_lock:
+            ov = dict(self._dirty_overrides)
+            geo_dirty = bool(getattr(self, "geometry_dirty", False))
+            geo_rev = int(self.geometry_rev)
+            try:
+                xsig = self.xml_content_sig()
+            except Exception:
+                xsig = "l%d" % int(self.layout_rev)
+            return ov, geo_dirty, geo_rev, xsig
 
     def transform_assemble(self, transforms, known_parts=None, defer_disk=True, reset_all=False):
         """Update Bambu Studio `<assemble><assemble_item .../></assemble>` poses in model_settings.config.

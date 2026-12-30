@@ -1087,6 +1087,131 @@ class TestOcrUiRobustness(unittest.TestCase):
                 self.assertIn("did not close", str(ctx.exception).lower())
                 m_confirm.assert_not_called()
 
+    def test_printjob_read_send_dialog_custom_printer_names_and_fail_closed(self):
+        """read_send_dialog extracts custom/Unicode printer names from selector and fails closed when empty."""
+        fake_im = Image.new("RGB", (700, 692), (34, 36, 40))
+
+        # 1. Custom English printer name anchored to "Printer" label
+        words_garage = [
+            ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+            ("sample.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+            ("Printer", (30.0, 210.0, 95.0, 230.0)),
+            ("Garage", (130.0, 208.0, 220.0, 232.0)),
+        ]
+        with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, words_garage)), \
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+             mock.patch.object(ocr_ui, "ocr_crop", return_value=[]):
+            st = printjob.read_send_dialog({"id": 1})
+            self.assertEqual(st["printer"], "Garage")
+            self.assertTrue(device.printer_names_match("Garage", st["printer"]))
+            self.assertFalse(device.printer_names_match("Workshop", st["printer"]))
+
+        # 2. Custom CJK printer name ("客厅H2D") in localized Send dialog
+        cat_zh = i18n.Catalog("Bambu Studio", "zh_CN", {"Printer": "打印机", "Send print job": "发送打印任务"})
+        words_zh = [
+            ("发送打印任务", (20.0, 12.0, 180.0, 32.0)),
+            ("sample.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+            ("打印机", (30.0, 210.0, 95.0, 230.0)),
+            ("客厅H2D", (130.0, 208.0, 230.0, 232.0)),
+        ]
+        with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, words_zh)), \
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+             mock.patch.object(ocr_ui, "ocr_crop", return_value=[]):
+            st_zh = printjob.read_send_dialog({"id": 1}, catalog=cat_zh)
+            self.assertEqual(st_zh["printer"], "客厅H2D")
+            self.assertTrue(device.printer_names_match("客厅H2D", st_zh["printer"]))
+
+        # 3. Empty/unreadable selector region still fails closed with None
+        with mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, [("Printer", (30.0, 210.0, 95.0, 230.0))])), \
+             mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+             mock.patch.object(ocr_ui, "ocr_crop", return_value=[]):
+            st_empty = printjob.read_send_dialog({"id": 1})
+            self.assertIsNone(st_empty["printer"])
+            self.assertFalse(device.printer_names_match("Garage", st_empty["printer"]))
+
+        # 4. printjob.send(dry_run=True) accepts matching custom names ("Garage", "客厅H2D") and rejects mismatch
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "sample.gcode.3mf")
+            with open(src, "wb") as fh:
+                fh.write(b"PK\x05\x06" + b"\x00" * 18)
+
+            def _run_send(words, cat_obj, want_name):
+                fake_dev = mock.MagicMock()
+                fake_dev.pid = 111
+                fake_dev.wid = 222
+                fake_dev.im = fake_im
+                fake_dev.words = []
+                fake_dev._cat.return_value = cat_obj
+                fake_dev.find.return_value = {"x": 500, "y": 50, "box": (460, 35, 540, 65)}
+                fake_dev.dialog.side_effect = [{"id": 333, "x": 0, "y": 0, "w": 700, "h": 692}, None]
+                fake_dev._find_in_window.return_value = (600, 640)
+                with mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                     mock.patch.object(printjob.slicer, "plate_names", return_value={1: "Plate 1"}), \
+                     mock.patch.object(printjob.slicer, "sliced_plates", return_value={1: 10}), \
+                     mock.patch.object(printjob.slicer, "is_min_save", return_value=True), \
+                     mock.patch.object(printjob, "open_file", return_value={"opened": src}), \
+                     mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                     mock.patch.object(printjob, "_ocr_window", return_value=(fake_im, words)), \
+                     mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+                     mock.patch.object(ocr_ui, "ocr_crop", return_value=[]), \
+                     mock.patch.object(ocr_ui, "find_binary_toggle", return_value={"state": "off", "on": (200, 520), "off": (240, 520)}), \
+                     mock.patch.object(printjob.bsapp, "Foreground"), \
+                     mock.patch.object(printjob.bsapp, "click"), \
+                     mock.patch.object(printjob.bsapp, "key"), \
+                     mock.patch.object(printjob.bsapp, "capture", return_value=fake_im), \
+                     mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/s.png"), \
+                     mock.patch.object(printjob.time, "sleep"):
+                    return printjob.send(
+                        src, plate=1, mapping=[], timelapse=False, bed_leveling=False,
+                        dry_run=True, pre_sliced=True, printer_name=want_name,
+                    )
+
+            cat_en = i18n.Catalog("Bambu Studio", "en", {})
+            res_garage = _run_send(words_garage, cat_en, "Garage")
+            self.assertTrue(res_garage["dry_run"])
+            self.assertEqual(res_garage["dialog"]["printer"], "Garage")
+
+            res_zh = _run_send(words_zh, cat_zh, "客厅H2D")
+            self.assertTrue(res_zh["dry_run"])
+            self.assertEqual(res_zh["dialog"]["printer"], "客厅H2D")
+
+            with self.assertRaises(bsapp.GuiError) as ctx_mm:
+                _run_send(words_garage, cat_en, "Workshop")
+            self.assertEqual(ctx_mm.exception.exit_code, 4)
+
+    def test_device_read_preserves_job_names_containing_min_or_layer(self):
+        """Device.read() job_skip must NOT drop job names like 'Mini_box_Plate 1' or 'Multilayer_part'."""
+        for job_name in ("Mini_box_Plate 1", "Multilayer_part"):
+            with self.subTest(job=job_name):
+                im = Image.new("RGB", (1200, 800), (30, 32, 36))
+                d = object.__new__(device.Device)
+                d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+                d.im = im
+                d.words = [
+                    ("Printing", (610.0, 110.0, 680.0, 128.0)),
+                    (job_name, (610.0, 138.0, 820.0, 156.0)),
+                    ("Layer: 12 / 40", (610.0, 165.0, 740.0, 182.0)),
+                    ("- 25 min", (610.0, 190.0, 700.0, 206.0)),
+                    ("42%", (750.0, 190.0, 790.0, 206.0)),
+                ]
+                fake_geom = {
+                    "nozzle_region": (0, 0, 10, 10),
+                    "bed_region": (0, 0, 10, 10),
+                    "progress_region": (600, 100, 900, 250),
+                    "speed_region": (0, 0, 10, 10),
+                }
+                with mock.patch.object(d, "printer_offline", return_value=False), \
+                     mock.patch.object(d, "geom", return_value=fake_geom), \
+                     mock.patch.object(d, "_read_temp_pair", return_value=(220.0, 220.0)), \
+                     mock.patch.object(d, "icon_state", return_value="running"), \
+                     mock.patch.object(d, "lamp_on", return_value=True), \
+                     mock.patch.object(d, "read_ams", return_value=None):
+                    st = d.read()
+                self.assertEqual(st["subtask_name"], job_name)
+                self.assertEqual(st["layer_num"], 12)
+                self.assertEqual(st["total_layers"], 40)
+                self.assertEqual(st["remaining_time"], 25)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

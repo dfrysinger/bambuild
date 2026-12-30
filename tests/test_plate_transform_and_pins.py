@@ -3147,6 +3147,84 @@ class PlateTransformAndPinTests(unittest.TestCase):
                 else:
                     os.environ["BAM_STATE_DIR"] = old_state
 
+    def test_save_disk_slice_cache_old_mtime_not_pruned_and_undo_stash_isolated(self):
+        """Old-mtime gcode saved into a full 12-entry disk cache must NOT be pruned; undo stash uses undo_stash/."""
+        from unittest import mock
+        from workspace import slice_service
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "slice-cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            old_cache_env = os.environ.get("BAM_SLICE_CACHE_DIR")
+            os.environ["BAM_SLICE_CACHE_DIR"] = cache_dir
+            try:
+                # Fill disk cache with 12 recent entries
+                for i in range(12):
+                    src = os.path.join(td, f"recent_{i}.gcode.3mf")
+                    with open(src, "wb") as fh:
+                        fh.write(f"recent-{i}".encode("utf-8"))
+                    saved = slice_service.save_disk_slice_cache([f"recent-{i}"], src, {}, 1)
+                    self.assertTrue(saved and os.path.isfile(saved))
+
+                # Create a source file with a very old mtime (year 2001) and save it into the full cache
+                old_src = os.path.join(td, "ancient.gcode.3mf")
+                with open(old_src, "wb") as fh:
+                    fh.write(b"ancient-gcode-payload")
+                os.utime(old_src, (1000000000, 1000000000))
+
+                saved_old = slice_service.save_disk_slice_cache(["ancient-key"], old_src, {}, 1)
+                self.assertIsNotNone(saved_old)
+                self.assertTrue(
+                    os.path.isfile(saved_old),
+                    "Newly saved old-mtime entry must NOT be immediately pruned from a full 12-entry cache",
+                )
+                self.assertIsNotNone(slice_service.lookup_disk_slice_cache(["ancient-key"]))
+
+                # Undo stash for mutable working.3mf must hardlink into undo_stash/ WITHOUT polluting exact-request cache
+                work_3mf = os.path.join(td, "working.3mf")
+                with open(work_3mf, "wb") as fh:
+                    fh.write(b"working-3mf-bytes")
+
+                exact_before = {fn for fn in os.listdir(cache_dir) if fn.endswith(".gcode.3mf")}
+                hub = server.WorkspaceHub()
+                pl1 = {"id": "p1", "file": work_3mf, "plate_num": 1, "has_gcode": True, "_parsed_slice": {"layers": [1]}}
+                pl2 = {"id": "p2", "file": work_3mf, "plate_num": 2, "has_gcode": True, "_parsed_slice": {"layers": [2]}}
+                with mock.patch.object(
+                    slice_service,
+                    "default_slice_key_for_plate",
+                    side_effect=lambda _h, x: ("undo-skey", x["plate_num"]),
+                ), mock.patch.object(hub, "session_for_file_locked", return_value=None):
+                    slice_service.stash_plate_slices_for_undo_locked(hub, [pl1, pl2])
+
+                exact_after = {fn for fn in os.listdir(cache_dir) if fn.endswith(".gcode.3mf")}
+                self.assertEqual(exact_before, exact_after, "Undo stash must NOT pollute exact-request disk cache")
+
+                pkg1 = hub.orchestrator.get_cached_slice(("undo-skey", 1))
+                pkg2 = hub.orchestrator.get_cached_slice(("undo-skey", 2))
+                self.assertIsNotNone(pkg1)
+                self.assertIsNotNone(pkg2)
+                self.assertIn("undo_stash", pkg1["file"])
+                self.assertEqual(pkg1["file"], pkg2["file"], "Plates sharing one working.3mf should share one linked stash artifact")
+                self.assertEqual(os.stat(pkg1["file"]).st_ino, os.stat(work_3mf).st_ino, "Expected O(1) hardlink on same FS")
+
+                # When preservation fails (returns None), must NOT stash mutable working.3mf in RAM cache!
+                hub2 = server.WorkspaceHub()
+                pl3 = {"id": "p3", "file": work_3mf, "plate_num": 1, "has_gcode": True, "_parsed_slice": {"layers": [1]}}
+                with mock.patch.object(
+                    slice_service, "default_slice_key_for_plate", return_value=("fail-skey", 1)
+                ), mock.patch.object(hub2, "session_for_file_locked", return_value=None), \
+                   mock.patch.object(slice_service, "_preserve_working_for_undo", return_value=None):
+                    slice_service.stash_plate_slices_for_undo_locked(hub2, [pl3])
+                self.assertIsNone(
+                    hub2.orchestrator.get_cached_slice(("fail-skey", 1)),
+                    "Failed preservation must skip stashing mutable working.3mf so Undo never points to a stripped file",
+                )
+            finally:
+                if old_cache_env is None:
+                    os.environ.pop("BAM_SLICE_CACHE_DIR", None)
+                else:
+                    os.environ["BAM_SLICE_CACHE_DIR"] = old_cache_env
+
 
 if __name__ == "__main__":
     unittest.main()

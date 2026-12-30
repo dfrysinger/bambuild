@@ -234,7 +234,7 @@ class SlicerVerifyFrameworkTest(unittest.TestCase):
                 fh.write(b"PK\x05\x06" + b"\x00" * 18)
             fake_pm = mock.MagicMock()
             fake_pm.get_printer.return_value = {"id": "p1s-default", "model": "P1S", "gateway_url": "http://127.0.0.1:8011"}
-            fake_pm.get_status.return_value = {"online": False, "state": "OFFLINE", "busy": False}
+            fake_pm.get_status.return_value = {"online": False, "state": "OFFLINE", "busy": False, "plug_state": "OFF"}
             fake_pm.set_plug.return_value = {"ok": True}
             with mock.patch("workspace.printers.PrinterManager", return_value=fake_pm):
                 res = tiers.run_tier5_printer_delivery(
@@ -347,6 +347,63 @@ class SlicerVerifyFrameworkTest(unittest.TestCase):
             self.assertTrue(r3["heaters_off"])
             self.assertEqual(r3["final_nozzle_target"], 0.0)
             self.assertEqual(r3["final_bed_target"], 0.0)
+
+            # Case 4: Missing/None heater targets or disconnected final status -> ok MUST be False
+            self.assertFalse(tiers._heaters_confirmed_off({"online": True, "temperatures": {}}))
+            self.assertFalse(tiers._heaters_confirmed_off({"online": True, "temperatures": {"nozzle_target": 0.0}}))
+            self.assertFalse(tiers._heaters_confirmed_off({"connected": False, "temperatures": {"nozzle_target": 0.0, "bed_target": 0.0}}))
+            fake_pm4 = mock.MagicMock()
+            fake_pm4.get_printer.return_value = pr_obj
+            st_seq4 = [
+                {"online": True, "state": "IDLE", "busy": False},
+                {"online": True, "state": "PREPARE", "print_error": 0},
+            ]
+            missing_st = {"online": True, "connected": True, "state": "IDLE", "temperatures": {}}
+            fake_pm4.get_status.side_effect = lambda *_a, **_kw: st_seq4.pop(0) if st_seq4 else missing_st
+            fake_pm4.send_print.return_value = {"ok": True}
+            fake_pm4.control_print.return_value = {"ok": True}
+            with mock.patch("workspace.printers.PrinterManager", return_value=fake_pm4):
+                r4 = tiers.run_tier5_printer_delivery(
+                    {"id": "bambu_studio", "family": "bambu"},
+                    dummy,
+                    printer_id="p1s-default",
+                    hardware_live=True,
+                    cool_timeout_s=0.02,
+                )
+            self.assertFalse(r4["ok"])
+            self.assertFalse(r4["heaters_off"])
+
+    def test_tier5_wake_timeout_never_cuts_power_if_plug_already_on(self):
+        """Wake timeout during telemetry outage must NOT cut power to a printer whose plug was already ON."""
+        with tempfile.TemporaryDirectory(prefix="bam-t5-already-on-") as td:
+            dummy = os.path.join(td, "job.gcode.3mf")
+            with open(dummy, "wb") as fh:
+                fh.write(b"PK\x05\x06" + b"\x00" * 18)
+            pr_obj = {"id": "p1s-default", "model": "P1S", "gateway_url": "http://127.0.0.1:8011"}
+            for plug_val in ("ON", None):
+                with self.subTest(plug_state=plug_val):
+                    fake_pm = mock.MagicMock()
+                    fake_pm.get_printer.return_value = pr_obj
+                    fake_pm.get_status.return_value = {
+                        "online": False, "state": "OFFLINE", "busy": False, "plug_state": plug_val,
+                    }
+                    fake_pm.set_plug.return_value = {"ok": True}
+                    with mock.patch("workspace.printers.PrinterManager", return_value=fake_pm):
+                        res = tiers.run_tier5_printer_delivery(
+                            {"id": "bambu_studio", "family": "bambu"},
+                            dummy,
+                            printer_id="p1s-default",
+                            hardware_live=True,
+                            allow_power_on=True,
+                            restore_power=True,
+                            wake_timeout_s=0.02,
+                        )
+                    self.assertFalse(res["ok"])
+                    for call in fake_pm.set_plug.call_args_list:
+                        self.assertNotEqual(
+                            call, mock.call(pr_obj, False),
+                            f"Must NOT cut power when initial plug_state={plug_val!r}",
+                        )
 
 
 if __name__ == "__main__":

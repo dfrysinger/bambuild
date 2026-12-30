@@ -85,7 +85,8 @@ export function createNavStore({ onTargetChanged = null } = {}) {
   function mergePartials(prevPartial, incomingPartial) {
     const prev = prevPartial || {};
     const inc = incomingPartial || {};
-    const switchingProject = Boolean(inc.projectId && inc.projectId !== prev.projectId);
+    const switchingProject = inc.projectId !== undefined && inc.projectId !== prev.projectId;
+    const switchingPlate = inc.plateId !== undefined && inc.plateId !== prev.plateId;
     const switchingPlateWithoutProject = Boolean(
       inc.plateId && inc.plateId !== prev.plateId && inc.projectId === undefined
     );
@@ -101,7 +102,11 @@ export function createNavStore({ onTargetChanged = null } = {}) {
     } else if (switchingProject) {
       delete merged.plateId;
     }
-    if (inc.plateView !== undefined) merged.plateView = inc.plateView;
+    if (inc.plateView !== undefined) {
+      merged.plateView = inc.plateView;
+    } else if (switchingPlate || switchingProject) {
+      delete merged.plateView;
+    }
     return merged;
   }
 

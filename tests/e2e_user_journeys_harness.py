@@ -452,6 +452,7 @@ def _start_virtual_printers(tmp_dir):
                     "mqtt_port": vprinter.actual_ports["mqtt"],
                     "ftps_port": vprinter.actual_ports["ftps"],
                     "camera_port": cam_port,
+                    "video_mode_file": os.path.join(tmp_dir, f"video_mode_{pid}.txt"),
                 })
                 servers.append((vprinter, state))
                 result_box["states"][pid] = state
@@ -532,10 +533,53 @@ def _start_test_ctl_server(embedded_p1_png_bytes):
     return srv, port
 
 
+def _seed_studio_filament_profiles(studio_data_dir):
+    """Seed minimal PLA + PETG profiles so J6 never depends on host-installed Bambu Studio profiles."""
+    fdir = os.path.join(studio_data_dir, "system", "BBL", "filament")
+    os.makedirs(fdir, exist_ok=True)
+    compat = [
+        "Bambu Lab P1S 0.4 nozzle",
+        "Bambu Lab H2D 0.4 nozzle",
+        "Bambu Lab A1 mini 0.4 nozzle",
+    ]
+    profiles = [
+        {
+            "name": "Generic PLA @BBL P1S",
+            "type": "filament",
+            "instantiation": "true",
+            "filament_id": "GFL99",
+            "filament_type": ["PLA"],
+            "filament_vendor": ["Generic"],
+            "nozzle_temperature": ["220"],
+            "textured_plate_temp": ["55"],
+            "filament_max_volumetric_speed": ["21"],
+            "compatible_printers": compat,
+        },
+        {
+            "name": "Generic PETG @BBL P1S",
+            "type": "filament",
+            "instantiation": "true",
+            "filament_id": "GFG99",
+            "filament_type": ["PETG"],
+            "filament_vendor": ["Generic"],
+            "nozzle_temperature": ["255"],
+            "textured_plate_temp": ["70"],
+            "filament_max_volumetric_speed": ["12"],
+            "compatible_printers": compat,
+        },
+    ]
+    for prof in profiles:
+        fp = os.path.join(fdir, f"{prof['name']}.json")
+        with open(fp, "w", encoding="utf-8") as fh:
+            json.dump(prof, fh, indent=2)
+
+
 def main():
     tmp_dir = tempfile.mkdtemp(prefix="bam_e2e_journeys_")
     projects_dir = os.path.join(tmp_dir, "projects")
     os.makedirs(projects_dir, exist_ok=True)
+    studio_data_dir = os.path.join(tmp_dir, "studio_data")
+    _seed_studio_filament_profiles(studio_data_dir)
 
     alpine_path, alpine_p1_png = _build_alpine_helmet_3mf(os.path.join(projects_dir, "alpine_helmet.3mf"))
     hummingbird_path = _build_hummingbird_sculpt_3mf(os.path.join(projects_dir, "hummingbird_sculpt.3mf"))
@@ -549,6 +593,8 @@ def main():
         json.dump({"printers": printer_entries}, fh, indent=2)
 
     # Isolate EVERY BamBuild state path inside tmp_dir before importing workspace.server!
+    os.environ.pop("BAM_VIDEO_MODE_FILE", None)
+    os.environ["BAM_STUDIO_DATA_DIR"] = studio_data_dir
     os.environ["BAM_PRINTERS_CONFIG"] = printers_cfg
     os.environ["BAM_AMS_CACHE"] = os.path.join(tmp_dir, "ams_cache.json")
     os.environ["BAM_AMS_OVERRIDES"] = os.path.join(tmp_dir, "ams_overrides.json")
@@ -563,6 +609,7 @@ def main():
 
     _install_deterministic_slicer_hook()
     ws_server.HUB.persist_path = os.path.join(tmp_dir, "workspace_session.json")
+    ws_server.HUB.telemetry_log_path = os.path.join(tmp_dir, "client-telemetry.jsonl")
 
     # Seed all 3 projects into WorkspaceHub (Alpine Helmet active on Plate 1 in 3d_model)
     ws_server.HUB.open_file(

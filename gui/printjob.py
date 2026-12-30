@@ -115,6 +115,81 @@ def _read_filament_chips(im, fallback_words=()):
     return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
 
 
+def _read_send_dialog_printer(im, words, cat):
+    """Locate the Send dialog's printer selector and extract its printer name (custom or stock).
+
+    Fails closed (returns None) if the printer selector region is empty or unreadable.
+    """
+    vlangs = cat.vision_languages
+    hdr_re = re.compile(
+        r"(?:%s)|^(?:Enable AMS|Use AMS|AMS|Filament)$" % cat.pattern("Send print job"),
+        re.I,
+    )
+    printer_lbl_re = re.compile(r"^(?:%s)\s*[:：]?$" % cat.pattern("Printer"), re.I)
+
+    pr_words = []
+    # 1. Anchor to localized "Printer" label in the upper half of the dialog
+    lbl_boxes = [
+        b for t, b in words
+        if printer_lbl_re.match(t.strip()) and ocr_ui.box_center(b)[1] < im.height * 0.52
+    ]
+    if lbl_boxes:
+        lx0, ly0, lx1, ly1 = sorted(lbl_boxes, key=lambda b: (b[1], b[0]))[0]
+        lcy = (ly0 + ly1) / 2.0
+        row_tol = max(24.0, (ly1 - ly0) * 1.8)
+        pr_words = sorted(
+            [
+                (t, b) for t, b in words
+                if b[0] >= lx1 - 4.0
+                and abs(ocr_ui.box_center(b)[1] - lcy) <= row_tol
+                and not hdr_re.search(t.strip())
+            ],
+            key=lambda e: e[1][0],
+        )
+        if not pr_words:
+            pr_words = sorted(
+                [
+                    (t, b) for t, b in words
+                    if (ly1 - 4.0) <= ocr_ui.box_center(b)[1] <= (ly1 + im.height * 0.09)
+                    and (lx0 - 16.0) <= ocr_ui.box_center(b)[0] <= (im.width * 0.85)
+                    and not hdr_re.search(t.strip())
+                ],
+                key=lambda e: (e[1][1], e[1][0]),
+            )
+        if not pr_words:
+            sel_reg = (lx1, max(0.0, ly0 - 10.0), im.width * 0.96, min(im.height * 0.50, ly1 + 14.0))
+            pr_words = [
+                (t, b) for t, b in ocr_ui.ocr_crop(im, sel_reg, scale=2, languages=vlangs)
+                if not hdr_re.search(t.strip())
+            ]
+    else:
+        # 2. Fallback to the dedicated printer selector band (below title/time/weight, above filament chips)
+        pr_region = (im.width * 0.02, im.height * 0.22, im.width * 0.65, im.height * 0.48)
+        pr_words = sorted(
+            [
+                (t, b) for t, b in words
+                if pr_region[0] <= ocr_ui.box_center(b)[0] <= pr_region[2]
+                and pr_region[1] <= ocr_ui.box_center(b)[1] <= pr_region[3]
+                and not hdr_re.search(t.strip())
+            ],
+            key=lambda e: (e[1][1], e[1][0]),
+        )
+        if not pr_words:
+            pr_words = [
+                (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2, languages=vlangs)
+                if not hdr_re.search(t.strip())
+            ]
+
+    pr_text = " ".join(t.strip() for t, _ in pr_words).strip()
+    if not pr_text:
+        return None
+    pm = _PRINTER_MODEL_RE.search(pr_text)
+    if pm:
+        return pm.group(1)
+    cleaned = pr_text.strip(" v∨>▾▼")
+    return cleaned or None
+
+
 def read_send_dialog(w, catalog=None):
     cat = catalog or i18n.studio()
     im, words = _ocr_window(w["id"], languages=cat.vision_languages)
@@ -138,8 +213,7 @@ def read_send_dialog(w, catalog=None):
         ((b[1], b[0], t) for t, b in words if (im.height * 0.12) < b[1] < (im.height * 0.18) and b[0] > (im.width * 0.25)),
     )
     job = title_cands[0][2] if title_cands else None
-    pm = _PRINTER_MODEL_RE.search(text)
-    printer_name = pm.group(1) if pm else ("Bambu Labs P1S" if "P1S" in text else None)
+    printer_name = _read_send_dialog_printer(im, words, cat)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
             "printer": printer_name,

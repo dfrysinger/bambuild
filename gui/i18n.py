@@ -386,8 +386,6 @@ def _load_connect_asar_bundles(app_path=None):
                         parsed = _parse_js_translation_object(obj_src, consts)
                         if parsed:
                             bundles.setdefault(lang_code, {}).update(parsed)
-                if bundles:
-                    break
     except Exception:
         bundles = {}
 

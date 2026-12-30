@@ -567,6 +567,7 @@ export function createPrintUI(ctx) {
   // ==================== OPEN / CLOSE & POLLING ====================
 
   async function openDrawer({ speculative = true } = {}) {
+    clearOverviewRetry();
     drawerOpen = true;
     subView = 'main';
     openAmsDropdownKey = null;
@@ -596,12 +597,33 @@ export function createPrintUI(ctx) {
     startPolling();
   }
 
-  async function refreshPrintersOverview() {
+  let overviewRetryTimer = null;
+  let overviewRetryCount = 0;
+  function clearOverviewRetry() {
+    if (overviewRetryTimer) { clearTimeout(overviewRetryTimer); overviewRetryTimer = null; }
+    overviewRetryCount = 0;
+  }
+
+  async function refreshPrintersOverview({ _fromRetry = false } = {}) {
+    if (!_fromRetry) clearOverviewRetry();
     try {
       const data = await apiGet('/api/printers/overview');
       if (Array.isArray(data?.printers)) {
         printersOverview = data.printers;
         if (drawerOpen && subView === 'printers' && !selectingPrinterId) renderDrawer();
+        const anyPending = printersOverview.some((p) => p && p.status_pending);
+        if (drawerOpen && subView === 'printers' && anyPending && overviewRetryCount < 6) {
+          if (overviewRetryTimer) clearTimeout(overviewRetryTimer);
+          overviewRetryCount += 1;
+          overviewRetryTimer = setTimeout(() => {
+            overviewRetryTimer = null;
+            if (drawerOpen && subView === 'printers') {
+              refreshPrintersOverview({ _fromRetry: true }).catch(() => {});
+            }
+          }, 1500);
+        } else if (!anyPending) {
+          clearOverviewRetry();
+        }
       }
       return printersOverview;
     } catch (_) {
@@ -649,6 +671,7 @@ export function createPrintUI(ctx) {
     openAmsDropdownKey = null;
     openOptPop = null;
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
+    clearOverviewRetry();
     closeSheet($('print-drawer'), $('print-drawer-scrim'));
     const el = $('print-drawer');
     if (el) { el._renderedView = null; el._renderedHtml = null; }
@@ -919,6 +942,7 @@ export function createPrintUI(ctx) {
     const el = $('print-drawer');
     if (!el) return;
     if (subView === 'printers') { renderPrintersView(el); return; }
+    clearOverviewRetry();
     if (!printCtx) {
       if (commitDrawerHtml(el, 'skeleton', renderDrawerSkeletonHtml())) {
         el.querySelector('#pd-close').onclick = closeDrawer;

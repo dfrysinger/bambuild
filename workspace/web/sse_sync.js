@@ -2,6 +2,7 @@
 // fencing, debounced state pushes, remote agent focus navigation, and canvas snapshot capture.
 
 import { apiGet, apiPost } from './shared/api.js';
+import { isNewerServerSnapshot } from './shared/nav_store.js';
 import { acceptRevision } from './shared/utils.js';
 
 export function createSseSyncController({
@@ -280,6 +281,21 @@ export function createSseSyncController({
     const scheduleSsePayload = (kind, payload) => {
       // Latest-wins coalescing: if a newer 'loaded'/'state' arrives while a slow handleLoaded(A)
       // is running, supersede any queued stale payload and signal immediate abort of superseded loads.
+      const retired = stateRevTracker.retiredBoots || null;
+      if (payload?.server_boot_id && retired && retired.has(payload.server_boot_id)) {
+        return;
+      }
+      if (pendingSseState) {
+        const prev = pendingSseState.payload;
+        const sameEpochAndRev = (
+          (payload?.server_boot_id || null) === (prev?.server_boot_id || null)
+          && (typeof payload?.state_rev === 'number' ? payload.state_rev : -1)
+            === (typeof prev?.state_rev === 'number' ? prev.state_rev : -1)
+        );
+        if (!sameEpochAndRev && !isNewerServerSnapshot(payload, prev, retired)) {
+          return;
+        }
+      }
       const nextKind = (pendingSseState?.kind === 'loaded' && kind === 'state') ? 'loaded' : kind;
       pendingSseState = { kind: nextKind, payload };
       if (sseDraining && typeof onSupersedeSse === 'function') {
