@@ -2412,6 +2412,13 @@ import {
   assert.equal(load1.signal.aborted, true, 'Starting new foreground print load must abort prior assembly load');
   assert.equal(nav.isCurrentLoad(load1.gen), false);
   assert.equal(nav.isCurrentLoad(load2.gen), true);
+
+  // Switching between assemblies/targets via nav.request() IMMEDIATELY aborts any in-flight load
+  const asmSlow = nav.beginLoad('assembly');
+  assert.equal(asmSlow.signal.aborted, false);
+  nav.request({ projectId: 'proj_C', world: 'assembly' });
+  assert.equal(asmSlow.signal.aborted, true, 'nav.request() to a new project must abort in-flight assembly load on frame 1');
+  assert.equal(nav.isCurrentLoad(asmSlow.gen), false, 'nav.request() must immediately invalidate superseded loadGen');
 }
 
 // 30. Static regression guards for Workspace Navigation & Per-View State Machine (AC-1, AC-6, AC-7, AC-8)
@@ -2668,6 +2675,20 @@ import {
   assert.ok(modelBranchIdx > 0);
   const modelBranchBlock = setPvBlock.slice(modelBranchIdx);
   assert.ok(!modelBranchBlock.includes('finishSlice3DLoad'), 'setPlateView("3d_model") must NOT call finishSlice3DLoad and kill active slice tracking');
+
+  // 31d. Frame-1 Assembly switch transition & cross-project asmMeta scoping guards
+  const platesSrc = fs.readFileSync(path.join(webDir, 'plates_ui.js'), 'utf8');
+  assert.ok(platesSrc.includes('const asmMetaMatchesProject = (projId) =>'), 'plates_ui.js must scope asmMeta strictly by project_id');
+  assert.ok(platesSrc.includes('asmMetaMatchesProject(proj.id) && asmObjs.length'), 'Assembly card part count must gate on asmMetaMatchesProject(proj.id)');
+  assert.ok(platesSrc.includes('asmMetaMatchesProject(proj.id) && asmParts.length > 0'), 'Expanded Assembly parts list must gate on asmMetaMatchesProject(proj.id)');
+
+  assert.ok(appSrc.includes('function beginAssemblySwitchTransition('), 'app.js must define beginAssemblySwitchTransition for frame-1 Print -> Assembly switches');
+  assert.ok(appSrc.includes('function beginNavigationTransition('), 'app.js must route navigateTo transitions through unified beginNavigationTransition');
+  const asmTransIdx = appSrc.indexOf('function beginAssemblySwitchTransition(');
+  const asmTransBlock = appSrc.slice(asmTransIdx, asmTransIdx + 2400);
+  assert.ok(asmTransBlock.includes("$('print-host')?.classList.add('hidden')"), 'beginAssemblySwitchTransition must hide #print-host on frame 1');
+  assert.ok(asmTransBlock.includes("$('assembly-host')?.classList.remove('hidden')"), 'beginAssemblySwitchTransition must reveal #assembly-host on frame 1');
+  assert.ok(asmTransBlock.includes('asmView.clearModel()'), 'beginAssemblySwitchTransition must clear prior project assembly geometry before loading a new project');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

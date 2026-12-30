@@ -1515,16 +1515,17 @@ export function createPlatesUI(ctx) {
 
     const plateById = new Map(plates.map((p) => [p.id, p]));
     const asmMeta = getAsmMeta ? getAsmMeta() : null;
+    const asmMetaProjId = asmMeta?.project_id || null;
+    const asmMetaMatchesProject = (projId) => Boolean(
+      asmMeta && (asmMetaProjId ? asmMetaProjId === projId : (!st.assembly_project_id || st.assembly_project_id === projId))
+    );
     const asmParts = asmMeta?.parts || [];
     const asmObjs = groupPlateObjects(asmParts, { byInstance: true });
     const asmHiddenSet = new Set(st.hidden_parts || []);
 
     const buildAsmPartsContent = (plist, proj, projAsmPins) => {
       plist.innerHTML = '';
-      const hasLoadedAsm = Boolean(
-        asmMeta && asmParts.length > 0
-        && (!st.assembly_project_id || st.assembly_project_id === proj.id)
-      );
+      const hasLoadedAsm = Boolean(asmMetaMatchesProject(proj.id) && asmParts.length > 0);
       if (!hasLoadedAsm) {
         const expected = Math.max(1, Number(proj.total_object_count) || 1);
         const visibleSkels = Math.min(expected, 10);
@@ -1933,7 +1934,7 @@ export function createPlatesUI(ctx) {
             g.asmThumbBox.replaceChildren(img);
           }
 
-          const asmPartCount = (isActiveProject && asmMeta && asmObjs.length)
+          const asmPartCount = (isActiveProject && asmMetaMatchesProject(proj.id) && asmObjs.length)
             ? asmObjs.length
             : (proj.total_object_count ?? projPlates.reduce((a, p) => a + (Number(p.object_count) || 0), 0));
           const asmPinPill = projAsmPins.length > 0

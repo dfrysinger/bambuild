@@ -629,6 +629,53 @@ class WorkspaceStateMachineTests(unittest.TestCase):
                 else:
                     os.environ["BAM_WORK_DIR"] = orig_work
 
+    def test_11_adaptive_subdivided_sculpt_thumbnail_preserves_large_faces(self):
+        """Area-stratified thumbnail extractor keeps ALL large structural faces alongside dense painted micro-tris."""
+        import array
+        import io
+        import struct
+        from PIL import Image
+        from workspace import plate_thumbs
+
+        # Build a synthetic adaptive-subdivided mesh mimicking Bambu Studio painted sculpts:
+        # 2 large 60x60mm top faces + 32,000 tiny 0.2mm border micro-triangles.
+        verts = array.array("f")
+        idxs = array.array("I")
+        # Large 60x60mm top quad (2 big upward-facing triangles at z=20)
+        verts.extend([
+            0.0, 0.0, 20.0,
+            60.0, 0.0, 20.0,
+            60.0, 60.0, 20.0,
+            0.0, 60.0, 20.0,
+        ])
+        idxs.extend([0, 1, 2, 0, 2, 3])
+        # 32,000 tiny 0.2mm paint-boundary micro-triangles tucked along one edge
+        for k in range(32000):
+            base_v = len(verts) // 3
+            x = (k % 200) * 0.25
+            y = (k // 200) * 0.02
+            verts.extend([
+                x, y, 20.1,
+                x + 0.15, y, 20.1,
+                x, y + 0.15, 20.1,
+            ])
+            idxs.extend([base_v, base_v + 1, base_v + 2])
+
+        buf = struct.pack("<II", len(verts) // 3, len(idxs)) + verts.tobytes() + idxs.tobytes()
+        part = {"id": "p_sculpt", "name": "Sculpt", "color_hex": "#FFFFFF", "bbox": [0.0, 0.0, 0.0, 60.0, 60.0, 20.1]}
+        sps = plate_thumbs._extract_part_subparts_3d(part, buf, max_tris=4000)
+        self.assertGreaterEqual(len(sps), 2, "Dense mesh must split into big structural + strided micro subparts")
+        self.assertEqual(sps[0]["stride"], 1.0)
+        self.assertGreaterEqual(len(sps[0]["triangles_3d"]), 2, "Both large structural faces must be preserved without striding")
+        self.assertGreater(sps[1]["stride"], 1.0)
+
+        png = plate_thumbs.render_assembly_thumb_png({"parts": [part], "buffers": {"p_sculpt": buf}}, size=120)
+        self.assertIsNotNone(png)
+        im = Image.open(io.BytesIO(png)).convert("RGBA")
+        opaque = sum(1 for _, _, _, al in im.get_flattened_data() if al > 200)
+        # Solid 60x60 quad at iso 30deg covers >2500 opaque pixels (Swiss-cheese failure had <400)
+        self.assertGreater(opaque, 2000, f"Rendered sculpt thumbnail has holes (only {opaque} opaque px)")
+
 
 if __name__ == "__main__":
     unittest.main()

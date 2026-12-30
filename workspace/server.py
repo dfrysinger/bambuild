@@ -147,6 +147,7 @@ class WorkspaceHub:
         self._mesh_reload_lock = threading.Lock()
         self._project_assembly_cache = None  # (cache_key, assembly.load(use_assemble=True)) for active project
         self._assembly_load_lock = threading.Lock()
+        self._assembly_load_locks = {}
         self.project_assembly_views = {}     # project_id -> {camera_assembly, explode, hidden_parts, palette}
         self._project_last_plate_id = {}     # unpersisted project_id -> last active plate_id (validated against live plates)
         self._thumb_render_sem = threading.Semaphore(2)

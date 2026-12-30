@@ -931,12 +931,15 @@ function enterPlateTransition(targetPv, {
       state.world = 'print';
       $('assembly-host')?.classList.add('hidden');
       $('print-host')?.classList.remove('hidden');
+      $('top-plate-mode')?.classList.remove('hidden');
+      setMobDrawer(null);
     }
     state.plate_view = nextPv;
     state.mode = 'assembly';
   }
   const inPrint = state?.world === 'print';
   $('print-host')?.classList.toggle('hidden', !inPrint);
+  $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
   $('btn-hud-backdrop')?.classList.remove('hidden');
   $('viewcube-scene')?.classList.remove('hidden');
   const vc = $('viewcube');
@@ -999,6 +1002,116 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   });
 }
 
+function beginAssemblySwitchTransition(targetProjId = null) {
+  const effProjId = targetProjId || state?.active_project_id || null;
+  const targetProj = (state?.projects || []).find((p) => p.id === effProjId) || null;
+  if (state?.world === 'print' && printMeta && loadedPlateKey) {
+    const t = printView.captureThumbDataUrl();
+    if (t) {
+      worldThumbs.print = t;
+      worldThumbSigs.print = state.print_sig || null;
+      saveCachedThumb('print', state.print_sig, t);
+    }
+  }
+  const loadedProjId = asmMeta?.project_id || null;
+  const alreadyMountedSameProject = Boolean(
+    effProjId && loadedAsmKey && asmMeta && loadedProjId === effProjId && asmView.partMeshes.size > 0
+  );
+  const switchingAsmProject = !alreadyMountedSameProject;
+
+  resetTransientCanvasUI({
+    clearPrintSel: true,
+    clearAsmSel: switchingAsmProject,
+  });
+  setMobDrawer(null);
+  platesUI?.clearViolation?.();
+
+  if (switchingAsmProject) {
+    asmView.clearModel();
+    asmView.selectParts([]);
+    asmMeta = null;
+    loadedAsmFile = null;
+    loadedAsmKey = null;
+    loadedAsmGeoKey = null;
+  }
+
+  // Flip canvas host & chrome immediately on frame 1 so the previous project's build plate
+  // or previous project's assembly NEVER ghosts behind "Loading Assembly…"!
+  // NOTE: Do NOT mutate `state.world` here — `state` holds the committed server snapshot so
+  // SSE `"state"` / `handleLoaded` still detects `st.world !== state.world` and runs full `switchWorld()`.
+  $('print-host')?.classList.add('hidden');
+  $('top-plate-mode')?.classList.add('hidden');
+  $('plates-bulk-bar')?.classList.add('hidden');
+  $('plate-view-switcher')?.classList.add('hidden');
+  $('slice-v-rail')?.classList.add('hidden');
+  $('slice-prog-bar')?.classList.add('hidden');
+  $('slice-legend')?.classList.add('hidden');
+  $('gcode-panel')?.classList.add('hidden');
+  $('stage')?.classList.remove('gcode-open', 'slicer-rails-active');
+  $('empty-state')?.classList.add('hidden');
+  $('assembly-host')?.classList.remove('hidden');
+  $('canvas-top-left-hud')?.classList.remove('hidden');
+  $('canvas-hud')?.classList.remove('hidden');
+  $('btn-hud-backdrop')?.classList.remove('hidden');
+  $('viewcube-scene')?.classList.remove('hidden');
+  asmView.viewCubeEl = $('viewcube');
+  printView.viewCubeEl = null;
+  if (targetProj?.name) {
+    $('file-label').textContent = `${targetProj.name} · Assembly`;
+  }
+  asmView.resize();
+  printUI?.updateAutoSlicePill?.();
+  if (switchingAsmProject) {
+    const lbl = targetProj?.name ? `Loading ${targetProj.name}…` : 'Loading Assembly…';
+    showLoading(lbl, 10, 'Building assembled model');
+    return true;
+  }
+  return false;
+}
+
+function beginNavigationTransition(partial, { prevWorld, prevProjId, prevPlateId } = {}) {
+  const eff = navStore.effectiveTarget();
+  const wantWorld = partial?.world ?? eff.world ?? 'print';
+  const wantProjId = partial?.projectId ?? eff.projectId ?? null;
+  const wantPlateId = partial?.plateId ?? eff.plateId ?? null;
+  if (wantWorld === 'assembly') {
+    const changing = (prevWorld !== 'assembly')
+      || Boolean(wantProjId && wantProjId !== prevProjId)
+      || Boolean(wantProjId && asmMeta?.project_id && asmMeta.project_id !== wantProjId);
+    if (changing) {
+      return beginAssemblySwitchTransition(wantProjId);
+    }
+    return false;
+  }
+  const targetPlateId = wantPlateId || prevPlateId;
+  const loadedPlateId = loadedPlateKey ? loadedPlateKey.split('|')[0] : null;
+  const switchingPlate = Boolean(targetPlateId && targetPlateId !== prevPlateId);
+  const needPlateReload = Boolean(switchingPlate || !loadedPlateKey || (targetPlateId && loadedPlateId !== targetPlateId));
+  if (prevWorld !== 'print' || switchingPlate) {
+    if (needPlateReload) {
+      beginPlateSwitchTransition(targetPlateId, { preferredView: partial?.plateView || null });
+      return true;
+    }
+    // Same plate already loaded in printView: flip DOM host & header immediately on frame 1 without
+    // mutating committed `state.world`, so SSE `"state"` / `handleLoaded` still runs full `switchWorld('print')`.
+    resetTransientCanvasUI({ clearPrintSel: false, clearAsmSel: true });
+    setMobDrawer(null);
+    $('assembly-host')?.classList.add('hidden');
+    $('print-host')?.classList.remove('hidden');
+    $('top-plate-mode')?.classList.remove('hidden');
+    const targetPl = (state?.plates || []).find((p) => p.id === targetPlateId);
+    const fname = state?.print_file ? state.print_file.split('/').pop() : '';
+    if (targetPl) {
+      $('file-label').textContent = `P${targetPl.plate_num}: ${targetPl.name} · ${fname}`;
+    }
+    printView.resize();
+    return false;
+  }
+  return false;
+}
+
+let fgLoadDepth = 0;
+
 function abortPlateSwitchTransition() {
   printUI?.setPlateLoading?.(false);
   updatePlateViewControls();
@@ -1012,21 +1125,19 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
     has_slice: state.has_slice,
   } : null;
   const prevWorldBeforeReq = state?.world || navStore.getCommitted().world || 'print';
+  const prevProjBeforeReq = state?.active_project_id || navStore.getCommitted().projectId || null;
+  const prevPlateBeforeReq = state?.active_plate_id || navStore.getCommitted().plateId || null;
   const { token, coalesced } = navStore.request(partial || {}, { showUi, nonBlocking });
   renderPlateList();
   updatePlateViewControls();
-  const wantWorld = partial?.world ?? navStore.effectiveTarget().world;
-  const didPlateTransition = Boolean(
-    showUi && prevWorldBeforeReq === 'print' && wantWorld === 'print'
-    && partial?.plateId && partial.plateId !== state?.active_plate_id
-  );
   let showedNavCard = false;
-  if (didPlateTransition) {
-    showedNavCard = true;
-    beginPlateSwitchTransition(partial.plateId, { preferredView: partial.plateView || null });
-  } else if (showUi && (wantWorld !== prevWorldBeforeReq || (partial?.projectId && partial.projectId !== state?.active_project_id))) {
-    showedNavCard = true;
-    showLoading(wantWorld === 'assembly' ? 'Loading Assembly…' : 'Loading Print Plate…', 10, 'Switching target');
+  if (showUi) {
+    showedNavCard = beginNavigationTransition(partial || {}, {
+      prevWorld: prevWorldBeforeReq,
+      prevProjId: prevProjBeforeReq,
+      prevPlateId: prevPlateBeforeReq,
+    });
+    renderPlateList();
   }
   if (coalesced) return true;
 
@@ -1060,10 +1171,14 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
       curNonBlocking = Boolean(res.opts?.nonBlocking);
       renderPlateList();
       updatePlateViewControls();
-      const qWorld = curPartial.world ?? navStore.effectiveTarget().world;
-      if (curShowUi && state?.world === 'print' && qWorld === 'print' && curPartial.plateId && curPartial.plateId !== state?.active_plate_id) {
-        showedNavCard = true;
-        beginPlateSwitchTransition(curPartial.plateId, { preferredView: curPartial.plateView || null });
+      if (curShowUi) {
+        const queuedCard = beginNavigationTransition(curPartial, {
+          prevWorld: state?.world || 'print',
+          prevProjId: state?.active_project_id || null,
+          prevPlateId: state?.active_plate_id || null,
+        });
+        if (queuedCard) showedNavCard = true;
+        renderPlateList();
       }
       continue;
     }
@@ -1093,8 +1208,8 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
       }
       abortPlateSwitchTransition();
       if (state) {
-        if (state.world === 'print' && !loadedPlateKey) {
-          // beginPlateSwitchTransition cleared the previous Print plate before POST failed; reload committed plate cleanly!
+        if ((state.world === 'print' && !loadedPlateKey) || (state.world === 'assembly' && !loadedAsmKey)) {
+          // Frame-1 transition cleared the previous world before POST failed; reload committed target cleanly!
           await handleLoaded(state, { silent: true, forceAcceptSettled: true, alreadyAcceptedRev: true });
         } else {
           await switchWorld(state.world || 'print', false, { skipLoad: true });
@@ -1104,8 +1219,9 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
       if (res.error) toast(`Switch failed: ${res.error.message || res.error}`, 2600);
       return false;
     }
-    // 'ignored': a matching SSE event already committed and rendered this navigation cleanly.
-    if (showedNavCard && !navStore.isPending()) {
+    // 'ignored': a matching SSE event already committed this navigation; do NOT hide the loading
+    // card prematurely if SSE's handleLoaded() is still actively loading the target assembly/plate!
+    if (showedNavCard && !navStore.isPending() && fgLoadDepth === 0) {
       hideLoading();
     }
     return true;
@@ -2139,8 +2255,15 @@ async function loadAssemblyWorld(st, { showUi = true, preloadedMeta = null } = {
   const metaKey = sig ? `asm_meta:${CACHE_SCHEMA_VER}:${targetProjId || 'none'}:${sig}` : '';
   const data = preloadedMeta || await cachedJson(metaKey, `/api/assembly/meta${projQuery}`, sig, loadSig);
   if (!navStore.isCurrentLoad(myGen)) return false;
-  if (!data) return false;
-  if (targetProjId && data.project_id && data.project_id !== targetProjId) {
+  if (!data || (targetProjId && data.project_id && data.project_id !== targetProjId)) {
+    if (targetProjId && asmMeta?.project_id && asmMeta.project_id !== targetProjId) {
+      asmView.clearModel();
+      asmView.selectParts([]);
+      asmMeta = null;
+      loadedAsmFile = null;
+      loadedAsmKey = null;
+      loadedAsmGeoKey = null;
+    }
     return false;
   }
 
@@ -2769,6 +2892,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
     }
 
     let loadOk = true;
+    fgLoadDepth += 1;
     try {
       if (loadPrintFirst) {
         if (!hideOverlay) showLoading('Loading Print Plate…', 8, 'Restoring workspace');
@@ -2794,6 +2918,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
       await switchWorld(targetWorld, false, { skipLoad: true });
       renderPins();
     } finally {
+      fgLoadDepth = Math.max(0, fgLoadDepth - 1);
       if (wasWaitingSliced && st?.has_slice) {
         printUI?.finishSlice3DLoad?.(st.active_plate_id);
       }
@@ -2801,7 +2926,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
         printUI?.setPlateLoading?.(false);
         updatePlateViewControls();
       }
-      if (loadOk !== false && isTargetStillCurrent() && (!hideOverlay || hadNavPending || hadNavCard)) hideLoading();
+      if (loadOk !== false && isTargetStillCurrent() && fgLoadDepth === 0 && (!hideOverlay || hadNavPending || hadNavCard)) hideLoading();
       releaseSuppress();
     }
 

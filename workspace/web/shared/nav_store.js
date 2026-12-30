@@ -110,6 +110,11 @@ export function createNavStore({ onTargetChanged = null } = {}) {
     const prevEff = effectiveTarget();
     const base = prevEff;
     const nextTarget = mergePartial(base, partial || {});
+    if (!sameNavTarget(prevEff, nextTarget)) {
+      // Immediately cancel any in-flight foreground mesh/meta fetches for the superseded target
+      // so a slow assembly/plate load can NEVER finish and mount over the newly selected project!
+      abortLoads();
+    }
     if (desired !== null) {
       // Coalesce rapid taps A -> B -> C while A is still in flight
       queued = { partial: { ...(partial || {}) }, opts: { ...opts } };

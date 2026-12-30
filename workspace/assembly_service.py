@@ -5,6 +5,7 @@ Extracted from `workspace/server.py` as module-level functions operating on a
 """
 import copy
 import os
+import threading
 import xml.etree.ElementTree as ET
 
 from workspace import (
@@ -52,8 +53,18 @@ def resolve_assembly_record(hub, expected_project_id=None):
             return ("conflict", None, None, None, False)
         if hub._project_assembly_cache is not None and hub._project_assembly_cache[0] == cache_key:
             return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
+        locks_map = getattr(hub, "_assembly_load_locks", None)
+        if locks_map is None:
+            per_file_lock = hub._assembly_load_lock
+        else:
+            per_file_lock = locks_map.get(asm_f)
+            if per_file_lock is None:
+                per_file_lock = threading.Lock()
+                locks_map[asm_f] = per_file_lock
 
-    with hub._assembly_load_lock:
+    # Per-file lock allows switching away from a slow 60MB 3MF to a fast project immediately
+    # without blocking behind the abandoned parse, while deduplicating concurrent requests for the same file.
+    with per_file_lock:
         with hub.lock:
             asm_f, asm_pid, asm_pname, is_3mf, xml_ov, cache_key = _read_active_locked()
             if not asm_f:
@@ -66,15 +77,15 @@ def resolve_assembly_record(hub, expected_project_id=None):
                 return (hub._project_assembly_cache[1], asm_pid, asm_pname, asm_f, is_3mf)
         loaded = assembly.load(asm_f, use_assemble=True, xml_overrides=xml_ov)
         with hub.lock:
-            hub._project_assembly_cache = (cache_key, loaded)
             # Final active-project check under hub.lock after off-lock load so a mid-lookup switch
-            # returns HTTP 409 Conflict instead of serving stale bytes for a superseded project.
+            # returns HTTP 409 Conflict instead of serving stale bytes or overwriting the newly active cache!
             cur_f, cur_pid, cur_pname, cur_non_3mf = hub._active_assembly_source_locked()
             if exp_pid and str(cur_pid or "") != exp_pid:
                 return ("conflict", None, None, None, False)
-            if cur_f != asm_f or cur_pid != asm_pid:
-                return (loaded, asm_pid, asm_pname, asm_f, is_3mf)
-            return (loaded, cur_pid, cur_pname, cur_f, not cur_non_3mf)
+            if cur_f == asm_f and cur_pid == asm_pid:
+                hub._project_assembly_cache = (cache_key, loaded)
+                return (loaded, cur_pid, cur_pname, cur_f, not cur_non_3mf)
+            return (loaded, asm_pid, asm_pname, asm_f, is_3mf)
 
 
 def ensure_project_assembly(hub, expected_project_id=None):
@@ -149,7 +160,7 @@ def assembly_thumb(hub, project_id=None):
                 return cached
 
     # Check persistent disk cache before doing any 3MF parsing or rendering
-    disk_key = ("asm_thumb_v2", sig)
+    disk_key = ("asm_thumb_v3", sig)
     disk_png = plate_thumbs.disk_thumb_get(disk_key)
     if disk_png is not None:
         with hub.lock:
@@ -241,7 +252,7 @@ def part_thumb(hub, scope, part_ids, plate_id=None):
                 hub.print_loaded_mesh if hub.state.get("active_plate_id") == pl["id"] else None
             )
 
-    disk_key = ("part_thumb_v2", ck)
+    disk_key = ("part_thumb_v3", ck)
     disk_png = plate_thumbs.disk_thumb_get(disk_key)
     if disk_png is not None:
         with hub.lock:

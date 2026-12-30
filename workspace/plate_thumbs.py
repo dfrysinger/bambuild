@@ -1,8 +1,10 @@
 """Isometric 3D and 2D Pillow thumbnail rendering for build plates."""
+import array
 import hashlib
 import io
 import math
 import os
+import struct
 import zipfile
 
 from workspace import assembly, layout
@@ -234,7 +236,7 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
         return None
 
     # Gather 3D triangles (or fallback extruded bbox/2D triangles) across all visible objects
-    raw_tris = []  # (p0, p1, p2, base_rgb)
+    raw_tris = []  # (p0, p1, p2, base_rgb, stride)
     for obj in (objs or ()):
         if obj.get("hidden"):
             continue
@@ -242,19 +244,21 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
             "triangles_3d": obj.get("triangles_3d") or [],
             "triangles_2d": obj.get("triangles_2d") or [],
             "color_hex": obj.get("color_hex"),
+            "stride": obj.get("stride", 1.0),
         }]
         bb = obj.get("bbox") or [0, 0, 0, 20, 20, 10]
         z_hi = max(1.0, float(bb[5]) if len(bb) >= 6 else 10.0)
         z_lo = float(bb[2]) if len(bb) >= 6 else 0.0
         for sp in subparts:
             col = _hex_to_rgb(sp.get("color_hex") or obj.get("color_hex"))
+            sp_stride = max(1.0, float(sp.get("stride") or 1.0))
             t3 = sp.get("triangles_3d")
             if t3:
                 for tri in t3:
                     if len(tri) == 4:
-                        raw_tris.append((tri[0], tri[1], tri[2], tri[3]))
+                        raw_tris.append((tri[0], tri[1], tri[2], tri[3], sp_stride))
                     elif len(tri) == 3:
-                        raw_tris.append((tri[0], tri[1], tri[2], col))
+                        raw_tris.append((tri[0], tri[1], tri[2], col, sp_stride))
             else:
                 for tri in (sp.get("triangles_2d") or ()):
                     if len(tri) == 3:
@@ -263,12 +267,14 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
                             (tri[1][0], tri[1][1], z_hi),
                             (tri[2][0], tri[2][1], z_hi),
                             col,
+                            1.0,
                         ))
                         raw_tris.append((
                             (tri[0][0], tri[0][1], z_lo),
                             (tri[1][0], tri[1][1], z_lo),
                             (tri[2][0], tri[2][1], z_lo),
                             col,
+                            1.0,
                         ))
 
     if not raw_tris:
@@ -292,7 +298,7 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
     min_u = min_v = float("inf")
     max_u = max_v = float("-inf")
 
-    for p0, p1, p2, col in raw_tris:
+    for p0, p1, p2, col, sp_stride in raw_tris:
         x0, y0, z0 = p0[0], p0[1], p0[2]
         x1, y1, z1 = p1[0], p1[1], p1[2]
         x2, y2, z2 = p2[0], p2[1], p2[2]
@@ -354,7 +360,7 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
         # while preserving vertical walls/pegs rising above flat decks!)
         avg_z = (z0 + z1 + z2) * 0.3333333
         depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333 + avg_z * float(z_bias)
-        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c)))
+        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c), sp_stride))
 
     if not projected or max_u <= min_u or max_v <= min_v:
         return render_empty_plate_thumb_png(size=size)
@@ -371,14 +377,30 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
     cu = (min_u + max_u) * 0.5
     cv = (min_v + max_v) * 0.5
     half = ss * 0.5
+    ss_norm = ss / 360.0
 
-    for _, u0, v0, u1, v1, u2, v2, fill_rgb in projected:
-        pts = (
-            (half + (u0 - cu) * scale, half - (v0 - cv) * scale),
-            (half + (u1 - cu) * scale, half - (v1 - cv) * scale),
-            (half + (u2 - cu) * scale, half - (v2 - cv) * scale),
-        )
-        draw.polygon(pts, fill=(fill_rgb[0], fill_rgb[1], fill_rgb[2], 255))
+    for _, u0, v0, u1, v1, u2, v2, fill_rgb, sp_stride in projected:
+        x0p = half + (u0 - cu) * scale
+        y0p = half - (v0 - cv) * scale
+        x1p = half + (u1 - cu) * scale
+        y1p = half - (v1 - cv) * scale
+        x2p = half + (u2 - cu) * scale
+        y2p = half - (v2 - cv) * scale
+        rgba = (fill_rgb[0], fill_rgb[1], fill_rgb[2], 255)
+        if sp_stride > 1.5:
+            # High-poly strided sculpt: splat a shaded surfel disc when the sampled micro-triangle
+            # is smaller than the inter-sample spacing so dense sculpts render 100% solid (never Swiss-cheese!).
+            span_px = max(
+                max(x0p, x1p, x2p) - min(x0p, x1p, x2p),
+                max(y0p, y1p, y2p) - min(y0p, y1p, y2p),
+            )
+            r_px = min(4.2, max(1.2, math.sqrt(sp_stride) * 0.30)) * ss_norm
+            if span_px < r_px * 2.0:
+                cxp = (x0p + x1p + x2p) * 0.3333333
+                cyp = (y0p + y1p + y2p) * 0.3333333
+                draw.ellipse((cxp - r_px, cyp - r_px, cxp + r_px, cyp + r_px), fill=rgba)
+                continue
+        draw.polygon(((x0p, y0p), (x1p, y1p), (x2p, y2p)), fill=rgba)
 
     out = img.resize((size, size), Image.Resampling.LANCZOS)
     pnginfo = PngInfo()
@@ -391,37 +413,159 @@ def render_plate_thumb_png(objs, bed_mm=layout.DEFAULT_BED_MM, size=160, elev_de
 _render_plate_thumb_png = render_plate_thumb_png
 
 
-def _extract_part_triangles_3d(p, buf, large_cap=12000, small_cap=4000):
-    """Extract area-filtered 3D triangles (with live `asm_mat` delta & `PCOL` vertex paint) from one part buffer."""
-    # Pre-stride massive sculpts (>80k triangles) to ~50k candidates via shared unpacker
-    # while keeping CAD meshes intact.
-    raw_tris = assembly.unpack_world_triangles(buf, part_meta=p, max_tris=80000, include_pcol=True)
-    if not raw_tris:
-        return []
-    large_3d = []
-    small_3d = []
-    for tri in raw_tris:
-        p0, p1, p2 = tri[0], tri[1], tri[2]
-        ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-        bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-        cx = ay * bz - az_ * by
-        cy = az_ * bx - ax * bz
-        cz = ax * by - ay * bx
-        a3_sq = cx * cx + cy * cy + cz * cz
-        if a3_sq < 0.0004:
-            continue
-        if a3_sq >= 0.25:
-            large_3d.append(tri)
-        else:
-            small_3d.append(tri)
+def _extract_part_subparts_3d(p, buf, max_tris=24000):
+    """Extract 3D triangle subparts with live `asm_mat` delta, `PCOL` vertex paint, and sampling stride.
 
-    if len(large_3d) > large_cap:
-        l_step = max(1, len(large_3d) // large_cap)
-        large_3d = large_3d[::l_step]
-    if len(small_3d) > small_cap:
-        s_step = max(1, len(small_3d) // small_cap)
-        small_3d = small_3d[::s_step]
-    return large_3d + small_3d
+    - Normal CAD meshes (`total_tris <= max_tris`): single fast unpack at `stride=1.0` (exact polygons).
+    - Dense adaptive-subdivided sculpts (`total_tris > max_tris`, e.g. Bambu Studio painted multi-million-tri
+      models): area-stratified pass that keeps ALL large structural triangles at `stride=1.0` (preventing
+      giant holes on smooth unpainted cheeks/domes) alongside evenly strided micro-triangles at `stride=step`
+      (which the rasterizer surfel-fills solidly without losing fine painted details).
+    """
+    if not buf or len(buf) < 8:
+        return []
+    nv, ni = struct.unpack_from("<II", buf, 0)
+    total_tris = (ni // 3) if ni > 0 else (nv // 3)
+    if total_tris <= 0:
+        return []
+    cap = max(2000, int(max_tris or 24000))
+    col_hex = p.get("color_hex")
+
+    if total_tris <= cap:
+        raw_tris = assembly.unpack_world_triangles(buf, part_meta=p, max_tris=None, include_pcol=True)
+        kept = []
+        for tri in raw_tris:
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            ax, ay, az_ = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            cx = ay * bz - az_ * by
+            cy = az_ * bx - ax * bz
+            cz = ax * by - ay * bx
+            if (cx * cx + cy * cy + cz * cz) >= 1e-12:
+                kept.append(tri)
+        return [{"triangles_3d": kept, "color_hex": col_hex, "stride": 1.0}] if kept else []
+
+    v_end = 8 + nv * 12
+    i_end = v_end + (ni * 4 if ni > 0 else 0)
+    if len(buf) < v_end or (ni > 0 and len(buf) < i_end):
+        return []
+
+    verts = array.array("f")
+    verts.frombytes(buf[8:v_end])
+    idxs = None
+    if ni > 0:
+        idxs = array.array("I")
+        idxs.frombytes(buf[v_end:i_end])
+
+    pcol_base = None
+    pcol_n = 0
+    if len(buf) >= i_end + 8 and buf[i_end:i_end + 4] == b"PCOL":
+        pcol_n = struct.unpack_from("<I", buf, i_end + 4)[0]
+        if len(buf) >= i_end + 8 + pcol_n * 3:
+            pcol_base = i_end + 8
+
+    rel = assembly._mesh_delta_matrix(p)
+    bb = p.get("bbox")
+    if bb and len(bb) >= 6:
+        diag = math.sqrt((bb[3] - bb[0]) ** 2 + (bb[4] - bb[1]) ** 2 + (bb[5] - bb[2]) ** 2)
+    else:
+        diag = 100.0
+    big_thr = max(1.0, diag * 0.008)
+    step = max(2, total_tris // cap)
+    big_tris = []
+    small_tris = []
+    has_pcol = pcol_base is not None
+
+    if rel is not None:
+        m0, m1, m2, m3 = rel[0], rel[1], rel[2], rel[3]
+        m4, m5, m6, m7 = rel[4], rel[5], rel[6], rel[7]
+        m8, m9, m10, m11 = rel[8], rel[9], rel[10], rel[11]
+
+        def _xform(x, y, z):
+            return (
+                m0 * x + m1 * y + m2 * z + m3,
+                m4 * x + m5 * y + m6 * z + m7,
+                m8 * x + m9 * y + m10 * z + m11,
+            )
+    else:
+        _xform = None
+
+    if idxs is not None:
+        for ti in range(total_tris):
+            b = ti * 3
+            i0 = idxs[b]
+            i1 = idxs[b + 1]
+            i2 = idxs[b + 2]
+            if i0 >= nv or i1 >= nv or i2 >= nv:
+                continue
+            j0, j1, j2 = i0 * 3, i1 * 3, i2 * 3
+            x0, y0, z0 = verts[j0], verts[j0 + 1], verts[j0 + 2]
+            x1, y1, z1 = verts[j1], verts[j1 + 1], verts[j1 + 2]
+            x2, y2, z2 = verts[j2], verts[j2 + 1], verts[j2 + 2]
+            is_big = (
+                (abs(x1 - x0) + abs(y1 - y0) + abs(z1 - z0) > big_thr)
+                or (abs(x2 - x0) + abs(y2 - y0) + abs(z2 - z0) > big_thr)
+            )
+            if not is_big and (ti % step != 0):
+                continue
+            q0 = _xform(x0, y0, z0) if _xform else (x0, y0, z0)
+            q1 = _xform(x1, y1, z1) if _xform else (x1, y1, z1)
+            q2 = _xform(x2, y2, z2) if _xform else (x2, y2, z2)
+            if has_pcol and ti < pcol_n:
+                co = pcol_base + ti * 3
+                tri = (q0, q1, q2, (buf[co], buf[co + 1], buf[co + 2]))
+            else:
+                tri = (q0, q1, q2)
+            if is_big:
+                big_tris.append(tri)
+            else:
+                small_tris.append(tri)
+    else:
+        for ti in range(total_tris):
+            j0 = ti * 9
+            x0, y0, z0 = verts[j0], verts[j0 + 1], verts[j0 + 2]
+            x1, y1, z1 = verts[j0 + 3], verts[j0 + 4], verts[j0 + 5]
+            x2, y2, z2 = verts[j0 + 6], verts[j0 + 7], verts[j0 + 8]
+            is_big = (
+                (abs(x1 - x0) + abs(y1 - y0) + abs(z1 - z0) > big_thr)
+                or (abs(x2 - x0) + abs(y2 - y0) + abs(z2 - z0) > big_thr)
+            )
+            if not is_big and (ti % step != 0):
+                continue
+            q0 = _xform(x0, y0, z0) if _xform else (x0, y0, z0)
+            q1 = _xform(x1, y1, z1) if _xform else (x1, y1, z1)
+            q2 = _xform(x2, y2, z2) if _xform else (x2, y2, z2)
+            if has_pcol and ti < pcol_n:
+                co = pcol_base + ti * 3
+                tri = (q0, q1, q2, (buf[co], buf[co + 1], buf[co + 2]))
+            else:
+                tri = (q0, q1, q2)
+            if is_big:
+                big_tris.append(tri)
+            else:
+                small_tris.append(tri)
+
+    out = []
+    if big_tris:
+        big_stride = 1.0
+        big_cap = max(cap * 2, 48000)
+        if len(big_tris) > big_cap:
+            b_step = max(1, len(big_tris) // big_cap)
+            big_tris = big_tris[::b_step]
+            big_stride = float(b_step)
+        out.append({"triangles_3d": big_tris, "color_hex": col_hex, "stride": big_stride})
+    if small_tris:
+        out.append({"triangles_3d": small_tris, "color_hex": col_hex, "stride": float(step)})
+    return out
+
+
+def _extract_part_triangles_3d(p, buf, large_cap=12000, small_cap=4000):
+    """Extract 3D triangles (with live `asm_mat` delta & `PCOL` vertex paint) from one part buffer."""
+    sps = _extract_part_subparts_3d(p, buf, max_tris=max(2000, int(large_cap) + int(small_cap)))
+    out = []
+    for sp in sps:
+        out.extend(sp["triangles_3d"])
+    return out
 
 
 def render_parts_thumb_png(asm_data, part_ids=None, size=72):
@@ -437,18 +581,17 @@ def render_parts_thumb_png(asm_data, part_ids=None, size=72):
     ]
     if not picked:
         return None
-    small_cap = max(1200, min(4000, 12000 // max(1, len(picked))))
-    large_cap = max(3000, min(12000, 24000 // max(1, len(picked))))
+    per_part_cap = max(4000, min(20000, 28000 // max(1, len(picked))))
     objs = []
     for p in picked:
-        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
-        if not t3:
+        sps = _extract_part_subparts_3d(p, buffers.get(p["id"]), max_tris=per_part_cap)
+        if not sps:
             continue
         objs.append({
             "hidden": False,
             "bbox": p.get("bbox"),
             "color_hex": p.get("color_hex"),
-            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
+            "subparts": sps,
         })
     if not objs:
         return None
@@ -469,16 +612,17 @@ def render_assembly_thumb_png(asm_data, size=180):
     if not visible_parts:
         return render_empty_plate_thumb_png(size=size)
 
-    small_cap = max(1800, min(6000, 20000 // max(1, len(visible_parts))))
-    large_cap = max(4000, min(18000, 36000 // max(1, len(visible_parts))))
+    per_part_cap = max(4000, min(24000, 48000 // max(1, len(visible_parts))))
     objs = []
     for p in visible_parts:
-        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
+        sps = _extract_part_subparts_3d(p, buffers.get(p["id"]), max_tris=per_part_cap)
+        if not sps:
+            continue
         objs.append({
             "hidden": False,
             "bbox": p.get("bbox"),
             "color_hex": p.get("color_hex"),
-            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
+            "subparts": sps,
         })
     return render_plate_thumb_png(objs, size=size, elev_deg=30.0, z_bias=0.0)
 
@@ -495,16 +639,17 @@ def render_plate_thumb_from_file(path, plate_num=1, size=160, parts_reader=None)
     visible = [p for p in parts if not p.get("hidden") and buffers.get(p.get("id"))]
     if not visible:
         return render_empty_plate_thumb_png(size=size)
-    small_cap = max(1800, min(6000, 20000 // max(1, len(visible))))
-    large_cap = max(4000, min(18000, 36000 // max(1, len(visible))))
+    per_part_cap = max(4000, min(24000, 48000 // max(1, len(visible))))
     objs = []
     for p in visible:
-        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
+        sps = _extract_part_subparts_3d(p, buffers.get(p["id"]), max_tris=per_part_cap)
+        if not sps:
+            continue
         objs.append({
             "hidden": False,
             "bbox": p.get("bbox"),
             "color_hex": p.get("color_hex"),
-            "subparts": [{"triangles_3d": t3, "color_hex": p.get("color_hex")}],
+            "subparts": sps,
         })
     return render_plate_thumb_png(objs, size=size)
 
@@ -653,12 +798,11 @@ def render_3d_view_png(
     )
     exp_amt = max(0.0, min(1.5, float(explode or 0.0)))
 
-    small_cap = max(1800, min(8000, 28000 // max(1, len(picked))))
-    large_cap = max(4500, min(24000, 56000 // max(1, len(picked))))
+    per_part_cap = max(5000, min(28000, 56000 // max(1, len(picked))))
     raw_tris = []
     for p in picked:
-        t3 = _extract_part_triangles_3d(p, buffers.get(p["id"]), large_cap=large_cap, small_cap=small_cap)
-        if not t3:
+        sps = _extract_part_subparts_3d(p, buffers.get(p["id"]), max_tris=per_part_cap)
+        if not sps:
             continue
         col = _hex_to_rgb(p.get("color_hex"))
         ox = oy = oz = 0.0
@@ -672,14 +816,16 @@ def render_3d_view_png(
             if dlen > 1e-3:
                 push = exp_amt * asm_diag * 0.35
                 ox, oy, oz = dx / dlen * push, dy / dlen * push, dz / dlen * push
-        for tri in t3:
-            p0, p1, p2 = tri[0], tri[1], tri[2]
-            c_rgb = tri[3] if len(tri) == 4 else col
-            if exp_amt > 1e-4:
-                p0 = (p0[0] + ox, p0[1] + oy, p0[2] + oz)
-                p1 = (p1[0] + ox, p1[1] + oy, p1[2] + oz)
-                p2 = (p2[0] + ox, p2[1] + oy, p2[2] + oz)
-            raw_tris.append((p0, p1, p2, c_rgb))
+        for sp in sps:
+            sp_stride = sp["stride"]
+            for tri in sp["triangles_3d"]:
+                p0, p1, p2 = tri[0], tri[1], tri[2]
+                c_rgb = tri[3] if len(tri) == 4 else col
+                if exp_amt > 1e-4:
+                    p0 = (p0[0] + ox, p0[1] + oy, p0[2] + oz)
+                    p1 = (p1[0] + ox, p1[1] + oy, p1[2] + oz)
+                    p2 = (p2[0] + ox, p2[1] + oy, p2[2] + oz)
+                raw_tris.append((p0, p1, p2, c_rgb, sp_stride))
 
     (rx, ry, rz), (ux, uy, uz), (vx, vy, vz) = _camera_basis(
         view=view, azim_deg=azim_deg, elev_deg=elev_deg,
@@ -703,7 +849,7 @@ def render_3d_view_png(
     min_u = min_v = float("inf")
     max_u = max_v = float("-inf")
 
-    for p0, p1, p2, col in raw_tris:
+    for p0, p1, p2, col, sp_stride in raw_tris:
         x0, y0, z0 = p0
         x1, y1, z1 = p1
         x2, y2, z2 = p2
@@ -757,7 +903,7 @@ def render_3d_view_png(
         bb_c = min(255, int(b0 * shade + dark_lift * (0.55 + 0.55 * k_dot) + spec))
 
         depth = ((x0 + x1 + x2) * vx + (y0 + y1 + y2) * vy + (z0 + z1 + z2) * vz) * 0.3333333
-        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c)))
+        projected.append((depth, u0, v0, u1, v1, u2, v2, (rr, gg, bb_c), sp_stride))
 
     # Include build-plate footprint in framing when bed_mm is passed without part_ids filter
     if bed_mm and not id_set and len(bed_mm) >= 2:
@@ -816,13 +962,26 @@ def render_3d_view_png(
                     draw.line([to_px(gx0, yk, z_base), to_px(gx1, yk, z_base)], fill=(36, 42, 56), width=2)
 
         projected.sort(key=lambda t: t[0])
-        for _, u0, v0, u1, v1, u2, v2, fill_rgb in projected:
-            pts = (
-                (half_w + (u0 - cu) * scale, half_h - (v0 - cv) * scale),
-                (half_w + (u1 - cu) * scale, half_h - (v1 - cv) * scale),
-                (half_w + (u2 - cu) * scale, half_h - (v2 - cv) * scale),
-            )
-            draw.polygon(pts, fill=fill_rgb)
+        ss_norm = min(ss_w, ss_h) / 360.0
+        for _, u0, v0, u1, v1, u2, v2, fill_rgb, sp_stride in projected:
+            x0p = half_w + (u0 - cu) * scale
+            y0p = half_h - (v0 - cv) * scale
+            x1p = half_w + (u1 - cu) * scale
+            y1p = half_h - (v1 - cv) * scale
+            x2p = half_w + (u2 - cu) * scale
+            y2p = half_h - (v2 - cv) * scale
+            if sp_stride > 1.5:
+                span_px = max(
+                    max(x0p, x1p, x2p) - min(x0p, x1p, x2p),
+                    max(y0p, y1p, y2p) - min(y0p, y1p, y2p),
+                )
+                r_px = min(4.2, max(1.2, math.sqrt(sp_stride) * 0.30)) * ss_norm
+                if span_px < r_px * 2.0:
+                    cxp = (x0p + x1p + x2p) * 0.3333333
+                    cyp = (y0p + y1p + y2p) * 0.3333333
+                    draw.ellipse((cxp - r_px, cyp - r_px, cxp + r_px, cyp + r_px), fill=fill_rgb)
+                    continue
+            draw.polygon(((x0p, y0p), (x1p, y1p), (x2p, y2p)), fill=fill_rgb)
 
         # Draw optional 3D pin callouts
         for pin in (pins or ()):
