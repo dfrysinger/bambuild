@@ -1457,8 +1457,7 @@ class PrintOrchestrator:
                     if cancel_ev.is_set():
                         return _canceled()
                     try:
-                        send_res = self.pm.send_print(
-                            pr,
+                        send_kwargs = dict(
                             file_path=send_file,
                             plate_num=slice_req["plate_num"],
                             mapping_slots=slots,
@@ -1468,6 +1467,9 @@ class PrintOrchestrator:
                             pre_sliced=True,
                             dry_run=dry_run,
                         )
+                        if slice_req.get("slicer_engine"):
+                            send_kwargs["slicer_engine"] = slice_req.get("slicer_engine")
+                        send_res = self.pm.send_print(pr, **send_kwargs)
                         break
                     except Exception as e:
                         # Before retrying or failing, check if the print actually started on the printer!
@@ -1500,9 +1502,15 @@ class PrintOrchestrator:
                     shutil.rmtree(stage_dir, ignore_errors=True)
 
             if dry_run:
+                transport = (send_res or {}).get("transport")
                 self._set_job_state(
                     pid, state="dry_run_ok", verb="Dry Run OK",
-                    detail="Validated dialog without printing",
+                    detail=(
+                        "Validated Bambu Connect dialog without printing"
+                        if transport == "bambu_connect"
+                        else "Validated dialog without printing"
+                    ),
+                    transport=transport,
                     heater_commanded=False, queue_hold_id=None, resume_req=None,
                 )
                 return
@@ -1519,6 +1527,7 @@ class PrintOrchestrator:
             self._set_job_state(
                 pid, state="printing", verb="Printing",
                 detail=str((send_res or {}).get("job") or "Started on %s" % pr["name"]),
+                transport=(send_res or {}).get("transport"),
                 heater_commanded=False, queue_hold_id=None, resume_req=None,
             )
         except Exception as e:

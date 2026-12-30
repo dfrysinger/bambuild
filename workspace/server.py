@@ -1712,7 +1712,7 @@ class WorkspaceHub:
         want_mode = (mode or "").lower()
         want_world = (world or "").lower()
         if want_world not in ("assembly", "print"):
-            if want_mode == "slice" or has_slice or len(inspected) > 1:
+            if want_mode == "slice" or has_slice or len(inspected) > 1 or append_plate:
                 want_world = "print"
             else:
                 want_world = "assembly"

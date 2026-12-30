@@ -23,13 +23,14 @@ import traceback
 import urllib.parse
 
 if __package__:
-    from . import bsapp, device, evidence, printjob
+    from . import bambu_connect, bsapp, device, evidence, printjob
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import bsapp      # noqa: E402
-    import device     # noqa: E402
-    import printjob   # noqa: E402
-    import evidence   # noqa: E402
+    import bambu_connect  # noqa: E402
+    import bsapp          # noqa: E402
+    import device         # noqa: E402
+    import printjob       # noqa: E402
+    import evidence       # noqa: E402
 
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap for /action JSON payloads
@@ -71,11 +72,27 @@ def _run_action(cmd, args, dry):
                 printer_name = args.get("printer_name")
                 printer_model = args.get("printer_model")
                 if cmd == "print":
-                    r = printjob.send(args["file"], timelapse=args.get("timelapse", False),
-                                      bed_leveling=args.get("bed_leveling", True), mapping=args.get("mapping"),
-                                      dry_run=dry, plate=args.get("plate"), skip_objects=args.get("skip_objects"),
-                                      pre_sliced=bool(args.get("pre_sliced", False)),
-                                      printer_name=printer_name, printer_model=printer_model)
+                    use_connect = (
+                        args.get("transport") == "bambu_connect"
+                        or bambu_connect.is_orca_artifact(args.get("file"), slicer_engine=args.get("slicer_engine"))
+                    )
+                    if use_connect:
+                        r = bambu_connect.send(
+                            args["file"],
+                            timelapse=args.get("timelapse", False),
+                            bed_leveling=args.get("bed_leveling", True),
+                            mapping=args.get("mapping"),
+                            dry_run=dry,
+                            plate=args.get("plate"),
+                            printer_name=printer_name,
+                            printer_model=printer_model,
+                        )
+                    else:
+                        r = printjob.send(args["file"], timelapse=args.get("timelapse", False),
+                                          bed_leveling=args.get("bed_leveling", True), mapping=args.get("mapping"),
+                                          dry_run=dry, plate=args.get("plate"), skip_objects=args.get("skip_objects"),
+                                          pre_sliced=bool(args.get("pre_sliced", False)),
+                                          printer_name=printer_name, printer_model=printer_model)
                 elif cmd in ACTIONS:
                     d = device.Device()
                     if printer_name:

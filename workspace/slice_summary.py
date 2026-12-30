@@ -16,6 +16,7 @@ from gcode_inspect.parser import (
     SEG_DZ,
     SEG_FEAT,
     SEG_FIL,
+    SEG_FLOW,
     SEG_SPEED,
     SEG_W,
     SEG_X0,
@@ -241,15 +242,22 @@ def summarize_slice(parsed, result_json=None, plate_parts=None, source_path=None
                 continue
             w = max(0.2, float(s[SEG_W] or 0.42))
             dz = max(0.04, float(s[SEG_DZ]) if float(s[SEG_DZ] or 0.0) > 0.0 else lay_h)
-            spd = max(5.0, float(s[SEG_SPEED] or 60.0))
+            raw_spd = float(s[SEG_SPEED] or 0.0)
+            spd = max(5.0, raw_spd or 60.0)
+            raw_flow = float(s[SEG_FLOW] or 0.0) if len(s) > SEG_FLOW else 0.0
             ft = str(s[SEG_FEAT] or "Other")
             fi = int(s[SEG_FIL] or 0)
             obj_name = str(s[SEG_OBJ] or "")
 
             mat = layout.normalize_material(fil_types[fi] if fi < len(fil_types) else "PLA")
             dens = MATERIAL_DENSITY.get(mat, 1.24)
-            # Volume mm^3 -> cm^3 (/1000) * g/cm^3
-            wt_g = (length * w * dz / 1000.0) * dens
+            # Prefer exact G-code extruded volume (flow * length / raw_spd == dE * filament_area)
+            # so low-flow features like Ironing (5% vs 15%) reflect true mass rather than nominal w*dz.
+            if raw_flow > 0.0 and raw_spd > 0.0:
+                vol_mm3 = raw_flow * (length / raw_spd)
+            else:
+                vol_mm3 = length * w * dz
+            wt_g = (vol_mm3 / 1000.0) * dens
             dt_s = length / spd
 
             feat_time[ft] += dt_s

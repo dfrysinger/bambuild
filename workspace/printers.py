@@ -2111,7 +2111,8 @@ class PrinterManager:
         return vpath
 
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
-                   timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False):
+                   timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False,
+                   slicer_engine=None):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
         if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
             lan = self._get_lan_client(printer)
@@ -2140,6 +2141,8 @@ class PrinterManager:
             "skip_objects": list(skip_objects or []),
             "pre_sliced": bool(pre_sliced),
         }
+        if slicer_engine:
+            args["slicer_engine"] = str(slicer_engine)
         if printer.get("name"):
             args["printer_name"] = printer["name"]
         if printer.get("model"):

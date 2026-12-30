@@ -29,22 +29,29 @@ APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
 BINARY = os.environ.get("BSGUI_CLI") or os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
 
 # Sentinel/schema normalizations when slicing Bambu Studio .3mf configs with OrcaSlicer (or Orca forks).
+_ORCA_NEG_ONE_AUTO_KEYS = (
+    # Bambu Studio 2.x uses "-1" (Auto) for these keys; OrcaSlicer enforces non-negative bounds where 0 = Auto.
+    "tree_support_wall_count",
+    "raft_first_layer_expansion",
+)
+
+
 def _sanitize_config_for_orca(cfg):
     """Return a copy of a BambuStudio config dict normalized for OrcaSlicer CLI validation."""
     if not isinstance(cfg, dict):
         return cfg
     out = dict(cfg)
     changed = False
-    # Bambu Studio 2.x uses "-1" (Auto) for tree_support_wall_count; OrcaSlicer enforces range [0, 2] where 0 = Auto.
-    tswc = out.get("tree_support_wall_count")
-    if isinstance(tswc, list):
-        fixed = ["0" if str(x).strip() == "-1" else x for x in tswc]
-        if fixed != tswc:
-            out["tree_support_wall_count"] = fixed
+    for key in _ORCA_NEG_ONE_AUTO_KEYS:
+        val = out.get(key)
+        if isinstance(val, list):
+            fixed = ["0" if str(x).strip() == "-1" else x for x in val]
+            if fixed != val:
+                out[key] = fixed
+                changed = True
+        elif val is not None and str(val).strip() == "-1":
+            out[key] = "0"
             changed = True
-    elif tswc is not None and str(tswc).strip() == "-1":
-        out["tree_support_wall_count"] = "0"
-        changed = True
     return out if changed else cfg
 
 
@@ -1949,6 +1956,15 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             eff_filaments = prep["load_filaments"]
             orig_colors = prep["orig_colors"]
             if eng.get("family") == "orca":
+                # Never mutate a caller's source .3mf in place when prepare_3mf_for_cli returned it directly.
+                if (
+                    str(cli_input_path).lower().endswith(".3mf")
+                    and os.path.commonpath([os.path.abspath(work_dir), os.path.abspath(cli_input_path)])
+                    != os.path.abspath(work_dir)
+                ):
+                    orca_staged = os.path.join(work_dir, "_orca_staged_input.3mf")
+                    shutil.copy2(cli_input_path, orca_staged)
+                    cli_input_path = orca_staged
                 _sanitize_3mf_project_cfg_for_orca(cli_input_path)
                 for sp in (eff_settings or ()):
                     try:
@@ -1964,6 +1980,9 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             # Preserve exact 3MF Model-view coordinates instead of letting BambuStudio CLI auto-repack parts
             if str(cli_input_path).lower().endswith(".3mf"):
                 cmd += ["--arrange", "0"]
+                # OrcaSlicer 2.4.x rejects Bambu Studio 2.5-2.9+ .3mf files (exit 232) without --allow-newer-file.
+                if eng.get("family") == "orca":
+                    cmd.append("--allow-newer-file")
             cmd += ["--slice", str(cli_plate), "--outputdir", work_dir, "--export-3mf", out_name]
             if min_save:
                 cmd.append("--min-save")
@@ -2017,7 +2036,9 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             err_log = os.path.join(work_dir, "cli_stderr.log")
             p_stdout, p_stderr, p_rc = "", "", -1
             with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
-                proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err)
+                # Run slicer inside writable work_dir: OrcaSlicer writes relative log files (e.g. 00000.log)
+                # to cwd, which aborts with SIGABRT/EIO when hosted under launchd (cwd="/").
+                proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err, cwd=work_dir)
                 deadline = time.monotonic() + float(timeout)
                 while True:
                     rc = proc.poll()

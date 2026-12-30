@@ -42,12 +42,31 @@ class GuiError(Exception):
 
 
 # ------------------------------------------------------------------ app and window
-def app_pid():
-    for a in NSWorkspace.sharedWorkspace().runningApplications():
-        b = a.bundleURL()
-        if b is not None and b.path() == APP_PATH:
-            return a.processIdentifier()
-    return process_pid()
+def _bundle_executable(app_path):
+    """Return the main executable path inside a macOS .app bundle."""
+    ap = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    plist_p = os.path.join(ap, "Contents", "Info.plist")
+    if os.path.isfile(plist_p):
+        try:
+            import plistlib
+            with open(plist_p, "rb") as fh:
+                exe_name = plistlib.load(fh).get("CFBundleExecutable")
+            if exe_name:
+                return os.path.join(ap, "Contents", "MacOS", str(exe_name))
+        except Exception:
+            pass
+    stem = os.path.splitext(os.path.basename(ap))[0]
+    return os.path.join(ap, "Contents", "MacOS", stem)
+
+
+def app_pid(app_path=None):
+    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    if NSWorkspace is not None:
+        for a in NSWorkspace.sharedWorkspace().runningApplications():
+            b = a.bundleURL()
+            if b is not None and os.path.abspath(b.path()) == eff_path:
+                return a.processIdentifier()
+    return process_pid(app_path=eff_path)
 
 
 _CLI_SLICER_FLAGS = (
@@ -91,11 +110,11 @@ def _filter_gui_pids(ps_output, exe_path):
     return pids
 
 
-def process_pid():
+def process_pid(app_path=None):
     """The app's GUI process from the process table. NSWorkspace drops an app as soon as it starts terminating —
     even while its Save dialog is still up and it never exits (2026-12-17) — so "is it gone?" asks this.
     Excludes headless CLI slicer invocations (--slice/--info/--arrange/etc.)."""
-    exe = os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
+    exe = _bundle_executable(app_path or APP_PATH)
     r = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True)
     pids = _filter_gui_pids(r.stdout, exe)
     return pids[0] if pids else None
@@ -170,19 +189,20 @@ def quit_app(timeout=60):
     raise GuiError("Bambu Studio did not exit within %ds (pid %d still running)" % (timeout, pid), exit_code=6, shot=shot)
 
 
-def ensure_running(timeout=120):
-    pid = app_pid()
+def ensure_running(timeout=120, app_path=None):
+    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    pid = app_pid(app_path=eff_path)
     if pid:
         return pid
-    subprocess.run(["/usr/bin/open", "-g", "-a", APP_PATH], check=False)
+    subprocess.run(["/usr/bin/open", "-g", "-a", eff_path], check=False)
     end = time.time() + timeout
     while time.time() < end:
-        pid = app_pid()
+        pid = app_pid(app_path=eff_path)
         if pid and main_window(pid):
-            time.sleep(5)
+            time.sleep(3 if eff_path != os.path.abspath(APP_PATH) else 5)
             return pid
         time.sleep(1)
-    raise GuiError("official Bambu Studio did not start")
+    raise GuiError("%s did not start" % os.path.basename(eff_path))
 
 
 def main_window(pid):
@@ -233,7 +253,7 @@ def _frame_ok(b, tol=3):
     return all(abs(a - f) <= tol for a, f in zip((b["X"], b["Y"], b["Width"], b["Height"]), FRAME))
 
 
-def restore_window(pid):
+def restore_window(pid, app_path=None):
     """Un-hide the app and un-minimise its windows; return how, or None.
 
     Learned 2026-12-17: a hidden app refuses AX and NSRunningApplication.unhide from a background process
@@ -242,6 +262,7 @@ def restore_window(pid):
     window's subrole is AXDialog, so no subrole filter). `open -g -a` unhides sometimes; only a plain
     `open -a` (what a Dock click sends) always does — it takes focus, so it waits for the user to pause and
     hands focus back, like a click."""
+    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
     app = AXUIElementCreateApplication(pid)
 
     def unminimise():
@@ -267,14 +288,14 @@ def restore_window(pid):
     unminimise()
     if wait_ok(2):
         return "ax"
-    subprocess.run(["open", "-g", "-a", APP_PATH], timeout=10)
+    subprocess.run(["open", "-g", "-a", eff_path], timeout=10)
     time.sleep(1.0)
     unminimise()
     if wait_ok(3):
         return "open -g -a"
     wait_for_pause()
     prev = _front_app()
-    subprocess.run(["open", "-a", APP_PATH], timeout=10)
+    subprocess.run(["open", "-a", eff_path], timeout=10)
     time.sleep(1.0)
     unminimise()
     good = wait_ok(4)
@@ -307,14 +328,15 @@ def wake_display(hold_s=15, timeout=5.0):
     return not display_asleep()
 
 
-def check_frame(pid):
+def check_frame(pid, app_path=None):
+    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
     wake_display()
     mw = main_window(pid)
     if not mw or _ax_hidden(AXUIElementCreateApplication(pid)):
-        restore_window(pid)
+        restore_window(pid, app_path=eff_path)
         mw = main_window(pid)
     if not mw:
-        raise GuiError("official Bambu Studio has no visible window (minimised or hidden?)")
+        raise GuiError("%s has no visible window (minimised or hidden?)" % os.path.basename(eff_path))
     b = mw[1]
     if not _frame_ok(b):
         pin_frame(pid)
@@ -451,8 +473,10 @@ class Foreground:
 
 
 def _mouse(kind, sx, sy):
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap,
-                       Quartz.CGEventCreateMouseEvent(None, kind, (sx, sy), Quartz.kCGMouseButtonLeft))
+    ev = Quartz.CGEventCreateMouseEvent(None, kind, (sx, sy), Quartz.kCGMouseButtonLeft)
+    if kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, 1)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
 
 def owner_at(sx, sy):
@@ -560,7 +584,7 @@ def _hover(sx, sy):
     time.sleep(0.12)
 
 
-def click(x, y, origin=None, settle=0.15):
+def click(x, y, origin=None, settle=0.15, pid=None):
     """Click at window point (x, y). origin = (screen x, screen y) of the window (default FRAME).
 
     Never clicks through another app. If something else owns that spot (a notification — most are persistent
@@ -574,7 +598,7 @@ def click(x, y, origin=None, settle=0.15):
         import evidence
     ox, oy = origin or FRAME[:2]
     sx, sy = ox + x, oy + y
-    pid = app_pid()
+    pid = pid or app_pid()
     _hover(sx, sy)
     cov = _covered_by(pid, sx, sy)
     persistent = cov and time.time() - _last_cover.get(cov[1], 0) < 120

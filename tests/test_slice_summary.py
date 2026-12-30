@@ -13,10 +13,10 @@ if REPO not in sys.path:
 from workspace import slice_summary
 
 
-def _make_seg(x0, y0, x1, y1, feat="Outer wall", fil=0, obj="PartA", w=0.42, dz=0.2, speed=120.0):
+def _make_seg(x0, y0, x1, y1, feat="Outer wall", fil=0, obj="PartA", w=0.42, dz=0.0, speed=120.0, flow=0.0):
     # Matches gcode_inspect.parser tuple order:
-    # (x0, y0, x1, y1, w, dz, feat, obj, fil, speed, flow, fan, temp)
-    return (x0, y0, x1, y1, w, dz, feat, obj, fil, speed, 8.0, 80, 260)
+    # (x0, y0, x1, y1, w, speed, feat, obj, fil, dz, flow, temp, fan)
+    return (x0, y0, x1, y1, w, speed, feat, obj, fil, dz, flow, 260, 80)
 
 
 class TestSliceSummary(unittest.TestCase):
@@ -214,6 +214,33 @@ class TestSliceSummary(unittest.TestCase):
         )
         self.assertEqual([e["kind"] for e in physical_out["blocking_errors"]], ["OUTSIDE_BUILD_PLATE"])
         self.assertEqual([w["kind"] for w in physical_out["warnings"]], ["AIR_PRINT"])
+
+    def test_ironing_weight_tracks_actual_volumetric_flow(self):
+        # Two identical Ironing passes at 5% flow (0.3 mm^3/s) vs 15% flow (0.9 mm^3/s)
+        # must report accurate flow-derived mass rather than identical nominal w*dz mass.
+        def _summarize_with_ironing_flow(iron_flow):
+            segs = [
+                _make_seg(50, 50, 150, 50, "Outer wall", fil=0, obj="Crane", w=0.42, speed=100.0, flow=8.4),
+            ] + [
+                _make_seg(50, 60 + i * 0.15, 150, 60 + i * 0.15, "Ironing", fil=0, obj="Crane", w=0.42, speed=30.0, flow=iron_flow)
+                for i in range(25)
+            ]
+            parsed = {
+                "header": {"total_layers": 1},
+                "config": {"curr_bed_type": "High Temp Plate", "filament_type": ["PLA"], "filament_colour": ["#8E9089"]},
+                "layer_nums": [1],
+                "layers": {1: {"z": 0.2, "height": 0.2, "segs": segs}},
+                "bbox": [50.0, 50.0, 150.0, 61.0],
+                "model_settings": {},
+            }
+            out = slice_summary.summarize_slice(parsed, lint_report={"findings": []})
+            iron = next(f for f in out["by_feature"] if f["name"] == "Ironing")
+            return iron["weight_g"]
+
+        w_low = _summarize_with_ironing_flow(0.6)
+        w_high = _summarize_with_ironing_flow(1.8)
+        self.assertGreater(w_low, 0.0)
+        self.assertAlmostEqual(w_high / w_low, 3.0, delta=0.35)
 
 
 if __name__ == "__main__":
