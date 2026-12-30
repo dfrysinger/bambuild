@@ -64,12 +64,12 @@ def _load_font(size, cjk=False, script="latin"):
 
 
 def _vision_script_installed(sample_text, vision_languages, script):
-    """True when the host macOS Vision VM actually has the font + OCR asset for `sample_text`."""
-    im = Image.new("RGB", (320, 80), (30, 32, 36))
+    """True when the host macOS Vision VM actually recognizes `sample_text` in its native script."""
+    im = Image.new("RGB", (360, 80), (30, 32, 36))
     f = _load_font(24, cjk=(script in ("cjk", "zh", "ja")), script=script)
     ImageDraw.Draw(im).text((20, 22), sample_text, fill=(242, 244, 248), font=f)
     words = screen_status.ocr(im, scale=2, languages=vision_languages)
-    return bool(words)
+    return any(sample_text in t for t, _ in words)
 
 
 # CI-portable real translations from Bambu Studio's bundled .mo catalogs covering every distinct
