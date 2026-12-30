@@ -293,13 +293,15 @@ export function evalRoundMiterLocal({
 }
 
 // Compute packed signed-int8 half-turn angles (a0, a1) in [-pi/2, +pi/2] for a layer's XZ segments so
-// adjacent beads weld vertex-for-vertex along their exact half-angle bisector with bounded R=W/2
-// circular outer round-miters all the way up to ~175 deg turns (5 deg needle tips!):
+// touching same-feature beads weld vertex-for-vertex along their exact half-angle bisector with bounded
+// R=W/2 circular outer round-miters all the way up to ~175 deg turns (5 deg needle tips!):
+//   - Strictly READ-ONLY on input coordinates: never moves, stretches, or tilts any G-code bead!
 //   - Fast sequential check handles >96% of extrusion steps in O(1) without allocations
-//   - Per-layer 0.14mm spatial grid (3x3 lookup) welds closed-loop Z-seams & brick boundaries,
-//     snapping <=0.12mm forward Z-seam coast/wipe gaps to their midpoint so loops close watertight!
-//   - Encodes a0 = +theta/2 at start (x=-0.5) and a1 = -theta/2 at end (x=+0.5) in [-125..+125], and reserves
-//     +127 (_MITER_OPEN_I8) to mark true unmatched open extrusion ends (so internal end-caps stay hidden).
+//   - Per-layer 0.03mm spatial grid (3x3 lookup) joins non-sequential closed loops & brick boundaries
+//     whose endpoints genuinely touch (<=0.025mm); real physical Z-seam / travel gaps (>0.025mm) stay
+//     honestly open-capped (+127 / _MITER_OPEN_I8) at their exact G-code coordinates.
+//   - Encodes a0 = +theta/2 at start (x=-0.5) and a1 = -theta/2 at end (x=+0.5) in [-124..+124], and
+//     reserves +127 (_MITER_OPEN_I8) for unmatched open ends (so internal caps hide only at touching joints).
 export const _MITER_MAX = Math.PI * 0.5;
 export const _MITER_I8_MAX = 124; // Even: 90° (q=62) and 45° (q=31) quantize with zero error!
 export const _MITER_OPEN_I8 = 127;
@@ -347,7 +349,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     }
   }
   // Tight polyline-touch tolerance (0.025mm covers exact float32 & i16_001 0.01mm rounding without
-  // ever snapping across real travel moves or pulling straight infill beads crooked!).
+  // ever joining across real Z-seam or travel gaps). Input coordinate arrays are NEVER mutated.
   const tolSq = 0.025 * 0.025;
   // Pass 1: fast sequential polyline neighbor check (covers >96% of joints with zero Map lookups)
   for (let i = 1; i < cnt; i++) {
@@ -358,12 +360,6 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     const dz = z0Arr[i] - z1Arr[i - 1];
     const d2 = dx * dx + dz * dz;
     if (d2 <= tolSq) {
-      if (d2 > 0.004 * 0.004) {
-        const mx = 0.5 * (x1Arr[i - 1] + x0Arr[i]);
-        const mz = 0.5 * (z1Arr[i - 1] + z0Arr[i]);
-        x1Arr[i - 1] = mx; z1Arr[i - 1] = mz;
-        x0Arr[i] = mx;     z0Arr[i] = mz;
-      }
       const t = _miterHalfAngleFromDirs(ux[i - 1], uz[i - 1], ux[i], uz[i]);
       if (t !== null) {
         outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
@@ -373,12 +369,10 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
       matchedStart[i] = 1;
     }
   }
-  // Pass 2: spatial endpoint hash with 0.14mm grid & 3x3 lookup for remaining open ends
-  // (closes same-feature closed-loop Z-seam forward coast/wipe gaps within 0.12mm and exact brick
-  // boundaries <=0.025mm, while NEVER welding across different features or pulling beads sideways!)
-  const seamTolSq = 0.12 * 0.12;
-  const maxSeamLat = 0.025;
-  const invCell = 1.0 / 0.14;
+  // Pass 2: spatial endpoint hash with 0.03mm grid & 3x3 lookup for non-sequential touching ends
+  // (closes same-feature closed loops & brick boundaries within 0.025mm strictly read-only; real
+  // physical Z-seam / travel gaps >0.025mm remain solid open-capped at their exact G-code endpoints!)
+  const invCell = 1.0 / 0.03;
   const startsMap = new Map();
   const cellKey = (gx, gz) => (gx + 65536) * 131072 + (gz + 65536);
   for (let i = 0; i < cnt; i++) {
@@ -392,18 +386,6 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     else cur.push(i);
   }
   if (startsMap.size === 0) return;
-  const canSeamMatch = (i, j, dx, dz, d2) => {
-    if (d2 <= tolSq) return true;
-    const cos = ux[i] * ux[j] + uz[i] * uz[j];
-    if (cos <= -0.26) return false;
-    // Closed-loop Z-seam coast/wipe gaps are predominantly forward along seg i's tangent,
-    // never a sideways pull that tilts a flat top-surface bead and tears open a visible crack!
-    const fwd = dx * ux[i] + dz * uz[i];
-    if (fwd <= 0) return false;
-    const lat = Math.abs(-dx * uz[i] + dz * ux[i]);
-    if (lat > maxSeamLat) return false;
-    return true;
-  };
   for (let i = 0; i < cnt; i++) {
     if (!valid[i] || matchedEnd[i]) continue;
     const ex = x1Arr[i];
@@ -411,7 +393,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     const gx = Math.floor(ex * invCell);
     const gz = Math.floor(ez * invCell);
     let bestJ = -1;
-    let bestD2 = seamTolSq;
+    let bestD2 = tolSq;
     for (let ox = -1; ox <= 1; ox++) {
       for (let oz = -1; oz <= 1; oz++) {
         const cur = startsMap.get(cellKey(gx + ox, gz + oz));
@@ -423,7 +405,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
             const dx = x0Arr[cur] - ex;
             const dz = z0Arr[cur] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2 && canSeamMatch(i, cur, dx, dz, d2)) {
+            if (d2 <= bestD2) {
               bestD2 = d2; bestJ = cur;
             }
           }
@@ -436,7 +418,7 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
             const dx = x0Arr[j] - ex;
             const dz = z0Arr[j] - ez;
             const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2 && canSeamMatch(i, j, dx, dz, d2)) {
+            if (d2 <= bestD2) {
               bestD2 = d2; bestJ = j;
             }
           }
@@ -444,12 +426,6 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
       }
     }
     if (bestJ >= 0) {
-      if (bestD2 > 0.004 * 0.004) {
-        const mx = 0.5 * (x1Arr[i] + x0Arr[bestJ]);
-        const mz = 0.5 * (z1Arr[i] + z0Arr[bestJ]);
-        x1Arr[i] = mx;     z1Arr[i] = mz;
-        x0Arr[bestJ] = mx; z0Arr[bestJ] = mz;
-      }
       const t = _miterHalfAngleFromDirs(ux[i], uz[i], ux[bestJ], uz[bestJ]);
       if (t !== null) {
         outI8[i * 2 + 1] = _packMiterI8(-t);

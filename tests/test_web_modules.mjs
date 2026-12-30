@@ -301,24 +301,53 @@ import {
   assert.deepEqual([...mStart], [0, 1]);
   assert.deepEqual([...mEnd], [1, 0]);
 
-  // 3b. Closed 10x10 square loop with a 0.08mm Z-seam coast gap between seg 3 end and seg 0 start
-  const sqX0 = new Float32Array([0, 10, 10, 0]);
-  const sqZ0 = new Float32Array([0, 0, 10, 10]);
-  const sqX1 = new Float32Array([10, 10, 0, 0]);
-  const sqZ1 = new Float32Array([0, 10, 10, 0.08]); // 0.08mm seam gap <= 0.12mm tolerance
-  const sqY = new Float32Array([0.2, 0.2, 0.2, 0.2]);
-  const sqOut = new Int8Array(8);
-  const sqMS = new Uint8Array(4);
-  const sqME = new Uint8Array(4);
-  computeLayerMitersFromCoords(sqX0, sqZ0, sqX1, sqZ1, sqY, 4, sqOut, sqMS, sqME);
+  // 3b-1. Closed 10x10 square loop with tiny 0.01mm G-code/quantization rounding:
+  // all 4 corners must miter & round cleanly with ZERO coordinate movement (read-only guarantee!)
+  {
+    const sqX0 = new Float32Array([0, 10, 10, 0]);
+    const sqZ0 = new Float32Array([0, 0, 10, 10]);
+    const sqX1 = new Float32Array([10, 10, 0, 0]);
+    const sqZ1 = new Float32Array([0, 10, 10, 0.01]);
+    const origX0 = new Float32Array(sqX0), origZ0 = new Float32Array(sqZ0);
+    const origX1 = new Float32Array(sqX1), origZ1 = new Float32Array(sqZ1);
+    const sqY = new Float32Array([0.2, 0.2, 0.2, 0.2]);
+    const sqOut = new Int8Array(8);
+    const sqMS = new Uint8Array(4);
+    const sqME = new Uint8Array(4);
+    computeLayerMitersFromCoords(sqX0, sqZ0, sqX1, sqZ1, sqY, 4, sqOut, sqMS, sqME);
 
-  assert.deepEqual([...sqMS], [1, 1, 1, 1], 'Every segment start in closed square must weld');
-  assert.deepEqual([...sqME], [1, 1, 1, 1], 'Every segment end in closed square must weld');
-  for (let i = 0; i < 8; i++) {
-    assert.notEqual(sqOut[i], _MITER_OPEN_I8, `Closed square corner ${i} must be mitered, not open`);
+    assert.deepEqual([...sqMS], [1, 1, 1, 1], 'Every segment start in closed square must miter');
+    assert.deepEqual([...sqME], [1, 1, 1, 1], 'Every segment end in closed square must miter');
+    for (let i = 0; i < 8; i++) {
+      assert.notEqual(sqOut[i], _MITER_OPEN_I8, `Closed square corner ${i} must be mitered, not open`);
+    }
+    assert.deepEqual([...sqX0], [...origX0], 'Mitering must NEVER mutate x0 coordinates');
+    assert.deepEqual([...sqZ0], [...origZ0], 'Mitering must NEVER mutate z0 coordinates');
+    assert.deepEqual([...sqX1], [...origX1], 'Mitering must NEVER mutate x1 coordinates');
+    assert.deepEqual([...sqZ1], [...origZ1], 'Mitering must NEVER mutate z1 coordinates');
   }
-  // Seam endpoints must have been snapped to their midpoint z = 0.04
-  assert(Math.abs(sqZ0[0] - 0.04) < 1e-4 && Math.abs(sqZ1[3] - 0.04) < 1e-4, 'Seam gap should snap to midpoint');
+
+  // 3b-2. Closed 10x10 square loop with a real 0.08mm Z-seam coast gap:
+  // continuous corners still miter & round, real Z-seam gap stays honestly solid-capped (never hollow or moved!)
+  {
+    const sqX0 = new Float32Array([0, 10, 10, 0]);
+    const sqZ0 = new Float32Array([0, 0, 10, 10]);
+    const sqX1 = new Float32Array([10, 10, 0, 0]);
+    const sqZ1 = new Float32Array([0, 10, 10, 0.08]); // real 0.08mm Z-seam gap (> 0.025mm touch tol)
+    const origZ0 = new Float32Array(sqZ0), origZ1 = new Float32Array(sqZ1);
+    const sqY = new Float32Array([0.2, 0.2, 0.2, 0.2]);
+    const sqOut = new Int8Array(8);
+    const sqMS = new Uint8Array(4);
+    const sqME = new Uint8Array(4);
+    computeLayerMitersFromCoords(sqX0, sqZ0, sqX1, sqZ1, sqY, 4, sqOut, sqMS, sqME);
+
+    assert.deepEqual([...sqMS], [0, 1, 1, 1], 'Real Z-seam start must stay open-capped; continuous corners miter');
+    assert.deepEqual([...sqME], [1, 1, 1, 0], 'Real Z-seam end must stay open-capped; continuous corners miter');
+    assert.equal(sqOut[0], _MITER_OPEN_I8, 'Real Z-seam start must stay solid closed-cap (never hollow)');
+    assert.equal(sqOut[7], _MITER_OPEN_I8, 'Real Z-seam end must stay solid closed-cap (never hollow)');
+    assert.deepEqual([...sqZ0], [...origZ0], 'Real Z-seam start coordinate must NEVER be moved');
+    assert.deepEqual([...sqZ1], [...origZ1], 'Real Z-seam end coordinate must NEVER be moved');
+  }
 
   // 3c. Extreme 180-degree hairpin reversal must stay open-capped (no spike)
   const hpX0 = new Float32Array([0, 10]);
@@ -3022,6 +3051,12 @@ import {
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
   assert.ok(seSrc.includes('float _tBeadFade = 1.0;') && seSrc.includes('_tBeadFade = smoothstep('), 'topMat must attenuate sub-pixel bead AO/normal modulation via _tBeadFade');
   assert.ok(seSrc.includes('vColor.rgb = _tAo * instanceColor.rgb;'), 'topMat anti-moiré AO blend must preserve instanceColor.rgb');
+  const bgSrc = fs.readFileSync(path.join(webDir, 'three/bead_geometry.js'), 'utf8');
+  const miterFnIdx = bgSrc.indexOf('export function computeLayerMitersFromCoords(');
+  const nextExportIdx = bgSrc.indexOf('export function makeJointCapGeometry(', miterFnIdx);
+  assert.ok(miterFnIdx > 0 && nextExportIdx > miterFnIdx);
+  const miterFnBody = bgSrc.slice(miterFnIdx, nextExportIdx);
+  assert.ok(!/\b(?:x0Arr|z0Arr|x1Arr|z1Arr|yArr)\s*\[[^\]]+\]\s*=/.test(miterFnBody), 'computeLayerMitersFromCoords must be strictly read-only on all input coordinate arrays');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

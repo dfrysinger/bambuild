@@ -1678,7 +1678,7 @@ export const sliceEngineMethods = {
       if (z1 < minZ) minZ = z1; if (z1 > maxZ) maxZ = z1;
     }
 
-    // Compute exact per-layer miters (and snap closed-loop Z-seams) BEFORE packing Float32 seg0
+    // Compute exact read-only per-layer miters BEFORE packing Float32 seg0
     let pStart = 0;
     while (pStart < cnt) {
       const li = layIdx[pStart];
