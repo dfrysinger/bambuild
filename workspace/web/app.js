@@ -42,7 +42,7 @@ import { createGcodeInspector } from './gcode_inspector.js';
 import { createPinController } from './pin_controller.js';
 import { createSubpartDrillController } from './subpart_drill.js';
 import { createSseSyncController } from './sse_sync.js';
-import { createNavStore } from './shared/nav_store.js';
+import { createNavStore, extractNavTarget, sameNavTarget } from './shared/nav_store.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
 const $ = (id) => document.getElementById(id);
@@ -276,10 +276,11 @@ const canvasProgress = (() => {
   }
 
   function release(curOwner, { hide = true } = {}) {
-    const { card } = els();
+    const { card, fill, pct } = els();
     if (owner !== curOwner) return false;
     owner = null;
     onYield = null;
+    loadProgMgr.unbindElements(fill, pct);
     if (card) {
       if (hide) card.classList.add('hidden');
       delete card.dataset.owner;
@@ -685,6 +686,8 @@ navStore = createNavStore({
     );
     if (structuralChange) {
       navStore.abortLoads();
+      asmView.cancelLoad();
+      printView.cancelLoad();
     }
     resetTransientCanvasUI({
       clearPrintSel: structuralChange || prev.plateView !== next.plateView,
@@ -725,6 +728,26 @@ sseSync = createSseSyncController({
   setSeamsVisible,
   onLoaded: (payload) => handleLoaded(payload),
   onRemoteState: (payload) => applyRemoteState(payload),
+  onSupersedeSse: (payload) => {
+    if (!payload || navStore.isPending()) return;
+    if (!navStore.shouldAcceptServerState(payload)) return;
+    const sameBoot = !payload.server_boot_id || !state?.server_boot_id || payload.server_boot_id === state.server_boot_id;
+    if (sameBoot && typeof payload.state_rev === 'number' && typeof state?.state_rev === 'number' && payload.state_rev < state.state_rev) {
+      return;
+    }
+    const nextTarget = extractNavTarget(payload);
+    const curEff = navStore.effectiveTarget();
+    const structuralChange = (
+      curEff.world !== nextTarget.world
+      || curEff.projectId !== nextTarget.projectId
+      || curEff.plateId !== nextTarget.plateId
+    );
+    if (structuralChange) {
+      navStore.abortLoads();
+      asmView.cancelLoad();
+      printView.cancelLoad();
+    }
+  },
 });
 const {
   cancelPendingPushState,
@@ -965,6 +988,13 @@ function enterPlateTransition(targetPv, {
   }
 }
 
+let preFramedBboxKey = null;
+
+function bboxKeyOf(plateId, bbox) {
+  if (!plateId || !Array.isArray(bbox) || bbox.length < 6) return null;
+  return `${plateId}:${bbox.slice(0, 6).map((v) => Math.round(Number(v) * 2)).join(',')}`;
+}
+
 function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = {}) {
   const targetPl = (state?.plates || []).find((p) => p.id === pid);
   const savedPv = preferredView || targetPl?.plate_view;
@@ -972,6 +1002,7 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
     ? '3d_model'
     : ((savedPv === '3d_sliced' || targetPl?.has_gcode) ? '3d_sliced' : '3d_model');
   loadedPlateKey = null;
+  preFramedBboxKey = null;
   platesUI?.clearViolation?.();
   if (state) {
     state.has_slice = Boolean(targetPl?.has_gcode || targetPv === '3d_sliced');
@@ -1000,7 +1031,9 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
   if (targetPl?.camera_print?.pos) {
     printView.setCameraState(targetPl.camera_print);
   } else if (targetPl?.bbox) {
-    printView.fitCameraToWorldBbox?.(targetPl.bbox, 'iso', false);
+    if (printView.fitCameraToWorldBbox?.(targetPl.bbox, 'iso', false)) {
+      preFramedBboxKey = bboxKeyOf(pid, targetPl.bbox);
+    }
   } else {
     printView.fitBuildPlate?.('iso', false);
   }
@@ -1008,6 +1041,7 @@ function beginPlateSwitchTransition(pid, { label = '', preferredView = null } = 
 }
 
 function beginAssemblySwitchTransition(targetProjId = null) {
+  preFramedBboxKey = null;
   const effProjId = targetProjId || state?.active_project_id || null;
   const targetProj = (state?.projects || []).find((p) => p.id === effProjId) || null;
   if (state?.world === 'print' && printMeta && loadedPlateKey) {
@@ -1124,6 +1158,9 @@ function abortPlateSwitchTransition() {
   hideLoading();
 }
 
+let activeNavShowedCard = false;
+let activeNavTransitionTarget = null;
+
 async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) {
   const prevStateSnap = state ? {
     world: state.world,
@@ -1135,15 +1172,21 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
   const prevProjBeforeReq = prevEffBeforeReq.projectId || state?.active_project_id || null;
   const prevPlateBeforeReq = prevEffBeforeReq.plateId || state?.active_plate_id || null;
   const { token, coalesced } = navStore.request(partial || {}, { showUi, nonBlocking });
+  if (!coalesced) {
+    activeNavShowedCard = false;
+    activeNavTransitionTarget = null;
+  }
   renderPlateList();
   updatePlateViewControls();
-  let showedNavCard = false;
   if (showUi) {
-    showedNavCard = beginNavigationTransition(partial || {}, {
+    const nextEffAfterReq = navStore.effectiveTarget();
+    const startedCard = beginNavigationTransition(partial || {}, {
       prevWorld: prevWorldBeforeReq,
       prevProjId: prevProjBeforeReq,
       prevPlateId: prevPlateBeforeReq,
     });
+    if (startedCard) activeNavShowedCard = true;
+    activeNavTransitionTarget = nextEffAfterReq;
     renderPlateList();
   }
   if (coalesced) return true;
@@ -1170,31 +1213,42 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
       ok = false;
       err = e;
     }
+    const prevEffBeforeSettle = navStore.effectiveTarget();
     const res = navStore.settleRequest(curToken, { ok, state: nextState, error: err });
     if (res.action === 'dispatch_queued') {
+      const nextEff = navStore.effectiveTarget();
       curToken = res.token;
       curPartial = res.partial || {};
       curShowUi = Boolean(res.opts?.showUi ?? true);
       curNonBlocking = Boolean(res.opts?.nonBlocking);
       renderPlateList();
       updatePlateViewControls();
-      if (curShowUi) {
+      const alreadyStarted = Boolean(
+        activeNavTransitionTarget && sameNavTarget(activeNavTransitionTarget, nextEff)
+      );
+      if (curShowUi && !alreadyStarted) {
         const queuedCard = beginNavigationTransition(curPartial, {
-          prevWorld: state?.world || 'print',
-          prevProjId: state?.active_project_id || null,
-          prevPlateId: state?.active_plate_id || null,
+          prevWorld: prevEffBeforeSettle.world || state?.world || 'print',
+          prevProjId: prevEffBeforeSettle.projectId || state?.active_project_id || null,
+          prevPlateId: prevEffBeforeSettle.plateId || state?.active_plate_id || null,
         });
-        if (queuedCard) showedNavCard = true;
+        if (queuedCard) activeNavShowedCard = true;
+        activeNavTransitionTarget = nextEff;
         renderPlateList();
       }
       continue;
     }
     if (res.action === 'commit' && res.state) {
+      const hadNavCard = activeNavShowedCard;
+      if (!navStore.isPending()) {
+        activeNavShowedCard = false;
+        activeNavTransitionTarget = null;
+      }
       const accepted = await handleLoaded(res.state, {
         silent: !curShowUi,
         nonBlocking: curNonBlocking,
         forceAcceptSettled: true,
-        hadNavCard: showedNavCard,
+        hadNavCard,
       });
       if (accepted === false && state) {
         // Revision tracker rejected an older settled snapshot; re-sync navStore to the live rendered state!
@@ -1202,12 +1256,14 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
         renderPlateList();
         updatePlateViewControls();
       }
-      if (showedNavCard && !navStore.isPending()) {
+      if (hadNavCard && !navStore.isPending() && fgLoadDepth === 0) {
         hideLoading();
       }
       return true;
     }
     if (res.action === 'revert') {
+      activeNavShowedCard = false;
+      activeNavTransitionTarget = null;
       if (state && prevStateSnap) {
         state.world = prevStateSnap.world;
         state.plate_view = prevStateSnap.plate_view;
@@ -1228,7 +1284,12 @@ async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) 
     }
     // 'ignored': a matching SSE event already committed this navigation; do NOT hide the loading
     // card prematurely if SSE's handleLoaded() is still actively loading the target assembly/plate!
-    if (showedNavCard && !navStore.isPending() && fgLoadDepth === 0) {
+    const hadNavCard = activeNavShowedCard;
+    if (!navStore.isPending()) {
+      activeNavShowedCard = false;
+      activeNavTransitionTarget = null;
+    }
+    if (hadNavCard && !navStore.isPending() && fgLoadDepth === 0) {
       hideLoading();
     }
     return true;
@@ -1895,8 +1956,10 @@ function resetSlicerRailDisplay() {
 }
 
 function syncRightPanelVisibility() {
-  const inAsm = state?.world === 'assembly' && !!state?.has_assembly_world;
-  const inPrint = state?.world === 'print' && !!state?.has_print_world;
+  const eff = navStore.effectiveTarget();
+  const effWorld = eff?.world || state?.world || 'print';
+  const inAsm = effWorld === 'assembly' && !!state?.has_assembly_world;
+  const inPrint = effWorld === 'print' && !!state?.has_print_world;
   const showRight = inAsm || inPrint;
   $('right-panel')?.classList.toggle('hidden', !showRight);
   $('btn-mob-right')?.classList.toggle('hidden', !showRight);
@@ -1913,11 +1976,13 @@ function setRightPanelTab(tab) {
 }
 
 function updatePlateViewControls() {
-  const inPrint = state?.world === 'print' && state?.has_print_world;
+  const eff = navStore.effectiveTarget();
+  const effWorld = eff?.world || state?.world || 'print';
+  const inPrint = effWorld === 'print' && Boolean(state?.has_print_world);
   const hasMesh = !!printMeta;
   const hasSlice = !!printView.slice3d;
   $('top-plate-mode')?.classList.toggle('hidden', !inPrint);
-  const pv = (state?.plate_view === '3d_sliced') ? '3d_sliced' : '3d_model';
+  const pv = ((eff?.plateView || state?.plate_view) === '3d_sliced') ? '3d_sliced' : '3d_model';
   document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
     const m = btn.dataset.pview;
     btn.disabled = navStore.isPending() || (m === '3d_model' && !hasMesh) || (m === '3d_sliced' && !hasSlice && !hasMesh);
@@ -2013,12 +2078,16 @@ async function setPlateView(pv, sync = true) {
       ? 'Applying layout changes'
       : (state.has_slice ? 'Reading 3D layers' : 'Checking plate layout');
 
+    const showLoadCardForSliced = Boolean(needWork && (state.has_slice || pendingPlateEditPromise));
     enterPlateTransition('3d_sliced', {
-      showCard: needWork,
+      showCard: showLoadCardForSliced,
       title: cardTitle,
       pct: 12,
       sub: cardSub,
     });
+    if (!showLoadCardForSliced) {
+      printUI?.updateAutoSlicePill?.();
+    }
 
     if (!needWork) {
       const curPl = (state.plates || []).find((p) => p.id === state.active_plate_id);
@@ -2062,9 +2131,8 @@ async function setPlateView(pv, sync = true) {
       return;
     }
 
-    // Run pre-flight layout violation check while already showing the Sliced loading skeleton;
-    // if the plate has blocking physical errors, bump cleanly back to Model view with the bottom action bar!
-    showLoading(`Slicing ${plName}…`, 14, 'Checking plate layout');
+    // Run pre-flight layout violation check without starting an APP_LOAD_KEY bar (slice:<pid>
+    // takes over immediately after so there is never a 14% -> 0% backward jump on slice start).
     try {
       const q = state.active_plate_id ? `?plate_id=${encodeURIComponent(state.active_plate_id)}` : '';
       const vd = await apiGet(`/api/plates/violations${q}`);
@@ -2487,13 +2555,13 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
     const targetSavedCam = preservedCam || (st.camera_print?.pos ? st.camera_print : (st.world === 'print' && st.camera_3d?.pos ? st.camera_3d : null));
     let preFittedToMetaBbox = false;
     if (targetSavedCam && !userMovedCam() && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow))) {
+      preFramedBboxKey = null;
       printView.setCameraState(targetSavedCam);
     } else if (!targetSavedCam && !userMovedCam() && (!samePlateReload || (!reuseMesh && !canSyncLayoutOnly && wantMeshNow)) && pm?.bbox) {
       // Frame exact final camera position BEFORE downloading part meshes so parts materialize in place with ZERO jump!
-      const alreadyFramedSameBbox = Boolean(
-        activePl?.bbox && activePl.bbox.length >= 6 && pm.bbox.length >= 6
-        && activePl.bbox.every((v, i) => Math.abs(Number(v) - Number(pm.bbox[i])) < 0.5)
-      );
+      const curBboxKey = bboxKeyOf(st.active_plate_id, pm.bbox);
+      const alreadyFramedSameBbox = Boolean(curBboxKey && preFramedBboxKey === curBboxKey);
+      preFramedBboxKey = null;
       if (alreadyFramedSameBbox) {
         preFittedToMetaBbox = true;
       } else {
@@ -2760,7 +2828,6 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
   clearTimeout(restorePollTimer);
   restorePollTimer = null;
   const hadNavPending = navStore.isPending();
-  const hadNavPendingRemote = navStore.isPending();
   navStore.commitServerState(st);
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
@@ -2859,10 +2926,13 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
       // Mount world & resize renderer FIRST so camera.aspect matches the true viewport BEFORE framing & revealing canvas!
       await switchWorld(targetWorld, false, { skipLoad: true });
       if (targetWorld === 'print') {
+        preFramedBboxKey = null;
         if (bootCam) {
           printView.setCameraState(bootCam);
         } else if (activeBootPl?.bbox) {
-          printView.fitCameraToWorldBbox?.(activeBootPl.bbox, 'iso', false);
+          if (printView.fitCameraToWorldBbox?.(activeBootPl.bbox, 'iso', false)) {
+            preFramedBboxKey = bboxKeyOf(st.active_plate_id, activeBootPl.bbox);
+          }
         } else {
           printView.fitBuildPlate?.('iso', false);
         }
@@ -2949,6 +3019,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
 
       renderPlateList();
       await switchWorld(targetWorld, false, { skipLoad: true });
+      if (!isTargetStillCurrent()) {
+        return false;
+      }
       renderPins();
     } finally {
       fgLoadDepth = Math.max(0, fgLoadDepth - 1);
@@ -2968,7 +3041,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
     if (!isMob && loadOk !== false && isTargetStillCurrent() && loadAsmFirst && needPrint) {
       bgWorldName = 'print';
       bgWorldPromise = loadPrintWorld(st, plateKey, { showUi: false, background: true })
-        .then((okBg) => { if (okBg) { updateWorldPip(); renderPlateList(); } })
+        .then((okBg) => { if (okBg && isTargetStillCurrent()) { updateWorldPip(); renderPlateList(); } })
         .catch(() => {})
         .finally(() => { bgWorldPromise = null; bgWorldName = null; });
     }
@@ -3955,6 +4028,7 @@ platesUI = createPlatesUI({
   $,
   getState: () => state,
   getEffectiveNav: () => navStore.effectiveTarget(),
+  isNavPending: () => navStore.isPending(),
   onNavigate: (partial, opts) => navigateTo(partial, opts),
   getPrintMeta: () => printMeta,
   getAsmMeta: () => asmMeta,
@@ -4072,7 +4146,11 @@ platesUI = createPlatesUI({
     if (opts?.forceReload) {
       loadedPlateKey = null;
     }
-    const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    const out = await handleLoaded(st, {
+      silent: Boolean(opts?.silent),
+      nonBlocking: Boolean(opts?.nonBlocking),
+      forceAcceptSettled: Boolean(opts?.forceAcceptSettled),
+    });
     const samePlate = !st?.active_plate_id || state?.active_plate_id === st.active_plate_id;
     if (Array.isArray(opts?.violations) && samePlate && isFreshPartialState(st)) {
       platesUI?.syncViolations?.(opts.violations);
@@ -4282,7 +4360,11 @@ printUI = createPrintUI({
     if (opts?.forceReload) {
       loadedPlateKey = null;
     }
-    const out = await handleLoaded(st, { silent: Boolean(opts?.silent), nonBlocking: Boolean(opts?.nonBlocking) });
+    const out = await handleLoaded(st, {
+      silent: Boolean(opts?.silent),
+      nonBlocking: Boolean(opts?.nonBlocking),
+      forceAcceptSettled: Boolean(opts?.forceAcceptSettled),
+    });
     const samePlate = !st?.active_plate_id || state?.active_plate_id === st.active_plate_id;
     if (Array.isArray(opts?.violations) && samePlate && isFreshPartialState(st)) {
       platesUI?.syncViolations?.(opts.violations);

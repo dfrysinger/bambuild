@@ -27,6 +27,7 @@ NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheat
 TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle"})
 HOT_PREHEAT_MATERIALS = frozenset({"ASA", "ABS", "PA", "PA-CF", "PAHT-CF", "PC"})
 MAX_SLICE_CACHE_ENTRIES = 4
+DEFAULT_SLICE_TIMEOUT_S = 300.0
 _HASH_CACHE_NAME_RE = re.compile(r"^[0-9a-f]{16,40}\.gcode\.3mf$", re.I)
 _TRANSIENT_SEND_TOKENS = (
     "printer must be online",
@@ -165,7 +166,7 @@ class PrintOrchestrator:
         self._slice_running = None    # currently executing single-lane job dict or None
         self._slice_queue = []        # FIFO list of pending job dicts
         self._slice_worker = None     # single background slicer thread
-        self._slice_timeout_s = 300.0
+        self._slice_timeout_s = DEFAULT_SLICE_TIMEOUT_S
         self.queue_boot_id = uuid.uuid4().hex[:12]
         self.queue_rev = 0
 
@@ -491,14 +492,24 @@ class PrintOrchestrator:
                     with self.lock:
                         self._powering_off.discard(prev_id)
 
-        wake_res = self.wake_printer(new_printer_id) if wake_new else {"ok": True}
-        return {
+        wake_res = {"ok": True}
+        wake_error = None
+        if wake_new:
+            try:
+                wake_res = self.wake_printer(new_printer_id)
+            except printers.AdapterError as exc:
+                wake_error = str(exc)
+                wake_res = {"ok": False, "error": wake_error}
+        out = {
             "ok": True,
             "selected_printer_id": new_printer_id,
             "powered_off_previous": powered_off_prev,
             "previous_printer_id": prev_id,
             "wake": wake_res,
         }
+        if wake_error is not None:
+            out["wake_error"] = wake_error
+        return out
 
     def cycle_plug(self, printer_id=None, off_delay_s=3.0):
         """Explicit owner recovery action: power-cycle smart plug OFF then ON."""

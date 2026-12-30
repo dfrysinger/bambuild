@@ -158,8 +158,10 @@ export function withVersionParam(url, ver) {
 }
 
 export async function cachedJson(cacheKey, url, ver = '', signal = null) {
+  if (signal?.aborted) return null;
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
+    if (signal?.aborted) return null;
     if (hit) return hit;
   }
   if (signal?.aborted) return null;
@@ -175,8 +177,10 @@ export async function cachedJson(cacheKey, url, ver = '', signal = null) {
 }
 
 export async function cachedBuffer(cacheKey, url, ver = '', signal = null) {
+  if (signal?.aborted) return null;
   if (cacheKey) {
     const hit = await blobCache.get(cacheKey);
+    if (signal?.aborted) return null;
     if (hit && hit.byteLength > 0) return hit;
   }
   const fetchUrl = withVersionParam(url, ver);

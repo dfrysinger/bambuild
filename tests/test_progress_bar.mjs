@@ -151,4 +151,111 @@ import { createTimeoutProgress, createProgressBarManager } from '../workspace/we
   assert.equal(multi.getRemainingBudgetMs(), 105_000);
 }
 
+// 5. Guard 22: Exclusive DOM element ownership, unbindElements, and separate rafId/timerId cancellation
+{
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origPerf = globalThis.performance;
+
+  let fakeNow = 1000;
+  let nextRafId = 100;
+  let nextTimerId = 5000;
+  const rafQueue = new Map();
+  const timerQueue = new Map();
+  const cancelledRafIds = [];
+  const clearedTimerIds = [];
+
+  globalThis.performance = { now: () => fakeNow };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    cancelledRafIds.push(id);
+    assert(id >= 100 && id < 5000, `cancelAnimationFrame called with non-rAF timer id: ${id}`);
+    rafQueue.delete(id);
+  };
+  globalThis.setTimeout = (cb, ms) => {
+    const id = nextTimerId++;
+    timerQueue.set(id, { cb, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    clearedTimerIds.push(id);
+    assert(id >= 5000, `clearTimeout called with rAF id: ${id}`);
+    timerQueue.delete(id);
+  };
+
+  try {
+    const mgr = createProgressBarManager();
+    const makeEl = () => ({
+      isConnected: true,
+      dataset: { scaleFill: '1' },
+      style: {},
+      textContent: '',
+      classList: { toggle() {} },
+    });
+    const fill = makeEl();
+    const pct = makeEl();
+
+    // Track A starts at ~60%, Track B starts at ~10%
+    mgr.ensure('track:A', { steps: [{ id: 'a', timeoutMs: 100_000 }], initialElapsedMs: 60_000 });
+    mgr.ensure('track:B', { steps: [{ id: 'b', timeoutMs: 100_000 }], initialElapsedMs: 10_000 });
+
+    // Bind A, then steal ownership with B
+    mgr.bind('track:A', fill, pct);
+    assert.equal(pct.textContent, '60%');
+    mgr.bind('track:B', fill, pct);
+    assert.equal(pct.textContent, '10%', 'Binding B must immediately take over DOM elements from A');
+
+    // Run rAF stepFrame with BOTH tracks advancing — DOM must reflect ONLY B (never A!)
+    fakeNow += 5000; // A -> ~65%, B -> ~15%
+    const [firstRafId, firstRafCb] = [...rafQueue.entries()][0];
+    rafQueue.delete(firstRafId);
+    firstRafCb();
+    const afterTickPct = parseInt(pct.textContent, 10);
+    assert(afterTickPct >= 14 && afterTickPct <= 17, `Expected B (~15%), not A (~65%); got ${pct.textContent}`);
+    // Running slow tracks should have scheduled a setTimeout (not rAF)
+    assert.equal(timerQueue.size, 1, 'Slow running stepFrame should schedule a setTimeout');
+
+    // complete('track:A') cancels the pending timer with clearTimeout (NOT cancelAnimationFrame!)
+    // and schedules a fast rAF loop without ever cross-cancelling IDs.
+    mgr.complete('track:A');
+    assert(clearedTimerIds.length >= 1, 'complete() must cancel pending timer via clearTimeout');
+    assert.equal(cancelledRafIds.length, 0, 'complete() must not pass timerId to cancelAnimationFrame');
+    // Track A completing must NOT touch (fill, pct) because B exclusively owns them!
+    assert.equal(parseInt(pct.textContent, 10), afterTickPct, 'Completing unbound track A must not overwrite B DOM');
+
+    // Now test unbindElements(fill, pct): silences B updates completely
+    const frozenText = pct.textContent;
+    const frozenTransform = fill.style.transform;
+    mgr.unbindElements(fill, pct);
+    fakeNow += 20_000;
+    for (const [id, cb] of [...rafQueue.entries()]) {
+      rafQueue.delete(id);
+      cb();
+    }
+    assert.equal(pct.textContent, frozenText, 'unbindElements must silence pct updates');
+    assert.equal(fill.style.transform, frozenTransform, 'unbindElements must silence fill updates');
+
+    // Completing B while an rAF is scheduled cancels ONLY rafId via cancelAnimationFrame
+    mgr.ensure('track:C', { steps: [{ id: 'c', timeoutMs: 100_000 }], initialElapsedMs: 5_000 });
+    mgr.complete('track:C');
+    // Ensure a pending rAF exists, then trigger complete('track:B')
+    assert(rafQueue.size >= 1, 'Expected pending rAF during completing ease-out');
+    const prevCancelRafCount = cancelledRafIds.length;
+    mgr.complete('track:B');
+    assert(cancelledRafIds.length > prevCancelRafCount, 'complete() must cancel pending rAF via cancelAnimationFrame');
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.performance = origPerf;
+  }
+}
+
 console.log('PROGRESS_BAR_TESTS_PASS');

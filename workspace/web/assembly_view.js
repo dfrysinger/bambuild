@@ -1827,6 +1827,10 @@ export class AssemblyView {
     this._clearModel();
   }
 
+  cancelLoad() {
+    this._loadGen = (this._loadGen || 0) + 1;
+  }
+
   _makeMaterial(hex, finishName) {
     const p = this.finishPresets[finishName] || this.finishPresets.satin;
     const mat = new THREE.MeshPhysicalMaterial({

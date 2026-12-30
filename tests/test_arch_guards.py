@@ -1864,6 +1864,47 @@ class ArchGuardsTest(unittest.TestCase):
             "Ghost standalone assembly slots must NOT exist in workspace/:\n" + "\n".join(hits),
         )
 
+    def test_guard21a_slice_timeout_ssot(self):
+        """Guard 21a (Mutation M2 killer): slice timeout SSOT is print_pipeline.DEFAULT_SLICE_TIMEOUT_S (300.0)."""
+        from workspace import print_pipeline
+
+        self.assertEqual(
+            print_pipeline.DEFAULT_SLICE_TIMEOUT_S,
+            300.0,
+            "print_pipeline.DEFAULT_SLICE_TIMEOUT_S must be 300.0",
+        )
+        server_path = os.path.join(REPO_ROOT, "workspace", "server.py")
+        with open(server_path, "r", encoding="utf-8") as fh:
+            server_src = fh.read()
+
+        # No hardcoded 180s slice timeout literals in workspace/server.py
+        bad_timeout = re.findall(r"""["']timeout_s["']\s*:\s*180(?:\.0)?\b""", server_src)
+        bad_slice_s = re.findall(r"""["']slice_s["']\s*:\s*180(?:\.0)?\b""", server_src)
+        self.assertEqual(
+            bad_timeout,
+            [],
+            f"workspace/server.py must not hardcode timeout_s: 180 (use orchestrator._slice_timeout_s): {bad_timeout}",
+        )
+        self.assertEqual(
+            bad_slice_s,
+            [],
+            f"workspace/server.py must not hardcode slice_s: 180 (use orchestrator._slice_timeout_s): {bad_slice_s}",
+        )
+
+        # Verify start_background_slice references _slice_timeout_s or DEFAULT_SLICE_TIMEOUT_S
+        tree = ast.parse(server_src, filename="workspace/server.py")
+        sbs_node = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "start_background_slice":
+                sbs_node = node
+                break
+        self.assertIsNotNone(sbs_node, "Expected start_background_slice in workspace/server.py")
+        sbs_src = ast.get_source_segment(server_src, sbs_node) or ""
+        self.assertTrue(
+            "_slice_timeout_s" in sbs_src or "DEFAULT_SLICE_TIMEOUT_S" in sbs_src,
+            "start_background_slice must derive timeout_s from orchestrator._slice_timeout_s / DEFAULT_SLICE_TIMEOUT_S",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

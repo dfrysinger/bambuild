@@ -82,6 +82,8 @@ export function createPrintUI(ctx) {
   let addPrinterModels = null;
   let addPrinterDraft = { name: '', model: 'P1S', ip: '', serial: '' };
   let confirmRemovePrinterId = null;
+  let selectingPrinterId = null;
+  let skipNextActivePrinterRefreshFor = null;
   let editState = null;
   let profilesCache = [];
   let profilesLoading = false;
@@ -160,23 +162,14 @@ export function createPrintUI(ctx) {
       const runKeyStr = canonicalSliceKey(run.slice_key);
       const isNewJob = Boolean(prevRunKey && runKeyStr && prevRunKey !== runKeyStr && prevRunPid === run.plate_id);
       if (isNewJob) progMgr.clear(skey);
-      // Seed monotonic 3-step bar (slicing + parsing + load_3d) from server elapsed_s — NEVER restarts or jumps backward!
-      const sCtrl = progMgr.ensure(skey, {
-        steps: sliceSteps(run),
-        initialElapsedMs: Math.max(0, Number(run.elapsed_s || 0) * 1000),
-      });
-      if (run.phase === 'parsing' && sCtrl.getStatus() === 'running') {
-        sCtrl.setActiveStep('parsing');
-      }
+      // Seed monotonic 3-step bar (slicing + parsing + load_3d) via SSOT ensureSliceTrack
+      ensureSliceTrack(run.plate_id, run);
       lastRunningPlateId = run.plate_id;
       lastRunningSliceKey = runKeyStr || prevRunKey || null;
     } else if (nextQueued.length === 1 && nextQueued[0]?.plate_id) {
       // Single item just enqueued into an idle worker — start its monotonic progress immediately!
       const q0 = nextQueued[0];
-      progMgr.ensure(sliceTrackKey(q0.plate_id), {
-        steps: sliceSteps(q0),
-        initialElapsedMs: 0,
-      });
+      ensureSliceTrack(q0.plate_id, q0);
     } else {
       if (prevRunPid && prevRunPid !== loading3DPlateId) {
         const oldKey = sliceTrackKey(prevRunPid);
@@ -394,7 +387,8 @@ export function createPrintUI(ctx) {
     const btn = $('btn-top-print');
     if (!btn) return;
     const st = getState();
-    const inPrint = Boolean(st && st.world === 'print');
+    const nav = currentNav();
+    const inPrint = Boolean(st && nav.world === 'print');
     btn.classList.toggle('hidden', !inPrint);
     if (!inPrint) return;
     ensureBgStatusPoll();
@@ -405,6 +399,11 @@ export function createPrintUI(ctx) {
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     const isActivelyPrinting = isPrinterActivelyPrinting();
     const plateBusy = Boolean((plateLoadingFlag || isPlateLoading?.()) && !isPipelineActive && !isActivelyPrinting);
+    const effPid = nav.plateId || st.active_plate_id || null;
+    const navPlate = (st.plates || []).find((p) => p.id === effPid);
+    const navHasSlice = navPlate
+      ? Boolean(navPlate.has_gcode || (effPid === st.active_plate_id && st.has_slice))
+      : Boolean(st.has_slice);
     btn.disabled = plateBusy;
     if (plateBusy) {
       btn.classList.add('is-pending');
@@ -425,7 +424,7 @@ export function createPrintUI(ctx) {
       btn.classList.add('print-err');
       btn.innerHTML = `<span>Print</span><span class="pd-err-badge">!</span>`;
       btn.title = 'Last print failed — click for details';
-    } else if (st.has_slice && st.plate_view === '3d_sliced') {
+    } else if (navHasSlice && nav.plateView === '3d_sliced') {
       btn.classList.add('print-ready');
       btn.innerHTML = `<span>Print</span>`;
       btn.title = 'Open Print & AMS Drawer';
@@ -440,8 +439,13 @@ export function createPrintUI(ctx) {
     if (!pid) return null;
     const skey = sliceTrackKey(pid);
     const existing = progMgr.get(skey);
-    if (existing && existing.isActive()) return skey;
     const job = runObj || (sliceQueue.running?.plate_id === pid ? sliceQueue.running : null) || getPlateSliceJob(pid);
+    if (existing && existing.isActive()) {
+      if (job?.phase === 'parsing' && existing.getStatus() === 'running') {
+        existing.setActiveStep('parsing');
+      }
+      return skey;
+    }
     const ctrl = progMgr.ensure(skey, {
       steps: sliceSteps(job),
       initialElapsedMs: Math.max(0, Number(job?.elapsed_s || 0) * 1000),
@@ -456,23 +460,26 @@ export function createPrintUI(ctx) {
     const pill = $('autoslice-pill');
     const st = getState();
     const run = sliceQueue.running;
-    const activePid = st?.active_plate_id || null;
-    const runPid = run?.plate_id || null;
     const nav = currentNav();
-    const effActivePid = nav.plateId || activePid;
+    const effActivePid = nav.plateId || st?.active_plate_id || null;
+    const runPid = run?.plate_id || null;
     const queuedForActive = (sliceQueue.queued || []).find((q) => q.plate_id === effActivePid) || null;
     const runKey = runPid ? ensureSliceTrack(runPid, run) : null;
     const skey = runKey || (effActivePid ? sliceTrackKey(effActivePid) : null);
     const sCtrl = skey ? progMgr.get(skey) : null;
     const runningAnim = Boolean(sCtrl && sCtrl.isActive());
     const activePlateAnim = Boolean(effActivePid && progMgr.get(sliceTrackKey(effActivePid))?.isActive());
+    const navPlate = (st?.plates || []).find((p) => p.id === effActivePid);
+    const effHasSlice = navPlate
+      ? Boolean(navPlate.has_gcode || (effActivePid === st?.active_plate_id && st?.has_slice))
+      : Boolean(st?.has_slice);
 
     const surf = resolveSliceProgressSurface({
       nav,
-      activePlateId: activePid,
+      activePlateId: effActivePid,
       runningPlateId: runPid,
       loading3DPlateId,
-      hasSlice: Boolean(st?.has_slice),
+      hasSlice: effHasSlice,
       activePlateAnim,
       runningAnim,
       queuedForActive: Boolean(queuedForActive),
@@ -495,9 +502,10 @@ export function createPrintUI(ctx) {
           const actKey = surf.centerTrackPlateId ? ensureSliceTrack(surf.centerTrackPlateId) : skey;
           const actCtrl = actKey ? progMgr.get(actKey) : null;
           if (surf.waitingOnOtherPlate) {
+            progMgr.unbindElements?.(fillEl, pctEl);
             if (titleEl) titleEl.textContent = 'Queued to slice…';
             const otherPl = (st?.plates || []).find((p) => p.id === runPid);
-            const otherLbl = otherPl?.name || run.plate_label || `Plate ${run.plate_num || 1}`;
+            const otherLbl = otherPl?.name || run?.plate_label || `Plate ${run?.plate_num || 1}`;
             if (subEl) subEl.textContent = `Behind ${otherLbl}`;
             if (pctEl) pctEl.textContent = 'Queued';
             if (fillEl) fillEl.style.transform = 'scaleX(0.06)';
@@ -528,22 +536,28 @@ export function createPrintUI(ctx) {
 
     if (!pill) return;
     pill.classList.toggle('hidden', !surf.showPill);
-    if (surf.showPill && run) {
+    if (surf.showPill) {
+      const pillPid = surf.pillTrackPlateId || runPid;
+      const pillJob = (run && (!pillPid || run.plate_id === pillPid))
+        ? run
+        : (getPlateSliceJob(pillPid) || run);
       const jumpBtn = $('as-jump');
+      if (jumpBtn) {
+        const phaseVerb = (pillPid && loading3DPlateId === pillPid)
+          ? 'Loading'
+          : (pillJob?.phase === 'parsing' ? 'Parsing' : 'Slicing');
+        jumpBtn.textContent = `${phaseVerb} ${describeSliceTarget(pillPid, pillJob)}…`;
+        jumpBtn.dataset.plateId = pillPid || '';
+      }
       const fill = pill.querySelector('.as-fill');
       const pct = pill.querySelector('.as-pct');
       const qBadge = $('as-q-badge');
-      if (jumpBtn) {
-        const phaseVerb = run.phase === 'parsing' ? 'Parsing' : 'Slicing';
-        jumpBtn.textContent = `${phaseVerb} ${describeSliceTarget(runPid, run)}…`;
-        jumpBtn.dataset.plateId = runPid || '';
-      }
       if (qBadge) {
         const qn = sliceQueue.queued_count || 0;
         qBadge.classList.toggle('hidden', qn <= 0);
         if (qn > 0) qBadge.textContent = `+${qn}`;
       }
-      const pillKey = surf.pillTrackPlateId ? ensureSliceTrack(surf.pillTrackPlateId, run) : skey;
+      const pillKey = pillPid ? ensureSliceTrack(pillPid, pillJob) : skey;
       if (pillKey && progMgr.get(pillKey)) {
         progMgr.bind(pillKey, fill, pct);
       }
@@ -587,7 +601,7 @@ export function createPrintUI(ctx) {
       const data = await apiGet('/api/printers/overview');
       if (Array.isArray(data?.printers)) {
         printersOverview = data.printers;
-        if (drawerOpen && subView === 'printers') renderDrawer();
+        if (drawerOpen && subView === 'printers' && !selectingPrinterId) renderDrawer();
       }
       return printersOverview;
     } catch (_) {
@@ -630,6 +644,8 @@ export function createPrintUI(ctx) {
     subView = 'main';
     addPrinterOpen = false;
     confirmRemovePrinterId = null;
+    selectingPrinterId = null;
+    skipNextActivePrinterRefreshFor = null;
     openAmsDropdownKey = null;
     openOptPop = null;
     if (pendingRetryTimer) { clearTimeout(pendingRetryTimer); pendingRetryTimer = null; }
@@ -776,10 +792,14 @@ export function createPrintUI(ctx) {
 
   async function triggerSpeculativeSlice({ force = false, priority = false } = {}) {
     const st = getState();
-    const pid = st?.active_plate_id;
+    const nav = currentNav();
+    const pid = nav.plateId || st?.active_plate_id;
     if (!pid) return;
     const plRec = (st?.plates || []).find((p) => p.id === pid);
-    if (!force && (st?.has_slice || plRec?.has_gcode)) return;
+    const plateHasSlice = plRec
+      ? Boolean(plRec.has_gcode || (pid === st?.active_plate_id && st?.has_slice))
+      : Boolean(st?.has_slice);
+    if (!force && plateHasSlice) return;
     const skey = sliceTrackKey(pid);
     // Show the centered slicing progress bar immediately on frame 1 (zero empty-plate pause during HTTP round-trip!)
     const optimisticSeed = !sliceQueue.running;
@@ -790,7 +810,7 @@ export function createPrintUI(ctx) {
       const optJob = { plate_id: pid, plate_num: pnum, plate_label: pLabel, state: 'running', pct: 4, stage: 'Preparing slicer…' };
       sliceQueue.running = optJob;
       sliceQueue.by_plate = { ...(sliceQueue.by_plate || {}), [pid]: optJob };
-      progMgr.ensure(skey, { steps: sliceSteps(optJob) });
+      ensureSliceTrack(pid, optJob);
       updateAutoSlicePill();
     }
     try {
@@ -1947,6 +1967,9 @@ export function createPrintUI(ctx) {
 
   function printerRowStatusMeta(p) {
     if (!p || p.connected == null) return null;
+    if (p.status_pending || String(p.state || '').toUpperCase() === 'CHECKING') {
+      return { cls: 'off', label: 'Checking…' };
+    }
     if (!p.connected) return { cls: 'off', label: p.plug_state === 'OFF' ? 'Off' : 'Offline' };
     const ps = String(p.state || '').toUpperCase();
     if (ps === 'RUNNING') return { cls: 'printing', label: `Printing${p.progress != null ? ` ${Math.round(p.progress)}%` : ''}` };
@@ -2073,6 +2096,7 @@ export function createPrintUI(ctx) {
           : list.map((p) => {
               const sm = printerRowStatusMeta(p);
               const isSelected = !isDashMode && p.id === curId;
+              const isPendingSelect = !isDashMode && selectingPrinterId === p.id;
               const bedLabel = (Array.isArray(p.bed_mm) && p.bed_mm.length >= 2)
                 ? ` · ${Math.round(Number(p.bed_mm[0]))}×${Math.round(Number(p.bed_mm[1]))}mm`
                 : '';
@@ -2087,7 +2111,7 @@ export function createPrintUI(ctx) {
                   ? `<button type="button" class="pd-edit-btn pd-pr-rm-confirm" data-confirm-remove="${esc(p.id)}">Confirm</button><button type="button" class="pd-edit-btn" data-cancel-remove="1">Keep</button>`
                   : `<button type="button" class="pd-edit-btn pd-pr-rm-btn" data-remove-pr="${esc(p.id)}" title="Remove ${esc(p.name)}">Remove</button>`);
               return `
-                <div class="pd-tray-card pd-pr-card ${isSelected ? 'editing' : ''}" data-pr-card="${esc(p.id)}" role="button" tabindex="0">
+                <div class="pd-tray-card pd-pr-card ${(isSelected || isPendingSelect) ? 'editing' : ''}${isPendingSelect ? ' is-pending' : ''}" data-pr-card="${esc(p.id)}" role="button" tabindex="0"${isPendingSelect ? ' aria-busy="true"' : ''}>
                   <img class="pd-hw-img" src="${esc(printerAssetForModel(p.model))}" alt="" />
                   <div class="pd-tray-info">
                     <div class="pd-pr-name-row">
@@ -2100,14 +2124,14 @@ export function createPrintUI(ctx) {
                     ${removeCtrl}
                     ${isDashMode
                       ? '<span class="pd-card-chev">›</span>'
-                      : `${isSelected ? '<span class="pd-rfid">Active</span>' : ''}<button type="button" class="pd-edit-btn pd-dash-btn" data-open-dash="${esc(p.id)}" title="Open ${esc(p.name)} Dashboard" aria-label="Open ${esc(p.name)} Dashboard">${dashIconSvg}</button>`}
+                      : `${isPendingSelect ? '<span class="pd-mini-spin" aria-label="Selecting"></span>' : (isSelected ? '<span class="pd-rfid">Active</span>' : '')}<button type="button" class="pd-edit-btn pd-dash-btn" data-open-dash="${esc(p.id)}" title="Open ${esc(p.name)} Dashboard" aria-label="Open ${esc(p.name)} Dashboard">${dashIconSvg}</button>`}
                   </div>
                 </div>
               `;
             }).join('')}
       </div>
     `;
-    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${confirmRemovePrinterId || ''}`;
+    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${confirmRemovePrinterId || ''}:${selectingPrinterId || ''}`;
     if (!commitDrawerHtml(el, viewKey, html)) return;
     el.querySelector('#pr-back')?.addEventListener('click', () => {
       addPrinterOpen = false;
@@ -2198,44 +2222,79 @@ export function createPrintUI(ctx) {
     }
 
     const handleCardActivate = async (pid) => {
-      if (!pid) return;
+      if (!pid || selectingPrinterId) return;
       if (isDashMode) {
         closeDrawer();
         onOpenDashboard?.(pid);
         return;
       }
-      const picked = list.find((x) => x.id === pid);
-      try {
-        const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/select`, { wake: true });
-        if (!printersListFromDrawer) {
-          closeDrawer();
-          toast(`Active printer: ${picked?.name || pid}`, 2000);
-        }
-        if (res?.state && onStateUpdated) {
-          await onStateUpdated(res.state, { silent: true, nonBlocking: true });
-        }
-        onPrintersChanged?.();
+      if (pid === curId) {
         if (printersListFromDrawer) {
           subView = 'main';
+          renderDrawer();
+        } else {
+          closeDrawer();
+        }
+        return;
+      }
+      const picked = list.find((x) => x.id === pid);
+      selectingPrinterId = pid;
+      renderDrawer();
+      try {
+        const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/select`, { wake: true });
+        selectingPrinterId = null;
+        if (res?.wake_error) {
+          toast(`Active printer: ${picked?.name || pid} (wake failed: ${res.wake_error})`, 3200);
+        } else if (!printersListFromDrawer) {
+          toast(`Active printer: ${picked?.name || pid}`, 2000);
+        }
+        if (printersListFromDrawer) {
+          subView = 'main';
+          const curPlateId = getState()?.active_plate_id || null;
+          const ck = ctxCacheKey(curPlateId, pid);
+          printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
+          renderDrawer();
+          skipNextActivePrinterRefreshFor = pid;
+          try {
+            if (res?.state && onStateUpdated) {
+              await onStateUpdated(res.state, { silent: true, nonBlocking: true, forceAcceptSettled: true });
+            }
+          } finally {
+            if (skipNextActivePrinterRefreshFor === pid) skipNextActivePrinterRefreshFor = null;
+          }
+          onPrintersChanged?.();
           await refreshContext(pid);
+        } else {
+          closeDrawer();
+          if (res?.state && onStateUpdated) {
+            await onStateUpdated(res.state, { silent: true, nonBlocking: true, forceAcceptSettled: true });
+          }
+          onPrintersChanged?.();
         }
       } catch (e) {
+        selectingPrinterId = null;
+        if (skipNextActivePrinterRefreshFor === pid) skipNextActivePrinterRefreshFor = null;
         toast(e.message, 2800);
+        if (drawerOpen) renderDrawer();
       }
     };
 
-    el.querySelectorAll('[data-pr-card]').forEach((card) => {
-      card.onclick = (e) => {
+    const listWrap = el.querySelector('.pd-tray-list');
+    if (listWrap) {
+      listWrap.onclick = (e) => {
         if (e.target.closest('[data-open-dash], [data-remove-pr], [data-confirm-remove], [data-cancel-remove]')) return;
-        handleCardActivate(card.dataset.prCard);
+        const card = e.target.closest('[data-pr-card]');
+        if (card) handleCardActivate(card.dataset.prCard);
       };
-      card.onkeydown = (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+      listWrap.onkeydown = (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const card = e.target.closest('[data-pr-card]');
+        if (card) {
           e.preventDefault();
           handleCardActivate(card.dataset.prCard);
         }
       };
-    });
+    }
     el.querySelectorAll('[data-open-dash]').forEach((b) => {
       b.onclick = (e) => {
         e.stopPropagation();
@@ -2384,18 +2443,18 @@ export function createPrintUI(ctx) {
     },
     updateTopbarPrintBtn,
     updateAutoSlicePill,
-    isPlateSlicing(plateId = null) {
+    isPlateSlicing(plateId = null, { includeQueued = false } = {}) {
       const pid = plateId || currentNav().plateId || getState()?.active_plate_id || null;
       if (!pid) return false;
       return Boolean(
         sliceQueue.running?.plate_id === pid
         || loading3DPlateId === pid
-        || (sliceQueue.queued || []).some((q) => q.plate_id === pid)
+        || (includeQueued && (sliceQueue.queued || []).some((q) => q.plate_id === pid))
       );
     },
     triggerSpeculativeSlice,
     async autoSliceForSlicedTab() {
-      await triggerSpeculativeSlice();
+      await triggerSpeculativeSlice({ priority: true });
     },
     onSliceQueueEvent(sq) {
       return applySliceQueue(sq);
@@ -2455,13 +2514,11 @@ export function createPrintUI(ctx) {
           pct: ev.pct ?? prev.pct ?? 5,
           stage: ev.stage || prev.stage || 'Slicing…',
           phase: ev.phase || prev.phase || 'slicing',
+          elapsed_s: ev.elapsed_s ?? prev.elapsed_s ?? 0,
         };
         sliceQueue.queued = (sliceQueue.queued || []).filter((q) => q.plate_id !== pid);
         sliceQueue.queued_count = sliceQueue.queued.length;
-        const ctrl = progMgr.ensure(skey, { steps: sliceSteps(sliceQueue.running) });
-        if (sliceQueue.running.phase === 'parsing' && ctrl.getStatus() === 'running') {
-          ctrl.setActiveStep('parsing');
-        }
+        ensureSliceTrack(pid, sliceQueue.running);
         updateAutoSlicePill();
         return;
       }
@@ -2538,7 +2595,11 @@ export function createPrintUI(ctx) {
       clampOptsToPrinterCapabilities(printer?.capabilities || null);
       updateTopbarPrintBtn();
       if (drawerOpen) {
-        refreshContext(nextId).catch(() => {});
+        if (skipNextActivePrinterRefreshFor && skipNextActivePrinterRefreshFor === nextId) {
+          skipNextActivePrinterRefreshFor = null;
+        } else {
+          refreshContext(nextId).catch(() => {});
+        }
       } else {
         pollBackgroundPrinterStatus().catch(() => {});
       }

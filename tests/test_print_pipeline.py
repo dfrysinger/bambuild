@@ -1034,6 +1034,23 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertEqual(set_calls, [("p1s-shelly", True)])
         self.assertIn("p1s-shelly", orch.owned_wake_printers)
 
+    def test_select_printer_wake_adapter_error_does_not_throw_or_split_brain(self):
+        """Bug U1: select_printer(wake_new=True) catches AdapterError from wake_printer and returns wake_error."""
+        self.assertEqual(print_pipeline.DEFAULT_SLICE_TIMEOUT_S, 300.0)
+        self.assertEqual(self.orch._slice_timeout_s, print_pipeline.DEFAULT_SLICE_TIMEOUT_S)
+
+        with mock.patch.object(
+            self.orch, "wake_printer",
+            side_effect=printers.AdapterError("smart plug offline"),
+        ):
+            res = self.orch.select_printer("p1s-b", wake_new=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["selected_printer_id"], "p1s-b")
+        self.assertEqual(self.orch.selected_printer_id, "p1s-b")
+        self.assertIn("smart plug offline", res.get("wake_error", ""))
+        self.assertFalse(res["wake"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

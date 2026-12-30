@@ -760,6 +760,8 @@ class WorkspaceHub:
             self.orchestrator.select_printer(target_pid, wake_new=False)
             new_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
             new_model = str((new_pr or {}).get("model") or "").strip().upper()
+            if new_model and new_model != prev_model:
+                self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
             with self.lock:
                 if new_model and new_model != prev_model:
                     self.invalidate_slices_for_printer_change_locked(new_model)
@@ -778,6 +780,8 @@ class WorkspaceHub:
         new_pid = self.orchestrator.selected_printer_id
         new_pr = self.printer_mgr.get(new_pid)
         new_model = str((new_pr or {}).get("model") or "").strip().upper()
+        if new_model and new_model != prev_model:
+            self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
         with self.lock:
             act_pl = self._active_plate_record_locked()
             if act_pl is not None:
@@ -5449,7 +5453,7 @@ class WorkspaceHub:
                     skip_objects=slice_req.get("skip_objects") or None,
                     load_filaments=slice_req.get("resolved_filament_profiles") or None,
                     progress_cb=progress_cb,
-                    timeout=int(slice_req.get("timeout_s") or 300),
+                    timeout=int(slice_req.get("timeout_s") or print_pipeline.DEFAULT_SLICE_TIMEOUT_S),
                     cancel_event=slice_req.get("cancel_event"),
                     expected_bed_type=want_bed,
                     printer_model=slice_req.get("printer_model"),
@@ -5883,7 +5887,7 @@ class WorkspaceHub:
             "resolved_filament_profiles": prof_paths,
             "source_3mf": snap_src,
             "live_source_3mf": f,
-            "timeout_s": 180.0,
+            "timeout_s": self.orchestrator._slice_timeout_s,
         }
         res = self.orchestrator.start_slice(
             req,
@@ -6017,7 +6021,7 @@ class WorkspaceHub:
             "boot": self.orchestrator.get_boot_progress(pr["id"], status),
             "timeouts": {
                 "boot_s": self.orchestrator.boot_timeout_s,
-                "slice_s": 180.0,
+                "slice_s": self.orchestrator._slice_timeout_s,
                 "verify_ams_s": 20.0,
                 "send_s": 60.0,
             },

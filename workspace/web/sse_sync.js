@@ -36,6 +36,7 @@ export function createSseSyncController({
   setSeamsVisible,
   onLoaded,
   onRemoteState,
+  onSupersedeSse = null,
 }) {
   const stateRevTracker = { bootId: null, rev: -1 };
   let suppressPushDepth = 0;
@@ -273,11 +274,35 @@ export function createSseSyncController({
     let reconnectTimer = null;
     let reconnectDelayMs = 1000;
     let sseEventChain = Promise.resolve();
+    let pendingSseState = null; // latest-wins coalesced { kind: 'loaded' | 'state', payload }
+    let sseDraining = false;
 
-    const enqueueSseEvent = (fn) => {
-      sseEventChain = sseEventChain
-        .then(fn)
-        .catch((err) => { console.warn('SSE event handler failed:', err); });
+    const scheduleSsePayload = (kind, payload) => {
+      // Latest-wins coalescing: if a newer 'loaded'/'state' arrives while a slow handleLoaded(A)
+      // is running, supersede any queued stale payload and signal immediate abort of superseded loads.
+      const nextKind = (pendingSseState?.kind === 'loaded' && kind === 'state') ? 'loaded' : kind;
+      pendingSseState = { kind: nextKind, payload };
+      if (sseDraining && typeof onSupersedeSse === 'function') {
+        try { onSupersedeSse(payload); } catch (_) {}
+      }
+      if (sseDraining) return;
+      sseDraining = true;
+      sseEventChain = sseEventChain.then(async () => {
+        try {
+          while (pendingSseState) {
+            const next = pendingSseState;
+            pendingSseState = null;
+            try {
+              if (next.kind === 'loaded') await onLoaded(next.payload);
+              else await onRemoteState(next.payload);
+            } catch (err) {
+              console.warn('SSE event handler failed:', err);
+            }
+          }
+        } finally {
+          sseDraining = false;
+        }
+      });
     };
 
     const setSyncState = (next) => {
@@ -341,13 +366,13 @@ export function createSseSyncController({
         if (es !== curEs) return;
         setSyncState('online');
         const payload = safeParseSse(e.data);
-        if (payload) enqueueSseEvent(() => onLoaded(payload));
+        if (payload) scheduleSsePayload('loaded', payload);
       });
       curEs.addEventListener('state', (e) => {
         if (es !== curEs) return;
         setSyncState('online');
         const payload = safeParseSse(e.data);
-        if (payload) enqueueSseEvent(() => onRemoteState(payload));
+        if (payload) scheduleSsePayload('state', payload);
       });
       curEs.addEventListener('capture_request', (e) => {
         if (es !== curEs) return;

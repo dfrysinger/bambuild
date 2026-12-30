@@ -2480,6 +2480,56 @@ import {
     assert.equal(navFence.getCommitted().projectId, 'proj_C');
     assert.equal(staleEvents.length, eventsIdle);
 
+    // Coalescing partial updates preserves projectId across request({projectId:'P2', world:'assembly'})
+    // + request({world:'print'}), keeps resolved pending target on settleRequest, and clears deferredServerState
+    const navCoal = createNavStore();
+    navCoal.commitServerState({
+      server_boot_id: 'boot-1', state_rev: 1,
+      nav: { world: 'print', project_id: 'P1', plate_id: 'pl_1', plate_view: '3d_model' },
+    });
+    const reqP2Asm = navCoal.request({ projectId: 'P2', world: 'assembly' }, { showUi: false });
+    // Deferred SSE from P1 arrives while P2 assembly is in flight
+    assert.equal(navCoal.shouldAcceptServerState({
+      server_boot_id: 'boot-1', state_rev: 2,
+      nav: { world: 'print', project_id: 'P1', plate_id: 'pl_1', plate_view: '3d_model' },
+    }), false);
+    assert.notEqual(navCoal.getDeferredState(), null);
+    // Coalesced tap requests { world: 'print' } without repeating projectId
+    const reqP2Print = navCoal.request({ world: 'print' }, { showUi: true });
+    assert.equal(reqP2Print.coalesced, true);
+    assert.equal(navCoal.effectiveTarget().projectId, 'P2', 'Coalesced world-only switch must keep P2');
+    assert.equal(navCoal.effectiveTarget().world, 'print');
+    // Settling first request must dispatch queued with merged projectId:'P2' + world:'print',
+    // keep effectiveTarget().projectId === 'P2' (never snap back to committed 'P1'!), and clear deferredServerState!
+    const dispCoal = navCoal.settleRequest(reqP2Asm.token, {
+      ok: true,
+      state: {
+        server_boot_id: 'boot-1', state_rev: 3,
+        nav: { world: 'assembly', project_id: 'P2', plate_id: 'pl_2', plate_view: '3d_model' },
+      },
+    });
+    assert.equal(dispCoal.action, 'dispatch_queued');
+    assert.equal(dispCoal.partial.projectId, 'P2', 'Queued partial must preserve projectId: P2');
+    assert.equal(dispCoal.partial.world, 'print');
+    assert.equal(dispCoal.opts.showUi, true, 'Queued opts must preserve showUi: true from coalesced tap');
+    assert.equal(navCoal.effectiveTarget().projectId, 'P2', 'dispatch_queued must preserve resolved P2 target, not snap back to committed P1');
+    assert.equal(navCoal.effectiveTarget().world, 'print');
+    assert.equal(navCoal.getDeferredState(), null, 'dispatch_queued must clear stale deferredServerState');
+
+    // Coalescing project change drops stale plateId from earlier queued partial
+    const navDropPl = createNavStore();
+    navDropPl.commitServerState({
+      server_boot_id: 'boot-1', state_rev: 1,
+      nav: { world: 'print', project_id: 'P1', plate_id: 'pl_1', plate_view: '3d_model' },
+    });
+    const rDrop1 = navDropPl.request({ projectId: 'P2', plateId: 'pl_2', world: 'print' });
+    navDropPl.request({ projectId: 'P3', world: 'assembly' });
+    const dispDrop = navDropPl.settleRequest(rDrop1.token, { ok: false, error: new Error('cancelled') });
+    assert.equal(dispDrop.action, 'dispatch_queued');
+    assert.equal(dispDrop.partial.projectId, 'P3');
+    assert.equal(dispDrop.partial.plateId, undefined, 'Switching projectId in coalesced tap must drop stale plateId');
+    assert.equal(navDropPl.effectiveTarget().plateId, null);
+
     // Boot-epoch & revision fencing: retiring boot-1 rejects higher-rev boot-1 snapshots everywhere
     const stBoot2 = {
       server_boot_id: 'boot-2', state_rev: 0,
@@ -2744,7 +2794,30 @@ import {
   mgr.bind(trackKey, cardFill, cardPct);
   const pct3 = parseInt(cardPct.textContent, 10);
   assert.ok(pct3 >= pct2, 'Re-binding center card on Sliced return must never jump backwards or reset');
+
+  // Guard 22: Exclusive DOM element ownership across competing tracks + unbindElements
+  const competeKey = 'app_load';
+  mgr.ensure(competeKey, { steps: [{ id: 'load', timeoutMs: 10000 }], initialElapsedMs: 1000 });
+  mgr.bind(competeKey, cardFill, cardPct);
+  const loadPct = parseInt(cardPct.textContent, 10);
+  assert.ok(loadPct <= 15, `Expected app_load ~10%, got ${cardPct.textContent}`);
+  // Completing/failing the evicted trackKey MUST NOT overwrite cardFill/cardPct now owned by app_load!
+  mgr.fail(trackKey);
+  assert.equal(parseInt(cardPct.textContent, 10), loadPct, 'Evicted track must never mutate DOM owned by another track');
+  // Re-claiming cardFill/cardPct for a new slice track steals ownership back from app_load
+  mgr.ensure('slice:pl_2', { steps: [{ id: 'slicing', timeoutMs: 100000 }], initialElapsedMs: 55000 });
+  mgr.bind('slice:pl_2', cardFill, cardPct);
+  assert.ok(parseInt(cardPct.textContent, 10) >= 55);
+  mgr.fail(competeKey);
+  assert.ok(parseInt(cardPct.textContent, 10) >= 55, 'Evicted app_load must never overwrite slice:pl_2 DOM');
+  // unbindElements silences future updates to those elements
+  const beforeUnbind = cardPct.textContent;
+  mgr.unbindElements(cardFill, cardPct);
+  mgr.fail('slice:pl_2');
+  assert.equal(cardPct.textContent, beforeUnbind, 'unbindElements must detach DOM from all tracks');
   mgr.clear(trackKey);
+  mgr.clear(competeKey);
+  mgr.clear('slice:pl_2');
 
   // 31c. Static regression guards preventing drift or dual-track regressions
   const webDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');

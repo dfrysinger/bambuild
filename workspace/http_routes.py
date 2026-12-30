@@ -1082,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
             with hub.printer_mgr._config_lock:
                 pr_snap = list(hub.printer_mgr.printers)
             for pr in pr_snap:
-                st = hub.printer_mgr.get_status(pr, include_plug=True)
+                st = hub.printer_mgr.get_status_cached(pr)
                 entry = hub.printer_mgr.public_printer(pr)
                 entry.update({
                     "connected": bool(st.get("connected")),
@@ -1093,6 +1093,8 @@ class Handler(BaseHTTPRequestHandler):
                     "drying": bool(st.get("drying")),
                     "plug_state": st.get("plug_state") or "UNKNOWN",
                     "subtask_name": st.get("subtask_name") or "",
+                    "status_pending": bool(st.get("status_pending")),
+                    "status_refreshing": bool(st.get("status_refreshing")),
                 })
                 pr_list.append(entry)
             hist_count = len(hub.video_mgr.list_history(limit=200))

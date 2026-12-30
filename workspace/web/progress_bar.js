@@ -154,7 +154,36 @@ export function createTimeoutProgress({
 export function createProgressBarManager() {
   const tracks = new Map(); // canonical string key -> { ctrl, bindings: [{ fillEl, pctEl }], onDone, doneFired }
   let rafId = null;
+  let timerId = null;
   const normKey = (k) => (Array.isArray(k) ? JSON.stringify(k) : String(k));
+
+  function cancelScheduled() {
+    if (rafId != null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timerId != null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  }
+
+  function stripElementsFromTracks(fillEl, pctEl, excludeKey = null) {
+    if (!fillEl && !pctEl) return;
+    for (const [k, t] of tracks.entries()) {
+      if (excludeKey !== null && k === excludeKey) continue;
+      if (!t.bindings.length) continue;
+      const next = [];
+      for (const b of t.bindings) {
+        const nextFill = (fillEl && b.fillEl === fillEl) ? null : b.fillEl;
+        const nextPct = (pctEl && b.pctEl === pctEl) ? null : b.pctEl;
+        if (nextFill || nextPct) {
+          next.push({ fillEl: nextFill, pctEl: nextPct });
+        }
+      }
+      t.bindings = next;
+    }
+  }
 
   function applyDom(track, p, force = false) {
     const clamped = Math.max(0, Math.min(1, p));
@@ -215,8 +244,8 @@ export function createProgressBarManager() {
         rafId = requestAnimationFrame(stepFrame);
       } else {
         // Gentle timer during slow background waits or hidden tabs (iOS Safari pauses rAF when hidden!)
-        rafId = setTimeout(() => {
-          rafId = null;
+        timerId = setTimeout(() => {
+          timerId = null;
           if (typeof requestAnimationFrame === 'function' && (typeof document === 'undefined' || !document.hidden)) {
             rafId = requestAnimationFrame(stepFrame);
           } else {
@@ -228,7 +257,7 @@ export function createProgressBarManager() {
   }
 
   function ensureLoop() {
-    if (rafId == null && typeof requestAnimationFrame === 'function') {
+    if (rafId == null && timerId == null && typeof requestAnimationFrame === 'function') {
       rafId = requestAnimationFrame(stepFrame);
     }
   }
@@ -256,8 +285,12 @@ export function createProgressBarManager() {
   }
 
   function bind(key, fillEl, pctEl = null) {
-    const track = tracks.get(normKey(key));
+    const nk = normKey(key);
+    const track = tracks.get(nk);
     if (!track) return;
+    // Exclusive DOM ownership: strip fillEl / pctEl from all other tracks so two tracks
+    // can never fight over the same DOM elements.
+    stripElementsFromTracks(fillEl, pctEl, nk);
     track.bindings = track.bindings.filter((b) => (b.fillEl && b.fillEl.isConnected) || (b.pctEl && b.pctEl.isConnected));
     if (fillEl || pctEl) {
       const exists = track.bindings.some((b) => b.fillEl === fillEl && b.pctEl === pctEl);
@@ -265,6 +298,10 @@ export function createProgressBarManager() {
     }
     applyDom(track, track.ctrl.tick(), true);
     if (track.ctrl.isActive()) ensureLoop();
+  }
+
+  function unbindElements(fillEl, pctEl = null) {
+    stripElementsFromTracks(fillEl, pctEl, null);
   }
 
   function complete(key, onDone = null) {
@@ -277,11 +314,7 @@ export function createProgressBarManager() {
     if (onDone) track.onDone = onDone;
     track.ctrl.completeAll();
     applyDom(track, track.ctrl.tick(), true);
-    if (rafId != null) {
-      clearTimeout(rafId);
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
+    cancelScheduled();
     ensureLoop();
     return true;
   }
@@ -297,5 +330,5 @@ export function createProgressBarManager() {
     tracks.delete(normKey(key));
   }
 
-  return { ensure, get, bind, complete, fail, clear };
+  return { ensure, get, bind, unbindElements, complete, fail, clear };
 }

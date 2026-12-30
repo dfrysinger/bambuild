@@ -82,6 +82,29 @@ export function createNavStore({ onTargetChanged = null } = {}) {
     };
   }
 
+  function mergePartials(prevPartial, incomingPartial) {
+    const prev = prevPartial || {};
+    const inc = incomingPartial || {};
+    const switchingProject = Boolean(inc.projectId && inc.projectId !== prev.projectId);
+    const switchingPlateWithoutProject = Boolean(
+      inc.plateId && inc.plateId !== prev.plateId && inc.projectId === undefined
+    );
+    const merged = { ...prev };
+    if (inc.world !== undefined) merged.world = inc.world;
+    if (inc.projectId !== undefined) {
+      merged.projectId = inc.projectId;
+    } else if (switchingPlateWithoutProject) {
+      delete merged.projectId;
+    }
+    if (inc.plateId !== undefined) {
+      merged.plateId = inc.plateId;
+    } else if (switchingProject) {
+      delete merged.plateId;
+    }
+    if (inc.plateView !== undefined) merged.plateView = inc.plateView;
+    return merged;
+  }
+
   function effectiveTarget() {
     return desired ? desired.target : committed;
   }
@@ -116,11 +139,20 @@ export function createNavStore({ onTargetChanged = null } = {}) {
       abortLoads();
     }
     if (desired !== null) {
-      // Coalesce rapid taps A -> B -> C while A is still in flight
-      queued = { partial: { ...(partial || {}) }, opts: { ...opts } };
+      // Coalesce rapid taps A -> B -> C while A is still in flight, preserving projectId
+      // unless explicitly changed and dropping stale plateId when projectId changes.
+      const basePartial = queued ? queued.partial : desired.partial;
+      const mergedPartial = mergePartials(basePartial, partial || {});
+      const prevOpts = queued ? queued.opts : {};
+      const mergedOpts = {
+        ...prevOpts,
+        ...opts,
+        showUi: opts.showUi !== undefined ? Boolean(opts.showUi || prevOpts.showUi) : prevOpts.showUi,
+      };
+      queued = { partial: mergedPartial, opts: mergedOpts };
       desired = {
         ...desired,
-        partial: { ...(partial || {}) },
+        partial: mergedPartial,
         target: nextTarget,
         showUi: opts.showUi ?? desired.showUi,
         nonBlocking: opts.nonBlocking ?? desired.nonBlocking,
@@ -194,12 +226,14 @@ export function createNavStore({ onTargetChanged = null } = {}) {
     }
     if (queued !== null) {
       const next = queued;
+      const nextTarget = mergePartial(desired.target, next.partial);
       queued = null;
+      deferredServerState = null;
       inFlightToken += 1;
       desired = {
         token: inFlightToken,
         partial: next.partial,
-        target: mergePartial(committed, next.partial),
+        target: nextTarget,
         showUi: next.opts.showUi ?? true,
         nonBlocking: Boolean(next.opts.nonBlocking),
       };

@@ -1075,6 +1075,97 @@ def test_bambu_cli_arrange_rejects_closed_project_and_route_guards(tmp_path):
             os.environ["BAMBU_CLOUD_TOKEN"] = old_tk
 
 
+def test_printers_overview_cached_nonblocking_and_slice_timeout_ssot(tmp_path):
+    """Bug U1 + Guard 21a: /api/printers/overview uses get_status_cached (non-blocking),
+    select_printer survives wake AdapterError without HTTP 500, and start_background_slice uses 300.0s."""
+    import http.client
+    from unittest import mock
+    from workspace import print_pipeline, printers
+
+    model_3mf = _make_cube_3mf(tmp_path / "overview_test.3mf")
+    hub = ws_server.WorkspaceHub()
+    hub.open_file(model_3mf, world="print")
+
+    # Seed cached status for all configured printers and assert /api/printers/overview NEVER calls
+    # synchronous get_status() on the HTTP request thread.
+    cached_calls = []
+    orig_cached = hub.printer_mgr.get_status_cached
+
+    def _spy_cached(pr, *a, **kw):
+        cached_calls.append(pr["id"])
+        return {
+            "printer_id": pr["id"],
+            "connected": False,
+            "state": "OFFLINE",
+            "stage_label": "",
+            "progress": None,
+            "busy": False,
+            "drying": False,
+            "plug_state": "OFF",
+            "subtask_name": "",
+            "status_pending": False,
+            "status_refreshing": False,
+        }
+
+    def _forbid_sync_get_status(*a, **kw):
+        raise AssertionError("GET /api/printers/overview must use get_status_cached, not blocking get_status!")
+
+    ws_server.HUB = hub
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ws_server.Handler)
+    port = srv.server_address[1]
+    t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+    t_srv.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            with mock.patch.object(hub.printer_mgr, "get_status_cached", side_effect=_spy_cached), \
+                 mock.patch.object(hub.printer_mgr, "get_status", side_effect=_forbid_sync_get_status):
+                t0 = time.monotonic()
+                conn.request("GET", "/api/printers/overview")
+                resp = conn.getresponse()
+                elapsed = time.monotonic() - t0
+                body = json.loads(resp.read().decode("utf-8"))
+            assert resp.status == 200, f"Expected 200, got {resp.status}: {body}"
+            assert body.get("ok") is True
+            assert elapsed < 1.0, f"/api/printers/overview took too long: {elapsed:.2f}s"
+            assert len(cached_calls) == len(hub.printer_mgr.printers)
+
+            # POST /api/printers/<id>/select survives wake AdapterError cleanly (HTTP 200 + wake_error, never 500)
+            target_pr = hub.printer_mgr.printers[0]["id"]
+            with mock.patch.object(
+                hub.orchestrator, "wake_printer",
+                side_effect=printers.AdapterError("gateway unreachable"),
+            ):
+                conn.request(
+                    "POST",
+                    f"/api/printers/{target_pr}/select",
+                    body=json.dumps({"wake": True}),
+                    headers={"Content-Type": "application/json"},
+                )
+                sel_resp = conn.getresponse()
+                sel_body = json.loads(sel_resp.read().decode("utf-8"))
+            assert sel_resp.status == 200, f"Expected 200 on wake error, got {sel_resp.status}: {sel_body}"
+            assert sel_body.get("ok") is True
+            assert sel_body.get("selected_printer_id") == target_pr
+            assert "gateway unreachable" in (sel_body.get("wake_error") or "")
+            assert isinstance(sel_body.get("state"), dict)
+        finally:
+            conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Runtime check for Guard 21a: start_background_slice passes timeout_s == DEFAULT_SLICE_TIMEOUT_S (300.0)
+    captured_reqs = []
+    with mock.patch.object(
+        hub.orchestrator, "start_slice",
+        side_effect=lambda req, **kw: (captured_reqs.append(req), {"ok": True, "state": "queued", "queue": hub.orchestrator.get_slice_queue_state()})[1],
+    ):
+        hub.start_background_slice({"plate_id": hub.state["active_plate_id"]})
+    assert len(captured_reqs) == 1
+    assert captured_reqs[0]["timeout_s"] == print_pipeline.DEFAULT_SLICE_TIMEOUT_S == 300.0
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -1091,6 +1182,7 @@ if __name__ == "__main__":
         test_webkit_video_head_range_and_cache_headers,
         test_s3d_schema_version_and_interior_features_ssot,
         test_bambu_cli_arrange_rejects_closed_project_and_route_guards,
+        test_printers_overview_cached_nonblocking_and_slice_timeout_ssot,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

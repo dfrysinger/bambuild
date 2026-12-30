@@ -7,7 +7,7 @@ import { createPlateCanvasTools } from './plate_canvas_tools.js';
 
 export function createPlatesUI(ctx) {
   const {
-    $, getState, getEffectiveNav, onNavigate, getPrintMeta, getAsmMeta, printView, asmView, toast, openFilePicker,
+    $, getState, getEffectiveNav, isNavPending, onNavigate, getPrintMeta, getAsmMeta, printView, asmView, toast, openFilePicker,
     onStateUpdated, onRequestSlice, onDropPinFromMenu, onCloseDrawer,
     onBeforePlateEdit, onUpdateUndoRedoBtns,
     onClickPin, onDblClickPin, onDeletePin, onClickLintFinding, onShowViolation3D, onSwitchToModel, getActivePinId,
@@ -1948,7 +1948,7 @@ export function createPlatesUI(ctx) {
 
           // Project-level Explode slider: hidden until this project's Assembly is selected!
           g.asmExplodeBox.classList.toggle('hidden', !isAsmSelected);
-          if (isAsmSelected && document.activeElement !== g.asmExplodeInput) {
+          if (isAsmSelected && !(isNavPending && isNavPending()) && document.activeElement !== g.asmExplodeInput) {
             const pct = Math.round((Number(st.explode) || 0) * 100);
             g.asmExplodeInput.value = String(pct);
             g.asmExplodeVal.textContent = `${pct}%`;
@@ -2031,7 +2031,7 @@ export function createPlatesUI(ctx) {
 
     // Floating / Sticky Selected-Items Toolbar (mutually exclusive: Plates OR Parts, Print world only)
     if (bulkEl) {
-      const inPrint = st.world === 'print';
+      const inPrint = effNav.world === 'print';
       const partsActs = $('pbb-parts-acts');
       const platesActs = $('pbb-plates-acts');
       const lbl = bulkEl.querySelector('#plates-bulk-count');
