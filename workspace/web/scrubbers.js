@@ -1,5 +1,7 @@
 // Dual-Gear Precision Layer Progression Bar + Vertical Layer Rail Controller.
 
+import { computeHoldStepWaitMs } from './three/bead_geometry.js';
+
 // Adaptive precision scrub gears capped by the track's real pixels-per-step ratio!
 // Never creates a gear slower than `finePxPerStep`, and disables zoom gears completely when 1:1 is already fine enough.
 export function resolveScrubGear(maxSteps, trackPx, pullPx, { fineLabel = '1-Step', finePxPerStep = 10 } = {}) {
@@ -90,7 +92,8 @@ export function bindHoldRepeat(el, stepFn, opts = {}) {
     try { el.setPointerCapture(e.pointerId); } catch (_) {}
     Promise.resolve(stepFn({ tick: 0, elapsedMs: 0 })).then((res) => {
       if (!active || res === false) { stop(); return; }
-      timer = setTimeout(runTick, initialDelay);
+      const firstWait = Math.max(initialDelay, getInterval(0, 0));
+      timer = setTimeout(runTick, firstWait);
     }).catch(() => stop());
   });
 
@@ -760,24 +763,21 @@ export function createScrubbers(ctx) {
       setLayerProgression(activeLayerProg + dir * step, { trackNozzle: 'soft' });
     }, { passive: false });
 
-    const stepTimelineByHold = (dir, { tick, elapsedMs }) => {
+    const stepTimelineByHold = (dir) => {
       if (activeLayerSegMax <= 0) return false;
       if (dir < 0 && activeLayerProg <= 0) { flashProgTooltip(); return false; }
       if (dir > 0 && activeLayerProg >= activeLayerSegMax) { flashProgTooltip(); return false; }
-      let stride = 1;
-      if (tick > 0 && elapsedMs > 1100) {
-        const maxCruise = Math.max(4, Math.min(24, Math.round(activeLayerSegMax / 380)));
-        if (elapsedMs > 2800) stride = maxCruise;
-        else if (elapsedMs > 1900) stride = Math.min(maxCruise, 4);
-        else stride = 2;
-      }
-      const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir * stride));
-      setLayerProgression(next, { trackNozzle: 'soft', animateStep: tick === 0 });
+      const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir));
+      setLayerProgression(next, { trackNozzle: 'soft', animateStep: true });
       flashProgTooltip();
       return dir < 0 ? next > 0 : next < activeLayerSegMax;
     };
-    bindHoldRepeat($('btn-prog-prev'), (c) => stepTimelineByHold(-1, c), { initialDelay: 280, interval: 62 });
-    bindHoldRepeat($('btn-prog-next'), (c) => stepTimelineByHold(+1, c), { initialDelay: 280, interval: 62 });
+    const steadyHoldOpts = {
+      initialDelay: 280,
+      interval: () => computeHoldStepWaitMs(printView.getStepAnimRemainingMs?.() || 0),
+    };
+    bindHoldRepeat($('btn-prog-prev'), () => stepTimelineByHold(-1), steadyHoldOpts);
+    bindHoldRepeat($('btn-prog-next'), () => stepTimelineByHold(+1), steadyHoldOpts);
   }
 
   return {

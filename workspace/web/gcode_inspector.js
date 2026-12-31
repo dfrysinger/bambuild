@@ -2,6 +2,7 @@
 // chapter builder, raw-mode virtual scroller, live printer telemetry HUD, and step-play controller.
 
 import { escHtml, safeCssColor } from './shared/utils.js';
+import { computeHoldStepWaitMs } from './three/bead_geometry.js';
 
 export function featColorForName(featName, sliceHdr = null) {
   if (sliceHdr?.feat_names && sliceHdr?.feat_colors) {
@@ -1182,13 +1183,13 @@ export function createGcodeInspector(ctx) {
   function bindEvents() {
     $('btn-gcode-toggle').onclick = () => setOpen(!gcodeOpen);
     const gcodeHoldOpts = {
-      initialDelay: 300,
-      interval: (ms) => (gcodeMode === 'raw' ? (ms > 1400 ? 55 : 90) : (ms > 1500 ? 90 : 145)),
+      initialDelay: 280,
+      interval: () => computeHoldStepWaitMs(printView.getStepAnimRemainingMs?.() || 0),
     };
-    bindHoldRepeat($('btn-gcode-prev'), (c) => step(-1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-next'), (c) => step(+1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-mob-prev'), (c) => step(-1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-mob-next'), (c) => step(+1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-prev'), () => step(-1, { animateStep: true }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-next'), () => step(+1, { animateStep: true }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-mob-prev'), () => step(-1, { animateStep: true }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-mob-next'), () => step(+1, { animateStep: true }), gcodeHoldOpts);
     document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
       btn.onclick = () => {
         const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';

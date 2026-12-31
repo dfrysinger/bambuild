@@ -41,6 +41,18 @@ export function computeStepAnimDurationMs(distMm) {
   return Math.round(Math.max(150, Math.min(760, 120 + 78 * Math.sqrt(distMm))));
 }
 
+/** Single steady hold-to-step base cadence (ms); never accelerates the longer a button is held. */
+export const HOLD_STEP_INTERVAL_MS = 180;
+
+/**
+ * Compute wait time before the next held-arrow step: waits at least `baseMs` (single steady speed)
+ * and never cuts off an in-flight straight-run animation (finishes `animRemainingMs` + 20ms settle).
+ */
+export function computeHoldStepWaitMs(animRemainingMs, baseMs = HOLD_STEP_INTERVAL_MS) {
+  const rem = Number.isFinite(animRemainingMs) && animRemainingMs > 0 ? Math.ceil(animRemainingMs) + 20 : 0;
+  return Math.max(baseMs, rem);
+}
+
 /**
  * Sample a multi-segment cumulative arc-length polyline [0, l0, l0+l1, ...] at distance `dist`,
  * returning { segOffset, frac } for O(1)/O(log N) forward or reverse extrusion playback.

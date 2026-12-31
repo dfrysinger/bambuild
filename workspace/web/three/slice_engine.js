@@ -2191,6 +2191,16 @@ export const sliceEngineMethods = {
     }
   },
 
+  isStepAnimating() {
+    return Boolean(this._stepAnim);
+  },
+
+  getStepAnimRemainingMs() {
+    const a = this._stepAnim;
+    if (!a) return 0;
+    return Math.max(0, Math.ceil((a.t0 + a.dur) - performance.now()));
+  },
+
   cancelStepAnimation({ snapToEnd = false } = {}) {
     const a = this._stepAnim;
     this._stepAnim = null;

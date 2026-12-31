@@ -43,6 +43,8 @@ import {
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
   computeStepAnimDurationMs,
+  HOLD_STEP_INTERVAL_MS,
+  computeHoldStepWaitMs,
   samplePolylineProgress,
   evalRoundMiterLocal,
   makeBeadGeometry,
@@ -484,6 +486,8 @@ import {
     const sEnd = samplePolylineProgress(cum, 20, 20);
     assert.equal(sEnd.segOffset, 2);
     assert.equal(sEnd.frac, 1);
+    assert.equal(computeHoldStepWaitMs(0), HOLD_STEP_INTERVAL_MS, 'Steady hold pace must stay at constant HOLD_STEP_INTERVAL_MS on instant curve facets');
+    assert.equal(computeHoldStepWaitMs(420), 440, 'Held arrow must wait for in-flight straight-run animation + 20ms settle before next step');
   }
 
   // 3d. Pure math helpers sanity
@@ -3143,6 +3147,10 @@ import {
   assert.ok(seSrc.includes('attribute vec2 aMiterPartner;') && seSrc.includes('uniform float uSegLimit;'), 'topMat must gate miters against uSegLimit via aMiterPartner so partially printed beads stay solid-capped');
   assert.ok(seSrc.includes('uniform float uActiveSegIdx;') && seSrc.includes('uniform float uActiveSegFrac;'), 'topMat must support smooth GPU partial-extrusion animation via uActiveSegIdx/uActiveSegFrac');
   assert.ok(avSrc.includes('this._tickStepAnim?.(') && avSrc.includes('easeInOut: !!opts.onlyIfOutOfFrame'), 'AssemblyView must tick step animations and use smoothstep ease-in-out on nozzle reframes');
+  const scrubSrc = fs.readFileSync(path.join(webDir, 'scrubbers.js'), 'utf8');
+  const gcodeSrc = fs.readFileSync(path.join(webDir, 'gcode_inspector.js'), 'utf8');
+  assert.ok(!scrubSrc.includes('maxCruise') && scrubSrc.includes('computeHoldStepWaitMs('), 'scrubbers.js must use single steady hold pace with full step animations (no accelerating stride)');
+  assert.ok(!gcodeSrc.includes('ms > 1400') && gcodeSrc.includes('computeHoldStepWaitMs('), 'gcode_inspector.js must use single steady hold pace with full step animations (no accelerating interval)');
   const stylesSrc = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
   assert.ok(stylesSrc.includes('.pd-issue-txt > span {') && !stylesSrc.includes('.pd-issue-txt span {'), 'styles.css must scope .pd-issue-txt > span to direct children so inline .pd-cluster-cnt badges do not stretch full-width');
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
