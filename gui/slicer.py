@@ -445,11 +445,16 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     m = _load_bambu_preset_chain(sys_dir, "machine", mach_name)
     p = _load_bambu_preset_chain(sys_dir, "process", proc_name)
     f = _load_bambu_preset_chain(sys_dir, "filament", fil_name)
+    fev = f.get("filament_extruder_variant")
+    variants = [str(v) for v in fev] if (isinstance(fev, list) and fev) else ["Direct Drive Standard"]
+    k_var = len(variants)
+    total_var = n_slots * k_var
+
     cfg = {}
     cfg.update(m)
     cfg.update(p)
     for k, v in f.items():
-        if isinstance(v, list) and len(v) == 1:
+        if isinstance(v, list) and not k.startswith("filament_dev_") and (len(v) == 1 or (k_var > 1 and len(v) == k_var)):
             cfg[k] = v * n_slots
         else:
             cfg[k] = v
@@ -459,9 +464,9 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     n_ext = len(m.get("nozzle_diameter") or ["0.4"]) if isinstance(m.get("nozzle_diameter"), list) else 1
     cfg["nozzle_volume_type"] = list(m.get("default_nozzle_volume_type") or (["Standard"] * max(1, n_ext)))
     cfg["filament_settings_id"] = [fil_name] * n_slots
-    cfg.setdefault("filament_self_index", [str(i + 1) for i in range(n_slots)])
+    cfg["filament_self_index"] = [str(i + 1) for i in range(n_slots) for _ in range(k_var)]
+    cfg["filament_extruder_variant"] = variants * n_slots
     cfg.setdefault("filament_extruder_id", ["1"] * n_slots)
-    cfg.setdefault("filament_extruder_variant", ["Direct Drive Standard"] * n_slots)
     cfg.setdefault("filament_ids", ["GFL99"] * n_slots)
     if raw_cols:
         cfg["filament_colour"] = list(raw_cols)
@@ -483,8 +488,14 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
     for ok_k, ok_v in (orig_cfg or {}).items():
         if ok_k in _keep_skip or ok_v is None:
             continue
-        if isinstance(ok_v, list) and len(ok_v) == 1 and n_slots > 1 and isinstance(cfg.get(ok_k), list) and len(cfg[ok_k]) == n_slots:
-            cfg[ok_k] = ok_v * n_slots
+        if (
+            isinstance(ok_v, list)
+            and len(ok_v) == 1
+            and isinstance(cfg.get(ok_k), list)
+            and len(cfg[ok_k]) in (n_slots, total_var)
+            and len(cfg[ok_k]) > 1
+        ):
+            cfg[ok_k] = ok_v * len(cfg[ok_k])
         else:
             cfg[ok_k] = ok_v
     if orig_cfg.get("curr_bed_type"):

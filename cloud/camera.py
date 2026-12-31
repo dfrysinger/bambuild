@@ -429,7 +429,7 @@ def _source_from_url(url, explicit_type=None, headers=None, cam="liveview"):
     return {"type": "http_mjpeg", "url": clean, "headers": headers or {}, "cam": cam}
 
 
-def resolve_camera_source(printer, cam=None):
+def resolve_camera_source(printer, cam=None, printer_num=None):
     """Resolve a printer config dict + camera angle into a unified source descriptor.
 
     Priority:
@@ -437,7 +437,7 @@ def resolve_camera_source(printer, cam=None):
       2. Gateway HTTP proxy (`printer["gateway_url"]`)
       3. Direct Bambu LAN (`printer["ip"]` / `printer["lan_ip"]`) using model protocol (:6000 vs :322)
     Returns dict with `type` in {'gateway', 'bambu_tls_jpeg', 'bambu_rtsps', 'rtsp', 'http_mjpeg', 'http_snapshot'}
-    or None if no camera source is configured.
+    or None if no camera source is configured (or if a non-default gateway printer is missing explicit `printer_num`).
     """
     if not isinstance(printer, dict):
         return None
@@ -486,14 +486,27 @@ def resolve_camera_source(printer, cam=None):
     # 2. Gateway HTTP snapshot + MJPEG stream
     gw = str(printer.get("gateway_url") or "").rstrip("/")
     if gw:
-        pnum = int(printer.get("printer_num") or 1)
-        q = ("?cam=" + urllib.parse.quote(cam_id, safe="")) if cam_id != "liveview" else ""
-        return {
-            "type": "gateway",
-            "snapshot_url": "%s/api/v1/printers/%d/camera/snapshot%s" % (gw, pnum, q),
-            "stream_url": "%s/api/v1/printers/%d/camera/stream%s" % (gw, pnum, q),
-            "cam": cam_id,
-        }
+        raw_pnum = printer_num if printer_num is not None else printer.get("printer_num")
+        pnum = None
+        if raw_pnum is not None and not isinstance(raw_pnum, bool):
+            try:
+                cand = int(raw_pnum)
+            except (TypeError, ValueError):
+                cand = 0
+            if cand >= 1:
+                pnum = cand
+        elif raw_pnum is None:
+            pid = str(printer.get("id") or "").strip()
+            if not pid or pid == "p1s-default":
+                pnum = 1
+        if pnum is not None:
+            q = ("?cam=" + urllib.parse.quote(cam_id, safe="")) if cam_id != "liveview" else ""
+            return {
+                "type": "gateway",
+                "snapshot_url": "%s/api/v1/printers/%d/camera/snapshot%s" % (gw, pnum, q),
+                "stream_url": "%s/api/v1/printers/%d/camera/stream%s" % (gw, pnum, q),
+                "cam": cam_id,
+            }
 
     # 3. Direct Bambu LAN (:6000 or RTSPS :322) when IP is configured without a gateway
     lan_ip = str(printer.get("ip") or printer.get("lan_ip") or "").strip()

@@ -246,6 +246,55 @@ def default_printer_config():
     }
 
 
+def resolve_gateway_printer_num(printer, all_printers=None):
+    """Resolve gateway printer_num, failing closed when a non-default printer omits it on a shared gateway.
+
+    - Explicit positive integer `printer_num` -> return `int(printer_num)`.
+    - Missing/None `printer_num` on `p1s-default` OR when this printer is the sole configured
+      printer using that `gateway_url` -> allow legacy fallback `1`.
+    - Otherwise -> fail closed with `AdapterError`.
+    """
+    if not isinstance(printer, dict):
+        raise AdapterError("invalid printer config for gateway request")
+    raw_num = printer.get("printer_num")
+    if isinstance(raw_num, bool):
+        raise AdapterError("gateway printer %r has invalid printer_num %r" % (printer.get("id"), raw_num))
+    if raw_num is not None:
+        try:
+            num = int(raw_num)
+        except (TypeError, ValueError):
+            raise AdapterError("gateway printer %r has invalid printer_num %r" % (printer.get("id"), raw_num))
+        if num >= 1:
+            return num
+        raise AdapterError("gateway printer %r has invalid printer_num %r" % (printer.get("id"), raw_num))
+
+    pid = str(printer.get("id") or "").strip()
+    if pid == "p1s-default":
+        return 1
+
+    gw = str(printer.get("gateway_url") or "").strip().rstrip("/")
+    if gw and all_printers is not None:
+        other_peers = [
+            p for p in all_printers
+            if isinstance(p, dict)
+            and str(p.get("gateway_url") or "").strip().rstrip("/") == gw
+            and p is not printer
+            and (not pid or str(p.get("id") or "").strip() != pid)
+        ]
+        if not other_peers:
+            return 1
+        raise AdapterError(
+            "gateway printer %r is missing explicit printer_num on shared gateway" % printer.get("id")
+        )
+    if not pid:
+        return 1
+    if all_printers is None:
+        raise AdapterError(
+            "gateway printer %r is missing explicit printer_num on shared gateway" % printer.get("id")
+        )
+    return 1
+
+
 def load_printers(config_path=None):
     """Load and validate 0..N printer configurations.
 
@@ -1481,22 +1530,32 @@ class PrinterManager:
             pass
         return []
 
+    def resolve_gateway_printer_num(self, printer):
+        """Resolve gateway printer_num against the active fleet, failing closed on shared gateways."""
+        with self._config_lock:
+            fleet = list(self.printers)
+        return resolve_gateway_printer_num(printer, all_printers=fleet)
+
     def get_status(self, printer, include_plug=True, overrides=None):
         """Fetch live printer status + AMS trays (falling back to cached AMS when offline)."""
-        pnum = int(printer.get("printer_num") or 1)
         live = None
         gateway_error = None
         if printer.get("gateway_url"):
             try:
-                code, data = self.http.request_json(
-                    "GET", "%s/api/v1/printers/%d/status" % (printer["gateway_url"], pnum), timeout=6.0
-                )
-                if 200 <= code < 300 and isinstance(data, dict):
-                    live = data
-                else:
-                    gateway_error = "HTTP %s" % code
+                pnum = self.resolve_gateway_printer_num(printer)
             except AdapterError as e:
-                gateway_error = str(e)
+                gateway_error = "missing printer_num on shared gateway" if "missing explicit printer_num" in str(e) else str(e)
+            else:
+                try:
+                    code, data = self.http.request_json(
+                        "GET", "%s/api/v1/printers/%d/status" % (printer["gateway_url"], pnum), timeout=6.0
+                    )
+                    if 200 <= code < 300 and isinstance(data, dict):
+                        live = data
+                    else:
+                        gateway_error = "HTTP %s" % code
+                except AdapterError as e:
+                    gateway_error = str(e)
         elif self._is_direct_lan(printer):
             try:
                 live = self._get_lan_client(printer).get_status()
@@ -1861,7 +1920,7 @@ class PrinterManager:
                     raise AdapterError("print %s failed: %s" % (act, e))
         gw_url = str((printer or {}).get("gateway_url") or "").strip().rstrip("/")
         if gw_url:
-            pnum = int(printer.get("printer_num") or 1)
+            pnum = self.resolve_gateway_printer_num(printer)
             code, data = self.http.request_json(
                 "POST", "%s/api/v1/printers/%d/print/%s" % (gw_url, pnum, act), body={}, timeout=30.0
             )
@@ -1896,7 +1955,7 @@ class PrinterManager:
                 raise AdapterError("set_light failed: %s" % e)
         if not printer.get("gateway_url"):
             raise AdapterError("set_light requires direct LAN, Bambu Cloud MQTT, or gateway connection")
-        pnum = int(printer.get("printer_num") or 1)
+        pnum = self.resolve_gateway_printer_num(printer)
         code, data = self.http.request_json(
             "POST", "%s/api/v1/printers/%d/light" % (printer["gateway_url"], pnum), body={"on": bool(on)}, timeout=20.0
         )
@@ -1948,7 +2007,7 @@ class PrinterManager:
                 raise AdapterError("set_nozzle_temp(%d) failed: %s" % (t, e))
         if not printer.get("gateway_url"):
             raise AdapterError("set_nozzle_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
-        pnum = int(printer.get("printer_num") or 1)
+        pnum = self.resolve_gateway_printer_num(printer)
         body = {"target": t}
         if noz_key is not None:
             body["nozzle"] = noz_key
@@ -1981,7 +2040,7 @@ class PrinterManager:
                 raise AdapterError("set_chamber_temp(%d) failed: %s" % (t, e))
         if not printer.get("gateway_url"):
             raise AdapterError("set_chamber_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
-        pnum = int(printer.get("printer_num") or 1)
+        pnum = self.resolve_gateway_printer_num(printer)
         code, data = self.http.request_json(
             "POST",
             "%s/api/v1/printers/%d/temperature/chamber" % (printer["gateway_url"], pnum),
@@ -2045,7 +2104,7 @@ class PrinterManager:
             except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_fan(%s) failed: %s" % (key, e))
         if printer.get("gateway_url"):
-            pnum = int(printer.get("printer_num") or 1)
+            pnum = self.resolve_gateway_printer_num(printer)
             fan_map = {"part": 1, "aux": 2, "chamber": 3}
             pwm = max(0, min(255, int(round(val / 100.0 * 255.0))))
             code, data = self.http.request_json(
@@ -2282,7 +2341,14 @@ class PrinterManager:
         """Resolve unified camera source descriptor (gateway, Bambu LAN :6000/:322, cloud-discovered LAN, external RTSP/HTTP)."""
         cid = sanitize_camera_id(cam) or "liveview"
         eff = printer
-        if isinstance(printer, dict) and not printer.get("gateway_url") and not (printer.get("ip") or printer.get("lan_ip")):
+        resolved_pnum = None
+        if isinstance(printer, dict) and printer.get("gateway_url"):
+            try:
+                resolved_pnum = self.resolve_gateway_printer_num(printer)
+            except AdapterError:
+                eff = dict(printer)
+                eff["gateway_url"] = ""
+        elif isinstance(printer, dict) and not printer.get("gateway_url") and not (printer.get("ip") or printer.get("lan_ip")):
             if self._is_cloud_printer(printer):
                 serial = str(printer.get("serial") or "").strip()
                 with self._cloud_hub_lock:
@@ -2295,7 +2361,7 @@ class PrinterManager:
                     eff["ip"] = lan_ip
                     if code:
                         eff["access_code"] = code
-        return cloud_camera.resolve_camera_source(eff, cam=cid)
+        return cloud_camera.resolve_camera_source(eff, cam=cid, printer_num=resolved_pnum)
 
     def camera_stream_url(self, printer, cam=None):
         """Return direct HTTP(S) proxyable MJPEG stream URL when available (gateway or unauthenticated HTTP MJPEG)."""
@@ -2397,7 +2463,7 @@ class PrinterManager:
                 raise AdapterError("set_bed_temp(%d) failed: %s" % (t, e))
         if not printer.get("gateway_url"):
             raise AdapterError("set_bed_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
-        pnum = int(printer.get("printer_num") or 1)
+        pnum = self.resolve_gateway_printer_num(printer)
         code, data = self.http.request_json(
             "POST",
             "%s/api/v1/printers/%d/temperature/bed" % (printer["gateway_url"], pnum),

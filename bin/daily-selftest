@@ -112,10 +112,10 @@ def ha_call(service_path, payload, ha_url=HA_URL, creds_path=HA_CREDS):
         return False, str(e)[:200]
 
 
-def run_cmd(argv, timeout=180):
+def run_cmd(argv, timeout=180, env=None):
     t0 = time.time()
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
         return {
             "ok": p.returncode == 0,
             "exit_code": p.returncode,
@@ -221,10 +221,33 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
             failures.append(rec)
         log("%-26s %s  %s" % (name, "PASS" if ok else "FAIL", detail))
 
-    # --- Layer 1: zero-GUI offline tests & service health ---
-    r_tests = run_cmd([py, os.path.join(REPO, "bin/run-tests")], timeout=300)
+    # --- Layer 1: zero-GUI offline tests, cloud multi-model E2E, host CLI slice matrix & service health ---
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = REPO + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
+    offline_env = dict(base_env)
+    offline_env["BAM_SKIP_LIVE_CLI"] = "1"
+    live_cli_env = dict(base_env)
+    live_cli_env.pop("BAM_SKIP_LIVE_CLI", None)
+
+    r_tests = run_cmd([py, os.path.join(REPO, "bin/run-tests")], timeout=300, env=offline_env)
     record("offline_tests", r_tests["ok"],
            "%.1fs" % r_tests["seconds"] if r_tests["ok"] else (r_tests["stderr"] or r_tests["stdout"]).strip()[-240:])
+
+    r_cloud_e2e = run_cmd(
+        [py, os.path.join(REPO, "tests/test_cloud_multi_model_e2e.py")],
+        timeout=180,
+        env=offline_env,
+    )
+    record("cloud_multi_model_e2e", r_cloud_e2e["ok"],
+           "%.1fs" % r_cloud_e2e["seconds"] if r_cloud_e2e["ok"] else (r_cloud_e2e["stderr"] or r_cloud_e2e["stdout"]).strip()[-240:])
+
+    r_cli_slice = run_cmd(
+        [py, os.path.join(REPO, "tests/test_filament_profiles.py")],
+        timeout=180,
+        env=live_cli_env,
+    )
+    record("bambu_cli_slice_matrix", r_cli_slice["ok"],
+           "%.1fs" % r_cli_slice["seconds"] if r_cli_slice["ok"] else (r_cli_slice["stderr"] or r_cli_slice["stdout"]).strip()[-240:])
 
     code, bsg = http_json(BSGUI + "/health")
     record("bsgui_health", code == 200 and bsg.get("ok") is True,

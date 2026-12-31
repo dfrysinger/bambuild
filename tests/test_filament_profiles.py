@@ -211,6 +211,38 @@ class TestFilamentProfiles(unittest.TestCase):
             "CLI --load-filaments nozzle temp 237C did not appear in sliced G-code!"
         )
 
+    def test_cli_multi_model_slice_matrix_smoke(self):
+        """Real BambuStudio CLI smoke matrix across 6 distinct model/bed/nozzle/rack families."""
+        if os.environ.get("BAM_SKIP_LIVE_CLI") == "1":
+            self.skipTest("BAM_SKIP_LIVE_CLI=1 set; skipping host BambuStudio CLI multi-model matrix")
+        if not os.path.isfile(slicer.BINARY):
+            self.skipTest("BambuStudio CLI binary not installed on this host")
+        if not slicer._bambu_system_profile_dir():
+            self.skipTest("BambuStudio system profile directory not found")
+        from workspace import plate_ops
+
+        # Place 20x20x4 mm box centered at (90, 90): safely inside A1_MINI (180x180) and clear of all keep-out zones
+        raw_src = os.path.join(self.td.name, "matrix_box.3mf")
+        v = [(80, 80, 0), (100, 80, 0), (100, 100, 0), (80, 100, 0),
+             (80, 80, 4), (100, 80, 4), (100, 100, 4), (80, 100, 4)]
+        t = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+             (2, 3, 7), (2, 7, 6), (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5)]
+        assembly.write_assembly_3mf([{"name": "MatrixCube", "vertices": v, "triangles": t, "color_hex": "#E86A24"}], raw_src)
+        sess = plate_ops.PlateWorkingSession(raw_src, work_root=os.path.join(self.td.name, "w_matrix"))
+        sess.transform_parts(1, [{"object_id": "1001", "x_mm": 90.0, "y_mm": 90.0}])
+
+        models = ("A1_MINI", "P1S", "X1C", "P3C", "H2D", "H3C")
+        for model in models:
+            with self.subTest(printer_model=model):
+                out_3mf = os.path.join(self.td.name, "out_%s.gcode.3mf" % model.lower())
+                res = slicer.slice_file(sess.working_path, plate=1, out_path=out_3mf, printer_model=model)
+                self.assertTrue(os.path.isfile(res["file"]), "missing sliced output for %s" % model)
+                self.assertGreater(res.get("layers") or 0, 0, "expected positive layer count for %s" % model)
+                with zipfile.ZipFile(res["file"], "r") as z:
+                    self.assertIn("Metadata/plate_1.gcode", z.namelist(), "missing plate_1.gcode for %s" % model)
+                    gc = z.read("Metadata/plate_1.gcode").decode("utf-8", "replace")
+                self.assertTrue(gc.strip(), "empty plate_1.gcode for %s" % model)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

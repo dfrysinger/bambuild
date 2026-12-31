@@ -151,6 +151,82 @@ def test_load_printers_non_default_gateway_entry_never_inherits_default_smart_pl
     assert printers.PrinterManager.has_smart_plug(loaded["p2"]) is True
 
 
+def test_shared_gateway_missing_printer_num_fails_closed(tmp_path):
+    """Non-default printer sharing a gateway_url without printer_num fails closed; sole or explicit printer_num works."""
+    from cloud import camera
+
+    cfg = tmp_path / "printers.json"
+    cfg.write_text(json.dumps({"printers": [
+        {"id": "p1s-default", "name": "P1S", "model": "P1S", "gateway_url": "http://127.0.0.1:8010"},
+        {"id": "h2d", "name": "H2D", "model": "H2D", "gateway_url": "http://127.0.0.1:8010"},
+        {"id": "x1c", "name": "X1C", "model": "X1C", "gateway_url": "http://127.0.0.1:8010", "printer_num": 2},
+    ]}), encoding="utf-8")
+    loaded = printers.load_printers(str(cfg))
+    by_id = {p["id"]: p for p in loaded}
+    assert by_id["h2d"]["printer_num"] is None
+    assert by_id["x1c"]["printer_num"] == 2
+
+    http = _RecordingHttpClient(status_by_pnum={
+        1: {"connected": True, "state": "IDLE", "temperatures": {"nozzle": 25.0, "bed": 25.0}},
+        2: {"connected": True, "state": "RUNNING", "temperatures": {"nozzle": 215.0, "bed": 60.0}},
+    })
+    pm = printers.PrinterManager(printers=loaded, ams_cache_path=str(tmp_path / "ams.json"), http_client=http)
+
+    # (a) Non-default shared-gateway printer missing printer_num fails closed on get_status() without touching /printers/1/
+    st_h2d = pm.get_status(by_id["h2d"], include_plug=False)
+    assert st_h2d["connected"] is False
+    assert st_h2d["gateway_error"] == "missing printer_num on shared gateway"
+    assert http.calls == [], f"unexpected gateway HTTP calls for missing printer_num: {http.calls}"
+
+    # Controls raise AdapterError without hitting /printers/1/...
+    for fn in (
+        lambda: pm.control_print(by_id["h2d"], "pause"),
+        lambda: pm.set_light(by_id["h2d"], True),
+        lambda: pm.set_nozzle_temp(by_id["h2d"], 210),
+        lambda: pm.set_bed_temp(by_id["h2d"], 60),
+        lambda: pm.set_chamber_temp(by_id["h2d"], 50),
+        lambda: pm.set_fan(by_id["h2d"], "part", 50),
+    ):
+        try:
+            fn()
+            raise AssertionError("expected AdapterError on shared gateway missing printer_num")
+        except printers.AdapterError as exc:
+            assert "printer_num" in str(exc)
+    assert http.calls == [], f"controls must not hit /printers/1/ when printer_num is missing: {http.calls}"
+
+    # Camera resolution fails closed for shared-gateway missing printer_num (both via PrinterManager and cloud.camera)
+    assert pm.resolve_camera_source(by_id["h2d"]) is None
+    assert pm.camera_stream_url(by_id["h2d"]) is None
+    assert camera.resolve_camera_source(by_id["h2d"]) is None
+    # Explicit printer_num=2 and p1s-default continue to resolve gateway camera URLs cleanly
+    assert pm.camera_stream_url(by_id["x1c"]) == "http://127.0.0.1:8010/api/v1/printers/2/camera/stream"
+    assert pm.camera_stream_url(by_id["p1s-default"]) == "http://127.0.0.1:8010/api/v1/printers/1/camera/stream"
+    assert camera.resolve_camera_source({"gateway_url": "http://127.0.0.1:8010"})["stream_url"].endswith("/printers/1/camera/stream")
+
+    # (b) Explicit printer_num=2 works cleanly on shared gateway
+    st_x1c = pm.get_status(by_id["x1c"], include_plug=False)
+    assert st_x1c["connected"] is True and st_x1c["state"] == "RUNNING"
+    pm.control_print(by_id["x1c"], "pause")
+    pm.set_light(by_id["x1c"], True)
+    assert any("/printers/2/status" in u for _, u, _ in http.calls)
+    assert any("/printers/2/print/pause" in u for _, u, _ in http.calls)
+    assert any("/printers/2/light" in u for _, u, _ in http.calls)
+    assert not any("/printers/1/" in u for _, u, _ in http.calls)
+
+    # (c) Sole single-printer gateway (no peers sharing gateway_url) allows legacy fallback to printer_num=1
+    http_solo = _RecordingHttpClient(status_by_pnum={
+        1: {"connected": True, "state": "IDLE", "temperatures": {"nozzle": 28.0, "bed": 24.0}},
+    })
+    solo_cfg = [{"id": "solo-h2d", "name": "Solo H2D", "model": "H2D", "gateway_url": "http://127.0.0.1:8020", "printer_num": None}]
+    pm_solo = printers.PrinterManager(printers=solo_cfg, ams_cache_path=str(tmp_path / "ams_solo.json"), http_client=http_solo)
+    st_solo = pm_solo.get_status(solo_cfg[0], include_plug=False)
+    assert st_solo["connected"] is True and st_solo["gateway_error"] is None
+    assert pm_solo.camera_stream_url(solo_cfg[0]) == "http://127.0.0.1:8020/api/v1/printers/1/camera/stream"
+    pm_solo.set_light(solo_cfg[0], True)
+    assert any("/printers/1/status" in u for _, u, _ in http_solo.calls)
+    assert any("/printers/1/light" in u for _, u, _ in http_solo.calls)
+
+
 def test_studio_capability_matrix_and_multicam_urls():
     """Verify full Bambu Studio capability matrix flags and multi-camera URL generation."""
     p1s = printers.printer_capabilities_for_model("P1S")
