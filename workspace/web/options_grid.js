@@ -125,24 +125,11 @@ export function renderAutoPowerOptionPanel({
  * directly in a full-width row immediately below that tile's row.
  */
 export function renderOptionsGridHtml({ items = [], openKey = null, animateKey = null, cols = 2, gridId = '' } = {}) {
+  const step = Math.max(1, Number(cols) || 2);
   const rows = [];
-  let curRow = [];
-  for (const it of items) {
-    if (it.fullWidth) {
-      if (curRow.length) {
-        rows.push(curRow);
-        curRow = [];
-      }
-      rows.push([it]);
-    } else {
-      curRow.push(it);
-      if (curRow.length >= cols) {
-        rows.push(curRow);
-        curRow = [];
-      }
-    }
+  for (let i = 0; i < items.length; i += step) {
+    rows.push(items.slice(i, i + step));
   }
-  if (curRow.length) rows.push(curRow);
   const gridAttr = gridId ? ` data-og-grid="${esc(gridId)}"` : '';
   return `
     <div class="og-grid"${gridAttr} style="--og-cols:${cols}">
@@ -153,17 +140,17 @@ export function renderOptionsGridHtml({ items = [], openKey = null, animateKey =
           ${row.map((it) => {
             const isOpen = !it.static && it.key === openKey;
             const liveAttr = it.liveKey ? ` data-db-live="${esc(it.liveKey)}"` : '';
-            const fwCls = it.fullWidth ? 'full-width' : '';
+            const accentCls = it.accentClass ? ` ${esc(it.accentClass)}` : '';
             if (it.static) {
               return `
-                <div class="og-tile static ${fwCls} ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}${it.titleAttr ? ` title="${esc(it.titleAttr)}"` : ''}>
+                <div class="og-tile static${accentCls}"${it.id ? ` id="${esc(it.id)}"` : ''}${it.titleAttr ? ` title="${esc(it.titleAttr)}"` : ''}>
                   <strong><span>${esc(it.title)}</span></strong>
                   <span${liveAttr}>${esc(it.summary)}</span>
                 </div>
               `;
             }
             return `
-              <button type="button" class="og-tile ${fwCls} ${it.accentClass || ''} ${isOpen ? 'open' : ''}"${it.id ? ` id="${esc(it.id)}"` : ''} data-og-key="${esc(it.key)}"${it.disabled ? ' disabled' : ''}>
+              <button type="button" class="og-tile${accentCls}${isOpen ? ' open' : ''}"${it.id ? ` id="${esc(it.id)}"` : ''} data-og-key="${esc(it.key)}"${it.disabled ? ' disabled' : ''}>
                 <strong><span>${esc(it.title)}</span> ${chevronHtml(isOpen)}</strong>
                 <span${liveAttr}>${esc(it.summary)}</span>
               </button>

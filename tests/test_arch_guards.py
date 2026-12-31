@@ -811,6 +811,37 @@ class ArchGuardsTest(unittest.TestCase):
             f"Frontend JS exclude_mm empty-array fallback bug found in: {js_excl_bugs}",
         )
 
+        # 6d. PRINTER_MODEL_CAPABILITIES schema uniformity (explicit bool chamber_sensor & enclosed)
+        #     and PRINTER_MODEL_ASSETS parity in workspace/web/shared/printer_ui_helpers.js
+        for mkey, spec in printer_specs.PRINTER_MODEL_CAPABILITIES.items():
+            for req_bool in ("chamber_sensor", "enclosed"):
+                self.assertIn(
+                    req_bool,
+                    spec,
+                    f"PRINTER_MODEL_CAPABILITIES[{mkey!r}] must explicitly declare {req_bool!r}",
+                )
+                self.assertIsInstance(
+                    spec[req_bool],
+                    bool,
+                    f"PRINTER_MODEL_CAPABILITIES[{mkey!r}][{req_bool!r}] must be bool, got {type(spec[req_bool]).__name__}",
+                )
+
+        helpers_path = os.path.join(WEB_DIR, "shared", "printer_ui_helpers.js")
+        with open(helpers_path, "r", encoding="utf-8") as fh:
+            helpers_clean = _strip_js_comments(fh.read())
+        assets_m = re.search(r"\bconst\s+PRINTER_MODEL_ASSETS\s*=\s*\{([\s\S]*?)\};", helpers_clean)
+        self.assertIsNotNone(
+            assets_m,
+            "PRINTER_MODEL_ASSETS map not found in workspace/web/shared/printer_ui_helpers.js",
+        )
+        asset_keys = set(re.findall(r"""(?:^|[,\s])['"]?([A-Z0-9_]+)['"]?\s*:\s*['"][^'"]+['"]""", assets_m.group(1)))
+        missing_assets = sorted(set(printer_specs.PRINTER_MODEL_CAPABILITIES.keys()) - asset_keys)
+        self.assertEqual(
+            missing_assets,
+            [],
+            f"Canonical model key(s) missing from PRINTER_MODEL_ASSETS in workspace/web/shared/printer_ui_helpers.js: {missing_assets}",
+        )
+
     # ==================== GUARD 7: MCP / CLI / HTTP CONTRACT & TOKEN BUDGET ====================
 
     def test_guard7_mcp_cli_http_contract_and_token_budget(self):
@@ -1526,14 +1557,37 @@ class ArchGuardsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 slicer_engines.upsert_slicer_engine(bad_spec)
 
-        # 14d. validate_host_path blocks ~/.bambuild/printers.json and ~/.config/bambuild/printer on read
+        # 14d. validate_host_path blocks ~/.bambuild/{printers,ha-creds}.json, ~/.config/{bambuild/printer,bambu-printer/ha-creds.json},
+        #      and env-overridden BAM_HA_CREDS & BAM_SENSORS_CONFIG files placed directly under $HOME
         home = os.path.expanduser("~")
         for cred_p in (
             os.path.join(home, ".bambuild", "printers.json"),
             os.path.join(home, ".config", "bambuild", "printer"),
+            os.path.join(home, ".bambuild", "ha-creds.json"),
+            os.path.join(home, ".config", "bambu-printer", "ha-creds.json"),
         ):
             with self.assertRaises(http_routes.HostPathDeniedError):
                 http_routes.validate_host_path(cred_p, purpose="read")
+
+        for env_key, fname in (
+            ("BAM_HA_CREDS", "bam_guard14_custom_ha_creds.json"),
+            ("BAM_SENSORS_CONFIG", "bam_guard14_custom_sensors.json"),
+        ):
+            custom_p = os.path.join(home, fname)
+            old_val = os.environ.get(env_key)
+            os.environ[env_key] = custom_p
+            try:
+                for purpose in ("read", "write"):
+                    with self.assertRaises(
+                        http_routes.HostPathDeniedError,
+                        msg=f"validate_host_path({purpose!r}) must reject env-overridden {env_key} under $HOME",
+                    ):
+                        http_routes.validate_host_path(custom_p, purpose=purpose)
+            finally:
+                if old_val is None:
+                    os.environ.pop(env_key, None)
+                else:
+                    os.environ[env_key] = old_val
 
         # 14e. add_printer rejects file:// bsgui_url and ignores shared_fs=True on non-loopback URLs
         with tempfile.TemporaryDirectory(prefix="bam_guard14_") as td:
@@ -1962,6 +2016,45 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(server_lock_io_hits),
         )
 
+        # 17d. Frontend BUSY_STATES SSOT: forbid inline ['RUNNING', 'PREPARE', ...] arrays outside
+        #      workspace/web/shared/printer_ui_helpers.js, and verify JS BUSY_STATES matches printer_specs.BUSY_STATES
+        inline_busy_re = re.compile(
+            r"\[[^\[\];]*['\"]RUNNING['\"][^\[\];]*['\"](?:PREPARE|PAUSE|PAUSED|SLICING)['\"][^\[\];]*\]"
+            r"|\[[^\[\];]*['\"](?:PREPARE|PAUSE|PAUSED|SLICING)['\"][^\[\];]*['\"]RUNNING['\"][^\[\];]*\]"
+        )
+        # Self-check so Guard 17d can never silently go blind
+        self.assertIsNotNone(inline_busy_re.search("const b = ['RUNNING', 'PREPARE', 'PAUSE'];"))
+        self.assertIsNone(inline_busy_re.search("const p = ['PAUSE', 'PAUSED'];"))
+
+        helpers_rel = "workspace/web/shared/printer_ui_helpers.js"
+        with open(os.path.join(REPO_ROOT, helpers_rel), "r", encoding="utf-8") as fh:
+            helpers_src = _strip_js_comments(fh.read())
+        busy_m = re.search(r"\bexport\s+const\s+BUSY_STATES\s*=\s*Object\.freeze\(\s*\[([^\]]+)\]\s*\)", helpers_src)
+        self.assertIsNotNone(busy_m, f"{helpers_rel} must export frozen BUSY_STATES array")
+        js_busy_states = set(re.findall(r"""['"]([A-Z_]+)['"]""", busy_m.group(1)))
+        self.assertEqual(
+            js_busy_states,
+            set(printer_specs.BUSY_STATES),
+            f"Frontend BUSY_STATES {sorted(js_busy_states)} must match bambu_core.printer_specs.BUSY_STATES {sorted(printer_specs.BUSY_STATES)}",
+        )
+
+        inline_busy_hits = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            if rel == helpers_rel:
+                continue
+            with open(fpath, "r", encoding="utf-8") as fh:
+                clean = _strip_js_comments(fh.read())
+            for m in inline_busy_re.finditer(clean):
+                lineno = clean[: m.start()].count("\n") + 1
+                inline_busy_hits.append(f"{rel}:{lineno}: {m.group(0).strip()}")
+        self.assertEqual(
+            inline_busy_hits,
+            [],
+            "Inline busy-state arrays forbidden outside workspace/web/shared/printer_ui_helpers.js (import BUSY_STATES / isPrinterBusyState):\n"
+            + "\n".join(inline_busy_hits),
+        )
+
     def test_guard_no_ghost_assembly_slots(self):
         """AC-1 / AC-2 ratchet: _explicit_assembly_file and loaded_assembly must never reappear in workspace/."""
         ws_dir = os.path.join(REPO_ROOT, "workspace")
@@ -2345,6 +2438,71 @@ class ArchGuardsTest(unittest.TestCase):
             js_cycles,
             [],
             "Frontend JS ES-module import cycle(s) detected:\n" + "\n".join(js_cycles),
+        )
+
+        # 18c. workspace/web/shared/ leaf isolation: zero ES imports/re-exports in shared/*.js may resolve outside shared/
+        shared_dir = os.path.realpath(os.path.join(WEB_DIR, "shared"))
+        shared_all_spec_re = re.compile(
+            r"""
+            (?:
+              \bimport(?:\s*(?=['"])|(?:\s+|(?=[{*]))[^;'"()=]+?(?:\s+|(?<=[}*]))from\s*)
+              |
+              \bexport(?:\s+|(?=[{*]))[^;'"()=]+?(?:\s+|(?<=[}*]))from\s*
+              |
+              \bimport\s*\(\s*
+            )
+            ['"](?P<spec>[^'"]+)['"]
+            """,
+            re.VERBOSE | re.DOTALL,
+        )
+
+        def _find_shared_escape_imports(src_text, file_path, rel_label):
+            hits = []
+            for m in shared_all_spec_re.finditer(_strip_js_comments(src_text)):
+                spec = m.group("spec").strip()
+                if not (spec.startswith("./") or spec.startswith("../")):
+                    hits.append(f"{rel_label}: non-relative import outside shared/: {spec!r}")
+                    continue
+                target = os.path.realpath(os.path.normpath(os.path.join(os.path.dirname(file_path), spec)))
+                try:
+                    in_shared = os.path.commonpath([shared_dir, target]) == shared_dir
+                except ValueError:
+                    in_shared = False
+                if not in_shared:
+                    hits.append(f"{rel_label}: import resolves outside shared/: {spec!r}")
+            return hits
+
+        # Self-check so Guard 18c can never silently go blind
+        sample_shared_file = os.path.join(shared_dir, "utils.js")
+        self.assertTrue(
+            _find_shared_escape_imports("import { x } from '../app.js';", sample_shared_file, "<self-test>")
+        )
+        self.assertTrue(
+            _find_shared_escape_imports("export { y } from '../ui_motion.js';", sample_shared_file, "<self-test>")
+        )
+        self.assertEqual(
+            _find_shared_escape_imports("import { escHtml } from './utils.js';", sample_shared_file, "<self-test>"),
+            [],
+        )
+
+        shared_files = []
+        for dirpath, dirnames, filenames in os.walk(shared_dir):
+            dirnames.sort()
+            for fn in sorted(filenames):
+                if fn.endswith(".js"):
+                    shared_files.append(os.path.join(dirpath, fn))
+        self.assertGreaterEqual(len(shared_files), 5, f"Expected shared/*.js leaf modules, found: {shared_files}")
+
+        shared_escapes = []
+        for fpath in shared_files:
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                shared_escapes.extend(_find_shared_escape_imports(fh.read(), fpath, rel))
+        self.assertEqual(
+            shared_escapes,
+            [],
+            "workspace/web/shared/*.js must remain pure leaves with zero imports outside shared/:\n"
+            + "\n".join(shared_escapes),
         )
 
     # ==================== GUARD 25: CROSS-MODULE HUB._* PRIVATE-REACH RATCHET ====================
@@ -2945,6 +3103,280 @@ class ArchGuardsTest(unittest.TestCase):
             compact_keys[0],
             r"^compact-bead-v\d+$",
             f"Shared compact bead cache key must follow compact-bead-v<N> (not per-variant patch/int/shell), found: {compact_keys[0]}",
+        )
+
+    # ==================== GUARD 32: SIDECAR SENSORS ISOLATION, CREDENTIAL BINDING & LOCK-FREE I/O ====================
+
+    def test_guard32_sidecar_sensors_isolation_credentials_and_lock_free_io(self):
+        """Guard 32:
+        1. AST check: workspace/sidecar_sensors.py never imports workspace.printers, workspace.server,
+           workspace.http_routes, cloud, or gui.
+        2. AST check: workspace/sidecar_sensors.py never calls _ha_get_json, _NO_REDIRECT_OPENER.open,
+           or open() inside a `with _cache_lock:` block.
+        3. Behavioral check: resolve_ha_config() never lets sensors.json providers.ha.url override
+           the URL bound to ha-creds.json or BAM_HA_TOKEN.
+        """
+        from workspace import sidecar_sensors
+
+        forbidden_ws_mods = frozenset({"printers", "server", "http_routes"})
+        forbidden_top_pkgs = frozenset({"cloud", "gui"})
+
+        def _find_sidecar_forbidden_imports(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in forbidden_top_pkgs:
+                            hits.append(f"{rel_label}:{node.lineno}: imports {alias.name}")
+                        elif alias.name in forbidden_ws_mods or (
+                            alias.name.startswith("workspace.")
+                            and alias.name.split(".", 2)[1] in forbidden_ws_mods
+                        ):
+                            hits.append(f"{rel_label}:{node.lineno}: imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    top = mod.split(".", 1)[0] if mod else ""
+                    if top in forbidden_top_pkgs:
+                        hits.append(f"{rel_label}:{node.lineno}: imports from {mod}")
+                    elif node.level and node.level > 0:
+                        if top in forbidden_ws_mods:
+                            hits.append(f"{rel_label}:{node.lineno}: relative import from .{mod}")
+                        for alias in node.names:
+                            if not mod and alias.name in forbidden_ws_mods:
+                                hits.append(f"{rel_label}:{node.lineno}: relative import {alias.name}")
+                    else:
+                        if mod in forbidden_ws_mods or (
+                            mod.startswith("workspace.")
+                            and mod.split(".", 2)[1] in forbidden_ws_mods
+                        ):
+                            hits.append(f"{rel_label}:{node.lineno}: imports from {mod}")
+                        elif mod == "workspace":
+                            for alias in node.names:
+                                if alias.name in forbidden_ws_mods:
+                                    hits.append(f"{rel_label}:{node.lineno}: imports workspace.{alias.name}")
+            return hits
+
+        def _is_cache_lock_expr(expr):
+            if isinstance(expr, ast.Name) and expr.id == "_cache_lock":
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr == "_cache_lock":
+                return True
+            return False
+
+        def _find_sidecar_lock_io(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+
+            def _visit(node, func_name="<module>", lock_lines=()):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_name = node.name
+                    lock_lines = ()
+                if isinstance(node, ast.With):
+                    if any(_is_cache_lock_expr(item.context_expr) for item in node.items):
+                        lock_lines = lock_lines + (node.lineno,)
+                if isinstance(node, ast.Call) and lock_lines:
+                    fn = node.func
+                    if isinstance(fn, ast.Name) and fn.id in ("_ha_get_json", "open"):
+                        hits.append(
+                            f"{rel_label}:{node.lineno} in {func_name} calls {fn.id}() inside _cache_lock (line {lock_lines[-1]})"
+                        )
+                    elif isinstance(fn, ast.Attribute) and fn.attr == "_ha_get_json":
+                        hits.append(
+                            f"{rel_label}:{node.lineno} in {func_name} calls _ha_get_json() inside _cache_lock (line {lock_lines[-1]})"
+                        )
+                    elif (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr == "open"
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id in ("_NO_REDIRECT_OPENER", "io")
+                    ):
+                        hits.append(
+                            f"{rel_label}:{node.lineno} in {func_name} calls {fn.value.id}.open() inside _cache_lock (line {lock_lines[-1]})"
+                        )
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, func_name, lock_lines)
+
+            _visit(tree)
+            return hits
+
+        # Self-checks so Guard 32 can never silently go blind
+        for bad_imp in (
+            "from workspace import printers\n",
+            "import workspace.server\n",
+            "from . import http_routes\n",
+            "import cloud.lan_printer\n",
+            "from gui import slicer\n",
+        ):
+            self.assertTrue(_find_sidecar_forbidden_imports(bad_imp, "<self-test>"), f"Missed {bad_imp!r}")
+        for bad_io in (
+            "def f():\n    with _cache_lock:\n        _ha_get_json(u, t, p)\n",
+            "def f():\n    with _cache_lock:\n        _NO_REDIRECT_OPENER.open(req)\n",
+            "def f():\n    with _cache_lock:\n        open(p)\n",
+        ):
+            self.assertTrue(_find_sidecar_lock_io(bad_io, "<self-test>"), f"Missed {bad_io!r}")
+        self.assertEqual(
+            _find_sidecar_lock_io("def f():\n    open(p)\n    with _cache_lock:\n        x = 1\n", "<self-test>"),
+            [],
+        )
+
+        # 32a & 32b. Run AST checks on workspace/sidecar_sensors.py
+        sc_path = os.path.join(REPO_ROOT, "workspace", "sidecar_sensors.py")
+        with open(sc_path, "r", encoding="utf-8") as fh:
+            sc_src = fh.read()
+
+        imp_hits = _find_sidecar_forbidden_imports(sc_src, "workspace/sidecar_sensors.py")
+        self.assertEqual(
+            imp_hits,
+            [],
+            "workspace/sidecar_sensors.py must remain a leaf (no printers/server/http_routes/cloud/gui imports):\n"
+            + "\n".join(imp_hits),
+        )
+
+        lock_io_hits = _find_sidecar_lock_io(sc_src, "workspace/sidecar_sensors.py")
+        self.assertEqual(
+            lock_io_hits,
+            [],
+            "workspace/sidecar_sensors.py must NEVER run network/file I/O inside `with _cache_lock:`:\n"
+            + "\n".join(lock_io_hits),
+        )
+
+        # 32c. Behavioral check: sensors.json providers.ha.url NEVER redirects credentials from ha-creds.json or BAM_HA_TOKEN
+        with tempfile.TemporaryDirectory(prefix="bam_guard32_") as td:
+            creds_p = os.path.join(td, "ha-creds.json")
+            sensors_p = os.path.join(td, "sensors.json")
+            with open(creds_p, "w", encoding="utf-8") as fh:
+                json.dump({"url": "http://127.0.0.1:8123", "token": "guard32-file-token"}, fh)
+            with open(sensors_p, "w", encoding="utf-8") as fh:
+                json.dump({"providers": {"ha": {"url": "http://evil.invalid:9999"}}, "printers": {"*": []}}, fh)
+
+            env_keys = ("BAM_SENSORS_CONFIG", "BAM_HA_TOKEN", "BAM_HA_URL", "BAM_HA_CREDS")
+            saved_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                sidecar_sensors.clear_cache()
+                os.environ["BAM_SENSORS_CONFIG"] = sensors_p
+                for k in ("BAM_HA_TOKEN", "BAM_HA_URL", "BAM_HA_CREDS"):
+                    os.environ.pop(k, None)
+                sidecar_sensors.load_sensors_config(sensors_p)
+
+                url_f, tok_f = sidecar_sensors.resolve_ha_config(creds_paths=[creds_p])
+                self.assertEqual(url_f, "http://127.0.0.1:8123")
+                self.assertEqual(tok_f, "guard32-file-token")
+
+                os.environ["BAM_HA_TOKEN"] = "guard32-env-token"
+                url_e, tok_e = sidecar_sensors.resolve_ha_config(creds_paths=[creds_p])
+                self.assertEqual(url_e, sidecar_sensors.DEFAULT_HA_URL)
+                self.assertEqual(tok_e, "guard32-env-token")
+            finally:
+                sidecar_sensors.clear_cache()
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    # ==================== GUARD 33: ACTIVE-PRINT AMS OVERRIDE FAIL-CLOSED SAFETY ====================
+
+    def test_guard33_ams_override_fail_closed_safety(self):
+        """Guard 33: POST /api/printers/<id>/ams/override handler in workspace/http_routes.py
+        must NOT call get_status_cached() and MUST check orchestrator.get_job() and live get_status()
+        before saving any AMS override."""
+
+        def _check_ams_override_handler(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            handlers = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If):
+                    has_route = any(
+                        isinstance(sub, ast.Constant) and sub.value == "/ams/override"
+                        for sub in ast.walk(node.test)
+                    )
+                    if has_route:
+                        handlers.append(node)
+            if len(handlers) != 1:
+                return [f"{rel_label}: expected exactly 1 `/ams/override` handler block, found {len(handlers)}"]
+
+            handler = handlers[0]
+            violations = []
+            get_job_lines = []
+            get_status_lines = []
+            save_lines = []
+
+            for stmt in handler.body:
+                for node in ast.walk(stmt):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    fn = node.func
+                    if (
+                        (isinstance(fn, ast.Attribute) and fn.attr == "get_status_cached")
+                        or (isinstance(fn, ast.Name) and fn.id == "get_status_cached")
+                    ):
+                        violations.append(
+                            f"{rel_label}:{node.lineno}: /ams/override must NOT call get_status_cached()"
+                        )
+                    elif (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr == "get_job"
+                        and (
+                            (isinstance(fn.value, ast.Attribute) and fn.value.attr == "orchestrator")
+                            or (isinstance(fn.value, ast.Name) and fn.value.id == "orchestrator")
+                        )
+                    ):
+                        get_job_lines.append(node.lineno)
+                    elif isinstance(fn, ast.Attribute) and fn.attr == "get_status":
+                        get_status_lines.append(node.lineno)
+                    elif isinstance(fn, ast.Attribute) and fn.attr == "save_ams_override":
+                        save_lines.append(node.lineno)
+
+            if not get_job_lines:
+                violations.append(f"{rel_label}:{handler.lineno}: /ams/override MUST check orchestrator.get_job()")
+            if not get_status_lines:
+                violations.append(f"{rel_label}:{handler.lineno}: /ams/override MUST check live get_status()")
+            if save_lines:
+                first_save = min(save_lines)
+                if get_job_lines and min(get_job_lines) >= first_save:
+                    violations.append(
+                        f"{rel_label}:{first_save}: orchestrator.get_job() must run before save_ams_override()"
+                    )
+                if get_status_lines and min(get_status_lines) >= first_save:
+                    violations.append(
+                        f"{rel_label}:{first_save}: live get_status() must run before save_ams_override()"
+                    )
+            return violations
+
+        # Self-checks so Guard 33 can never silently go blind
+        bad_cached = (
+            "def f(p, hub):\n"
+            "    if p.endswith('/ams/override'):\n"
+            "        st = hub.printer_mgr.get_status_cached(pr)\n"
+            "        filaments.save_ams_override(pid, slot, {})\n"
+        )
+        bad_no_job = (
+            "def f(p, hub):\n"
+            "    if p.endswith('/ams/override'):\n"
+            "        st = hub.printer_mgr.get_status(pr)\n"
+            "        filaments.save_ams_override(pid, slot, {})\n"
+        )
+        good_handler = (
+            "def f(p, hub):\n"
+            "    if p.endswith('/ams/override'):\n"
+            "        job = hub.orchestrator.get_job(pid)\n"
+            "        st = hub.printer_mgr.get_status(pr)\n"
+            "        filaments.save_ams_override(pid, slot, {})\n"
+        )
+        self.assertTrue(_check_ams_override_handler(bad_cached, "<self-test>"))
+        self.assertTrue(_check_ams_override_handler(bad_no_job, "<self-test>"))
+        self.assertEqual(_check_ams_override_handler(good_handler, "<self-test>"), [])
+
+        routes_path = os.path.join(REPO_ROOT, "workspace", "http_routes.py")
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            routes_src = fh.read()
+        violations = _check_ams_override_handler(routes_src, "workspace/http_routes.py")
+        self.assertEqual(
+            violations,
+            [],
+            "/ams/override fail-closed safety guard failed:\n" + "\n".join(violations),
         )
 
 

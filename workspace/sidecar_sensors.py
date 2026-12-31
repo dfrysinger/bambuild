@@ -778,13 +778,6 @@ PROVIDERS = {
 }
 
 
-def fetch_ha_entity_state(entity_id, *, base_url=None, token=None, timeout=2.5, fetcher=None, now_mono=None, blocking=True):
-    """Fetch and TTL-cache a single Home Assistant entity state (never raises on HA error)."""
-    return HomeAssistantProvider.read_entity(
-        entity_id, base_url=base_url, token=token, timeout=timeout, fetcher=fetcher, now_mono=now_mono, blocking=blocking,
-    )
-
-
 def list_ha_sensors(query=None, domains=DEFAULT_HA_DOMAINS, limit=200, *, base_url=None, token=None, timeout=5.0, fetcher=None, config_path=None):
     """Read-only Home Assistant entity discovery + schema metadata for agents & CLI tooling."""
     return HomeAssistantProvider.list_entities(

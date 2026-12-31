@@ -4827,7 +4827,6 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .og-tile.open { border-color: rgba(56, 189, 248, 0.72); background: rgba(28, 44, 63, 0.85); }
 .og-tile.heat-on { border-color: rgba(232, 122, 36, 0.65); background: rgba(232, 122, 36, 0.14); }
 .og-tile.auto-on { border-color: rgba(52, 211, 153, 0.52); background: rgba(16, 185, 129, 0.12); }
-.og-tile.full-width { grid-column: 1 / -1; }
 .og-tile.sensor-alert { border-color: rgba(248, 113, 113, 0.65); background: rgba(239, 68, 68, 0.14); }
 .og-tile.sensor-alert > span { color: #fca5a5; }
 .og-tile strong {
