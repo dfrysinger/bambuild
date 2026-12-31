@@ -4443,6 +4443,94 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
+.pd-pr-form-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pd-pr-form-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.pd-pr-form-hint strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+.pd-pr-form-hint span {
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+.pd-scan-lan-btn {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  padding: 5px 10px;
+}
+.pd-pr-scan-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #94a3b8;
+  background: rgba(8, 13, 22, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+.pd-pr-scan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pd-pr-scan-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.08);
+  color: #f1f5f9;
+  cursor: pointer;
+  font-family: inherit;
+}
+.pd-pr-scan-item:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+.pd-pr-scan-item.is-added {
+  opacity: 0.6;
+  cursor: default;
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+.pd-pr-scan-item .pd-hw-img.sm {
+  width: 28px;
+  height: 28px;
+}
+.pd-pr-scan-pick {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+.pd-pr-scan-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+.pd-sync-pr-btn {
+  min-height: 0;
+  font-size: 12px;
+  padding: 5px 10px;
+}
 .pd-pr-preview {
   display: flex;
   align-items: center;
@@ -4467,12 +4555,28 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   width: 100%;
   box-sizing: border-box;
   border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(11, 17, 27, 0.85);
   color: #f1f5f9;
-  padding: 7px 10px;
+  color-scheme: dark;
+  padding: 8px 10px;
   font-size: 13px;
   font-family: inherit;
+}
+.pd-pr-field select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 32px;
+  cursor: pointer;
+  background-color: rgba(15, 23, 42, 0.92);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23e2e8f0' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 10l5-5 5 5'/%3E%3Cpath d='M7 14l5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 14px 14px;
+}
+.pd-pr-field select option {
+  background: #0f172a;
+  color: #f1f5f9;
 }
 .pd-pr-field input:focus,
 .pd-pr-field select:focus {

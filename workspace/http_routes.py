@@ -976,6 +976,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/printers/models":
             self._send_json(200, {"ok": True, "models": printers.list_supported_models()})
             return
+        if p == "/api/printers/discover-lan":
+            try:
+                t_s = float(qs.get("timeout", ["3.0"])[0])
+            except ValueError:
+                t_s = 3.0
+            self._send_json(200, hub.printer_mgr.discover_lan_printers(timeout_s=t_s))
+            return
         if p == "/api/printers":
             self._send_json(200, {
                 "ok": True,
@@ -1084,6 +1091,8 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if p == "/api/printers/overview":
+            if getattr(hub, "cloud_sync_enabled", False) and qs.get("sync", ["1"])[0] != "0":
+                hub.sync_cloud_printers_async(force=False, min_interval_s=20.0)
             pr_list = []
             with hub.printer_mgr._config_lock:
                 pr_snap = list(hub.printer_mgr.printers)
@@ -1431,6 +1440,11 @@ class Handler(BaseHTTPRequestHandler):
                     body["shared_fs"] = False
                 res = hub.add_printer(body)
                 self._send_json(201, res)
+                return
+            if p == "/api/printers/sync":
+                self._read_json()
+                res = hub.sync_cloud_printers(force=True)
+                self._send_json(200 if res.get("ok") else 503, res)
                 return
             if p.startswith("/api/printers/") and p.endswith("/wake"):
                 self._read_json()

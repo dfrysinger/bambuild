@@ -61,6 +61,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     slot_to_gateway_index,
 )
 from workspace import filaments
+from cloud import bambu_cloud as cloud_bambu
 from cloud import camera as cloud_camera
 from cloud import lan_printer as cloud_lan
 from cloud import status_store as cloud_status_store
@@ -630,6 +631,13 @@ class PrinterManager:
         self._cam_workers_guard = threading.Lock()
         self._lan_clients = {}       # printer_id -> (conn_key, BambuLanClient)
         self._lan_clients_guard = threading.Lock()
+        self._cloud_hub = None
+        self._cloud_hub_lock = threading.Lock()
+        self._cloud_access_codes = {}  # serial -> dev_access_code (in memory only, never persisted)
+        self._cloud_online_hints = {}  # serial -> bool from latest /user/bind
+        self._cloud_sync_lock = threading.Lock()
+        self._last_cloud_sync_at = 0.0
+        self._cloud_sync_status = {"synced": False, "last_sync_at": None, "cloud_count": 0, "error": None}
 
     @staticmethod
     def has_smart_plug(printer):
@@ -649,6 +657,268 @@ class PrinterManager:
         serial = str(printer.get("serial") or "").strip()
         code = str(printer.get("access_code") or "").strip()
         return bool(host and serial and code)
+
+    @staticmethod
+    def _is_cloud_printer(printer):
+        if not isinstance(printer, dict):
+            return False
+        return str(printer.get("source") or "").strip().lower() == "cloud" and bool(str(printer.get("serial") or "").strip())
+
+    def _is_cloud_mqtt(self, printer):
+        if not isinstance(printer, dict) or printer.get("gateway_url") or self._is_direct_lan(printer):
+            return False
+        return self._is_cloud_printer(printer)
+
+    def _get_cloud_hub(self):
+        with self._cloud_hub_lock:
+            if self._cloud_hub is None:
+                self._cloud_hub = cloud_bambu.BambuCloudMqttHub()
+            return self._cloud_hub
+
+    def _sync_cloud_hub_devices(self):
+        with self._config_lock:
+            tracked = {}
+            for p in self.printers:
+                if self._is_cloud_mqtt(p):
+                    serial = str(p.get("serial") or "").strip()
+                    tracked[serial] = {
+                        "model": p.get("model") or "P1S",
+                        "online": self._cloud_online_hints.get(serial, True),
+                    }
+        with self._cloud_hub_lock:
+            hub = self._cloud_hub
+            if not tracked:
+                if hub is not None:
+                    hub.set_devices({})
+                return
+            if hub is None:
+                hub = cloud_bambu.BambuCloudMqttHub()
+                self._cloud_hub = hub
+        hub.set_devices(tracked)
+
+    def _build_cloud_printer_entry_locked(self, dev):
+        norm_model = normalize_printer_model(dev.get("model") or dev.get("dev_product_name") or dev.get("dev_model_name"))
+        if not norm_model or norm_model not in PRINTER_SPECS:
+            norm_model = "P1S"
+        name = str(dev.get("name") or norm_model).strip()[:80] or norm_model
+        serial = str(dev.get("dev_id") or "").strip()
+        spec = printer_capabilities_for_model(norm_model)
+        caps = {k: v for k, v in spec.items() if k not in ("bed_mm", "max_z_mm", "exclude_mm")}
+        caps["ams"] = bool(spec.get("default_ams_slots", 4) > 0)
+        caps["preheat_soak"] = True
+        pid = self._derive_unique_id_locked(name, norm_model)
+        next_num = max((int(p.get("printer_num") or 0) for p in self.printers), default=0) + 1
+        bsgui_url = _validate_http_url(
+            os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011",
+            "bsgui_url",
+        )
+        entry = {
+            "id": pid,
+            "name": name,
+            "model": norm_model,
+            "source": "cloud",
+            "serial": serial,
+            "plate_family": plate_family_for_model(norm_model),
+            "camera_protocol": camera_protocol_for_model(norm_model),
+            "asset": "printer-%s.svg" % norm_model.lower().replace("_", "-"),
+            "printer_num": next_num,
+            "bed_mm": [float(spec["bed_mm"][0]), float(spec["bed_mm"][1])],
+            "max_z_mm": float(spec["max_z_mm"]),
+            "exclude_mm": list(resolve_exclude_mm(spec.get("exclude_mm"))),
+            "gateway_url": "",
+            "bsgui_url": bsgui_url,
+            "smart_plug_id": None,
+            "shared_fs": False,
+            "capabilities": caps,
+        }
+        validate_printer_config(entry)
+        return entry
+
+    def sync_cloud_printers(self, force=False, min_interval_s=20.0, fetcher=None):
+        """Reconcile cloud-bound Bambu printers with the owner's Bambu Cloud account (SSOT).
+
+        Cloud printers appear automatically, keep local gateway/smart-plug config if linked,
+        never persist access codes to disk, and disappear automatically if unbound from cloud.
+        Manually added (non-cloud) printers are never modified or removed by cloud sync.
+        """
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_cloud_sync_at) < float(min_interval_s):
+            return {
+                "ok": True,
+                "synced": False,
+                "throttled": True,
+                "added": [],
+                "removed": [],
+                "changed": False,
+                "cloud_count": self._cloud_sync_status.get("cloud_count", 0),
+                "printers": self.list_public(),
+            }
+        if not self._cloud_sync_lock.acquire(blocking=bool(force)):
+            return {
+                "ok": True,
+                "synced": False,
+                "in_flight": True,
+                "added": [],
+                "removed": [],
+                "changed": False,
+                "cloud_count": self._cloud_sync_status.get("cloud_count", 0),
+                "printers": self.list_public(),
+            }
+        drop_workers = []
+        try:
+            fetch_fn = fetcher or cloud_bambu.fetch_bound_devices
+            _, devices = fetch_fn()
+            self._last_cloud_sync_at = time.monotonic()
+            if devices is None:
+                self._cloud_sync_status = {
+                    "synced": False,
+                    "last_sync_at": time.time(),
+                    "cloud_count": self._cloud_sync_status.get("cloud_count", 0),
+                    "error": "Bambu Cloud unavailable or not signed in",
+                }
+                return {
+                    "ok": False,
+                    "synced": False,
+                    "added": [],
+                    "removed": [],
+                    "changed": False,
+                    "error": self._cloud_sync_status["error"],
+                    "printers": self.list_public(),
+                }
+
+            cloud_by_serial = {}
+            for d in devices:
+                s = str((d or {}).get("dev_id") or "").strip()
+                if not s:
+                    continue
+                cloud_by_serial[s] = d
+                code = str(d.get("dev_access_code") or "").strip()
+                if code:
+                    self._cloud_access_codes[s] = code
+                self._cloud_online_hints[s] = bool(d.get("online", True))
+
+            added_ids = []
+            removed_ids = []
+            changed = False
+
+            with self._config_lock:
+                # 1. Index existing printers by serial
+                existing_by_serial = {}
+                for p in self.printers:
+                    s = str(p.get("serial") or "").strip()
+                    if s:
+                        existing_by_serial[s] = p
+
+                # 2. Link legacy gateway-configured printers without serial (e.g. p1s-default)
+                #    when they uniquely match an unmatched cloud device of the same canonical model.
+                unmatched_devs = [d for s, d in cloud_by_serial.items() if s not in existing_by_serial]
+                legacy_candidates = [
+                    p for p in self.printers
+                    if not str(p.get("serial") or "").strip() and bool(p.get("gateway_url"))
+                ]
+                for lp in legacy_candidates:
+                    lmodel = normalize_printer_model(lp.get("model"))
+                    matches = [
+                        d for d in unmatched_devs
+                        if normalize_printer_model(d.get("model") or d.get("dev_product_name") or d.get("dev_model_name")) == lmodel
+                    ]
+                    if len(matches) == 1:
+                        dev = matches[0]
+                        serial = str(dev["dev_id"]).strip()
+                        lp["serial"] = serial
+                        lp["source"] = "cloud"
+                        existing_by_serial[serial] = lp
+                        unmatched_devs = [d for d in unmatched_devs if d is not dev]
+                        changed = True
+
+                # 3. Update matched cloud printers and add newly bound cloud printers
+                for serial, dev in cloud_by_serial.items():
+                    norm_model = normalize_printer_model(
+                        dev.get("model") or dev.get("dev_product_name") or dev.get("dev_model_name")
+                    )
+                    if not norm_model or norm_model not in PRINTER_SPECS:
+                        norm_model = "P1S"
+                    if serial in existing_by_serial:
+                        ep = existing_by_serial[serial]
+                        if ep.get("source") != "cloud" and not self._is_direct_lan(ep):
+                            ep["source"] = "cloud"
+                            changed = True
+                        if ep.get("source") == "cloud":
+                            if ep.get("model") != norm_model:
+                                spec = printer_capabilities_for_model(norm_model)
+                                ep["model"] = norm_model
+                                ep["plate_family"] = plate_family_for_model(norm_model)
+                                ep["camera_protocol"] = camera_protocol_for_model(norm_model)
+                                ep["bed_mm"] = [float(spec["bed_mm"][0]), float(spec["bed_mm"][1])]
+                                ep["max_z_mm"] = float(spec["max_z_mm"])
+                                ep["exclude_mm"] = list(resolve_exclude_mm(spec.get("exclude_mm")))
+                                caps = dict(ep.get("capabilities") or {})
+                                caps.update({k: v for k, v in spec.items() if k not in ("bed_mm", "max_z_mm", "exclude_mm")})
+                                ep["capabilities"] = caps
+                                changed = True
+                            cloud_name = str(dev.get("name") or "").strip()[:80]
+                            if cloud_name and not ep.get("gateway_url") and ep.get("name") != cloud_name:
+                                ep["name"] = cloud_name
+                                changed = True
+                            # Never leave a cloud access_code persisted in printers.json
+                            if "access_code" in ep and not self._is_direct_lan(ep):
+                                ep.pop("access_code", None)
+                                changed = True
+                    else:
+                        entry = self._build_cloud_printer_entry_locked(dev)
+                        self.printers.append(entry)
+                        self.by_id[entry["id"]] = entry
+                        existing_by_serial[serial] = entry
+                        added_ids.append(entry["id"])
+                        changed = True
+
+                # 4. Remove cloud-synced printers no longer present in Bambu Cloud
+                keep = []
+                for p in self.printers:
+                    s = str(p.get("serial") or "").strip()
+                    if p.get("source") == "cloud" and s and s not in cloud_by_serial:
+                        pid = p["id"]
+                        self.by_id.pop(pid, None)
+                        self._last_status.pop(pid, None)
+                        self._plug_on_since.pop(pid, None)
+                        self._last_plug_state.pop(pid, None)
+                        with self._cam_workers_guard:
+                            drop_keys = [k for k in self._cam_workers if k[0] == pid]
+                            drop_workers.extend(self._cam_workers.pop(k) for k in drop_keys)
+                        removed_ids.append(pid)
+                        changed = True
+                    else:
+                        keep.append(p)
+                if removed_ids:
+                    self.printers = keep
+
+                if changed:
+                    self._save_printers_locked()
+
+            for w in drop_workers:
+                try:
+                    w.stop()
+                except Exception:
+                    pass
+
+            self._sync_cloud_hub_devices()
+            self._cloud_sync_status = {
+                "synced": True,
+                "last_sync_at": time.time(),
+                "cloud_count": len(cloud_by_serial),
+                "error": None,
+            }
+            return {
+                "ok": True,
+                "synced": True,
+                "added": added_ids,
+                "removed": removed_ids,
+                "changed": changed,
+                "cloud_count": len(cloud_by_serial),
+                "printers": self.list_public(),
+            }
+        finally:
+            self._cloud_sync_lock.release()
 
     def _get_lan_client(self, printer):
         pid = str(printer.get("id") or "")
@@ -677,6 +947,39 @@ class PrinterManager:
             self._lan_clients[pid] = (conn_key, client)
             return client
 
+    def discover_lan_printers(self, timeout_s=3.5, scanner=None):
+        """Discover Bambu printers on the local network via SSDP and flag any already configured."""
+        scan_fn = scanner or cloud_lan.discover_lan_printers
+        res = scan_fn(timeout_s=timeout_s)
+        found = list((res or {}).get("printers") or ())
+        with self._config_lock:
+            by_serial = {
+                str(p.get("serial") or "").strip(): p
+                for p in self.printers
+                if str(p.get("serial") or "").strip()
+            }
+            by_ip = {
+                str(p.get("ip") or p.get("lan_ip") or "").strip(): p
+                for p in self.printers
+                if str(p.get("ip") or p.get("lan_ip") or "").strip()
+            }
+        enriched = []
+        for item in found:
+            s = str(item.get("serial") or "").strip()
+            ip = str(item.get("ip") or "").strip()
+            existing = by_serial.get(s) or (by_ip.get(ip) if ip else None)
+            entry = dict(item)
+            entry["already_added"] = existing is not None
+            entry["existing_id"] = existing["id"] if existing is not None else None
+            entry["existing_source"] = (existing.get("source") or "manual") if existing is not None else None
+            enriched.append(entry)
+        return {
+            "ok": bool((res or {}).get("ok", True)),
+            "printers": enriched,
+            "port_busy": bool((res or {}).get("port_busy", False)),
+            "note": (res or {}).get("note"),
+        }
+
     def close(self):
         with self._cam_workers_guard:
             workers = list(self._cam_workers.values())
@@ -694,16 +997,29 @@ class PrinterManager:
                 client.close()
             except Exception:
                 pass
+        with self._cloud_hub_lock:
+            hub = self._cloud_hub
+            self._cloud_hub = None
+        if hub is not None:
+            try:
+                hub.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _public_printer(p):
         """Return a sanitized UI-facing printer dict (NEVER includes access_code or camera credentials)."""
         caps = dict(p.get("capabilities") or {})
         caps["host_video_capture"] = bool(p.get("video_mode_file"))
+        source = str(p.get("source") or "manual").strip().lower()
+        if source not in ("cloud", "manual"):
+            source = "manual"
         return {
             "id": p["id"],
             "name": p["name"],
             "model": p.get("model") or "P1S",
+            "source": source,
+            "removable": source != "cloud",
             "plate_family": plate_family_for_model(p.get("model")),
             "asset": p.get("asset") or "printer-p1s.png",
             "bed_mm": [float(x) for x in (p.get("bed_mm") or [256.0, 256.0])],
@@ -836,6 +1152,7 @@ class PrinterManager:
                 "id": pid,
                 "name": name,
                 "model": norm_model,
+                "source": "manual",
                 "plate_family": plate_family_for_model(norm_model),
                 "camera_protocol": camera_protocol_for_model(norm_model),
                 "asset": "printer-%s.svg" % norm_model.lower().replace("_", "-"),
@@ -876,6 +1193,8 @@ class PrinterManager:
         with self._config_lock:
             if not pid or pid not in self.by_id:
                 raise KeyError("unknown printer_id: %r" % printer_id)
+            if str(self.by_id[pid].get("source") or "manual").strip().lower() == "cloud":
+                raise ValueError("Cloud-synced printers are managed by your Bambu account and cannot be removed here")
             removed = self.by_id.pop(pid)
             self.printers = [p for p in self.printers if p["id"] != pid]
             self._last_status.pop(pid, None)
@@ -1079,6 +1398,16 @@ class PrinterManager:
                 live = self._get_lan_client(printer).get_status()
                 if not live.get("connected") and live.get("lan_error"):
                     gateway_error = live.get("lan_error")
+            except Exception as e:
+                gateway_error = str(e)
+        elif self._is_cloud_mqtt(printer):
+            try:
+                serial = str(printer.get("serial") or "").strip()
+                hub = self._get_cloud_hub()
+                self._sync_cloud_hub_devices()
+                live = hub.get_status(serial, model=printer.get("model") or "P1S")
+                if not live.get("connected") and live.get("cloud_error"):
+                    gateway_error = live.get("cloud_error")
             except Exception as e:
                 gateway_error = str(e)
 
@@ -1801,9 +2130,22 @@ class PrinterManager:
             return lk
 
     def resolve_camera_source(self, printer, cam=None):
-        """Resolve unified camera source descriptor (gateway, Bambu LAN :6000/:322, external RTSP/HTTP)."""
+        """Resolve unified camera source descriptor (gateway, Bambu LAN :6000/:322, cloud-discovered LAN, external RTSP/HTTP)."""
         cid = sanitize_camera_id(cam) or "liveview"
-        return cloud_camera.resolve_camera_source(printer, cam=cid)
+        eff = printer
+        if isinstance(printer, dict) and not printer.get("gateway_url") and not (printer.get("ip") or printer.get("lan_ip")):
+            if self._is_cloud_printer(printer):
+                serial = str(printer.get("serial") or "").strip()
+                with self._cloud_hub_lock:
+                    hub = self._cloud_hub
+                lan_ip = hub.get_lan_ip(serial) if hub is not None else None
+                code = self._cloud_access_codes.get(serial)
+                if lan_ip:
+                    eff = dict(printer)
+                    eff["ip"] = lan_ip
+                    if code:
+                        eff["access_code"] = code
+        return cloud_camera.resolve_camera_source(eff, cam=cid)
 
     def camera_stream_url(self, printer, cam=None):
         """Return direct HTTP(S) proxyable MJPEG stream URL when available (gateway or unauthenticated HTTP MJPEG)."""

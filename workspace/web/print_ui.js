@@ -79,6 +79,10 @@ export function createPrintUI(ctx) {
   let printersOverview = null; // cached /api/printers/overview list for rich live status in multi-printer list
   let addPrinterOpen = false;
   let addPrinterSaving = false;
+  let syncingCloudPrinters = false;
+  let scanningLanPrinters = false;
+  let discoveredLanPrinters = null; // null = not scanned yet, [] or [...] after scan
+  let discoveredLanNote = '';
   let addPrinterModels = null;
   let addPrinterDraft = { name: '', model: 'P1S', ip: '', serial: '' };
   let confirmRemovePrinterId = null;
@@ -2015,6 +2019,12 @@ export function createPrintUI(ctx) {
     return [bed, noz, cam].filter(Boolean).join(' · ');
   }
 
+  function isPrinterRemovable(p) {
+    if (!p) return false;
+    if (p.removable === false || p.source === 'cloud') return false;
+    return true;
+  }
+
   function isPrinterIdleForRemove(p) {
     if (!p) return false;
     if (p.busy) return false;
@@ -2059,8 +2069,48 @@ export function createPrintUI(ctx) {
         }).join('')
       : `<option value="${esc(selModelObj.id)}">Loading models…</option>`;
 
+    const lanDiscHtml = (() => {
+      if (scanningLanPrinters) {
+        return '<div class="pd-pr-scan-note">Scanning local network for Bambu printers…</div>';
+      }
+      if (!Array.isArray(discoveredLanPrinters)) return '';
+      if (!discoveredLanPrinters.length) {
+        return discoveredLanNote
+          ? `<div class="pd-pr-scan-note">${esc(discoveredLanNote)}</div>`
+          : '';
+      }
+      return `
+        <div class="pd-pr-scan-list">
+          ${discoveredLanPrinters.map((d, idx) => {
+            const sub = [d.model || '', d.ip || '', d.bind_state === 'free' ? 'LAN-only' : ''].filter(Boolean).join(' · ');
+            const badge = d.already_added
+              ? `<span class="pd-pr-scan-badge">${d.existing_source === 'cloud' ? 'Cloud' : 'Added'}</span>`
+              : '<span class="pd-pr-scan-pick">Use ›</span>';
+            return `
+              <button type="button" class="pd-pr-scan-item${d.already_added ? ' is-added' : ''}" data-lan-pick="${idx}" ${d.already_added ? 'disabled' : ''}>
+                <img class="pd-hw-img sm" src="${esc(printerAssetForModel(d.model))}" alt="" />
+                <div class="pd-tray-info">
+                  <strong>${esc(d.name || d.model || 'Bambu Printer')}</strong>
+                  <div class="pd-tray-sub">${esc(sub)}</div>
+                </div>
+                ${badge}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      `;
+    })();
+
     const addFormHtml = addPrinterOpen ? `
       <form class="pd-pr-form" id="pr-add-form" autocomplete="off">
+        <div class="pd-pr-form-head">
+          <div class="pd-pr-form-hint">
+            <strong>Add Non-Cloud Printer</strong>
+            <span>Bambu Cloud printers sync automatically from your account.</span>
+          </div>
+          <button type="button" class="pd-edit-btn pd-scan-lan-btn" id="pr-scan-lan" ${scanningLanPrinters ? 'disabled' : ''}>${scanningLanPrinters ? 'Scanning…' : 'Scan LAN'}</button>
+        </div>
+        ${lanDiscHtml}
         <div class="pd-pr-preview">
           <img class="pd-hw-img" id="pr-add-preview-img" src="${esc(printerAssetForModel(selModelObj.id))}" alt="" />
           <div class="pd-tray-info">
@@ -2069,12 +2119,12 @@ export function createPrintUI(ctx) {
           </div>
         </div>
         <label class="pd-pr-field">
-          <span>Printer Name</span>
-          <input type="text" id="pr-add-name" maxlength="80" required placeholder="e.g. Workshop P3C" value="${esc(addPrinterDraft.name)}" />
+          <span>Printer Model</span>
+          <select id="pr-add-model">${modelOptionsHtml}</select>
         </label>
         <label class="pd-pr-field">
-          <span>Model</span>
-          <select id="pr-add-model">${modelOptionsHtml}</select>
+          <span>Printer Name</span>
+          <input type="text" id="pr-add-name" maxlength="80" required placeholder="e.g. Workshop P3C" value="${esc(addPrinterDraft.name)}" />
         </label>
         <div class="pd-pr-form-row">
           <label class="pd-pr-field">
@@ -2109,7 +2159,8 @@ export function createPrintUI(ctx) {
       <div class="pd-head">
         ${headLeft}
         <div class="pd-head-acts">
-          <button type="button" class="pd-add-pr-btn" id="pr-toggle-add">${addPrinterOpen ? 'Close Form' : '+ Add Printer'}</button>
+          <button type="button" class="pd-edit-btn pd-sync-pr-btn" id="pr-sync-cloud" ${syncingCloudPrinters ? 'disabled' : ''} title="Sync printers from Bambu Cloud">${syncingCloudPrinters ? 'Syncing…' : '↻ Sync'}</button>
+          <button type="button" class="pd-add-pr-btn" id="pr-toggle-add">${addPrinterOpen ? 'Close' : '+ Add'}</button>
           <button class="pd-x" id="pr-close">×</button>
         </div>
       </div>
@@ -2127,9 +2178,9 @@ export function createPrintUI(ctx) {
               const statusHtml = sm
                 ? `<span class="pd-pr-status ${sm.cls}"><span class="db-status-dot ${sm.cls}"></span>${esc(sm.label)}</span>`
                 : '';
-              const idle = isPrinterIdleForRemove(p);
-              const confirmRm = confirmRemovePrinterId === p.id;
-              const removeCtrl = !idle
+              const canRemove = isPrinterRemovable(p) && isPrinterIdleForRemove(p);
+              const confirmRm = canRemove && confirmRemovePrinterId === p.id;
+              const removeCtrl = !canRemove
                 ? ''
                 : (confirmRm
                   ? `<button type="button" class="pd-edit-btn pd-pr-rm-confirm" data-confirm-remove="${esc(p.id)}">Confirm</button><button type="button" class="pd-edit-btn" data-cancel-remove="1">Keep</button>`
@@ -2142,7 +2193,7 @@ export function createPrintUI(ctx) {
                       <strong>${esc(p.name)}</strong>
                       ${statusHtml}
                     </div>
-                    <div class="pd-tray-sub">${esc(p.model || '')}${bedLabel}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
+                    <div class="pd-tray-sub">${esc(p.model || '')}${bedLabel}${p.source === 'cloud' ? ' · Cloud' : ''}${p.has_smart_plug ? ' · Smart Plug' : ''}</div>
                   </div>
                   <div class="pd-pr-acts">
                     ${removeCtrl}
@@ -2155,7 +2206,7 @@ export function createPrintUI(ctx) {
             }).join('')}
       </div>
     `;
-    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${confirmRemovePrinterId || ''}:${selectingPrinterId || ''}`;
+    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${syncingCloudPrinters ? 'y' : 'n'}:${scanningLanPrinters ? 'l' : 'd'}:${Array.isArray(discoveredLanPrinters) ? discoveredLanPrinters.length : 'x'}:${confirmRemovePrinterId || ''}:${selectingPrinterId || ''}`;
     if (!commitDrawerHtml(el, viewKey, html)) return;
     el.querySelector('#pr-back')?.addEventListener('click', () => {
       addPrinterOpen = false;
@@ -2165,19 +2216,52 @@ export function createPrintUI(ctx) {
     });
     el.querySelector('#pr-close').onclick = closeDrawer;
 
+    el.querySelector('#pr-sync-cloud')?.addEventListener('click', async () => {
+      if (syncingCloudPrinters) return;
+      syncingCloudPrinters = true;
+      renderDrawer();
+      try {
+        const res = await apiPost('/api/printers/sync', {});
+        syncingCloudPrinters = false;
+        await refreshPrintersOverview();
+        if (res?.state && onStateUpdated) {
+          await onStateUpdated(res.state, { silent: true, nonBlocking: true });
+        }
+        onPrintersChanged?.();
+        const addedN = (res?.added || []).length;
+        const removedN = (res?.removed || []).length;
+        const parts = [];
+        if (addedN) parts.push(`${addedN} added`);
+        if (removedN) parts.push(`${removedN} removed`);
+        const msg = parts.length
+          ? `Cloud sync: ${parts.join(', ')}`
+          : `Cloud printers up to date (${res?.cloud_count ?? 0})`;
+        toast(msg, 2400);
+        if (drawerOpen) renderDrawer();
+      } catch (err) {
+        syncingCloudPrinters = false;
+        toast(`Cloud sync failed: ${err.message}`, 3200);
+        if (drawerOpen) renderDrawer();
+      }
+    });
+
     const openAddFormHandler = () => {
       addPrinterOpen = !addPrinterOpen;
       confirmRemovePrinterId = null;
       if (addPrinterOpen) ensurePrinterModels();
       renderDrawer();
-      if (addPrinterOpen) el.querySelector('#pr-add-name')?.focus();
+      if (addPrinterOpen && window.matchMedia?.('(pointer: fine)')?.matches) {
+        el.querySelector('#pr-add-name')?.focus();
+      }
     };
     el.querySelector('#pr-toggle-add')?.addEventListener('click', openAddFormHandler);
     el.querySelector('#pr-empty-add')?.addEventListener('click', () => {
       addPrinterOpen = true;
       ensurePrinterModels();
       renderDrawer();
-      el.querySelector('#pr-add-name')?.focus();
+      if (window.matchMedia?.('(pointer: fine)')?.matches) {
+        el.querySelector('#pr-add-name')?.focus();
+      }
     });
 
     const addForm = el.querySelector('#pr-add-form');
@@ -2191,6 +2275,38 @@ export function createPrintUI(ctx) {
       nameIn?.addEventListener('input', () => { addPrinterDraft.name = nameIn.value; });
       ipIn?.addEventListener('input', () => { addPrinterDraft.ip = ipIn.value; });
       serialIn?.addEventListener('input', () => { addPrinterDraft.serial = serialIn.value; });
+      addForm.querySelector('#pr-scan-lan')?.addEventListener('click', async () => {
+        if (scanningLanPrinters) return;
+        scanningLanPrinters = true;
+        discoveredLanNote = '';
+        renderDrawer();
+        try {
+          const res = await apiGet('/api/printers/discover-lan?timeout=3.0');
+          scanningLanPrinters = false;
+          discoveredLanPrinters = Array.isArray(res?.printers) ? res.printers : [];
+          discoveredLanNote = res?.note || '';
+          if (drawerOpen) renderDrawer();
+        } catch (err) {
+          scanningLanPrinters = false;
+          discoveredLanPrinters = [];
+          discoveredLanNote = `LAN scan failed: ${err.message}`;
+          if (drawerOpen) renderDrawer();
+        }
+      });
+      addForm.querySelectorAll('[data-lan-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.dataset.lanPick);
+          const picked = Array.isArray(discoveredLanPrinters) ? discoveredLanPrinters[idx] : null;
+          if (!picked || picked.already_added) return;
+          addPrinterDraft.model = picked.model || addPrinterDraft.model || 'P1S';
+          addPrinterDraft.name = picked.name || picked.model || '';
+          addPrinterDraft.ip = picked.ip || '';
+          addPrinterDraft.serial = picked.serial || '';
+          renderDrawer();
+          toast('Filled printer details — enter LAN Access Code to connect', 2600);
+          el.querySelector('#pr-add-code')?.focus();
+        });
+      });
       modelSel?.addEventListener('change', () => {
         const nextId = modelSel.value;
         addPrinterDraft.model = nextId;

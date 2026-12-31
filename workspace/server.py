@@ -181,6 +181,7 @@ class WorkspaceHub:
         self.slice_summaries = {}       # (file, plate_num) -> latest summarize_slice dict
         self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
         self.printer_mgr = printers.PrinterManager()
+        self.cloud_sync_enabled = False
         self.video_mgr = video_recorder.VideoRecorderManager(self.printer_mgr)
         self.auto_power = auto_power.AutoPowerManager(self.printer_mgr, video_mgr=self.video_mgr)
         self._active_3d_cache = {}      # (sig, plate_num) -> {"mesh": ..., "mesh_meta": ..., "slice3d": ...}
@@ -944,6 +945,44 @@ class WorkspaceHub:
             "selected_printer_id": self.orchestrator.selected_printer_id,
             "state": snap,
         }
+
+    def sync_cloud_printers(self, force=False, min_interval_s=20.0, fetcher=None):
+        """Sync cloud-bound printers from Bambu Cloud (SSOT) and broadcast state if list changed."""
+        res = self.printer_mgr.sync_cloud_printers(
+            force=force, min_interval_s=min_interval_s, fetcher=fetcher,
+        )
+        if res.get("changed"):
+            orch_changed = False
+            with self.orchestrator.lock:
+                cur_sel = self.orchestrator.selected_printer_id
+                if not cur_sel or cur_sel not in self.printer_mgr.by_id:
+                    self.orchestrator.selected_printer_id = (
+                        self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
+                    )
+                    orch_changed = True
+                for rm_id in res.get("removed") or ():
+                    self.orchestrator.owned_wake_printers.discard(rm_id)
+                    self.orchestrator.wake_started_at.pop(rm_id, None)
+            if orch_changed:
+                self.orchestrator._persist()
+            with self.lock:
+                self._sync_active_world_fields()
+                self._bump_state_rev_locked()
+            snap = self.snapshot_state()
+            self.broadcast("state", snap)
+            res = dict(res)
+            res["state"] = snap
+        res["selected_printer_id"] = self.orchestrator.selected_printer_id
+        return res
+
+    def sync_cloud_printers_async(self, force=False, min_interval_s=20.0):
+        """Non-blocking background Bambu Cloud printer sync."""
+        def _bg():
+            try:
+                self.sync_cloud_printers(force=force, min_interval_s=min_interval_s)
+            except Exception:
+                pass
+        threading.Thread(target=_bg, name="bambu-cloud-sync", daemon=True).start()
 
     def _get_slice_blocking_errors_locked(self, pl, printer_model=None):
         """Return post-slice blocking errors (e.g. OUTSIDE_BUILD_PLATE) when a matching completed slice exists."""
@@ -3953,6 +3992,9 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
                 HUB.broadcast("loaded", HUB.snapshot_state())
 
         threading.Thread(target=_bg_restore, daemon=True).start()
+    HUB.cloud_sync_enabled = os.environ.get("BAM_CLOUD_SYNC", "1") != "0"
+    if HUB.cloud_sync_enabled:
+        HUB.sync_cloud_printers_async(force=True)
     HUB.video_mgr.start()
     HUB.auto_power.start()
 
@@ -3974,6 +4016,7 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
         HUB.flush_all_sessions()
         HUB.auto_power.stop()
         HUB.video_mgr.stop()
+        HUB.printer_mgr.close()
         srv.server_close()
 
 

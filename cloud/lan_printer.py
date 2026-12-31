@@ -11,19 +11,30 @@ Access codes are kept in memory only and redacted from all error messages.
 """
 import copy
 import ftplib
+import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import ssl
+import struct
 import threading
 import time
+import urllib.parse
 
 from bambu_core import printer_specs
 from cloud import bambu_cloud
 
 DEFAULT_MQTT_PORT = 8883
 DEFAULT_FTPS_PORT = 990
+SSDP_MULTICAST_GROUP = "239.255.255.250"
+SSDP_BAMBU_PORT = 2021
+SSDP_ALT_PORT = 1990
+SSDP_SEARCH_TARGETS = (
+    "urn:bambulab-com:device:3dprinter:1",
+    "ssdp:all",
+)
 KEEPALIVE_S = 60
 PING_EVERY_S = 25.0
 PING_TIMEOUT_S = 15.0
@@ -108,6 +119,156 @@ class _ImplicitFTP_TLS(ftplib.FTP_TLS):
         return conn, size
 
 
+def parse_ssdp_packet(raw_bytes, sender_ip=""):
+    """Parse a Bambu Lab SSDP NOTIFY/response datagram into a normalized printer dict, or None."""
+    if not raw_bytes:
+        return None
+    try:
+        text = raw_bytes.decode("utf-8", "replace")
+    except Exception:
+        return None
+    headers = {}
+    for line in text.splitlines()[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    is_bambu = (
+        "devmodel.bambu.com" in headers
+        or "devname.bambu.com" in headers
+        or "bambulab" in (headers.get("nt") or "").lower()
+        or "bambulab" in (headers.get("st") or "").lower()
+    )
+    if not is_bambu:
+        return None
+    serial = str(headers.get("usn") or "").strip()
+    if not serial:
+        return None
+    loc = str(headers.get("location") or "").strip()
+    host = ""
+    if loc:
+        if "://" in loc:
+            host = (urllib.parse.urlsplit(loc).hostname or "").strip()
+        else:
+            host = loc.split(":", 1)[0].strip()
+    if not host and sender_ip:
+        host = str(sender_ip).strip()
+    if host:
+        try:
+            addr = ipaddress.IPv4Address(host)
+            if not (addr.is_private and not addr.is_loopback and not addr.is_unspecified):
+                host = ""
+        except ValueError:
+            host = ""
+    raw_model = str(headers.get("devmodel.bambu.com") or "").strip()
+    norm_model = printer_specs.normalize_printer_model(raw_model) or "P1S"
+    if norm_model not in printer_specs.PRINTER_SPECS:
+        norm_model = "P1S"
+    name = str(headers.get("devname.bambu.com") or norm_model).strip()[:80] or norm_model
+    bind_state = str(headers.get("devbind.bambu.com") or "").strip().lower()
+    version = str(headers.get("devversion.bambu.com") or "").strip()
+    return {
+        "serial": serial,
+        "ip": host,
+        "model": norm_model,
+        "raw_model": raw_model,
+        "name": name,
+        "bind_state": bind_state,
+        "firmware": version,
+    }
+
+
+def discover_lan_printers(timeout_s=3.5):
+    """Scan local LAN via Bambu SSDP (passive UDP :2021 + active M-SEARCH) for Bambu printers.
+
+    Returns `{ok, printers, port_busy, note}`. Never blocks longer than `timeout_s`.
+    """
+    wait_s = max(0.5, min(8.0, float(timeout_s)))
+    found = {}
+    sockets = []
+    port_busy = False
+
+    # 1. Passive listener on Bambu's SSDP NOTIFY port (UDP 2021)
+    try:
+        psock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        psock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                psock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        psock.bind(("", SSDP_BAMBU_PORT))
+        try:
+            mreq = struct.pack("4s4s", socket.inet_aton(SSDP_MULTICAST_GROUP), socket.inet_aton("0.0.0.0"))
+            psock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except OSError:
+            pass
+        psock.setblocking(False)
+        sockets.append(psock)
+    except OSError as e:
+        port_busy = (getattr(e, "errno", None) in (48, 98))
+
+    # 2. Active M-SEARCH from an ephemeral port (works even if UDP 2021 is held by Bambu Studio)
+    try:
+        asock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        asock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        asock.bind(("", 0))
+        asock.setblocking(False)
+        for st in SSDP_SEARCH_TARGETS:
+            for port in (SSDP_BAMBU_PORT, SSDP_ALT_PORT):
+                req = (
+                    "M-SEARCH * HTTP/1.1\r\n"
+                    "HOST: %s:%d\r\n"
+                    "MAN: \"ssdp:discover\"\r\n"
+                    "MX: 2\r\n"
+                    "ST: %s\r\n\r\n"
+                ) % (SSDP_MULTICAST_GROUP, port, st)
+                try:
+                    asock.sendto(req.encode("ascii"), (SSDP_MULTICAST_GROUP, port))
+                except OSError:
+                    pass
+        sockets.append(asock)
+    except OSError:
+        pass
+
+    try:
+        deadline = time.monotonic() + wait_s
+        while sockets and time.monotonic() < deadline:
+            rem = max(0.05, min(0.25, deadline - time.monotonic()))
+            try:
+                readable, _, _ = select.select(sockets, [], [], rem)
+            except (OSError, ValueError):
+                break
+            for sock in readable:
+                try:
+                    pkt, addr = sock.recvfrom(4096)
+                except OSError:
+                    continue
+                parsed = parse_ssdp_packet(pkt, sender_ip=(addr[0] if addr else ""))
+                if parsed and parsed["serial"]:
+                    prev = found.get(parsed["serial"])
+                    if prev is None or (not prev.get("ip") and parsed.get("ip")):
+                        found[parsed["serial"]] = parsed
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    printers_out = sorted(found.values(), key=lambda x: (x.get("name", "").lower(), x.get("serial", "")))
+    note = None
+    if not printers_out and port_busy:
+        note = "UDP port 2021 is currently in use by Bambu Studio — quit Bambu Studio briefly to scan LAN, or enter IP manually."
+    elif not printers_out:
+        note = "No LAN printers responded. Make sure the printer is powered on and on the same network."
+    return {
+        "ok": True,
+        "printers": printers_out,
+        "port_busy": port_busy,
+        "note": note,
+    }
+
+
 def upload_ftps(host, access_code, local_path, remote_name=None, port=DEFAULT_FTPS_PORT,
                 user="bblp", timeout=30.0):
     """Upload a .gcode.3mf file to a Bambu LAN printer over implicit FTPS (:990)."""
@@ -153,168 +314,10 @@ def upload_ftps(host, access_code, local_path, remote_name=None, port=DEFAULT_FT
         raise LanPrinterError("FTPS upload failed: %s" % _redact(e, access_code))
 
 
-def _opt_float(val):
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _opt_int(val):
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
-
-
-def _fan_raw_to_pct(val):
-    """Convert Bambu firmware fan speed ('0'..'15' or 0..100) to 0.0..100.0%."""
-    f = _opt_float(val)
-    if f is None:
-        return None
-    if f <= 15.0:
-        return round(max(0.0, min(100.0, (f / 15.0) * 100.0)), 1)
-    return round(max(0.0, min(100.0, f)), 1)
-
-
-def normalize_push_status(raw_print, model="P1S", serial="", connected=False, updated_at=None, now=None):
-    """Normalize raw Bambu MQTT `push_status["print"]` into BamBuild's canonical printer status schema."""
-    p = raw_print if isinstance(raw_print, dict) else {}
-    now_ts = time.time() if now is None else float(now)
-    upd = float(updated_at) if updated_at is not None else now_ts
-    age_s = max(0.0, round(now_ts - upd, 2))
-    caps = printer_specs.printer_capabilities_for_model(model)
-    nozzle_count = int(caps.get("nozzle_count") or 1)
-    has_chamber_heater = bool(caps.get("chamber_heater"))
-
-    # AMS units & trays
-    ams_block = p.get("ams") if isinstance(p.get("ams"), dict) else {}
-    raw_units = ams_block.get("ams") if isinstance(ams_block.get("ams"), list) else []
-    ams_list = []
-    for u in raw_units:
-        if not isinstance(u, dict):
-            continue
-        uid = _opt_int(u.get("id"))
-        if uid is None:
-            continue
-        trays = []
-        for tr in u.get("tray") or []:
-            if not isinstance(tr, dict):
-                continue
-            tid = _opt_int(tr.get("id"))
-            if tid is None:
-                continue
-            has_spool = bool(tr.get("tray_type") or tr.get("tray_color"))
-            trays.append({
-                "id": tid,
-                "exists": has_spool,
-                "tray_type": str(tr.get("tray_type") or ""),
-                "tray_sub_brands": str(tr.get("tray_sub_brands") or ""),
-                "tray_color": str(tr.get("tray_color") or ""),
-                "remain": tr.get("remain"),
-                "tray_info_idx": str(tr.get("tray_info_idx") or ""),
-                "tag_uid": str(tr.get("tag_uid") or ""),
-                "state": tr.get("state"),
-            })
-        ams_list.append({
-            "id": uid,
-            "info": u.get("info", "1"),
-            "humidity_level": _opt_int(u.get("humidity")) or 0,
-            "humidity_pct": _opt_int(u.get("humidity_raw")) or 0,
-            "temp": _opt_float(u.get("temp")) or 0.0,
-            "dry_time": _opt_int(u.get("dry_time")) or 0,
-            "tray": trays,
-        })
-
-    # Chamber light from lights_report
-    chamber_light = False
-    for lr in p.get("lights_report") or []:
-        if isinstance(lr, dict) and str(lr.get("node") or "") == "chamber_light":
-            chamber_light = str(lr.get("mode") or "").lower() == "on"
-            break
-
-    # Dual-nozzle & rack extruder telemetry from print.device.extruder
-    nozzle_right = None
-    nozzle_right_target = None
-    nozzle_rack = []
-    active_nozzle = None
-    dev_ext = ((p.get("device") or {}).get("extruder") or {}) if isinstance(p.get("device"), dict) else {}
-    if isinstance(dev_ext, dict):
-        active_nozzle = _opt_int(dev_ext.get("state"))
-        ext_info = dev_ext.get("info") if isinstance(dev_ext.get("info"), list) else []
-        for entry in ext_info:
-            if not isinstance(entry, dict):
-                continue
-            if "snow" in entry:
-                nozzle_rack.append(copy.deepcopy(entry))
-            if nozzle_count == 2 and _opt_int(entry.get("id")) == 1 and entry.get("temp") is not None:
-                packed = _opt_int(entry.get("temp"))
-                if packed is not None:
-                    nozzle_right = float(packed & 0xFFFF)
-                    nozzle_right_target = float((packed >> 16) & 0xFFFF)
-
-    # Chamber heater target (H-series / X1E / X2D via ctc.info)
-    chamber_temp = _opt_float(p.get("chamber_temper"))
-    chamber_target = None
-    ctc_info = ((p.get("ctc") or {}).get("info") or {}) if isinstance(p.get("ctc"), dict) else {}
-    if isinstance(ctc_info, dict) and has_chamber_heater:
-        if chamber_temp is None and ctc_info.get("temp") is not None:
-            chamber_temp = _opt_float(ctc_info.get("temp"))
-        if ctc_info.get("target") is not None:
-            chamber_target = _opt_float(ctc_info.get("target"))
-
-    ams_status_raw = _opt_int(p.get("ams_status"))
-    ams_status_main = ((ams_status_raw >> 8) & 0xFF) if ams_status_raw is not None else 0
-    gstate = str(p.get("gcode_state") or "IDLE").upper() if connected else "OFFLINE"
-
-    return {
-        "connected": bool(connected),
-        "online": bool(connected),
-        "updated_at": upd,
-        "status_age_s": age_s,
-        "model": printer_specs.normalize_printer_model(model) or str(model or "P1S"),
-        "serial": str(serial or ""),
-        "state": gstate,
-        "subtask_name": str(p.get("subtask_name") or ""),
-        "layer_num": _opt_int(p.get("layer_num")) or 0,
-        "total_layers": _opt_int(p.get("total_layer_num")) or 0,
-        "progress": _opt_int(p.get("mc_percent")) or 0,
-        "remaining_time": _opt_int(p.get("mc_remaining_time")) or 0,
-        "stg_cur": _opt_int(p.get("stg_cur")),
-        "chamber_light": chamber_light,
-        "speed_level": _opt_int(p.get("spd_lvl")),
-        "speed_pct": _opt_int(p.get("spd_mag")),
-        "tray_now": ams_block.get("tray_now"),
-        "ams_status_main": ams_status_main,
-        "active_nozzle": active_nozzle,
-        "wifi_signal": p.get("wifi_signal"),
-        "bed_mm": list(caps.get("bed_mm") or [256.0, 256.0]),
-        "cameras": list(caps.get("cameras") or ["liveview"]),
-        "temperatures": {
-            "bed": _opt_float(p.get("bed_temper")),
-            "bed_target": _opt_float(p.get("bed_target_temper")),
-            "nozzle": _opt_float(p.get("nozzle_temper")),
-            "nozzle_target": _opt_float(p.get("nozzle_target_temper")),
-            "nozzle_right": nozzle_right,
-            "nozzle_right_target": nozzle_right_target,
-            "chamber": chamber_temp,
-            "chamber_target": chamber_target,
-        },
-        "fans": {
-            "part": _fan_raw_to_pct(p.get("cooling_fan_speed")),
-            "aux": _fan_raw_to_pct(p.get("big_fan1_speed")),
-            "chamber": _fan_raw_to_pct(p.get("big_fan2_speed")),
-        },
-        "ams": ams_list,
-        "nozzle_rack": nozzle_rack,
-        "vt_tray": copy.deepcopy(p.get("vt_tray")) if isinstance(p.get("vt_tray"), dict) else None,
-        "hms_errors": copy.deepcopy(p.get("hms")) if isinstance(p.get("hms"), list) else [],
-        "print_error": _opt_int(p.get("print_error")) or 0,
-    }
+_opt_float = bambu_cloud._opt_float
+_opt_int = bambu_cloud._opt_int
+_fan_raw_to_pct = bambu_cloud._fan_raw_to_pct
+normalize_push_status = bambu_cloud.normalize_push_status
 
 
 class BambuLanClient:
