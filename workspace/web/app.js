@@ -1871,6 +1871,14 @@ function setSeamsVisible(show, sync = false) {
   if (sync) pushState({ show_seams: on });
 }
 
+function setNozzlePathVisible(show, sync = false) {
+  const on = !!show;
+  const chk = $('chk-3d-path');
+  if (chk) chk.checked = on;
+  printView.setShowNozzlePath3D(on);
+  if (sync) pushState({ show_nozzle_path: on });
+}
+
 function setSliceColorMode(cm, sync = true) {
   const next = COLOR_VIEW_LABELS[cm] ? cm : 'feature';
   activeColorMode = next;
@@ -3168,6 +3176,9 @@ async function applyRemoteState(st) {
       if (typeof st.show_seams === 'boolean' && $('chk-3d-seams').checked !== st.show_seams) {
         setSeamsVisible(st.show_seams);
       }
+      if (typeof st.show_nozzle_path === 'boolean' && $('chk-3d-path') && $('chk-3d-path').checked !== st.show_nozzle_path) {
+        setNozzlePathVisible(st.show_nozzle_path);
+      }
       if (st.below_mode) {
         const normBelow = st.below_mode === 'single' ? 'single' : 'solid';
         if (BELOW_MODES[belowModeIdx]?.id !== normBelow) {
@@ -3332,6 +3343,11 @@ gcodeInspector.bindEvents();
 $('chk-3d-seams').onchange = () => {
   setSeamsVisible($('chk-3d-seams').checked, true);
 };
+if ($('chk-3d-path')) {
+  $('chk-3d-path').onchange = () => {
+    setNozzlePathVisible($('chk-3d-path').checked, true);
+  };
+}
 
 pinController.bindEvents();
 

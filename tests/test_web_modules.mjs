@@ -51,6 +51,8 @@ import {
   evalRoundMiterLocal,
   evalTopCapFlags,
   buildFeatHyBiasLut,
+  computeIroningPassWidth,
+  buildActiveLayerNozzlePaths,
   makeBeadGeometry,
   makeLeanBeadGeometry,
   _MITER_OPEN_FLAT_I8,
@@ -3402,12 +3404,37 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
       'Internal solid infill',
       'Sparse infill',
       'Gap infill',
+      'Ironing',
       'Support',
     ];
     const lut = buildFeatHyBiasLut(featNames);
     const idxOf = (nm) => featNames.indexOf(nm);
     assert.ok(lut[idxOf('Outer wall')] > lut[idxOf('Inner wall')], 'Outer wall must outrank Inner wall');
     assert.ok(lut[idxOf('Inner wall')] > lut[idxOf('Top surface')], 'Inner wall must outrank Top surface');
+    assert.ok(lut[idxOf('Ironing')] > lut[idxOf('Top surface')], 'Ironing must strictly outrank Top surface');
+    assert.ok(lut[idxOf('Outer wall')] > lut[idxOf('Ironing')], 'Outer wall must strictly outrank Ironing');
+
+    // Ironing step-over spacing measurement ignores short turnarounds & non-ironing features
+    const ix0 = new Float32Array([0, 66.462, 66.462, 66.312, 66.312, 66.162, 66.162, 66.012]);
+    const iz0 = new Float32Array([0, 170.0,  173.0,  173.0,  170.0,  170.0,  173.0,  173.0]);
+    const ix1 = new Float32Array([10, 66.462, 66.312, 66.312, 66.162, 66.162, 66.012, 66.012]);
+    const iz1 = new Float32Array([0, 173.0,  173.0,  170.0,  170.0,  173.0,  173.0,  170.0]);
+    const iFeat = new Uint8Array([0, 5, 5, 5, 5, 5, 5, 5]);
+    const spacing = computeIroningPassWidth(ix0, iz0, ix1, iz1, iFeat, ix0.length, 5, 0.40);
+    assert.ok(spacing != null && Math.abs(spacing - 0.15) < 0.002, `expected ~0.15mm ironing spacing, got ${spacing}`);
+    assert.equal(computeIroningPassWidth(ix0, iz0, ix1, iz1, new Uint8Array([0, 5, 0, 0, 0, 0, 0, 0]), 8, 5, 0.40), null);
+
+    // Active-layer nozzle path overlay builds exact extrusion centerlines + travel gaps + cumulative draw ranges
+    const px0 = new Float32Array([0, 10, 20]);
+    const pz0 = new Float32Array([0,  0,  5]);
+    const px1 = new Float32Array([10, 15, 25]);
+    const pz1 = new Float32Array([0,  0,  5]);
+    const pyT = new Float32Array([22.9, 22.9, 22.9]);
+    const paths = buildActiveLayerNozzlePaths(px0, pz0, px1, pz1, pyT, 3);
+    assert.equal(paths.extPos.length, 18, '3 extrusion segments = 6 vertices = 18 floats');
+    assert.equal(paths.travelPos.length, 6, '1 disconnected jump (15,0)->(20,5) = 2 travel vertices = 6 floats');
+    assert.deepEqual([...paths.segExtVertEnd], [2, 4, 6]);
+    assert.deepEqual([...paths.segTravelVertEnd], [0, 0, 2]);
     assert.ok(
       lut[idxOf('Internal solid infill')] > lut[idxOf('Sparse infill')],
       'Internal solid infill must strictly outrank Sparse infill'

@@ -22,6 +22,8 @@ import {
   _MITER_OPEN_I8,
   _MITER_COS_LIMIT,
   buildFeatHyBiasLut,
+  computeIroningPassWidth,
+  buildActiveLayerNozzlePaths,
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
 } from './bead_geometry.js';
@@ -309,6 +311,14 @@ export const sliceEngineMethods = {
       s.topSeamMesh.material?.dispose();
       s.topSeamMesh.dispose?.();
     }
+    if (s.pathExtMesh) {
+      s.pathExtMesh.geometry?.dispose();
+      s.pathExtMesh.material?.dispose();
+    }
+    if (s.pathTravelMesh) {
+      s.pathTravelMesh.geometry?.dispose();
+      s.pathTravelMesh.material?.dispose();
+    }
   },
 
   clearSlice3D({ keepViewMode = false } = {}) {
@@ -402,9 +412,10 @@ export const sliceEngineMethods = {
     const beadGeo = makeBeadGeometry(THREE);
     const jointGeo = makeJointCapGeometry(THREE, 24);
 
-    // Name-based feature depth-bias LUT & outer-wall index SSOT derived from hdr.feat_names
+    // Name-based feature depth-bias LUT & special-feature indices SSOT derived from hdr.feat_names
     const featHyBiasLut = buildFeatHyBiasLut(hdr.feat_names);
     const outerWallFeatIdx = (hdr.feat_names || []).indexOf('Outer wall');
+    const ironingFeatIdx = (hdr.feat_names || []).findIndex((nm) => String(nm || '').trim().toLowerCase().includes('ironing'));
 
     // Classify interior-only features strictly from server-emitted taxonomy SSOT (hdr.interior_features).
     const interiorFeatNames = new Set(
@@ -478,6 +489,7 @@ export const sliceEngineMethods = {
             float _m0 = _open0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _m1 = _open1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _beadFade = 1.0;
+            float _isIron = 0.0;
             float _cutSide = 0.0;
             bool _isCutFace = false;
             float _d0 = 0.0;
@@ -525,7 +537,9 @@ export const sliceEngineMethods = {
               float _pxPerBead = (_pitchMm / max(1.0, _viewDepth)) * uProjScaleY;
               // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
               // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-              _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+              // Ironing passes (encoded via aCol.a < 0.75) soften groove depth for a smooth ironed sheen.
+              _isIron = step(aCol.a, 0.75);
+              _beadFade = smoothstep(1.2, 3.6, _pxPerBead) * mix(1.0, 0.32, _isIron);
               vColor.rgb = _isCutFace
                 ? (aCol.rgb * 0.72)
                 : (mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb);
@@ -547,8 +561,9 @@ export const sliceEngineMethods = {
               float _weldOv = (uUsePatchMask < 0.5) ? ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE} : ${SLICE_CUTAWAY_CONSTS.WELD_OV_COARSE};
               float _rmNx = 0.0;
               float _rmNz = normal.z;
+              float _posZIn = (_isIron > 0.5 && position.y > 0.0) ? (sign(position.z) * 0.50) : position.z;
               _bamEvalRoundMiter(
-                position.x, position.z, normal.z,
+                position.x, _posZIn, normal.z,
                 -0.5 * _segLen, 0.5 * _segLen, _segW,
                 _m0, _m1, _cut0, _cut1, _open0, _open1,
                 _roundCap0, _roundCap1, _weldOv,
@@ -565,6 +580,9 @@ export const sliceEngineMethods = {
                 _softN.x = mix(_softN.x, _softN.x * _hzScale, _isHorizN);
                 _softN.z = mix(_softN.z, _softN.z * _hzScale, _isHorizN);
                 _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
+                if (_isIron > 0.5 && position.y > 0.0) {
+                  _softN = vec3(0.0, 1.0, sign(position.z) * 0.11);
+                }
                 objectNormal = normalize(vec3(
                   _u.x * _softN.x + _perp.x * _softN.z,
                   _softN.y,
@@ -591,7 +609,7 @@ export const sliceEngineMethods = {
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
       };
-      mat.customProgramCacheKey = () => 'compact-bead-v37';
+      mat.customProgramCacheKey = () => 'compact-bead-v39';
       return mat;
     };
 
@@ -725,11 +743,14 @@ export const sliceEngineMethods = {
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
         const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const segZTop = lay.z - zOff;
-        lyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-        lFeat[si] = attrs[c4];
+        const fiL = attrs[c4];
+        const effH = (ironingFeatIdx >= 0 && fiL === ironingFeatIdx) ? layH : physH;
+        lyM[si] = isScarfFloor ? ((segZTop - layH) + effH * 0.5) - cz : (segZTop - effH * 0.5) - cz;
+        lFeat[si] = fiL;
         lFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
       }
       computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat, lFlat);
+      const ironPassW = computeIroningPassWidth(lx0, lz0, lx1, lz1, lFeat, cnt, ironingFeatIdx, 0.42);
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -739,11 +760,16 @@ export const sliceEngineMethods = {
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
         const isScarfAny = isScarfFloor || isScarfTop;
-        const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
+        const fi = attrs[c4];
+        const rawW = (dims[d2] & 0x3fff) / 100.0;
+        const isIron = ironingFeatIdx >= 0 && fi === ironingFeatIdx;
+        const w = isIron
+          ? Math.max(0.06, ironPassW != null ? Math.min(rawW || 0.40, ironPassW) : (rawW || 0.15))
+          : Math.max(0.15, rawW);
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-        const fi = attrs[c4];
-        const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (featHyBiasLut[fi] ?? -0.015));
+        const effH = isIron ? layH : physH;
+        const hy = Math.max(0.01, (isScarfAny ? (effH * 0.96) : (effH * 1.02)) + (featHyBiasLut[fi] ?? -0.015));
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
@@ -837,6 +863,7 @@ export const sliceEngineMethods = {
           `#include <common>
           attribute vec2 aMiter;
           attribute vec2 aMiterPartner;
+          attribute float aIroning;
           uniform float uProjScaleY;
           uniform float uSegLimit;
           uniform float uActiveSegIdx;
@@ -906,7 +933,7 @@ export const sliceEngineMethods = {
               float _tIsHoriz = step(0.30, abs(normal.y));
               float _tPitchMm = mix(_tHy, _tW, _tIsHoriz);
               float _tPxPerBead = (_tPitchMm / max(1.0, _tViewDepth)) * uProjScaleY;
-              _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead);
+              _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead) * mix(1.0, 0.32, step(0.5, aIroning));
               float _tRmNx = 0.0;
               float _tRmNz = normal.z;
               _bamEvalRoundMiter(
@@ -921,9 +948,13 @@ export const sliceEngineMethods = {
                 float _tHzScale = mix(0.35, 1.0, _tBeadFade);
                 float _sNx = mix(_tRmNx, _tRmNx * _tHzScale, _tIsHorizN);
                 float _sNz = mix(_tRmNz, _tRmNz * _tHzScale, _tIsHorizN);
-                // Pre-scale by (_tLen, _tHy, _tW) so Three.js's InstancedMesh inverse-scale normal transform
-                // yields the exact metric-space rotated arc normal across the bisector seam!
-                objectNormal = normalize(vec3(_sNx * _tLen, normal.y * _tHy, _sNz * _tW));
+                if (aIroning > 0.5 && position.y >= -0.01) {
+                  objectNormal = normalize(vec3(0.0, _tHy, position.z * 0.22 * _tW));
+                } else {
+                  // Pre-scale by (_tLen, _tHy, _tW) so Three.js's InstancedMesh inverse-scale normal transform
+                  // yields the exact metric-space rotated arc normal across the bisector seam!
+                  objectNormal = normalize(vec3(_sNx * _tLen, normal.y * _tHy, _sNz * _tW));
+                }
               }
             }
           #endif`
@@ -935,6 +966,9 @@ export const sliceEngineMethods = {
             if (!_topCulled) {
               transformed.x = _tRmLx / _tLen;
               transformed.z = _tRmLz / _tW;
+              if (aIroning > 0.5 && position.y >= -0.01) {
+                transformed.y = 0.50;
+              }
               #ifdef USE_COLOR
                 vec3 _tAo = mix(vec3(0.74), color.rgb, _tBeadFade);
                 #ifdef USE_INSTANCING_COLOR
@@ -952,11 +986,13 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v13';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v15';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
+    const topIroningAttr = new THREE.InstancedBufferAttribute(new Uint8Array(maxLaySegs), 1, true);
     beadGeo.setAttribute('aMiter', topMiterAttr);
     beadGeo.setAttribute('aMiterPartner', topMiterPartnerAttr);
+    beadGeo.setAttribute('aIroning', topIroningAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
     topMesh.castShadow = false;
@@ -1135,10 +1171,46 @@ export const sliceEngineMethods = {
       ? new THREE.Box3(new THREE.Vector3(minX, Math.max(0, minY - 0.5), minZ), new THREE.Vector3(maxX, maxY + 0.5, maxZ))
       : null;
 
+    const pathExtGeo = new THREE.BufferGeometry();
+    pathExtGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const pathExtMat = new THREE.LineBasicMaterial({
+      color: 0xf8fafc,
+      transparent: true,
+      opacity: 0.78,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const pathExtMesh = new THREE.LineSegments(pathExtGeo, pathExtMat);
+    pathExtMesh.frustumCulled = false;
+    pathExtMesh.renderOrder = 6;
+    pathExtMesh.visible = false;
+    this.slice3dGroup.add(pathExtMesh);
+
+    const pathTravelGeo = new THREE.BufferGeometry();
+    pathTravelGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const pathTravelMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.72,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const pathTravelMesh = new THREE.LineSegments(pathTravelGeo, pathTravelMat);
+    pathTravelMesh.frustumCulled = false;
+    pathTravelMesh.renderOrder = 6;
+    pathTravelMesh.visible = false;
+    this.slice3dGroup.add(pathTravelMesh);
+
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
       hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
-      featHyBiasLut, outerWallFeatIdx,
+      featHyBiasLut, outerWallFeatIdx, ironingFeatIdx,
       belowGeo: fastBeadGeo,
       baseBelowGeo,
       makeCompactBeadMat,
@@ -1147,12 +1219,15 @@ export const sliceEngineMethods = {
       interiorChunks, interiorCount,
       hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
-      topMesh, topMiterAttr, topMiterPartnerAttr, topSegLimitUniform, topActiveSegUniform, topActiveFracUniform,
+      topMesh, topMiterAttr, topMiterPartnerAttr, topIroningAttr, topSegLimitUniform, topActiveSegUniform, topActiveFracUniform,
       topJointMesh, topJointGeo: jointGeo, topJointMat, topJointAdjAttr, topSegJointCount, maxTopJoints,
+      pathExtMesh, pathTravelMesh, pathSegExtVertEnd: null, pathSegTravelVertEnd: null,
+      _topPathCoords: null, _nozzlePathDirty: true,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
       rawActiveLayer: null, // Optional 100% raw unsimplified active layer override when hdr.simplified is true
       colorMode: 'feature',
       showSeams: true,
+      showNozzlePath: Boolean(this._wantNozzlePath),
       belowMode: 'solid', // 'solid' (range minLayerIdx..layerIdx) | 'single' (active layer only)
       minLayerIdx: 0,
       layerIdx: topIdx,
@@ -1257,6 +1332,7 @@ export const sliceEngineMethods = {
     if (s.topJointMesh && s.topSegJointCount) {
       s.topJointMesh.count = nextSeg > 0 ? (s.topSegJointCount[Math.min(cnt - 1, nextSeg - 1)] || 0) : 0;
     }
+    this._syncNozzlePathVisibility(nextSeg);
     this._updateNozzleMarker(curLay, nextSeg);
     this.markDirty(2);
     return { count: cnt, segInLayer: nextSeg };
@@ -1414,7 +1490,8 @@ export const sliceEngineMethods = {
         const cOy = src.coordOy || 0;
         const tx0 = new Float32Array(cnt), tz0 = new Float32Array(cnt);
         const tx1 = new Float32Array(cnt), tz1 = new Float32Array(cnt);
-        const tyM = new Float32Array(cnt), tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
+        const tyM = new Float32Array(cnt), tyTop = new Float32Array(cnt);
+        const tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
         const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1435,12 +1512,17 @@ export const sliceEngineMethods = {
           const zOff = ((hRaw >> 8) & 0xff) / 200.0;
           const segZTop = lay.z - zOff;
           tyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
+          tyTop[si] = isScarfFloor ? (tyM[si] + physH * 0.5) : ((segZTop + 0.0508 * layH) - cz);
           if (tFeat) tFeat[si] = src.attrs[c4];
           tFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
         const topMiterPartners = s.topMiterPartnerAttr ? s.topMiterPartnerAttr.array : null;
+        const topIroningArr = s.topIroningAttr ? s.topIroningAttr.array : null;
         computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat, topMiterPartners);
+        const ironPassW = computeIroningPassWidth(tx0, tz0, tx1, tz1, tFeat, cnt, s.ironingFeatIdx, 0.42);
+        s._topPathCoords = { tx0, tz0, tx1, tz1, tyTop, cnt };
+        s._nozzlePathDirty = true;
 
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1478,12 +1560,22 @@ export const sliceEngineMethods = {
           const isScarfFloor = (dims[d2] & 0x8000) !== 0;
           const isScarfTop = (dims[d2] & 0x4000) !== 0;
           const isScarfAny = isScarfFloor || isScarfTop;
-          const w = Math.max(0.15, (dims[d2] & 0x3fff) / 100.0);
+          const fiTop = src.attrs ? src.attrs[i * 4] : 0;
+          const isIron = s.ironingFeatIdx >= 0 && fiTop === s.ironingFeatIdx;
+          if (topIroningArr) topIroningArr[si] = isIron ? 255 : 0;
+          const rawW = (dims[d2] & 0x3fff) / 100.0;
+          const w = isIron
+            ? Math.max(0.06, ironPassW != null ? Math.min(rawW || 0.40, ironPassW) : (rawW || 0.15))
+            : Math.max(0.15, rawW);
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-          const yMid = tyM[si];
-          const fiTop = src.attrs ? src.attrs[i * 4] : 0;
           const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiTop] ?? -0.015));
+          // topMesh uses makeBeadGeometry whose rounded crown peaks at y=+0.54 (+0.0508*layH for Outer wall,
+          // +0.0508*layH - 0.0054 for Top surface), while flattened ironing ribbons peak at y=+0.50. Place the
+          // flat ironing top at the midpoint between Top surface and Outer wall crests (+0.000mm added height).
+          const yMid = isIron
+            ? ((tyM[si] + physH * 0.5) + (0.0508 * layH - 0.0027) - hy * 0.5)
+            : tyM[si];
           const puff = isHi ? 1.32 : 1.0;
           const mx = (x0 + x1) * 0.5;
           const mz = (z0 + z1) * 0.5;
@@ -1517,6 +1609,8 @@ export const sliceEngineMethods = {
         markUploadRange(s.topMesh.instanceColor, cnt);
         markUploadRange(s.topMiterAttr, cnt);
         markUploadRange(s.topMiterPartnerAttr, cnt);
+        markUploadRange(s.topIroningAttr, cnt);
+        if (s.showNozzlePath) this._rebuildActiveNozzlePaths();
         if (jCur > 0) {
           markUploadRange(s.topJointMesh.instanceMatrix, jCur);
           markUploadRange(s.topJointMesh.instanceColor, jCur);
@@ -1715,9 +1809,11 @@ export const sliceEngineMethods = {
       const zOff = ((hRaw >> 8) & 0xff) / 200.0;
       const segZTop = lay.z - zOff;
       const layH = lay.height || 0.2;
-      const yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
       const fiP = attrs[c4];
-      const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiP] ?? -0.015));
+      const isIronP = s.ironingFeatIdx >= 0 && fiP === s.ironingFeatIdx;
+      const effH = isIronP ? layH : physH;
+      const yMid = isScarfFloor ? ((segZTop - layH) + effH * 0.5) - cz : (segZTop - effH * 0.5) - cz;
+      const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (effH * 0.96) : (effH * 1.02)) + (s.featHyBiasLut?.[fiP] ?? -0.015));
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
       pFeat[k] = fiP;
       pFlat[k] = (isScarfFloor || isScarfTop) ? 1 : 0;
@@ -1730,7 +1826,7 @@ export const sliceEngineMethods = {
         col[c4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         col[c4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         col[c4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        col[c4 + 3] = 255;
+        col[c4 + 3] = (s.ironingFeatIdx >= 0 && fiP === s.ironingFeatIdx) ? 128 : 255;
       }
       if (x0 < minX) minX = x0; if (x0 > maxX) maxX = x0;
       if (x1 < minX) minX = x1; if (x1 > maxX) maxX = x1;
@@ -1747,11 +1843,12 @@ export const sliceEngineMethods = {
       while (pEnd < cnt && layIdx[pEnd] === li) pEnd += 1;
       const pLen = pEnd - pStart;
       if (pLen > 1) {
+        const subX0 = px0.subarray(pStart, pEnd);
+        const subZ0 = pz0.subarray(pStart, pEnd);
+        const subX1 = px1.subarray(pStart, pEnd);
+        const subZ1 = pz1.subarray(pStart, pEnd);
         computeLayerMitersFromCoords(
-          px0.subarray(pStart, pEnd),
-          pz0.subarray(pStart, pEnd),
-          px1.subarray(pStart, pEnd),
-          pz1.subarray(pStart, pEnd),
+          subX0, subZ0, subX1, subZ1,
           pyM.subarray(pStart, pEnd),
           pLen,
           miter.subarray(pStart * 2, pEnd * 2),
@@ -1760,6 +1857,15 @@ export const sliceEngineMethods = {
           pFeat.subarray(pStart, pEnd),
           pFlat.subarray(pStart, pEnd)
         );
+        const ironPassW = computeIroningPassWidth(subX0, subZ0, subX1, subZ1, pFeat.subarray(pStart, pEnd), pLen, s.ironingFeatIdx, 0.42);
+        if (s.ironingFeatIdx >= 0 && ironPassW != null) {
+          for (let pk = pStart; pk < pEnd; pk++) {
+            if (pFeat[pk] !== s.ironingFeatIdx) continue;
+            const rawW = (dims[pk * 2] & 0x3fff) / 100.0;
+            const effW = Math.max(0.06, Math.min(rawW || 0.40, ironPassW));
+            seg1[pk * 4 + 1] = clampI16(Math.round(effW * 200));
+          }
+        }
       } else {
         const sentinel = pFlat[pStart] ? _MITER_OPEN_FLAT_I8 : _MITER_OPEN_I8;
         miter[pStart * 2] = sentinel;
@@ -2055,6 +2161,61 @@ export const sliceEngineMethods = {
     this.setSlice3DColorMode(this.slice3d.colorMode || 'feature');
   },
 
+  _rebuildActiveNozzlePaths() {
+    const s = this.slice3d;
+    if (!s || !s.pathExtMesh || !s.pathTravelMesh) return;
+    const tp = s._topPathCoords;
+    if (!tp || tp.cnt <= 0) {
+      s.pathExtMesh.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+      s.pathTravelMesh.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+      s.pathSegExtVertEnd = null;
+      s.pathSegTravelVertEnd = null;
+      s._nozzlePathDirty = false;
+      this._syncNozzlePathVisibility(0);
+      return;
+    }
+    const built = buildActiveLayerNozzlePaths(tp.tx0, tp.tz0, tp.tx1, tp.tz1, tp.tyTop, tp.cnt);
+    s.pathExtMesh.geometry.setAttribute('position', new THREE.BufferAttribute(built.extPos, 3));
+    s.pathTravelMesh.geometry.setAttribute('position', new THREE.BufferAttribute(built.travelPos, 3));
+    s.pathSegExtVertEnd = built.segExtVertEnd;
+    s.pathSegTravelVertEnd = built.segTravelVertEnd;
+    s._nozzlePathDirty = false;
+    this._syncNozzlePathVisibility(s.segInLayer ?? tp.cnt);
+  },
+
+  _syncNozzlePathVisibility(segN) {
+    const s = this.slice3d;
+    if (!s || !s.pathExtMesh || !s.pathTravelMesh) return;
+    const want = Boolean(s.showNozzlePath);
+    if (!want) {
+      s.pathExtMesh.visible = false;
+      s.pathTravelMesh.visible = false;
+      return;
+    }
+    if (s._nozzlePathDirty) {
+      this._rebuildActiveNozzlePaths();
+      return;
+    }
+    const extEnd = s.pathSegExtVertEnd;
+    const travEnd = s.pathSegTravelVertEnd;
+    const n = extEnd ? extEnd.length : 0;
+    const idx = (segN > 0 && n > 0) ? Math.min(n - 1, Math.max(0, Math.round(segN) - 1)) : -1;
+    const extCount = idx >= 0 ? (extEnd[idx] || 0) : 0;
+    const travCount = (idx >= 0 && travEnd) ? (travEnd[idx] || 0) : 0;
+    s.pathExtMesh.geometry.setDrawRange(0, extCount);
+    s.pathTravelMesh.geometry.setDrawRange(0, travCount);
+    s.pathExtMesh.visible = extCount > 0;
+    s.pathTravelMesh.visible = travCount > 0;
+  },
+
+  setShowNozzlePath3D(show) {
+    this._wantNozzlePath = !!show;
+    if (!this.slice3d) return;
+    this.slice3d.showNozzlePath = !!show;
+    this._syncNozzlePathVisibility(this.slice3d.segInLayer ?? 0);
+    this.markDirty(2);
+  },
+
   setSlice3DLayerIndex(idx, segInLayer = null) {
     if (!this.slice3d || !this.slice3d.hdr.layers.length) return;
     const s = this.slice3d;
@@ -2102,6 +2263,7 @@ export const sliceEngineMethods = {
       }
       s.topSeamMesh.count = visSeams;
     }
+    this._syncNozzlePathVisibility(segN);
     this._updateNozzleMarker(lay, segN);
     this._updatePinScales();
     this.markDirty(2);
@@ -2505,13 +2667,15 @@ export const sliceEngineMethods = {
       if (!mesh || count <= 0) return;
       const colAttr = mesh.geometry.attributes.aCol;
       const arr = colAttr.array;
+      const ironFi = s.ironingFeatIdx;
       for (let k = 0; k < count; k++) {
-        const rgb = colorFn(srcIdxArr[k]);
+        const si = srcIdxArr[k];
+        const rgb = colorFn(si);
         const o4 = k * 4;
         arr[o4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         arr[o4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         arr[o4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        arr[o4 + 3] = 255;
+        arr[o4 + 3] = (ironFi >= 0 && attrs[si * 4] === ironFi) ? 128 : 255;
       }
       colAttr.needsUpdate = true;
     };
@@ -2520,6 +2684,7 @@ export const sliceEngineMethods = {
     if (hiResPatch && hiResPatch.count > 0) {
       const colAttr = hiResPatch.mesh.geometry.attributes.aCol;
       const arr = colAttr.array;
+      const ironFi = s.ironingFeatIdx;
       const patchSrc = { attrs: hiResPatch.attrs, dims: hiResPatch.dims, env: hiResPatch.env, scarfU8: hiResPatch.scarfU8 || null };
       for (let k = 0; k < hiResPatch.count; k++) {
         const rgb = colorFnSrc(patchSrc, k);
@@ -2527,7 +2692,7 @@ export const sliceEngineMethods = {
         arr[o4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         arr[o4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         arr[o4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        arr[o4 + 3] = 255;
+        arr[o4 + 3] = (ironFi >= 0 && hiResPatch.attrs[k * 4] === ironFi) ? 128 : 255;
       }
       colAttr.needsUpdate = true;
     }

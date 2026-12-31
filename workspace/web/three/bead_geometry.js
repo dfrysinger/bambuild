@@ -396,7 +396,7 @@ export function buildFeatHyBiasLut(featNames) {
     const key = String(names[i] || '').trim().toLowerCase();
     if (key === 'outer wall') {
       lut[i] = 0.0;
-    } else if (key.includes('wall')) {
+    } else if (key.includes('wall') || key.includes('ironing')) {
       lut[i] = -0.005;
     } else if (
       key.includes('surface')
@@ -404,7 +404,6 @@ export function buildFeatHyBiasLut(featNames) {
       || key.includes('gap')
       || key.includes('solid')
       || key.includes('shell')
-      || key.includes('ironing')
     ) {
       lut[i] = -0.010;
     }
@@ -743,6 +742,107 @@ const SRGB_TO_LINEAR_U8 = (() => {
   }
   return lut;
 })();
+
+/**
+ * Measure the physical step-over spacing (mm) between parallel ironing passes in a layer
+ * directly from G-code coordinates. Rendering ironing passes at min(lineWidth, spacing)
+ * centered on their exact unmodified G-code centerlines matches the real physical visible
+ * track width left after each pass re-melts the prior pass's overlap — eliminating coplanar
+ * ironing-vs-ironing Z-fighting with zero Z-height distortion.
+ *
+ * Returns median spacing in [0.06, fallbackWidth] mm, or null when no parallel passes exist.
+ */
+export function computeIroningPassWidth(
+  x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth = 0.42
+) {
+  if (!featArr || ironingFeatIdx < 0 || cnt <= 1) return null;
+  const maxStep = Math.max(0.10, Number(fallbackWidth || 0.42)) * 0.95;
+  const spacings = [];
+  let hasPrev = false;
+  let pUx = 0, pUz = 0, pMx = 0, pMz = 0;
+  for (let i = 0; i < cnt; i++) {
+    if (featArr[i] !== ironingFeatIdx) {
+      hasPrev = false;
+      continue;
+    }
+    const dx = x1Arr[i] - x0Arr[i];
+    const dz = z1Arr[i] - z0Arr[i];
+    const len = Math.hypot(dx, dz);
+    if (len < 0.25) continue;
+    const ux = dx / len;
+    const uz = dz / len;
+    const mx = (x0Arr[i] + x1Arr[i]) * 0.5;
+    const mz = (z0Arr[i] + z1Arr[i]) * 0.5;
+    if (hasPrev) {
+      const dot = Math.abs(pUx * ux + pUz * uz);
+      if (dot >= 0.96) {
+        const dPerp = Math.abs((mx - pMx) * (-pUz) + (mz - pMz) * pUx);
+        if (dPerp >= 0.04 && dPerp < maxStep) {
+          spacings.push(dPerp);
+        }
+      }
+    }
+    hasPrev = true;
+    pUx = ux; pUz = uz; pMx = mx; pMz = mz;
+  }
+  if (!spacings.length) return null;
+  spacings.sort((a, b) => a - b);
+  const med = spacings[Math.floor(spacings.length * 0.5)];
+  return Math.max(0.06, Math.min(fallbackWidth, med));
+}
+
+/**
+ * Build exact G-code extrusion centerlines and travel/wipe/Z-hop connector segments for the
+ * active layer, plus per-segment cumulative vertex end indices so segment scrubbing updates
+ * LineSegments drawRange in O(1).
+ */
+export function buildActiveLayerNozzlePaths(
+  x0Arr, z0Arr, x1Arr, z1Arr, yTopArr, cnt,
+  { travelGapMm = 0.08, yLiftMm = 0.015 } = {}
+) {
+  const n = Math.max(0, Number(cnt) || 0);
+  const extTmp = new Float32Array(n * 6);
+  const travList = [];
+  const segExtVertEnd = new Int32Array(n);
+  const segTravelVertEnd = new Int32Array(n);
+  const gapSq = travelGapMm * travelGapMm;
+  let extVerts = 0;
+  let travVerts = 0;
+  let hasPrev = false;
+  let prevX = 0, prevY = 0, prevZ = 0;
+
+  for (let si = 0; si < n; si++) {
+    const x0 = x0Arr[si], z0 = z0Arr[si];
+    const x1 = x1Arr[si], z1 = z1Arr[si];
+    const y = (yTopArr ? yTopArr[si] : 0) + yLiftMm;
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    if (len >= 1e-4) {
+      if (hasPrev) {
+        const gdx = x0 - prevX;
+        const gdz = z0 - prevZ;
+        if (gdx * gdx + gdz * gdz > gapSq) {
+          travList.push(prevX, prevY + 0.008, prevZ, x0, y + 0.008, z0);
+          travVerts += 2;
+        }
+      }
+      const o = extVerts * 3;
+      extTmp[o + 0] = x0; extTmp[o + 1] = y; extTmp[o + 2] = z0;
+      extTmp[o + 3] = x1; extTmp[o + 4] = y; extTmp[o + 5] = z1;
+      extVerts += 2;
+      prevX = x1; prevY = y; prevZ = z1;
+      hasPrev = true;
+    }
+    segExtVertEnd[si] = extVerts;
+    segTravelVertEnd[si] = travVerts;
+  }
+
+  return {
+    extPos: extTmp.subarray(0, extVerts * 3),
+    travelPos: new Float32Array(travList),
+    segExtVertEnd,
+    segTravelVertEnd,
+  };
+}
 
 // Compute smooth normals on curves while keeping CAD edges sharper than `creaseDeg` razor-sharp.
 export function buildCreaseGeometry(THREE, posArr, idxArr, creaseDeg = 35, _edgeDeg = 28, triRgb = null) {
