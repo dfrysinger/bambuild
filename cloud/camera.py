@@ -333,7 +333,7 @@ def _read(sock, n, first=False):
     return bytes(b)
 
 
-def tls_jpeg_frames(ip=None, code=None, port=PORT, timeout=15, refresh_code=False, dev_id=None):
+def tls_jpeg_frames(ip=None, code=None, port=PORT, timeout=15, refresh_code=False, dev_id=None, on_sock=None):
     """Yield JPEG frames over Bambu P1/A1 TLS JPEG stream (:6000). Connects before asking the cloud
     for the access code so an unreachable printer costs no API call."""
     host = ip or printer_ip()
@@ -350,20 +350,26 @@ def tls_jpeg_frames(ip=None, code=None, port=PORT, timeout=15, refresh_code=Fals
         except OSError:
             pass
         raise
-    with wrapped as s:
-        secret = code if code is not None else access_code(refresh_code, dev_id=dev_id)
-        s.sendall(auth_packet(secret))
-        first = True
-        while True:
-            hdr = _read(s, 16, first)
-            first = False
-            size = struct.unpack("<I", hdr[:4])[0]
-            if not 0 < size < 5_000_000:
-                raise ValueError("bad frame header (size %d)" % size)
-            jpg = _read(s, size)
-            if not (jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"):
-                raise ValueError("frame is not a JPEG")
-            yield jpg
+    if on_sock is not None:
+        on_sock(wrapped)
+    try:
+        with wrapped as s:
+            secret = code if code is not None else access_code(refresh_code, dev_id=dev_id)
+            s.sendall(auth_packet(secret))
+            first = True
+            while True:
+                hdr = _read(s, 16, first)
+                first = False
+                size = struct.unpack("<I", hdr[:4])[0]
+                if not 0 < size < 5_000_000:
+                    raise ValueError("bad frame header (size %d)" % size)
+                jpg = _read(s, size)
+                if not (jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"):
+                    raise ValueError("frame is not a JPEG")
+                yield jpg
+    finally:
+        if on_sock is not None:
+            on_sock(None)
 
 
 def frames(timeout=15, refresh_code=False):
@@ -506,7 +512,7 @@ def resolve_camera_source(printer, cam=None):
     return None
 
 
-def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None, on_proc=None):
+def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None, on_proc=None, on_sock=None):
     """Yield JPEG frames from any normalized source descriptor returned by `resolve_camera_source`."""
     if not isinstance(source, dict):
         raise ValueError("camera source descriptor required")
@@ -519,6 +525,7 @@ def open_camera_frames(source, timeout=15.0, refresh_code=False, ffmpeg_bin=None
             timeout=timeout,
             refresh_code=refresh_code,
             dev_id=source.get("dev_id"),
+            on_sock=on_sock,
         )
     elif stype == "bambu_rtsps":
         yield from rtsps_frames(

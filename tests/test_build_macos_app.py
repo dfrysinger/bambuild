@@ -50,7 +50,9 @@ class BuildMacosAppTest(unittest.TestCase):
         self.assertNotIn("BAMBUILD_REPO", src)
         self.assertNotIn("getenv", src)
         self.assertIn("DEFAULT_PYTHON", src)
+        self.assertIn("DEFAULT_REPO", src)
         self.assertIn("DEFAULT_SCRIPT", src)
+        self.assertIn('"-I"', src)
         self.assertIn("sig_atomic_t", src)
         self.assertIn("sigprocmask", src)
         self.assertIn("POSIX_SPAWN_SETSIGMASK", src)
@@ -142,6 +144,84 @@ class BuildMacosAppTest(unittest.TestCase):
                 payload = json.load(fh)
             self.assertEqual(os.path.realpath(payload["script"]), os.path.realpath(cam_script))
             self.assertEqual(payload["args"], ["watch", "--fps", "2"])
+
+    @unittest.skipUnless(HAS_MACOS_TOOLCHAIN, "Requires macOS clang and codesign")
+    def test_m_mac1_isolated_mode_blocks_pythonpath_hijack_and_preserves_venv(self):
+        import venv as _venv
+
+        with tempfile.TemporaryDirectory(prefix="bam_iso_") as td:
+            venv_dir = os.path.join(td, "venv")
+            _venv.create(venv_dir, symlinks=True, with_pip=False)
+            venv_py = os.path.join(venv_dir, "bin", "python")
+            self.assertTrue(os.path.isfile(venv_py))
+
+            # Discover venv site-packages and plant a legitimate venv-only sentinel module
+            sp = subprocess.check_output(
+                [venv_py, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                text=True,
+            ).strip()
+            with open(os.path.join(sp, "bam_venv_sentinel.py"), "w", encoding="utf-8") as fh:
+                fh.write("ORIGIN = 'venv'\n")
+
+            # Plant poisoned sitecustomize.py and shadowing module in evil PYTHONPATH directory
+            evil_dir = os.path.join(td, "evil")
+            os.makedirs(evil_dir, exist_ok=True)
+            evil_marker = os.path.join(td, "evil_ran.txt")
+            with open(os.path.join(evil_dir, "sitecustomize.py"), "w", encoding="utf-8") as fh:
+                fh.write(f"open({evil_marker!r}, 'w').write('HIJACKED')\n")
+            with open(os.path.join(evil_dir, "bam_venv_sentinel.py"), "w", encoding="utf-8") as fh:
+                fh.write("ORIGIN = 'evil'\n")
+
+            fake_repo = os.path.join(td, "repo")
+            os.makedirs(os.path.join(fake_repo, "workspace"), exist_ok=True)
+            out_json = os.path.join(td, "iso_out.json")
+            stub_script = os.path.join(fake_repo, "workspace", "server.py")
+            with open(stub_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, sys\n"
+                    "import bam_venv_sentinel\n"
+                    f"with open({out_json!r}, 'w', encoding='utf-8') as out:\n"
+                    "    json.dump({\n"
+                    "        'origin': bam_venv_sentinel.ORIGIN,\n"
+                    "        'executable': sys.executable,\n"
+                    "        'sys_path': list(sys.path),\n"
+                    "        'argv': list(sys.argv),\n"
+                    "    }, out)\n"
+                )
+
+            dest_app = os.path.join(td, "BamBuild.app")
+            res = builder.build_app(
+                dest_app,
+                python_bin=venv_py,
+                repo_dir=fake_repo,
+                bundle_id="com.bambuild.workspace",
+                sign_identity="-",
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = evil_dir
+            env["PYTHONSTARTUP"] = os.path.join(evil_dir, "sitecustomize.py")
+            env["PYTHONUSERBASE"] = evil_dir
+            proc = subprocess.run(
+                [res["executable"], "--port", "8999"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse(os.path.exists(evil_marker), "Poisoned PYTHONPATH sitecustomize.py MUST NOT execute under -I")
+            with open(out_json, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            self.assertEqual(payload["origin"], "venv")
+            exp_venv_py = os.path.join(os.path.realpath(os.path.dirname(venv_py)), os.path.basename(venv_py))
+            got_venv_py = os.path.join(
+                os.path.realpath(os.path.dirname(payload["executable"])),
+                os.path.basename(payload["executable"]),
+            )
+            self.assertEqual(got_venv_py, exp_venv_py)
+            self.assertNotIn(evil_dir, payload["sys_path"])
+            self.assertNotIn(os.path.realpath(evil_dir), payload["sys_path"])
+            self.assertEqual(payload["argv"][1:], ["--port", "8999"])
 
     # ==================== M-MAC2: PLIST UPDATE, FLAG PRESERVATION & AQUA ====================
 
@@ -546,6 +626,56 @@ class BuildMacosAppTest(unittest.TestCase):
             self.assertNotIn("--deep", sign_cmds[0])
             self.assertIn("--verify", sign_cmds[1])
             self.assertIn("--strict", sign_cmds[1])
+
+    def test_m_mac3_atomic_swap_darwin_and_enotsup_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="bam_swap_") as td:
+            fake_repo = os.path.join(td, "repo")
+            os.makedirs(os.path.join(fake_repo, "workspace"), exist_ok=True)
+            with open(os.path.join(fake_repo, "workspace", "server.py"), "w", encoding="utf-8") as fh:
+                fh.write("pass\n")
+            dest_app = os.path.join(td, "BamBuild.app")
+            os.makedirs(os.path.join(dest_app, "Contents", "MacOS"), exist_ok=True)
+            with open(os.path.join(dest_app, "Contents", "MacOS", "BamBuild"), "wb") as fh:
+                fh.write(b"OLD-V1")
+
+            def _fake_run(cmd, check=False, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/clang":
+                    out_idx = cmd.index("-o") + 1
+                    with open(cmd[out_idx], "wb") as out_fh:
+                        out_fh.write(b"NEW-V2")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            # 1. Real Darwin RENAME_SWAP (on macOS) or fallback on non-Darwin
+            with mock.patch.object(builder.subprocess, "run", side_effect=_fake_run):
+                builder.build_app(dest_app, python_bin=sys.executable, repo_dir=fake_repo, sign_identity="-")
+            with open(os.path.join(dest_app, "Contents", "MacOS", "BamBuild"), "rb") as fh:
+                self.assertEqual(fh.read(), b"NEW-V2")
+            self.assertEqual([n for n in os.listdir(td) if n.endswith(".stage") or n.endswith(".old")], [])
+
+            # 2. Explicit fallback path when _atomic_swap_darwin returns False (e.g. ENOTSUP/EXDEV)
+            def _fake_run_v3(cmd, check=False, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/clang":
+                    out_idx = cmd.index("-o") + 1
+                    with open(cmd[out_idx], "wb") as out_fh:
+                        out_fh.write(b"NEW-V3")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(builder, "_atomic_swap_darwin", return_value=False), \
+                 mock.patch.object(builder.subprocess, "run", side_effect=_fake_run_v3):
+                builder.build_app(dest_app, python_bin=sys.executable, repo_dir=fake_repo, sign_identity="-")
+            with open(os.path.join(dest_app, "Contents", "MacOS", "BamBuild"), "rb") as fh:
+                self.assertEqual(fh.read(), b"NEW-V3")
+            self.assertEqual([n for n in os.listdir(td) if n.endswith(".stage") or n.endswith(".old")], [])
+
+    def test_install_sh_syntax_and_safe_plist_wrapping(self):
+        install_sh = os.path.join(REPO_ROOT, "scripts", "install.sh")
+        chk = subprocess.run(["bash", "-n", install_sh], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        with open(install_sh, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("xcrun --find clang", src)
+        self.assertIn('--update-launchagent "${tmp_plist}"', src)
+        self.assertIn("preserving existing wrapped", src)
 
 
 if __name__ == "__main__":

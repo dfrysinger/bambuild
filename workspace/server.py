@@ -951,10 +951,6 @@ class WorkspaceHub:
         busy_job_states = print_pipeline.NON_TERMINAL_STATES | {"printing"}
         with self.orchestrator.lock:
             prev_sel_id = self.orchestrator.selected_printer_id
-            active_pids = {
-                pid for pid, j in (self.orchestrator.jobs or {}).items()
-                if isinstance(j, dict) and j.get("state") in busy_job_states
-            }
         prev_model = ""
         if prev_sel_id:
             try:
@@ -963,11 +959,18 @@ class WorkspaceHub:
             except KeyError:
                 prev_model = ""
 
+        def _active_pids_now():
+            with self.orchestrator.lock:
+                return {
+                    pid for pid, j in (self.orchestrator.jobs or {}).items()
+                    if isinstance(j, dict) and j.get("state") in busy_job_states
+                }
+
         res = self.printer_mgr.sync_cloud_printers(
             force=force,
             min_interval_s=min_interval_s,
             fetcher=fetcher,
-            active_printer_ids=active_pids,
+            active_printer_ids_fn=_active_pids_now,
         )
         if res.get("changed"):
             pub_list = self.printer_mgr.list_public()
@@ -4028,14 +4031,36 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
     HUB.video_mgr.start()
     HUB.auto_power.start()
 
-    # Graceful SIGTERM/SIGHUP/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly
+    # Graceful SIGTERM/SIGHUP/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly.
+    # Uses an async-signal-safe 1-byte pipe write + pre-started daemon watcher (no locks/Event/Thread in handler).
+    _sig_pipe = None
     if threading.current_thread() is threading.main_thread():
-        _shutting_down = threading.Event()
+        _r_fd, _w_fd = os.pipe()
+        os.set_blocking(_w_fd, False)
+        _sig_pipe = (_r_fd, _w_fd)
+        _sig_sent = [False]
+
+        def _shutdown_watcher():
+            try:
+                if os.read(_r_fd, 1) == b"1":
+                    srv.shutdown()
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(_r_fd)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_shutdown_watcher, name="sig-shutdown-watcher", daemon=True).start()
 
         def _handle_term(signum, _frame):
-            if not _shutting_down.is_set():
-                _shutting_down.set()
-                threading.Thread(target=srv.shutdown, daemon=True).start()
+            if not _sig_sent[0]:
+                _sig_sent[0] = True
+                try:
+                    os.write(_w_fd, b"1")
+                except OSError:
+                    pass
 
         for _sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
             if _sig is None:
@@ -4051,6 +4076,15 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
     except KeyboardInterrupt:
         pass
     finally:
+        if _sig_pipe is not None:
+            try:
+                os.write(_sig_pipe[1], b"0")
+            except OSError:
+                pass
+            try:
+                os.close(_sig_pipe[1])
+            except OSError:
+                pass
         HUB.flush_all_sessions()
         HUB.auto_power.stop()
         HUB.video_mgr.stop()

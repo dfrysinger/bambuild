@@ -128,7 +128,7 @@ Set `BAMBUILD_CTL` if `agentctl` lives elsewhere, and `PRINTER_GATEWAY` if you r
 python tests/test_screens.py     # screen reading against real captures, both themes, no app needed
 python tests/test_evidence.py
 python tests/test_cloud_verify.py
-python tests/test_gcode_inspect.py
+python bin/run-tests --run-pytest-file tests/test_gcode_inspect.py
 python tests/test_workspace.py
 python -m pytest tests/test_cloud.py tests/test_mcp.py tests/test_daily_selftest.py tests/test_slicer.py
 agentctl selftest                # against the live app; with the printer off every command must refuse (exit 4)

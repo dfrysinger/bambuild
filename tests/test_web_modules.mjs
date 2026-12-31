@@ -61,6 +61,7 @@ import {
   pointToSegDistSq2D,
 } from '../workspace/web/three/bead_geometry.js';
 import {
+  createGcodeInspector,
   tokenizeGcodeLine,
   explainGcodeToken,
   buildGcodeChapters,
@@ -3450,6 +3451,85 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     } finally {
       if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
       if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument;
+    }
+  }
+
+  // gcode_inspector.js: pending async step() must return false and NEVER restart progression after world switch to Assembly
+  {
+    const prevFetch = globalThis.fetch;
+    const prevDoc = globalThis.document;
+    const els = new Map();
+    const makeEl = () => ({
+      innerHTML: '',
+      textContent: '',
+      scrollTop: 0,
+      clientHeight: 200,
+      style: {},
+      classList: {
+        _s: new Set(),
+        toggle(k, f) { if (f === undefined) { if (this._s.has(k)) this._s.delete(k); else this._s.add(k); } else if (f) this._s.add(k); else this._s.delete(k); },
+        add(k) { this._s.add(k); },
+        remove(k) { this._s.delete(k); },
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      appendChild: () => {},
+    });
+    const fake$ = (id) => {
+      if (!els.has(id)) els.set(id, makeEl());
+      return els.get(id);
+    };
+    let resolveFetch = null;
+    globalThis.fetch = () => new Promise((r) => { resolveFetch = r; });
+    globalThis.document = {
+      createElement: () => makeEl(),
+      createDocumentFragment: () => makeEl(),
+      querySelectorAll: () => [],
+    };
+    try {
+      let curWorld = 'print';
+      let progCalls = 0;
+      const insp = createGcodeInspector({
+        $: fake$,
+        toast: () => {},
+        printView: {
+          slice3d: null,
+          setNozzleKeepVisibleAtEnd: () => {},
+          setNozzlePose: () => {},
+        },
+        bindHoldRepeat: () => {},
+        getState: () => ({ world: curWorld }),
+        getSliceMeta: () => ({ total_layers: 2 }),
+        getLoadedPlateKey: () => 'plate_1',
+        getFilData: () => null,
+        getLayerList: () => [{ layer: 1, z: 0.2 }, { layer: 2, z: 0.4 }],
+        getActiveLayerIdx: () => 0,
+        getActiveLayerProg: () => 0,
+        setLayerProgression: () => { progCalls += 1; },
+        setActiveLayerIndex: async () => {},
+        pushState: () => {},
+        syncViewportHeight: () => {},
+        paintProgMinimap: () => {},
+      });
+      insp.setOpen(true, false);
+      const pendingStep = insp.step(+1, { animateStep: true });
+      // Switch world to Assembly while /api/slice/layer/1/gcode fetch is still in flight
+      curWorld = 'assembly';
+      resolveFetch({
+        ok: true,
+        json: async () => ({
+          lines: [
+            { ln: 1, raw: 'G1 X10 Y10 E0.5', kind: 'extrude', seg: 1, plain: 'Print wall' },
+            { ln: 2, raw: 'G1 X20 Y10 E0.5', kind: 'extrude', seg: 2, plain: 'Print wall' },
+          ],
+        }),
+      });
+      const stepRes = await pendingStep;
+      assert.equal(stepRes, false, 'step() must return false if world switched away from print while awaiting G-code');
+      assert.equal(progCalls, 0, 'step() must NOT call setLayerProgression after switching to Assembly');
+    } finally {
+      if (prevFetch === undefined) delete globalThis.fetch; else globalThis.fetch = prevFetch;
+      if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
     }
   }
 }

@@ -189,6 +189,37 @@ class _CameraStreamWorker:
                 self._cv.notify_all()
 
 
+class _TlsStreamCancel:
+    """Thread-safe cancellation handle for an active :6000 TLS camera stream socket."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._sock = None
+
+    def set_sock(self, sock):
+        close_now = False
+        with self._lock:
+            self._sock = sock
+            if sock is not None and self._stopped:
+                close_now = True
+        if close_now:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            sock = self._sock
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class CameraPool:
     """Manages per-printer camera stream workers, single-client :6000 leader/follower locks, and frame cache."""
 
@@ -199,6 +230,8 @@ class CameraPool:
         self._cam_locks_guard = threading.Lock()
         self._cam_stream_cond = threading.Condition(self._cam_locks_guard)
         self._active_tls_streams = {}   # (printer_id, cam) -> bool (True while leader stream holds :6000)
+        self._tls_cancels = {}          # (printer_id, cam) -> _TlsStreamCancel
+        self._evict_gen = {}            # printer_id -> monotonic int eviction counter
         self._cam_workers = {}          # (printer_id, cam) -> _CameraStreamWorker (on-demand lingering RTSPS)
         self._cam_workers_guard = threading.Lock()
 
@@ -247,11 +280,13 @@ class CameraPool:
         return w
 
     def evict_printer_collect(self, pid):
-        """Remove all camera workers/locks/cache/streams for `pid` and return popped workers to stop outside locks."""
+        """Remove all camera workers/locks/cache/streams for `pid` and return popped handles to stop outside locks."""
         with self._cam_workers_guard:
             drop_keys = [k for k in self._cam_workers if k[0] == pid]
             workers = [self._cam_workers.pop(k) for k in drop_keys]
         with self._cam_locks_guard:
+            self._evict_gen[pid] = self._evict_gen.get(pid, 0) + 1
+            tls_cancels = [self._tls_cancels.pop(k) for k in [k for k in self._tls_cancels if k[0] == pid]]
             for k in [k for k in self._cam_locks if k[0] == pid]:
                 self._cam_locks.pop(k, None)
             for k in [k for k in self._cam_cache if k[0] == pid]:
@@ -261,7 +296,7 @@ class CameraPool:
             for k in [k for k in self._active_tls_streams if k[0] == pid]:
                 self._active_tls_streams.pop(k, None)
             self._cam_stream_cond.notify_all()
-        return workers
+        return workers + tls_cancels
 
     @staticmethod
     def stop_workers(workers):
@@ -277,11 +312,18 @@ class CameraPool:
         self.stop_workers(workers)
 
     def close(self):
-        """Pop and stop all active camera workers outside `_cam_workers_guard`."""
+        """Pop and stop all active camera workers and TLS stream handles outside all locks."""
         with self._cam_workers_guard:
             workers = list(self._cam_workers.values())
             self._cam_workers.clear()
-        self.stop_workers(workers)
+        with self._cam_locks_guard:
+            for k in set(list(self._active_tls_streams.keys()) + list(self._tls_cancels.keys())):
+                self._evict_gen[k[0]] = self._evict_gen.get(k[0], 0) + 1
+            tls_cancels = list(self._tls_cancels.values())
+            self._tls_cancels.clear()
+            self._active_tls_streams.clear()
+            self._cam_stream_cond.notify_all()
+        self.stop_workers(workers + tls_cancels)
 
     def iter_mjpeg_frames(self, cache_key, src, timeout=15.0):
         """Yield JPEG frames for any resolved camera source (RTSPS worker, shared :6000 TLS, or HTTP/RTSP)."""
@@ -296,11 +338,16 @@ class CameraPool:
                 last_seq = seq
                 yield jpg
             return
+        pid = cache_key[0]
         if stype == "bambu_tls_jpeg":
             is_leader = False
+            cancel_handle = None
             with self._cam_stream_cond:
+                start_evict_gen = self._evict_gen.get(pid, 0)
                 if not self._active_tls_streams.get(cache_key):
                     self._active_tls_streams[cache_key] = True
+                    cancel_handle = _TlsStreamCancel()
+                    self._tls_cancels[cache_key] = cancel_handle
                     is_leader = True
             if not is_leader:
                 last_seq = 0
@@ -310,6 +357,8 @@ class CameraPool:
                     jpg = None
                     with self._cam_stream_cond:
                         while True:
+                            if self._evict_gen.get(pid, 0) != start_evict_gen:
+                                break
                             cur_seq = self._cam_frame_seq.get(cache_key, 0)
                             cached = self._cam_cache.get(cache_key)
                             if cached and cached[1] and cur_seq > last_seq:
@@ -329,15 +378,26 @@ class CameraPool:
             cam_lock = self._camera_lock(cache_key[0], cache_key[1])
             if not cam_lock.acquire(timeout=max(0.5, float(timeout))):
                 with self._cam_stream_cond:
-                    self._active_tls_streams.pop(cache_key, None)
+                    if self._tls_cancels.get(cache_key) is cancel_handle:
+                        self._tls_cancels.pop(cache_key, None)
+                    if self._evict_gen.get(pid, 0) == start_evict_gen:
+                        self._active_tls_streams.pop(cache_key, None)
                     self._cam_stream_cond.notify_all()
                 return
             gen = None
             try:
-                gen = cloud_camera.open_camera_frames(src, timeout=timeout)
+                with self._cam_stream_cond:
+                    if self._evict_gen.get(pid, 0) != start_evict_gen:
+                        return
+                try:
+                    gen = cloud_camera.open_camera_frames(src, timeout=timeout, on_sock=cancel_handle.set_sock)
+                except TypeError:
+                    gen = cloud_camera.open_camera_frames(src, timeout=timeout)
                 for jpg in gen:
                     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     with self._cam_stream_cond:
+                        if self._evict_gen.get(pid, 0) != start_evict_gen:
+                            break
                         self._cam_cache[cache_key] = (time.time(), jpg, stamp)
                         self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
                         self._cam_stream_cond.notify_all()
@@ -349,15 +409,29 @@ class CameraPool:
                     except Exception:
                         pass
                 with self._cam_stream_cond:
-                    self._active_tls_streams.pop(cache_key, None)
+                    if self._tls_cancels.get(cache_key) is cancel_handle:
+                        self._tls_cancels.pop(cache_key, None)
+                    if self._evict_gen.get(pid, 0) == start_evict_gen:
+                        self._active_tls_streams.pop(cache_key, None)
                     self._cam_stream_cond.notify_all()
                 cam_lock.release()
             return
-        for jpg in cloud_camera.open_camera_frames(src, timeout=timeout):
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            with self._cam_locks_guard:
-                self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-            yield jpg
+        with self._cam_locks_guard:
+            start_evict_gen = self._evict_gen.get(pid, 0)
+        gen = cloud_camera.open_camera_frames(src, timeout=timeout)
+        try:
+            for jpg in gen:
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                with self._cam_locks_guard:
+                    if self._evict_gen.get(pid, 0) != start_evict_gen:
+                        break
+                    self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+                yield jpg
+        finally:
+            try:
+                gen.close()
+            except Exception:
+                pass
 
     def fetch_snapshot(self, cache_key, src, timeout=5.0):
         """Return (jpeg_bytes, timestamp_str) using the worker pool, shared :6000 stream, or direct snapshot."""
@@ -374,7 +448,9 @@ class CameraPool:
                 return jpg, stamp
             return None, None
         now = time.time()
+        pid = cache_key[0]
         with self._cam_locks_guard:
+            start_evict_gen = self._evict_gen.get(pid, 0)
             cached = self._cam_cache.get(cache_key)
         if cached and (now - cached[0]) < 1.5 and cached[1]:
             return cached[1], cached[2]
@@ -385,6 +461,8 @@ class CameraPool:
             while True:
                 with self._cam_stream_cond:
                     while self._active_tls_streams.get(cache_key):
+                        if self._evict_gen.get(pid, 0) != start_evict_gen:
+                            return None, None
                         cached = self._cam_cache.get(cache_key)
                         if cached and (time.time() - cached[0]) < 8.0 and cached[1]:
                             return cached[1], cached[2]
@@ -399,6 +477,8 @@ class CameraPool:
                     break
             try:
                 with self._cam_locks_guard:
+                    if self._evict_gen.get(pid, 0) != start_evict_gen:
+                        return None, None
                     cached = self._cam_cache.get(cache_key)
                 if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
                     return cached[1], cached[2]
@@ -406,9 +486,10 @@ class CameraPool:
                     jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
                     if jpg:
                         with self._cam_stream_cond:
-                            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-                            self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
-                            self._cam_stream_cond.notify_all()
+                            if self._evict_gen.get(pid, 0) == start_evict_gen:
+                                self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+                                self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
+                                self._cam_stream_cond.notify_all()
                         return jpg, stamp
                 except Exception:
                     pass
@@ -420,6 +501,8 @@ class CameraPool:
             return None, None
         try:
             with self._cam_locks_guard:
+                if self._evict_gen.get(pid, 0) != start_evict_gen:
+                    return None, None
                 cached = self._cam_cache.get(cache_key)
             if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
                 return cached[1], cached[2]
@@ -427,7 +510,8 @@ class CameraPool:
                 jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
                 if jpg:
                     with self._cam_locks_guard:
-                        self._cam_cache[cache_key] = (time.time(), jpg, stamp)
+                        if self._evict_gen.get(pid, 0) == start_evict_gen:
+                            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
                     return jpg, stamp
             except Exception:
                 pass

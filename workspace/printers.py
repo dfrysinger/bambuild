@@ -671,7 +671,14 @@ class PrinterManager:
                     pass
         return False
 
-    def sync_cloud_printers(self, force=False, min_interval_s=20.0, fetcher=None, active_printer_ids=None):
+    def sync_cloud_printers(
+        self,
+        force=False,
+        min_interval_s=20.0,
+        fetcher=None,
+        active_printer_ids=None,
+        active_printer_ids_fn=None,
+    ):
         """Reconcile cloud-bound Bambu printers with the owner's Bambu Cloud account (SSOT).
 
         Cloud printers appear automatically, keep local gateway/smart-plug config if linked,
@@ -706,7 +713,6 @@ class PrinterManager:
             }
         drop_workers = []
         drop_lan_clients = []
-        active_pids = set(active_printer_ids or ())
         try:
             fetch_fn = fetcher or cloud_bambu.fetch_bound_devices
             _, devices = fetch_fn()
@@ -728,6 +734,10 @@ class PrinterManager:
                     "error": self._cloud_sync_status["error"],
                     "printers": self.list_public(),
                 }
+
+            active_pids = set(active_printer_ids or ())
+            if callable(active_printer_ids_fn):
+                active_pids |= set(active_printer_ids_fn() or ())
 
             cloud_by_serial = {}
             for d in devices:
@@ -752,12 +762,17 @@ class PrinterManager:
                     self._cloud_online_hints[s] = bool(d.get("online", True))
 
                 # 0. Replace synthesized in-memory p1s-default when cloud devices are present
-                #    so fresh cloud installs are never trapped on dead localhost :8010.
+                #    so fresh cloud installs are never trapped on dead localhost :8010
+                #    (defer removal if a print/job is actively running on it).
                 if cloud_by_serial:
                     keep_non_synth = []
                     for p in self.printers:
                         if p.get("_synthesized_default"):
                             pid = p["id"]
+                            if self._is_printer_busy_for_unbind(p, active_pids):
+                                deferred_removed.append(pid)
+                                keep_non_synth.append(p)
+                                continue
                             self._cleanup_printer_resources_locked(
                                 pid, drop_workers=drop_workers, drop_lan_clients=drop_lan_clients,
                             )
@@ -1086,6 +1101,7 @@ class PrinterManager:
         clean_printers = [
             {k: v for k, v in p.items() if not str(k).startswith("_")}
             for p in self.printers
+            if not p.get("_synthesized_default")
         ]
         return json.dumps({"printers": clean_printers}, indent=2) + "\n"
 

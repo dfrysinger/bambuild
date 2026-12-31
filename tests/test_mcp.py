@@ -82,6 +82,13 @@ class McpServerTest(unittest.TestCase):
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIn("annotations", t)
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIn(key, t["annotations"], f"{t['name']} missing annotation {key}")
+        tools_by_name = {t["name"]: t for t in tools}
+        self.assertTrue(tools_by_name["makerworld_info"]["annotations"]["openWorldHint"])
+        self.assertTrue(tools_by_name["makerworld_download"]["annotations"]["openWorldHint"])
+        self.assertIn("part_id", tools_by_name["workspace_palette"]["inputSchema"]["properties"]["apply"].get("description", ""))
+        self.assertIn("ams_slot", tools_by_name["workspace_palette"]["inputSchema"]["properties"]["apply"].get("description", ""))
 
         # Calling any removed legacy tool fails cleanly
         for old_tool in ("printer_status", "printer_print", "printer_ams_get", "printer_camera"):

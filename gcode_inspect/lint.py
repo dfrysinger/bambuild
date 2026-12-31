@@ -274,15 +274,11 @@ def _check_config(parsed, expect_plate=None):
                 "summary": "Sliced for %r, expected plate matching %r" % (bed_type or "unknown", expect_plate),
             })
 
-    # 1c. Scarf seam requested vs actually emitted in G-code (scoped strictly to objects on THIS plate)
+    # 1c. Scarf seam requested vs actually emitted in G-code (scoped strictly to objects on THIS plate;
+    #     treat empty plate_object_ids[plate_id] from --min-save stripped 3MFs as unknown membership)
     plate_id = parsed.get("plate")
     plate_oids_map = ms.get("plate_object_ids") or {}
-    if plate_id in plate_oids_map:
-        plate_oids = plate_oids_map[plate_id]
-    elif parsed.get("objects"):
-        plate_oids = set(parsed["objects"])
-    else:
-        plate_oids = None
+    plate_oids = plate_oids_map.get(plate_id) or (set(parsed.get("objects") or ()) or None)
     global_scarf = cfg.get("seam_slope_type")
     obj_overrides = ms.get("object_overrides") or {}
     if plate_oids is not None:

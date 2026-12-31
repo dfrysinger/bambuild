@@ -979,6 +979,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/printers/discover-lan":
             if not self._check_origin():
                 return
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
+                return
             try:
                 t_s = max(0.5, min(5.0, float(qs.get("timeout", ["3.0"])[0])))
             except ValueError:

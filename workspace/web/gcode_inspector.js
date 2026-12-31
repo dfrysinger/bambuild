@@ -362,7 +362,7 @@ function scrollListChildIntoView(container, child) {
 export function createGcodeInspector(ctx) {
   const {
     $, toast, printView, bindHoldRepeat,
-    getState, getSliceMeta, getLoadedPlateKey, getFilData,
+    getState, getWorld, getSliceMeta, getLoadedPlateKey, getFilData,
     getLayerList, getActiveLayerIdx, getActiveLayerProg,
     setLayerProgression, setActiveLayerIndex,
     pushState, syncViewportHeight, paintProgMinimap,
@@ -1014,14 +1014,14 @@ export function createGcodeInspector(ctx) {
     }
     $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">Loading G-code...</div>';
     const r = await fetch(`/api/slice/layer/${lay.layer}/gcode`);
-    if (!r.ok || getLoadedPlateKey() !== startPlateKey) {
-      if (getLoadedPlateKey() === startPlateKey) {
+    if (!isPrintWorldActive() || !r.ok || getLoadedPlateKey() !== startPlateKey) {
+      if (isPrintWorldActive() && getLoadedPlateKey() === startPlateKey) {
         $('gcode-list').innerHTML = '<div class="muted" style="padding:10px">G-code unavailable for this layer.</div>';
       }
       return;
     }
     const data = await r.json();
-    if (getLoadedPlateKey() !== startPlateKey) return;
+    if (!isPrintWorldActive() || getLoadedPlateKey() !== startPlateKey) return;
     if (Array.isArray(data?.lines)) {
       for (let i = 0; i < data.lines.length; i++) data.lines[i]._idx = i;
     }
@@ -1048,14 +1048,24 @@ export function createGcodeInspector(ctx) {
     return out;
   }
 
+  function isPrintWorldActive() {
+    const world = typeof getWorld === 'function' ? getWorld() : getState()?.world;
+    return world === 'print' && !!getSliceMeta();
+  }
+
   async function step(delta, stepOpts = {}) {
     const animateStep = stepOpts.animateStep !== false;
+    if (!isPrintWorldActive()) return false;
+    const startPlateKey = getLoadedPlateKey();
     const activeLayerProg = getActiveLayerProg();
     if (!gcodeOpen) {
       setLayerProgression(activeLayerProg + delta, { trackNozzle: true, animateStep });
       return;
     }
-    if (!gcodeCurrentData) await loadForActiveLayer();
+    if (!gcodeCurrentData) {
+      await loadForActiveLayer();
+      if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+    }
     const steps = getSteppableGcodeItems();
     const layers = getLayerList();
     if (!steps.length) return false;
@@ -1078,7 +1088,9 @@ export function createGcodeInspector(ctx) {
     if (nextIdx >= steps.length) {
       if (activeLayerIdx + 1 < layers.length) {
         await setActiveLayerIndex(activeLayerIdx + 1, { prog: 0 });
+        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         await loadForActiveLayer();
+        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         const nextSteps = getSteppableGcodeItems();
         if (nextSteps.length) {
           const first = nextSteps[0];
@@ -1102,7 +1114,9 @@ export function createGcodeInspector(ctx) {
     if (nextIdx < 0) {
       if (activeLayerIdx > 0) {
         await setActiveLayerIndex(activeLayerIdx - 1);
+        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         await loadForActiveLayer();
+        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         const prevSteps = getSteppableGcodeItems();
         if (prevSteps.length) {
           const last = prevSteps[prevSteps.length - 1];

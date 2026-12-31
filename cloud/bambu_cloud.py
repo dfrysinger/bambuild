@@ -1056,6 +1056,7 @@ class BambuCloudMqttHub:
         self._wake = threading.Event()
         self._wake_cv = threading.Condition(self._lock)
         self._wake_gen = 0
+        self._wake_pending = False
         self._devices = {}         # serial -> {"model": str, "online_hint": bool}
         self._subscribed = set()   # serials subscribed on active socket
         self._raw_prints = {}      # serial -> merged print dict
@@ -1084,18 +1085,23 @@ class BambuCloudMqttHub:
         """Wake the MQTT worker thread immediately (e.g., after login, sync, or device change)."""
         self._wake.set()
         with self._lock:
+            self._wake_pending = True
             self._wake_gen += 1
             self._wake_cv.notify_all()
 
     def _wait_stop_or_wake(self, timeout_s):
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         with self._lock:
-            start_gen = self._wake_gen
-            while not self._stop.is_set() and self._wake_gen == start_gen:
+            if self._wake_pending:
+                self._wake_pending = False
+                self._wake.clear()
+                return
+            while not self._stop.is_set() and not self._wake_pending:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 self._wake_cv.wait(timeout=rem)
+            self._wake_pending = False
             self._wake.clear()
 
     def _fail_fast_waiters_locked(self):
@@ -1113,6 +1119,7 @@ class BambuCloudMqttHub:
         worker thread to subscribe new serials and unsubscribe removed ones.
         """
         with self._lock:
+            prev_serials = set(self._devices.keys())
             norm = {}
             for serial, meta in (devices or {}).items():
                 s = str(serial or "").strip()
@@ -1127,6 +1134,7 @@ class BambuCloudMqttHub:
                 norm[s] = {"model": model, "online_hint": online_hint}
                 if s not in self._device_ready:
                     self._device_ready[s] = threading.Event()
+            serials_changed = set(norm.keys()) != prev_serials
             removed = [s for s in self._devices if s not in norm]
             for s in removed:
                 self._raw_prints.pop(s, None)
@@ -1141,7 +1149,8 @@ class BambuCloudMqttHub:
             self._status_cv.notify_all()
         if has_devices:
             self.start()
-        self.wake()
+        if serials_changed:
+            self.wake()
 
     def start(self):
         with self._lock:
@@ -1347,6 +1356,8 @@ class BambuCloudMqttHub:
         while not self._stop.is_set():
             with self._lock:
                 serials = list(self._devices.keys())
+                if serials:
+                    self._wake_pending = False
             if not serials:
                 self._wait_stop_or_wake(2.0)
                 continue

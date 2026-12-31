@@ -39,11 +39,11 @@ except ImportError:
         "EXT",
     )
 
-READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
-READ_ONLY_CLOUD = READ_ONLY
-ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False}
-ACTION_CLOUD = ACTION_SAFE
-ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True}
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+READ_ONLY_CLOUD = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+ACTION_CLOUD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
+ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
 
 TOOLS = [
     {
@@ -278,7 +278,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "apply": {"type": "object"},
+                "apply": {"type": "object", "description": "part_id -> {hex, finish?, filament?, ams_slot?}."},
                 "export_json": {"type": "string"},
                 "export_3mf": {"type": "string"},
             },

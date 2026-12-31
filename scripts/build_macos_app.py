@@ -10,6 +10,8 @@ alive via posix_spawn + waitpid, and forwarding SIGTERM/SIGINT/SIGHUP atomically
 `NSLocalNetworkUsageDescription` lets macOS attribute Local Network permissions properly.
 """
 import argparse
+import ctypes
+import errno
 import os
 import plistlib
 import re
@@ -41,18 +43,30 @@ static void forward_signal(int sig) {
     }
 }
 
+static const char *kBootstrap =
+    "import runpy, sys; "
+    "repo, script = sys.argv[1], sys.argv[2]; "
+    "sys.path.insert(0, repo); "
+    "sys.argv = [script] + sys.argv[3:]; "
+    "runpy.run_path(script, run_name='__main__')";
+
 int main(int argc, char **argv) {
     const char *py = DEFAULT_PYTHON;
+    const char *repo = DEFAULT_REPO;
     const char *script = DEFAULT_SCRIPT;
 
     // Filter out macOS Finder -psn_* launch arguments if double-clicked
-    char **child_argv = (char **)calloc((size_t)argc + 4, sizeof(char *));
+    char **child_argv = (char **)calloc((size_t)argc + 8, sizeof(char *));
     if (!child_argv) {
         perror("calloc");
         return 1;
     }
     int out_idx = 0;
     child_argv[out_idx++] = (char *)py;
+    child_argv[out_idx++] = (char *)"-I";
+    child_argv[out_idx++] = (char *)"-c";
+    child_argv[out_idx++] = (char *)kBootstrap;
+    child_argv[out_idx++] = (char *)repo;
     child_argv[out_idx++] = (char *)script;
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "-psn_", 5) == 0) {
@@ -124,6 +138,39 @@ int main(int argc, char **argv) {
 """
 
 _IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+[0-9A-Fa-f]{40}\s+"([^"]+)"\s*$')
+
+
+_RENAME_SWAP = 0x00000002
+
+
+def _atomic_swap_darwin(stage_path, dest_path):
+    """Atomically exchange two paths on macOS via renamex_np(..., RENAME_SWAP).
+
+    Returns True when swapped (leaving the old bundle at stage_path), or False when
+    the platform/filesystem does not support RENAME_SWAP (ENOTSUP/EXDEV/EINVAL/ENOSYS).
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        renamex_np = libc.renamex_np
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return False
+    rc = renamex_np(os.fsencode(stage_path), os.fsencode(dest_path), _RENAME_SWAP)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (
+        errno.ENOTSUP,
+        errno.EXDEV,
+        errno.EINVAL,
+        errno.ENOSYS,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+    ):
+        return False
+    raise OSError(err, os.strerror(err), stage_path, None, dest_path)
 
 
 def _c_string_literal(s):
@@ -259,6 +306,7 @@ def build_app(
                 "-Wall",
                 "-Wextra",
                 "-DDEFAULT_PYTHON=%s" % _c_string_literal(python_bin),
+                "-DDEFAULT_REPO=%s" % _c_string_literal(repo_dir),
                 "-DDEFAULT_SCRIPT=%s" % _c_string_literal(script_path),
                 "-o",
                 stage_exe,
@@ -298,18 +346,22 @@ def build_app(
             check=True,
         )
 
-        moved_old = False
         if os.path.lexists(dest_app):
-            os.rename(dest_app, old_app)
-            moved_old = True
-        try:
+            if _atomic_swap_darwin(stage_app, dest_app):
+                # stage_app now holds the previous bundle; remove it cleanly
+                shutil.rmtree(stage_app, ignore_errors=True)
+            else:
+                os.rename(dest_app, old_app)
+                try:
+                    os.rename(stage_app, dest_app)
+                except Exception:
+                    if os.path.lexists(old_app) and not os.path.lexists(dest_app):
+                        os.rename(old_app, dest_app)
+                    raise
+                if os.path.lexists(old_app):
+                    shutil.rmtree(old_app, ignore_errors=True)
+        else:
             os.rename(stage_app, dest_app)
-        except Exception:
-            if moved_old and os.path.lexists(old_app) and not os.path.lexists(dest_app):
-                os.rename(old_app, dest_app)
-            raise
-        if moved_old and os.path.lexists(old_app):
-            shutil.rmtree(old_app, ignore_errors=True)
     except Exception:
         if os.path.lexists(stage_app):
             shutil.rmtree(stage_app, ignore_errors=True)

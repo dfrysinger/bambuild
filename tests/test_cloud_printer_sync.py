@@ -985,6 +985,279 @@ class TestCloudPrinterSync(unittest.TestCase):
                     ev.set()
                 pm.close()
 
+    def test_empty_printers_config_workspace_hub_startup_succeeds(self):
+        """WorkspaceHub + PrintOrchestrator must start cleanly when persisted printers.json has {"printers": []}."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+            ams_path = os.path.join(td, "ams_cache.json")
+            old_env = {k: os.environ.get(k) for k in ("BAM_PRINTERS_CONFIG", "BAM_AMS_CACHE")}
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg_path
+            os.environ["BAM_AMS_CACHE"] = ams_path
+            hub = None
+            try:
+                hub = ws_server.WorkspaceHub()
+                self.assertEqual(hub.printer_mgr.printers, [])
+                self.assertIsNone(hub.orchestrator.selected_printer_id)
+                self.assertEqual(hub.printer_mgr.list_public(), [])
+                snap = hub.snapshot_state()
+                self.assertIsNone(snap.get("selected_printer_id"))
+                self.assertTrue(len(snap.get("bed_mm") or []) == 2)
+            finally:
+                if hub is not None:
+                    hub.printer_mgr.close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_cloud_mqtt_hub_unchanged_set_devices_no_wake_and_no_lost_wake(self):
+        """(a) Unchanged set_devices() must not wake backoff; (b) wake() before _wait_stop_or_wake() is never lost."""
+        hub = bambu_cloud.BambuCloudMqttHub()
+        try:
+            # Seed initial devices without spawning network thread
+            with hub._lock:
+                hub._devices = {"SYNTH_A": {"model": "P1S", "online_hint": True}}
+                hub._wake_pending = False
+
+            # (a) Repeated unchanged set_devices() does NOT wake an active backoff wait
+            wait_done = threading.Event()
+            elapsed_holder = []
+
+            def _waiter():
+                t0 = time.monotonic()
+                hub._wait_stop_or_wake(0.35)
+                elapsed_holder.append(time.monotonic() - t0)
+                wait_done.set()
+
+            with mock.patch.object(hub, "start"):
+                th = threading.Thread(target=_waiter, daemon=True)
+                th.start()
+                time.sleep(0.05)
+                hub.set_devices({"SYNTH_A": {"model": "P1S", "online_hint": True}})
+                hub.set_devices({"SYNTH_A": {"model": "P1S", "online_hint": False}})
+                self.assertTrue(wait_done.wait(timeout=2.0))
+                self.assertGreaterEqual(elapsed_holder[0], 0.28, "unchanged set_devices() must NOT defeat backoff")
+
+                # Adding a new serial DOES wake an active wait immediately
+                wait_done2 = threading.Event()
+                elapsed_holder2 = []
+
+                def _waiter2():
+                    t0 = time.monotonic()
+                    hub._wait_stop_or_wake(5.0)
+                    elapsed_holder2.append(time.monotonic() - t0)
+                    wait_done2.set()
+
+                th2 = threading.Thread(target=_waiter2, daemon=True)
+                th2.start()
+                time.sleep(0.05)
+                hub.set_devices({
+                    "SYNTH_A": {"model": "P1S", "online_hint": True},
+                    "SYNTH_B": {"model": "P3C", "online_hint": True},
+                })
+                self.assertTrue(wait_done2.wait(timeout=1.0))
+                self.assertLess(elapsed_holder2[0], 0.5, "adding a serial must wake backoff promptly")
+
+            # (b) wake() called right BEFORE _wait_stop_or_wake(5.0) must return immediately (never lost)
+            hub.wake()
+            t0 = time.monotonic()
+            hub._wait_stop_or_wake(5.0)
+            self.assertLess(time.monotonic() - t0, 0.2, "wake() arriving just before wait must not be lost")
+        finally:
+            hub.close()
+
+    def test_synthesized_default_not_persisted_busy_defer_and_post_fetch_active_pids(self):
+        """_synthesized_default is never persisted, busy synth default is deferred, and post-fetch active_pids blocks unbind."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Adding a manual printer when _synthesized_default exists must NOT persist fake p1s-default
+            cfg_path = os.path.join(td, "printers.json")
+            pm = printers.PrinterManager(
+                config_path=cfg_path,
+                ams_cache_path=os.path.join(td, "ams.json"),
+            )
+            try:
+                self.assertTrue(pm.printers[0].get("_synthesized_default"))
+                with mock.patch.object(bambu_cloud.BambuCloudMqttHub, "start"):
+                    pm.add_printer({
+                        "id": "lan-a1",
+                        "name": "A1 LAN",
+                        "model": "A1",
+                        "lan_ip": "10.0.0.55",
+                        "serial": "SYNTH_A1_LAN",
+                        "access_code": "12345678",
+                    })
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        saved = json.load(fh)["printers"]
+                    saved_ids = [p["id"] for p in saved]
+                    self.assertEqual(saved_ids, ["lan-a1"])
+                    self.assertNotIn("p1s-default", saved_ids)
+
+                    # 2. Step 0 defers removing busy _synthesized_default
+                    res = pm.sync_cloud_printers(
+                        force=True,
+                        fetcher=lambda: ("u1", [{"dev_id": "SYNTH_CLD_1", "name": "Cloud P1S", "dev_product_name": "P1S"}]),
+                        active_printer_ids={"p1s-default"},
+                    )
+                    self.assertIn("p1s-default", res["deferred_removed"])
+                    self.assertNotIn("p1s-default", res["removed"])
+            finally:
+                pm.close()
+
+            # 3. WorkspaceHub.sync_cloud_printers evaluates active_pids AFTER fetcher() completes (no TOCTOU unbind)
+            cfg2 = os.path.join(td, "printers2.json")
+            with open(cfg2, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{
+                    "id": "cloud-p1s",
+                    "name": "Cloud P1S",
+                    "model": "P1S",
+                    "source": "cloud",
+                    "serial": "SYNTH_UNBIND_RACE",
+                    "gateway_url": "",
+                }]}, fh)
+            old_env = {k: os.environ.get(k) for k in ("BAM_PRINTERS_CONFIG", "BAM_AMS_CACHE")}
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg2
+            os.environ["BAM_AMS_CACHE"] = os.path.join(td, "ams2.json")
+            hub = None
+            try:
+                with mock.patch.object(bambu_cloud.BambuCloudMqttHub, "start"):
+                    hub = ws_server.WorkspaceHub()
+
+                    def _fetcher_starts_job():
+                        # Simulate a print job starting while the cloud HTTP fetch is in flight
+                        with hub.orchestrator.lock:
+                            hub.orchestrator.jobs["cloud-p1s"] = {"state": "printing", "job_id": "j-race"}
+                        return ("u1", [])
+
+                    sync_res = hub.sync_cloud_printers(force=True, fetcher=_fetcher_starts_job)
+                    self.assertIn("cloud-p1s", sync_res["deferred_removed"])
+                    self.assertNotIn("cloud-p1s", sync_res["removed"])
+                    self.assertIn("cloud-p1s", hub.printer_mgr.by_id)
+            finally:
+                if hub is not None:
+                    hub.printer_mgr.close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_camera_pool_tls_stream_stops_on_eviction_and_blocks_cache_resurrection(self):
+        """Evicting a printer closes active :6000 TLS camera sockets, terminates the stream, and prevents cache resurrection."""
+        from workspace import camera_pool
+
+        pool = camera_pool.CameraPool()
+        sock_closed = threading.Event()
+        gen_closed = threading.Event()
+        first_frame_sent = threading.Event()
+        proceed_second = threading.Event()
+
+        class _FakeTlsSock:
+            def close(self):
+                sock_closed.set()
+                proceed_second.set()
+
+        def _fake_tls_frames(_src, timeout=15.0, on_sock=None):
+            sock = _FakeTlsSock()
+            if on_sock is not None:
+                on_sock(sock)
+            try:
+                yield b"\xff\xd8FRAME1\xff\xd9"
+                first_frame_sent.set()
+                proceed_second.wait(timeout=5.0)
+                yield b"\xff\xd8GHOST_AFTER_EVICT\xff\xd9"
+            finally:
+                if on_sock is not None:
+                    on_sock(None)
+                gen_closed.set()
+
+        ck = ("p1s-evict", "liveview")
+        src = {"type": "bambu_tls_jpeg", "ip": "10.0.0.5", "port": 6000, "code": "12345678", "cam": "liveview"}
+        received = []
+
+        def _consumer():
+            for frame in pool.iter_mjpeg_frames(ck, src, timeout=5.0):
+                received.append(frame)
+
+        with mock.patch.object(camera, "open_camera_frames", side_effect=_fake_tls_frames):
+            th = threading.Thread(target=_consumer, daemon=True)
+            th.start()
+            self.assertTrue(first_frame_sent.wait(timeout=2.0))
+            self.assertIn(ck, pool._cam_cache)
+            pool.evict_printer("p1s-evict")
+            th.join(timeout=2.0)
+
+        self.assertTrue(sock_closed.is_set(), "evict_printer must close active :6000 TLS socket")
+        self.assertTrue(gen_closed.is_set(), "evict_printer must close active :6000 generator")
+        self.assertEqual(received, [b"\xff\xd8FRAME1\xff\xd9"])
+        self.assertNotIn(ck, pool._cam_cache, "evicted :6000 TLS stream must NOT resurrect _cam_cache")
+
+    def test_discover_lan_rejects_cross_site_sec_fetch_site(self):
+        """GET /api/printers/discover-lan must reject Sec-Fetch-Site: cross-site with 403."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+            old_env = {k: os.environ.get(k) for k in ("BAM_PRINTERS_CONFIG", "BAM_AMS_CACHE")}
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg_path
+            os.environ["BAM_AMS_CACHE"] = os.path.join(td, "ams.json")
+            hub = None
+            httpd = None
+            try:
+                hub = ws_server.WorkspaceHub()
+                handler_cls = http_routes.make_handler(hub_getter=lambda: hub, web_dir_getter=lambda: td)
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/printers/discover-lan?timeout=0.5",
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+            finally:
+                if httpd is not None:
+                    httpd.shutdown()
+                    httpd.server_close()
+                if hub is not None:
+                    hub.printer_mgr.close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_server_signal_handler_is_async_signal_safe(self):
+        """workspace/server.py _handle_term must only write to a pipe (no threading.Event/Thread in signal handler)."""
+        import ast
+
+        srv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workspace", "server.py")
+        with open(srv_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=srv_path)
+        handle_term = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_handle_term":
+                handle_term = node
+                break
+        self.assertIsNotNone(handle_term, "_handle_term not found in workspace/server.py")
+        calls = []
+        for sub in ast.walk(handle_term):
+            if isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Attribute):
+                    calls.append(sub.func.attr)
+                elif isinstance(sub.func, ast.Name):
+                    calls.append(sub.func.id)
+        self.assertIn("write", calls)
+        self.assertNotIn("Thread", calls)
+        self.assertNotIn("start", calls)
+        self.assertNotIn("set", calls)
+
 
 if __name__ == "__main__":
     unittest.main()

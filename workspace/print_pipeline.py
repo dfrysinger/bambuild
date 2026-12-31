@@ -151,7 +151,7 @@ class PrintOrchestrator:
         self.max_recovery_attempts = int(max_recovery_attempts)
         self.max_recovery_age_s = float(max_recovery_age_s)
 
-        self.selected_printer_id = self.pm.printers[0]["id"]
+        self.selected_printer_id = self.pm.printers[0]["id"] if self.pm.printers else None
         self.owned_wake_printers = set()
         self._powering_off = set()    # printer_ids mid plug-off (blocks start_print without holding self.lock across I/O)
         self.wake_started_at = {}     # printer_id -> monotonic timestamp when wake/plug-on began

@@ -523,11 +523,55 @@ def test_scarf_noop_hardening_malformed_empty_and_per_object_none(tmp_path):
         "Explicit per-object seam_slope_type='none' on plate must suppress SCARF_NOOP even when global is 'contour'"
     )
 
-    # 2. Empty plate (plate 2 has no model_instance -> plate_object_ids[2] == set()) must NOT trigger SCARF_NOOP
+    # 2. Plate 2 has no model_instance (plate_object_ids[2] == set()), so membership falls back to G-code objects ({"31"}),
+    #    where object 31 explicitly overrides seam_slope_type='none' -> SCARF_NOOP stays suppressed
     p2 = parser.parse(_write_3mf(tmp_path / "empty_plate.gcode.3mf", gcode, cfg=cfg, model_settings=ms, plate=2), plate=2)
     rep2 = lint.lint(p2)
     assert "SCARF_NOOP" not in rep2["summary"]["by_category"], (
-        "Empty plate with explicit empty plate_object_ids[2] must not fall back to global SCARF_NOOP"
+        "Fallback to G-code object 31 with explicit seam_slope_type='none' must still suppress SCARF_NOOP"
+    )
+
+
+def test_scarf_noop_fires_on_min_save_empty_plate_object_ids(tmp_path):
+    """--min-save stripped .gcode.3mf (empty <plate> with no <model_instance> and global seam_slope_type='contour')
+    MUST still fire SCARF_NOOP when outer walls have 0 Z-ramped moves."""
+    gcode_with_obj = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 1", "; max_z_height: 0.20", "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 1",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X50 Y50 F12000", "G1 X60 Y50 E0.5 F3600", "G1 X60 Y60 E0.5", "G1 X50 Y60 E0.5", "G1 X50 Y50 E0.5",
+        "; stop printing object, unique label id: 1",
+    ])
+    gcode_no_obj = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 1", "; max_z_height: 0.20", "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X50 Y50 F12000", "G1 X60 Y50 E0.5 F3600", "G1 X60 Y60 E0.5", "G1 X50 Y60 E0.5", "G1 X50 Y50 E0.5",
+    ])
+    ms_min_save = '<config><plate><metadata key="plater_id" value="1"/></plate></config>'
+    cfg = {"seam_slope_type": "contour"}
+
+    p_with = parser.parse(
+        _write_3mf(tmp_path / "min_save_with_obj.gcode.3mf", gcode_with_obj, cfg=cfg, model_settings=ms_min_save, plate=1),
+        plate=1,
+    )
+    assert p_with["model_settings"]["plate_object_ids"][1] == set()
+    rep_with = lint.lint(p_with)
+    assert "SCARF_NOOP" in rep_with["summary"]["by_category"], (
+        "--min-save 3MF with empty plate_object_ids[1] and global contour scarf must fire SCARF_NOOP"
+    )
+
+    p_no = parser.parse(
+        _write_3mf(tmp_path / "min_save_no_obj.gcode.3mf", gcode_no_obj, cfg=cfg, model_settings=ms_min_save, plate=1),
+        plate=1,
+    )
+    assert p_no["objects"] == []
+    rep_no = lint.lint(p_no)
+    assert "SCARF_NOOP" in rep_no["summary"]["by_category"], (
+        "--min-save 3MF with no G-code object markers and global contour scarf must fire SCARF_NOOP"
     )
 
 

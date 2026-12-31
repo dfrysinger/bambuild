@@ -181,11 +181,26 @@ print(sys.argv[1])
 
       if [[ "${DRY_RUN}" -eq 1 ]]; then
         log "  [dry-run] render ${tpl} -> ${dest}"
-      else
-        "${PYTHON_BIN}" - "${tpl}" "${dest}" "${VENV_PYTHON}" "${REPO_ROOT}" "${HOME}" "${VENV_SITE_PACKAGES}" "${PYTHON_APP_EXECUTABLE}" <<'PYEOF'
-import os, re, sys, threading, uuid
+        if [[ "${base}" == "workspace" || "${base}" == "camera" ]]; then
+          if [[ "${base}" == "workspace" ]]; then
+            APP_DEST="${HOME}/Applications/BamBuild.app"
+            APP_BUNDLE_ID="com.bambuild.workspace"
+          else
+            APP_DEST="${HOME}/Applications/BamBuildCamera.app"
+            APP_BUNDLE_ID="com.bambuild.camera"
+          fi
+          if /usr/bin/xcrun --find clang >/dev/null 2>&1 && [[ -x "/usr/bin/codesign" && -f "${REPO_ROOT}/scripts/build_macos_app.py" ]]; then
+            log "  [dry-run] build ${APP_DEST} (${APP_BUNDLE_ID}) and update ${dest}"
+          fi
+        fi
+        continue
+      fi
 
-src, dst, venv_py, repo, home, site_pkgs, py_app = sys.argv[1:8]
+      tmp_plist="$(mktemp "${LAUNCH_DST_DIR}/.com.bambuild.${base}.plist.XXXXXX")"
+      if ! "${PYTHON_BIN}" - "${tpl}" "${tmp_plist}" "${VENV_PYTHON}" "${REPO_ROOT}" "${HOME}" "${VENV_SITE_PACKAGES}" "${PYTHON_APP_EXECUTABLE}" <<'PYEOF'
+import re, sys
+
+src, tmp_dst, venv_py, repo, home, site_pkgs, py_app = sys.argv[1:8]
 with open(src, "r", encoding="utf-8") as fh:
     text = fh.read()
 
@@ -204,46 +219,59 @@ leftover = re.findall(r"@@[A-Z0-9_]+@@", text)
 if leftover:
     raise SystemExit(f"Unrendered template placeholders in {src}: {sorted(set(leftover))}")
 
-tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
-try:
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp, dst)
-except Exception:
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    raise
+with open(tmp_dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
 PYEOF
-        log "  [write]  ${dest}"
+      then
+        rm -f "${tmp_plist}"
+        exit 1
       fi
 
       if [[ "${base}" == "workspace" || "${base}" == "camera" ]]; then
-        if [[ -x "/usr/bin/clang" && -x "/usr/bin/codesign" && -f "${REPO_ROOT}/scripts/build_macos_app.py" ]]; then
-          if [[ "${base}" == "workspace" ]]; then
-            APP_DEST="${HOME}/Applications/BamBuild.app"
-            APP_NAME="BamBuild"
-            APP_BUNDLE_ID="com.bambuild.workspace"
-            APP_SCRIPT="workspace/server.py"
-          else
-            APP_DEST="${HOME}/Applications/BamBuildCamera.app"
-            APP_NAME="BamBuildCamera"
-            APP_BUNDLE_ID="com.bambuild.camera"
-            APP_SCRIPT="cloud/camera.py"
-          fi
-          if [[ "${DRY_RUN}" -eq 1 ]]; then
-            log "  [dry-run] build ${APP_DEST} (${APP_BUNDLE_ID}) and update ${dest}"
-          else
-            "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build_macos_app.py" \
-              --dest "${APP_DEST}" \
-              --name "${APP_NAME}" \
-              --python "${VENV_PYTHON}" \
-              --repo "${REPO_ROOT}" \
-              --script "${APP_SCRIPT}" \
-              --bundle-id "${APP_BUNDLE_ID}" \
-              --update-launchagent "${dest}"
+        if [[ "${base}" == "workspace" ]]; then
+          APP_DEST="${HOME}/Applications/BamBuild.app"
+          APP_NAME="BamBuild"
+          APP_BUNDLE_ID="com.bambuild.workspace"
+          APP_SCRIPT="workspace/server.py"
+        else
+          APP_DEST="${HOME}/Applications/BamBuildCamera.app"
+          APP_NAME="BamBuildCamera"
+          APP_BUNDLE_ID="com.bambuild.camera"
+          APP_SCRIPT="cloud/camera.py"
+        fi
+        RETRY_CMD="${PYTHON_BIN} ${REPO_ROOT}/scripts/build_macos_app.py --dest ${APP_DEST} --name ${APP_NAME} --python ${VENV_PYTHON} --repo ${REPO_ROOT} --script ${APP_SCRIPT} --bundle-id ${APP_BUNDLE_ID} --update-launchagent ${dest}"
+        if /usr/bin/xcrun --find clang >/dev/null 2>&1 && [[ -x "/usr/bin/codesign" && -f "${REPO_ROOT}/scripts/build_macos_app.py" ]]; then
+          if "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build_macos_app.py" \
+            --dest "${APP_DEST}" \
+            --name "${APP_NAME}" \
+            --python "${VENV_PYTHON}" \
+            --repo "${REPO_ROOT}" \
+            --script "${APP_SCRIPT}" \
+            --bundle-id "${APP_BUNDLE_ID}" \
+            --update-launchagent "${tmp_plist}"; then
+            mv -f "${tmp_plist}" "${dest}"
             log "  [wrap]   ${dest} -> ${APP_DEST}"
+          else
+            if [[ -e "${dest}" ]] && grep -q '\.app/Contents/MacOS/' "${dest}" 2>/dev/null; then
+              rm -f "${tmp_plist}"
+              echo "Warning: failed to build/sign ${APP_DEST}; preserving existing wrapped ${dest}. Retry with: ${RETRY_CMD}" >&2
+            else
+              mv -f "${tmp_plist}" "${dest}"
+              echo "Warning: failed to build/sign ${APP_DEST}; installed plain ${dest}. Retry with: ${RETRY_CMD}" >&2
+            fi
+          fi
+        else
+          if [[ -e "${dest}" ]] && grep -q '\.app/Contents/MacOS/' "${dest}" 2>/dev/null; then
+            rm -f "${tmp_plist}"
+            echo "Warning: clang/codesign unavailable; preserving existing wrapped ${dest}. Retry with: ${RETRY_CMD}" >&2
+          else
+            mv -f "${tmp_plist}" "${dest}"
+            echo "Warning: clang/codesign unavailable; installed plain ${dest}. Retry with: ${RETRY_CMD}" >&2
           fi
         fi
+      else
+        mv -f "${tmp_plist}" "${dest}"
+        log "  [write]  ${dest}"
       fi
     done
   fi

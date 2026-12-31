@@ -2442,11 +2442,11 @@ class ArchGuardsTest(unittest.TestCase):
                 for sub in ast.walk(block):
                     if isinstance(sub, ast.Name):
                         referenced.add(sub.id)
+                    elif isinstance(sub, ast.Attribute):
+                        referenced.add(sub.attr)
                     elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                         if sub.value == "test_":
                             has_test_prefix = True
-                        if sub.value.startswith("test_"):
-                            referenced.add(sub.value)
                     elif isinstance(sub, ast.Call):
                         if isinstance(sub.func, ast.Name) and sub.func.id in ("globals", "vars"):
                             has_globals_call = True
@@ -2454,7 +2454,7 @@ class ArchGuardsTest(unittest.TestCase):
                             isinstance(sub.func, ast.Attribute)
                             and sub.func.attr == "main"
                             and isinstance(sub.func.value, ast.Name)
-                            and sub.func.value.id == "pytest"
+                            and sub.func.value.id in ("pytest", "unittest")
                         ):
                             uses_dynamic_discovery = True
                 if has_globals_call and has_test_prefix:
@@ -2474,6 +2474,17 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertEqual(
             _find_omitted_tests(synthetic_skip, "<self-test>"),
             ["<self-test>: test_forgotten"],
+        )
+        synthetic_print_only = (
+            "def test_one():\n    pass\n"
+            "def test_two():\n    pass\n"
+            "if __name__ == '__main__':\n"
+            "    test_one()\n"
+            "    print('test_two')\n"
+        )
+        self.assertEqual(
+            _find_omitted_tests(synthetic_print_only, "<self-test>"),
+            ["<self-test>: test_two"],
         )
         synthetic_dynamic = (
             "def test_one():\n    pass\n"
@@ -2726,17 +2737,32 @@ class ArchGuardsTest(unittest.TestCase):
             kw = {k.arg: k.value for k in call_node.keywords if k.arg}
             return _is_pipe_expr(kw.get("stdout")) and _is_pipe_expr(kw.get("stderr"))
 
+        def _is_thread_call(node):
+            return isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "Thread")
+                or (isinstance(node.func, ast.Name) and node.func.id == "Thread")
+            )
+
         def _func_drains_stderr_concurrently(func_node):
+            thread_vars = set()
+            started_vars = set()
             for sub in ast.walk(func_node):
                 if isinstance(sub, ast.Call):
                     if isinstance(sub.func, ast.Attribute) and sub.func.attr == "communicate":
                         return True
-                    if (
-                        (isinstance(sub.func, ast.Attribute) and sub.func.attr == "Thread")
-                        or (isinstance(sub.func, ast.Name) and sub.func.id == "Thread")
-                    ):
-                        return True
-            return False
+                    if isinstance(sub.func, ast.Attribute) and sub.func.attr == "start":
+                        if _is_thread_call(sub.func.value):
+                            return True
+                        if isinstance(sub.func.value, ast.Name):
+                            started_vars.add(sub.func.value.id)
+                elif isinstance(sub, ast.Assign) and _is_thread_call(sub.value):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            thread_vars.add(tgt.id)
+                elif isinstance(sub, ast.AnnAssign) and sub.value is not None and _is_thread_call(sub.value):
+                    if isinstance(sub.target, ast.Name):
+                        thread_vars.add(sub.target.id)
+            return bool(thread_vars & started_vars)
 
         def _find_popen_deadlock_violations(src_text, rel_label):
             tree = ast.parse(src_text, filename=rel_label)
@@ -2794,8 +2820,12 @@ class ArchGuardsTest(unittest.TestCase):
             "def bad(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    p.stdout.read()\n",
             "<self-test>",
         ))
+        self.assertTrue(_find_popen_deadlock_violations(
+            "def unstarted(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    t = threading.Thread(target=p.stderr.read)\n",
+            "<self-test>",
+        ))
         self.assertEqual(_find_popen_deadlock_violations(
-            "def good(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    t = threading.Thread(target=p.stderr.read)\n",
+            "def good(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    t = threading.Thread(target=p.stderr.read)\n    t.start()\n",
             "<self-test>",
         ), [])
         self.assertTrue(_find_printer_mgr_private_reaches(

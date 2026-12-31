@@ -75,11 +75,25 @@ def _scan_file(full, root):
     return scan_text(rel, text)
 
 
-def scan_root(root, dirs=SCAN_DIRS, root_files=SCAN_ROOT_FILES):
+def scan_root(root, dirs=SCAN_DIRS, root_files=SCAN_ROOT_FILES, include_root_text=True):
     hits = []
+    scanned_root = set()
     for rf in root_files:
         full = os.path.join(root, rf)
         if os.path.isfile(full):
+            scanned_root.add(rf)
+            hits.extend(_scan_file(full, root))
+    if include_root_text and os.path.isdir(root):
+        for fn in sorted(os.listdir(root)):
+            if fn in scanned_root or fn.startswith("."):
+                continue
+            full = os.path.join(root, fn)
+            if not os.path.isfile(full):
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in TEXT_EXTS:
+                continue
+            scanned_root.add(fn)
             hits.extend(_scan_file(full, root))
     for d in dirs:
         base = os.path.join(root, d)
@@ -108,17 +122,20 @@ def run_self_test():
         assert "personal_home_path" in rule_names, f"missed home path: {hits}"
         assert "host_hw_model" in rule_names, f"missed host model: {hits}"
 
-        # Also prove extensionless bin/ scripts, launchd/*.plist.in, and root files are scanned
+        # Also prove extensionless bin/ scripts, root files, and root TEXT_EXTS (e.g. requirements.txt) are scanned
         bin_dir = os.path.join(td, "bin")
         os.makedirs(bin_dir)
         with open(os.path.join(bin_dir, "helper"), "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\necho /" + "Users/bob/bin\n")
         with open(os.path.join(td, "README.md"), "w", encoding="utf-8") as f:
             f.write("host host1." + "ts" + ".net\n")
+        with open(os.path.join(td, "requirements.txt"), "w", encoding="utf-8") as f:
+            f.write("-e /" + "Users/carol/local-pkg\n")
         hits_extra = scan_root(td, dirs=("bin",), root_files=("README.md",))
         extra_paths = {h[0] for h in hits_extra}
         assert os.path.join("bin", "helper") in extra_paths, f"missed extensionless bin file: {hits_extra}"
         assert "README.md" in extra_paths, f"missed root file: {hits_extra}"
+        assert "requirements.txt" in extra_paths, f"missed root requirements.txt: {hits_extra}"
     return True
 
 
