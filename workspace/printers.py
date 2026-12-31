@@ -585,7 +585,13 @@ class _CameraStreamWorker:
                         if self._cache is not None and self._cache_key is not None:
                             self._cache[self._cache_key] = self._latest
                         self._cv.notify_all()
-        except Exception:
+        except Exception as e:
+            safe_err = cloud_camera.redact_credentials(str(e), secret=self._src.get("code"))
+            print("[cam-stream] %s/%s failed: %s" % (
+                (self._cache_key[0] if self._cache_key else "?"),
+                (self._cache_key[1] if self._cache_key else "?"),
+                safe_err[:240],
+            ), flush=True)
             with self._cv:
                 self._failed = True
                 self._cv.notify_all()
@@ -2270,7 +2276,7 @@ class PrinterManager:
         # On-demand lingering stream worker for Bambu RTSPS (:322) makes live frames & angle switches instant (<5 ms)
         if src["type"] == "bambu_rtsps":
             w = self._get_or_start_cam_worker(cache_key, src)
-            jpg, stamp = w.wait_frame(timeout=timeout)
+            jpg, stamp = w.wait_frame(timeout=max(float(timeout), 10.0))
             if jpg:
                 return jpg, stamp
             return None, None
