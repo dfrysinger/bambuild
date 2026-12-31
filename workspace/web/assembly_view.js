@@ -7,7 +7,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { reportTelemetry, setTelemetryBreadcrumb, recordRenderFrame } from './telemetry.js';
 import { expandRigidObjectIds, translateCameraTargetRigid } from './shared/utils.js';
 import { cadToWorld, worldToCad, cadQuatToThree } from './shared/cad_coords.js';
-import { makeJointCapGeometry, buildCreaseGeometry } from './three/bead_geometry.js';
+import { makeJointCapGeometry, buildCreaseGeometry, computeNozzlePanDurationMs } from './three/bead_geometry.js';
 import { pinLayerMethods } from './three/pin_layer.js';
 import { measureLayerMethods } from './three/measure_layer.js';
 import { sliceEngineMethods, SLICE_CUTAWAY_CONSTS } from './three/slice_engine.js';
@@ -1408,7 +1408,7 @@ export class AssemblyView {
       } else {
         const panDist = this.camera.position.distanceTo(p1);
         const smoothDur = opts.onlyIfOutOfFrame
-          ? Math.max(dur, Math.min(820, Math.round(280 + 38 * Math.sqrt(panDist))))
+          ? computeNozzlePanDurationMs(panDist, dur)
           : dur;
         this._anim = {
           t0: performance.now(),

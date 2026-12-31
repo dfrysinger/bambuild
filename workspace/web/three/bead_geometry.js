@@ -41,7 +41,8 @@ export function computeStepAnimDurationMs(distMm) {
   return Math.round(Math.max(150, Math.min(760, 120 + 78 * Math.sqrt(distMm))));
 }
 
-/** Single steady hold-to-step base cadence (ms); never accelerates the longer a button is held. */
+/** Single steady hold-to-step timing constants (ms); never accelerates the longer a button is held. */
+export const HOLD_STEP_INITIAL_DELAY_MS = 280;
 export const HOLD_STEP_INTERVAL_MS = 180;
 
 /**
@@ -51,6 +52,16 @@ export const HOLD_STEP_INTERVAL_MS = 180;
 export function computeHoldStepWaitMs(animRemainingMs, baseMs = HOLD_STEP_INTERVAL_MS) {
   const rem = Number.isFinite(animRemainingMs) && animRemainingMs > 0 ? Math.ceil(animRemainingMs) + 20 : 0;
   return Math.max(baseMs, rem);
+}
+
+/**
+ * Synchronized smoothstep camera-pan duration when reframing to follow a moving nozzle:
+ * matches any active step animation (`minDurMs`) and scales gently with pan distance (280..820ms).
+ */
+export function computeNozzlePanDurationMs(panDistMm, minDurMs = 0) {
+  const d = Number.isFinite(panDistMm) && panDistMm > 0 ? panDistMm : 0;
+  const base = Math.min(820, Math.round(280 + 38 * Math.sqrt(d)));
+  return Math.max(Number.isFinite(minDurMs) ? minDurMs : 0, base);
 }
 
 /**

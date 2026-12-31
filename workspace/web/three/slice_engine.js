@@ -854,21 +854,25 @@ export const sliceEngineMethods = {
             _tLen = max(0.001, length(_tvx));
             float _tHy = max(0.01, length(instanceMatrix[1].xyz));
             _tW = max(0.05, length(instanceMatrix[2].xyz));
-            bool _tIsPartial = (uActiveSegIdx >= 0.0 && abs(float(gl_InstanceID) - uActiveSegIdx) < 0.5 && uActiveSegFrac < 0.999);
+            bool _tHasActiveAnim = (uActiveSegIdx >= 0.0 && uActiveSegFrac < 0.999);
+            bool _tIsPartial = (_tHasActiveAnim && abs(float(gl_InstanceID) - uActiveSegIdx) < 0.5);
             float _tPartFrac = _tIsPartial ? clamp(uActiveSegFrac, 0.001, 1.0) : 1.0;
             vec3 _tp0 = _tc - _thx;
             vec3 _tp1Full = _tc + _thx;
             vec3 _tp1 = _tIsPartial ? mix(_tp0, _tp1Full, _tPartFrac) : _tp1Full;
             float _td0 = _bamViewDepth(_tp0);
             float _td1 = _bamViewDepth(_tp1);
-            // Only miter a joint when its partner segment is already printed (< uSegLimit);
-            // in-progress beads & unclosed loop starts stay solid-capped right under the nozzle!
+            // Only miter a joint when BOTH segments are completely printed:
+            // while a segment is still growing/retracting (_tHasActiveAnim), keep both sides of its
+            // corner smoothly rounded-capped at the vertex so no triangular miter gap ever opens!
             bool _tFlatP0 = (aMiterPartner.x < -1.5);
             bool _tFlatP1 = (aMiterPartner.y < -1.5);
             float _tPartner0 = _tFlatP0 ? (-aMiterPartner.x - 2.0) : aMiterPartner.x;
             float _tPartner1 = _tFlatP1 ? (-aMiterPartner.y - 2.0) : aMiterPartner.y;
-            bool _tMissing0 = (_tPartner0 >= uSegLimit);
-            bool _tMissing1 = (_tPartner1 >= uSegLimit) || _tIsPartial;
+            bool _tPartnerGrowing0 = (_tHasActiveAnim && abs(_tPartner0 - uActiveSegIdx) < 0.5);
+            bool _tPartnerGrowing1 = (_tHasActiveAnim && abs(_tPartner1 - uActiveSegIdx) < 0.5);
+            bool _tMissing0 = (_tPartner0 >= uSegLimit) || _tIsPartial || _tPartnerGrowing0;
+            bool _tMissing1 = (_tPartner1 >= uSegLimit) || _tIsPartial || _tPartnerGrowing1;
             bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing0;
             bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing1;
             bool _tRoundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD}) || (_tMissing0 && !_tFlatP0);
@@ -941,7 +945,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v11';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v12';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
     beadGeo.setAttribute('aMiter', topMiterAttr);

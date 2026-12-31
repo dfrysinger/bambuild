@@ -2,7 +2,7 @@
 // chapter builder, raw-mode virtual scroller, live printer telemetry HUD, and step-play controller.
 
 import { escHtml, safeCssColor } from './shared/utils.js';
-import { computeHoldStepWaitMs } from './three/bead_geometry.js';
+import { createSteadyStepHoldOpts } from './scrubbers.js';
 
 export function featColorForName(featName, sliceHdr = null) {
   if (sliceHdr?.feat_names && sliceHdr?.feat_colors) {
@@ -1182,10 +1182,7 @@ export function createGcodeInspector(ctx) {
 
   function bindEvents() {
     $('btn-gcode-toggle').onclick = () => setOpen(!gcodeOpen);
-    const gcodeHoldOpts = {
-      initialDelay: 280,
-      interval: () => computeHoldStepWaitMs(printView.getStepAnimRemainingMs?.() || 0),
-    };
+    const gcodeHoldOpts = createSteadyStepHoldOpts(printView);
     bindHoldRepeat($('btn-gcode-prev'), () => step(-1, { animateStep: true }), gcodeHoldOpts);
     bindHoldRepeat($('btn-gcode-next'), () => step(+1, { animateStep: true }), gcodeHoldOpts);
     bindHoldRepeat($('btn-gcode-mob-prev'), () => step(-1, { animateStep: true }), gcodeHoldOpts);

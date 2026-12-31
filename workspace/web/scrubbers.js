@@ -1,6 +1,18 @@
 // Dual-Gear Precision Layer Progression Bar + Vertical Layer Rail Controller.
 
-import { computeHoldStepWaitMs } from './three/bead_geometry.js';
+import {
+  HOLD_STEP_INITIAL_DELAY_MS,
+  HOLD_STEP_INTERVAL_MS,
+  computeHoldStepWaitMs,
+} from './three/bead_geometry.js';
+
+/** Single SSOT hold-to-step timing options shared by timeline and G-code step buttons. */
+export function createSteadyStepHoldOpts(printView) {
+  return {
+    initialDelay: HOLD_STEP_INITIAL_DELAY_MS,
+    interval: () => computeHoldStepWaitMs(printView?.getStepAnimRemainingMs?.() || 0),
+  };
+}
 
 // Adaptive precision scrub gears capped by the track's real pixels-per-step ratio!
 // Never creates a gear slower than `finePxPerStep`, and disables zoom gears completely when 1:1 is already fine enough.
@@ -772,12 +784,21 @@ export function createScrubbers(ctx) {
       flashProgTooltip();
       return dir < 0 ? next > 0 : next < activeLayerSegMax;
     };
-    const steadyHoldOpts = {
-      initialDelay: 280,
-      interval: () => computeHoldStepWaitMs(printView.getStepAnimRemainingMs?.() || 0),
-    };
+    const steadyHoldOpts = createSteadyStepHoldOpts(printView);
     bindHoldRepeat($('btn-prog-prev'), () => stepTimelineByHold(-1), steadyHoldOpts);
     bindHoldRepeat($('btn-prog-next'), () => stepTimelineByHold(+1), steadyHoldOpts);
+  }
+
+  let lastArrowHoldStepTs = 0;
+  function stepByArrow(dir, { isRepeat = false, isShift = false } = {}) {
+    const stride = isShift ? 10 : 1;
+    const now = performance.now();
+    if (isRepeat && stride === 1) {
+      if (printView.isStepAnimating?.() || (now - lastArrowHoldStepTs < HOLD_STEP_INTERVAL_MS)) return false;
+    }
+    lastArrowHoldStepTs = now;
+    setLayerProgression(activeLayerProg + dir * stride, { trackNozzle: 'soft', animateStep: stride === 1 });
+    return true;
   }
 
   return {
@@ -793,6 +814,7 @@ export function createScrubbers(ctx) {
     renderProgTrack,
     updateProgReadout,
     setLayerProgression,
+    stepByArrow,
     flashVLayerTooltip,
     resetVLayerZoom,
     renderVLayerPinTicks,

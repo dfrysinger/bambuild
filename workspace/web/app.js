@@ -44,12 +44,10 @@ import { createSubpartDrillController } from './subpart_drill.js';
 import { createSseSyncController } from './sse_sync.js';
 import { createNavStore, extractNavTarget, sameNavTarget } from './shared/nav_store.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
-import { HOLD_STEP_INTERVAL_MS } from './three/bead_geometry.js';
 
 const $ = (id) => document.getElementById(id);
 
 let state = null;
-let lastArrowHoldStepTs = 0;
 let lastActivePrinterId = null;
 let settingsUI = null;
 let sidebarPrintersOverview = [];
@@ -3887,16 +3885,7 @@ window.addEventListener('keydown', async (e) => {
     }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
-      const step = e.shiftKey ? 10 : 1;
-      const now = performance.now();
-      if (e.repeat && step === 1) {
-        if (printView.isStepAnimating?.() || (now - lastArrowHoldStepTs < HOLD_STEP_INTERVAL_MS)) return;
-      }
-      lastArrowHoldStepTs = now;
-      scrubbers.setLayerProgression(
-        scrubbers.getActiveLayerProg() + (e.key === 'ArrowRight' ? step : -step),
-        { trackNozzle: 'soft', animateStep: step === 1 }
-      );
+      scrubbers.stepByArrow(e.key === 'ArrowRight' ? 1 : -1, { isRepeat: e.repeat, isShift: e.shiftKey });
       return;
     }
   }

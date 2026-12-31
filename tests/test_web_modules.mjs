@@ -43,8 +43,10 @@ import {
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
   computeStepAnimDurationMs,
+  HOLD_STEP_INITIAL_DELAY_MS,
   HOLD_STEP_INTERVAL_MS,
   computeHoldStepWaitMs,
+  computeNozzlePanDurationMs,
   samplePolylineProgress,
   evalRoundMiterLocal,
   makeBeadGeometry,
@@ -488,6 +490,8 @@ import {
     assert.equal(sEnd.frac, 1);
     assert.equal(computeHoldStepWaitMs(0), HOLD_STEP_INTERVAL_MS, 'Steady hold pace must stay at constant HOLD_STEP_INTERVAL_MS on instant curve facets');
     assert.equal(computeHoldStepWaitMs(420), 440, 'Held arrow must wait for in-flight straight-run animation + 20ms settle before next step');
+    assert.equal(HOLD_STEP_INITIAL_DELAY_MS, 280);
+    assert.ok(computeNozzlePanDurationMs(0, 0) === 280 && computeNozzlePanDurationMs(20, 500) === 500 && computeNozzlePanDurationMs(1000, 0) === 820, 'computeNozzlePanDurationMs must clamp cleanly and respect minDurMs');
   }
 
   // 3d. Pure math helpers sanity
@@ -3146,11 +3150,12 @@ import {
   assert.ok(seSrc.includes('MITER_ROUND_CAP_THRESHOLD') && seSrc.includes('_roundCap0') && seSrc.includes('_tRoundCap0'), 'Both lower-layer and top-layer bead shaders must wire unified rounded open nozzle caps');
   assert.ok(seSrc.includes('attribute vec2 aMiterPartner;') && seSrc.includes('uniform float uSegLimit;'), 'topMat must gate miters against uSegLimit via aMiterPartner so partially printed beads stay solid-capped');
   assert.ok(seSrc.includes('uniform float uActiveSegIdx;') && seSrc.includes('uniform float uActiveSegFrac;'), 'topMat must support smooth GPU partial-extrusion animation via uActiveSegIdx/uActiveSegFrac');
+  assert.ok(seSrc.includes('_tPartnerGrowing0') && seSrc.includes('_tPartnerGrowing1'), 'topMat must defer corner mitering on both sides until an animating segment finishes so no triangular hole opens mid-extrusion');
   assert.ok(avSrc.includes('this._tickStepAnim?.(') && avSrc.includes('easeInOut: !!opts.onlyIfOutOfFrame'), 'AssemblyView must tick step animations and use smoothstep ease-in-out on nozzle reframes');
   const scrubSrc = fs.readFileSync(path.join(webDir, 'scrubbers.js'), 'utf8');
   const gcodeSrc = fs.readFileSync(path.join(webDir, 'gcode_inspector.js'), 'utf8');
-  assert.ok(!scrubSrc.includes('maxCruise') && scrubSrc.includes('computeHoldStepWaitMs('), 'scrubbers.js must use single steady hold pace with full step animations (no accelerating stride)');
-  assert.ok(!gcodeSrc.includes('ms > 1400') && gcodeSrc.includes('computeHoldStepWaitMs('), 'gcode_inspector.js must use single steady hold pace with full step animations (no accelerating interval)');
+  assert.ok(!scrubSrc.includes('maxCruise') && scrubSrc.includes('createSteadyStepHoldOpts('), 'scrubbers.js must use SSOT createSteadyStepHoldOpts (no accelerating stride)');
+  assert.ok(!gcodeSrc.includes('ms > 1400') && gcodeSrc.includes('createSteadyStepHoldOpts('), 'gcode_inspector.js must share SSOT createSteadyStepHoldOpts (no duplicate interval config)');
   const stylesSrc = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
   assert.ok(stylesSrc.includes('.pd-issue-txt > span {') && !stylesSrc.includes('.pd-issue-txt span {'), 'styles.css must scope .pd-issue-txt > span to direct children so inline .pd-cluster-cnt badges do not stretch full-width');
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
