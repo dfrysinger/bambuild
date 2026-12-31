@@ -120,7 +120,7 @@ button, select, input, label, a, header, aside, .section, .tab, .v3d-btn {
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .muted { color: var(--muted); }
 .right-auto { margin-left: auto; }
-.mob-only { display: none; }
+.mob-only, .tb-icon-btn.mob-only { display: none; }
 .mob-nav-btn {
   width: 32px; height: 30px; padding: 0; border-radius: 7px; flex: none;
   background: var(--card); border: 1px solid var(--border); color: var(--text);
@@ -1614,7 +1614,7 @@ button.danger-btn:hover { background: rgba(255, 84, 84, 0.24); border-color: var
     top: calc(var(--safari-top-bleed, 0px) * -1);
     height: var(--canvas-h);
   }
-  .mob-only { display: inline-grid; place-items: center; }
+  .mob-only, .tb-icon-btn.mob-only { display: inline-grid; place-items: center; }
   .gc-mob-step-fab.mob-only { display: inline-flex; flex-direction: row; align-items: center; bottom: 8px; }
 
   /* Single consolidated floating glass pill toolbar anchored at the very bottom for one-handed thumb reach */
