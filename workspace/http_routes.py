@@ -1494,6 +1494,10 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/printers/") and p.endswith("/ams/override"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
                 body = self._read_json()
+                pr = hub.printer_mgr.get(pr_id)
+                st = hub.printer_mgr.get_status_cached(pr)
+                if st.get("busy") or str(st.get("state") or "").upper() in printers.BUSY_STATES:
+                    raise printers.PrinterBusyError("AMS slots cannot be edited while printing")
                 slot = body["slot"]
                 ov = filaments.save_ams_override(pr_id, slot, {
                     "profile_id": body.get("profile_id"),
@@ -1504,7 +1508,6 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 sync_res = None
                 if body.get("sync_printer") and not body.get("is_rfid"):
-                    pr = hub.printer_mgr.get(pr_id)
                     sync_res = hub.printer_mgr.ams_set_best_effort(
                         pr, slot, color_hex=body.get("color_hex"), preset=body.get("profile_name")
                     )

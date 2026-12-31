@@ -4022,6 +4022,20 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .db-chip-act.open { background: rgba(56, 189, 248, 0.2); border-color: rgba(56, 189, 248, 0.48); color: #e0f2fe; }
 .db-chip-act.drying { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.55); color: #bae6fd; }
 
+.db-tray-btn.is-locked {
+  cursor: default;
+}
+.db-tray-btn.is-locked:hover {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+.db-tray-btn.is-locked.active:hover {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.08);
+}
+.db-tray-btn.is-locked:active {
+  transform: none;
+}
 .db-ams-busy-banner, .db-manual-pull-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 9px 11px; border-radius: 11px; margin-bottom: 10px; font-size: 12.5px;

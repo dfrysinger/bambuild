@@ -3951,16 +3951,24 @@ class WorkspaceHub:
         req["resolved_filament_profiles"] = self._resolve_profile_paths_for_mapping(
             prof_args[0], prof_args[1], project_cfg=prof_args[2],
         )
-        opts = body.get("options") or {}
-        if isinstance(opts.get("video"), dict):
-            vm, _ = print_pipeline.compute_video_mode(
-                opts.get("video"),
-                bool((pr.get("capabilities") or {}).get("host_video_capture", True)),
-            )
+        opts = dict(body.get("options") or {})
+        vid_opts = opts.get("video")
+        can_record_video = bool(self.video_mgr.ffmpeg or pr.get("video_mode_file"))
+        if isinstance(vid_opts, dict) and ("mode" in vid_opts or "hifps" in vid_opts):
+            vm, _ = print_pipeline.compute_video_mode(vid_opts, can_record_video)
             try:
                 self.video_mgr.set_mode(printer_id, vm)
             except Exception:
                 pass
+            eff_vm = vm
+        else:
+            eff_vm = self.video_mgr.get_mode(printer_id)
+        merged_vid = dict(vid_opts) if isinstance(vid_opts, dict) else {}
+        merged_vid["mode"] = eff_vm
+        merged_vid["hifps"] = eff_vm != "off"
+        merged_vid["fail_only"] = eff_vm == "hifps_fail"
+        opts["video"] = merged_vid
+        req["options"] = opts
         return self.orchestrator.start_print(req)
 
     # Public service facade aliases (avoid cross-module hub._* private reaches)

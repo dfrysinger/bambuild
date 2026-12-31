@@ -1477,6 +1477,23 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           </button>
         `;
       }
+      if (active) {
+        return `
+          <div class="db-tray db-tray-btn is-locked ${isAct ? 'active' : ''}" title="AMS slots cannot be edited while printing">
+            <div class="db-tray-top">
+              <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
+              <span class="db-tray-slot">${esc(tr.slot)}</span>
+              ${tr.is_rfid ? '<span class="db-tray-rfid">RFID</span>' : ''}
+              <span class="db-tray-live ${isAct ? '' : 'hidden'}" data-db-live="tray-live">●</span>
+            </div>
+            <div class="db-tray-mat" data-db-live="tray-mat" title="${esc(spoolTitle)}">${esc(spoolTitle)}</div>
+            <div class="db-tray-foot">
+              <div class="db-tray-sub" data-db-live="tray-sub">${esc(subText)}</div>
+              ${rackBadgeHtml}
+            </div>
+          </div>
+        `;
+      }
       return `
         <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
           <div class="db-tray-top">
@@ -1733,6 +1750,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         renderPanel: () => renderTempOptionPanel('chamber', maxChmC),
       },
     ];
+
+    // Close any open AMS editor immediately if a print starts while it is open
+    if (active && amsEditState) {
+      amsEditState = null;
+    }
 
     // Slot-sheet Load / Unload bar (shown when connected & idle for non-EXT slots)
     const editTrayObj = amsEditState
@@ -2525,6 +2547,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
     el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (isPrintingState(dash?.status)) return;
         const slot = btn.dataset.dbEditSlot;
         const slotUp = String(slot || '').toUpperCase();
         const tr = (slotUp === 'EXT' && dash?.status?.ext_tray)

@@ -235,7 +235,7 @@ export function createPrintUI(ctx) {
   }
 
   const opts = {
-    video: { mode: 'off', hifps: false, fail_only: false, timelapse: false },
+    video: { mode: 'hifps', hifps: true, fail_only: false, timelapse: false },
     auto_power: { enabled: false, delay_min: 60, cool_nozzle_c: 50 },
     calib: {
       bed_leveling: true,
@@ -252,6 +252,8 @@ export function createPrintUI(ctx) {
     preheat: { enabled: false, temp_c: 100, duration_min: 30, chamber_temp_c: 0, touched: false },
   };
 
+  let hydratedVideoForPrinterId = null;
+
   function hydratePrinterAutomationOpts(ctx) {
     const rawMode = ctx?.video?.mode;
     const vMode = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : '';
@@ -259,6 +261,7 @@ export function createPrintUI(ctx) {
       opts.video.mode = vMode;
       opts.video.hifps = vMode !== 'off';
       opts.video.fail_only = vMode === 'hifps_fail';
+      hydratedVideoForPrinterId = ctx?.printer?.id || null;
     }
     if (ctx?.auto_power && typeof ctx.auto_power === 'object') {
       opts.auto_power = {
@@ -582,6 +585,7 @@ export function createPrintUI(ctx) {
     if (!printCtx || printCtx.plate?.id !== curPlateId || (curPrinterId && printCtx.printer?.id !== curPrinterId)) {
       const ck = ctxCacheKey(curPlateId, curPrinterId);
       printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
+      if (printCtx) hydratePrinterAutomationOpts(printCtx);
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
@@ -1919,12 +1923,15 @@ export function createPrintUI(ctx) {
     el.querySelector('#pd-start-print')?.addEventListener('click', async () => {
       if (!printCtx?.plate?.id) return;
       try {
+        const videoPayload = (hydratedVideoForPrinterId && hydratedVideoForPrinterId === printCtx.printer.id)
+          ? opts.video
+          : { timelapse: Boolean(opts.video.timelapse) };
         const res = await apiPost('/api/print/start', {
           printer_id: printCtx.printer.id,
           plate_id: printCtx.plate.id,
           mapping: buildMappingPayload(),
           options: {
-            video: opts.video,
+            video: videoPayload,
             calib: opts.calib,
             preheat: {
               enabled: opts.preheat.enabled,
@@ -1948,13 +1955,16 @@ export function createPrintUI(ctx) {
   function renderAmsListView(el) {
     el._renderedView = 'ams_list';
     el._renderedHtml = null;
-    const trays = printCtx?.status?.trays || [];
-    el.innerHTML = renderAmsTrayListHtml(trays, { backLabel: '‹ AMS Spools', showSync: true });
+    const st = printCtx?.status || {};
+    const amsLocked = Boolean(st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED'].includes(String(st.state || '').toUpperCase()));
+    const trays = st.trays || [];
+    el.innerHTML = renderAmsTrayListHtml(trays, { backLabel: '‹ AMS Spools', showSync: true, readOnly: amsLocked });
     bindAmsTrayListEvents(el, {
       trays,
       onBack: () => { subView = 'main'; renderDrawer(); },
       onSync: () => refreshContext(null, { fresh: true }),
       onEditSlot: async (slot, tr) => {
+        if (amsLocked) return;
         editState = createAmsEditState(tr, slot);
         subView = 'ams_edit';
         renderDrawer();
@@ -2406,6 +2416,7 @@ export function createPrintUI(ctx) {
           const curPlateId = getState()?.active_plate_id || null;
           const ck = ctxCacheKey(curPlateId, pid);
           printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
+          if (printCtx) hydratePrinterAutomationOpts(printCtx);
           renderDrawer();
           skipNextActivePrinterRefreshFor = pid;
           try {

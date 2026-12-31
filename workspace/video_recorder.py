@@ -94,17 +94,23 @@ class VideoRecorderManager:
         self._load_modes()
         self._recover_from_disk()
 
+    def _default_mode_for_printer(self, pr=None):
+        """SSOT default video mode: record all prints ('hifps') whenever ffmpeg is available."""
+        if pr and pr.get("builtin_video_mode"):
+            cand = str(pr["builtin_video_mode"]).strip().lower()
+            if cand in VALID_MODES:
+                return cand
+        return "hifps" if self.ffmpeg else "off"
+
     def _load_modes(self):
         store = _load_automation_store(self.config_path)
         vm_map = store.get("video_mode") if isinstance(store.get("video_mode"), dict) else {}
         for pr in self.printer_mgr.printers:
             pid = pr["id"]
-            # Default "off" when an external host video_mode_file already drives an external recorder,
-            # or "hifps_fail" for fresh standalone installs when ffmpeg is available.
-            default_mode = "off" if pr.get("video_mode_file") else ("hifps_fail" if self.ffmpeg else "off")
-            mode = str(vm_map.get(pid) or pr.get("builtin_video_mode") or default_mode).strip().lower()
+            default_mode = self._default_mode_for_printer(pr)
+            mode = str(vm_map.get(pid) or default_mode).strip().lower()
             if mode not in VALID_MODES:
-                mode = "off"
+                mode = default_mode
             self._modes[pid] = mode
             self._state[pid] = self._new_printer_state()
 
@@ -137,7 +143,15 @@ class VideoRecorderManager:
 
     def get_mode(self, printer_id):
         with self._lock:
-            return self._modes.get(printer_id, "off")
+            if printer_id in self._modes:
+                return self._modes[printer_id]
+        pr = None
+        if hasattr(self.printer_mgr, "get"):
+            try:
+                pr = self.printer_mgr.get(printer_id)
+            except Exception:
+                pr = None
+        return self._default_mode_for_printer(pr)
 
     def set_mode(self, printer_id, mode):
         m = str(mode or "off").strip().lower()
@@ -159,8 +173,8 @@ class VideoRecorderManager:
         return self.get_status(printer_id)
 
     def get_status(self, printer_id):
+        mode = self.get_mode(printer_id)
         with self._lock:
-            mode = self._modes.get(printer_id, "off")
             st = dict(self._state.get(printer_id) or self._new_printer_state())
         return {
             "mode": mode,

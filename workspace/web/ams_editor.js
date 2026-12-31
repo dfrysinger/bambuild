@@ -38,13 +38,14 @@ export function createAmsEditState(tray, slot) {
   };
 }
 
-export function renderAmsTrayListHtml(trays, { backLabel = '‹ AMS Spools', showSync = true } = {}) {
+export function renderAmsTrayListHtml(trays, { backLabel = '‹ AMS Spools', showSync = true, readOnly = false } = {}) {
   const list = Array.isArray(trays) ? trays : [];
   return `
     <div class="pd-head">
       <button class="pd-back-title" id="ams-back" type="button">${esc(backLabel)}</button>
       ${showSync ? '<button class="pd-link" id="ams-sync" type="button">↻ Sync</button>' : '<button class="pd-x" id="ams-close" type="button">×</button>'}
     </div>
+    ${readOnly ? '<div class="muted" style="font-size:11.5px;padding:0 2px 8px">AMS editing is locked while printing.</div>' : ''}
     <div class="pd-tray-list">
       ${list.map((t) => `
         <div class="pd-tray-card">
@@ -54,7 +55,7 @@ export function renderAmsTrayListHtml(trays, { backLabel = '‹ AMS Spools', sho
             <div class="pd-tray-top"><span class="pd-spool-nm">${esc(amsSpoolLabel(t, t.slot))}</span>${t.is_rfid ? '<span class="pd-rfid">RFID</span>' : ''}</div>
             <div class="pd-tray-sub">${esc(t.material || 'Unset')}${t.profile_name ? ' · Custom profile' : ''}${t.remain_g != null ? ` · ~${esc(t.remain_g)}g` : ''}</div>
           </div>
-          <button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}" type="button">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>
+          ${readOnly ? '' : `<button class="pd-edit-btn" data-edit-slot="${esc(t.slot)}" type="button">${t.slot === 'EXT' && !t.profile_name ? 'Set' : 'Edit'}</button>`}
         </div>
       `).join('')}
     </div>

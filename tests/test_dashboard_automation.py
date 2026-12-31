@@ -489,6 +489,47 @@ def test_auto_power_tick_printer_non_blocking_get_state_and_cancel():
     print("PASS test_auto_power_tick_printer_non_blocking_get_state_and_cancel")
 
 
+def test_video_mode_defaults_to_hifps_and_honors_mode_field():
+    from workspace import print_pipeline
+
+    # Canonical `mode` string must be honored even when legacy boolean `hifps` is omitted
+    assert print_pipeline.compute_video_mode({"mode": "hifps"}, True) == ("hifps", False)
+    assert print_pipeline.compute_video_mode({"mode": "hifps_fail", "timelapse": True}, True) == ("hifps_fail", True)
+    assert print_pipeline.compute_video_mode({"mode": "off"}, True) == ("off", False)
+    assert print_pipeline.compute_video_mode({"mode": "hifps"}, False) == ("off", False)
+    # Legacy boolean callers keep working
+    assert print_pipeline.compute_video_mode({"hifps": True, "fail_only": False}, True) == ("hifps", False)
+    assert print_pipeline.compute_video_mode({"hifps": True, "fail_only": True}, True) == ("hifps_fail", False)
+
+    class FakePM:
+        def __init__(self):
+            self.printers = [{"id": "p1", "name": "P1S", "video_mode_file": "/tmp/fake.json"}]
+
+        def get(self, pid):
+            for p in self.printers:
+                if p["id"] == pid:
+                    return p
+            raise KeyError(pid)
+
+    with tempfile.TemporaryDirectory() as td:
+        pm = FakePM()
+        vr = video_recorder.VideoRecorderManager(pm, videos_dir=os.path.join(td, "vids"), config_path=os.path.join(td, "auto.json"))
+        vr.ffmpeg = "/usr/bin/ffmpeg"
+        vr._modes.clear()
+        vr._load_modes()
+        # Existing printer (even with video_mode_file) defaults to recording all prints ("hifps")
+        assert vr.get_mode("p1") == "hifps"
+        assert vr.get_status("p1")["mode"] == "hifps"
+        # Dynamically added / runtime-discovered printer also defaults to "hifps" instead of "off"
+        pm.printers.append({"id": "p2", "name": "P3C"})
+        assert vr.get_mode("p2") == "hifps"
+        assert vr.get_status("p2")["mode"] == "hifps"
+        # Explicit "off" is respected and persisted
+        vr.set_mode("p2", "off")
+        assert vr.get_mode("p2") == "off"
+    print("PASS test_video_mode_defaults_to_hifps_and_honors_mode_field")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -498,3 +539,4 @@ if __name__ == "__main__":
     test_shared_automation_lock_poster_lock_and_unlocked_camera_io()
     test_typed_mqtt_telemetry_coercion_and_error_logging()
     test_auto_power_tick_printer_non_blocking_get_state_and_cancel()
+    test_video_mode_defaults_to_hifps_and_honors_mode_field()

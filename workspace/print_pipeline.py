@@ -106,11 +106,19 @@ def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, res
 
 
 def compute_video_mode(video_opts, host_video_enabled):
-    """Return ('off'|'hifps'|'hifps_fail', timelapse_bool) honoring host capability gate."""
+    """Return ('off'|'hifps'|'hifps_fail', timelapse_bool) honoring host capability gate.
+
+    Accepts canonical `mode` ('hifps'|'hifps_fail'|'off') first, falling back to legacy
+    boolean flags (`hifps`, `fail_only`) for older callers."""
     v = video_opts or {}
     timelapse = bool(v.get("timelapse", False))
     if not host_video_enabled:
         return "off", timelapse
+    raw_mode = v.get("mode")
+    if isinstance(raw_mode, str):
+        m = raw_mode.strip().lower()
+        if m in ("hifps", "hifps_fail", "off"):
+            return m, timelapse
     hifps = bool(v.get("hifps", False))
     fail_only = bool(v.get("fail_only", False))
     if not hifps:
