@@ -253,28 +253,42 @@ export function formatTempTileSummary(nowC, targetC, { offLabel = 'Off' } = {}) 
   return `${nowStr} · ${offLabel}`;
 }
 
-export function formatTempRibbonParts(temps = {}, sidecarSensors = []) {
+export function formatTempRibbonParts(temps = {}, sidecarSensors = [], { connected = true } = {}) {
   const parts = [];
+  const scList = Array.isArray(sidecarSensors) ? sidecarSensors : [];
   const fmt = (lbl, now, tgt) => {
     const n = now != null && Number.isFinite(Number(now)) ? `${Math.round(Number(now))}°` : '—';
     const t = Number(tgt || 0);
     return { label: lbl, value: t > 0 ? `${n}→${Math.round(t)}°` : n, heating: t > 0 };
   };
-  if (temps.nozzle_right != null) {
-    parts.push(fmt('L', temps.nozzle, temps.nozzle_target));
-    parts.push(fmt('R', temps.nozzle_right, temps.nozzle_right_target));
-  } else {
-    parts.push(fmt('Nozzle', temps.nozzle, temps.nozzle_target));
+  let chamberShownInRibbon = false;
+  if (connected) {
+    if (temps.nozzle_right != null) {
+      parts.push(fmt('L', temps.nozzle, temps.nozzle_target));
+      parts.push(fmt('R', temps.nozzle_right, temps.nozzle_right_target));
+    } else {
+      parts.push(fmt('Nozzle', temps.nozzle, temps.nozzle_target));
+    }
+    parts.push(fmt('Bed', temps.bed, temps.bed_target));
+    if (temps.chamber != null) {
+      if (temps.chamber_source === 'sidecar') {
+        const winner = scList.find((s) => s && s.available && s.bind === 'chamber_temp');
+        const pl = String(winner?.placement || 'tile').toLowerCase();
+        if (pl === 'ribbon' || pl === 'both') {
+          parts.push(fmt(winner?.label || 'Chamber', temps.chamber, temps.chamber_target));
+          chamberShownInRibbon = true;
+        }
+      } else {
+        parts.push(fmt('Chamber', temps.chamber, temps.chamber_target));
+        chamberShownInRibbon = true;
+      }
+    }
   }
-  parts.push(fmt('Bed', temps.bed, temps.bed_target));
-  if (temps.chamber != null) {
-    parts.push(fmt('Chamber', temps.chamber, temps.chamber_target));
-  }
-  for (const sc of (Array.isArray(sidecarSensors) ? sidecarSensors : [])) {
+  for (const sc of scList) {
     if (!sc || !sc.available || !sc.display || sc.display === '—') continue;
     const pl = String(sc.placement || 'tile').toLowerCase();
     if (pl !== 'ribbon' && pl !== 'both') continue;
-    if (sc.bind === 'chamber_temp' && temps.chamber != null) continue; // already shown natively as Chamber
+    if (chamberShownInRibbon && sc.bind === 'chamber_temp') continue;
     parts.push({ label: sc.label || 'Sensor', value: sc.display, heating: Boolean(sc.alert) });
   }
   return parts;

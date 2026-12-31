@@ -136,6 +136,7 @@ export function computeDashboardTopoKey({
     Number(temps?.nozzle_right_target || 0) > 0 ? '1' : '0',
     Number(temps?.bed_target || 0) > 0 ? '1' : '0',
     Number(temps?.chamber_target || 0) > 0 ? '1' : '0',
+    temps?.chamber != null ? '1' : '0',
     openTempOpt ? String(Number({
       nozzle: temps?.nozzle_target,
       nozzle_right: temps?.nozzle_right_target,
@@ -1082,7 +1083,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (!active && heroMode !== 'camera') heroMode = 'camera';
     const printerOff = !st.connected && st.plug_state === 'OFF';
     const camConnecting = Boolean(cam.available && !camLoaded && !printerOff);
-    const ribbonParts = formatTempRibbonParts(temps, st?.sidecar_sensors);
+    const ribbonParts = formatTempRibbonParts(temps, st?.sidecar_sensors, { connected: Boolean(st?.connected) });
 
     return `
       <div class="db-hero">
@@ -1163,7 +1164,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             </span>
             <span class="db-tr-cta">Temps ▾</span>
           </button>
-        ` : ''}
+        ` : (ribbonParts.length ? `
+          <div class="db-temp-ribbon static">
+            <span class="db-temp-ribbon-items" data-db-live="temp-ribbon">
+              ${ribbonParts.map((p) => `<span class="db-tr-item ${p.heating ? 'heating' : ''}"><span class="db-tr-lbl">${esc(p.label)}</span> <strong>${esc(p.value)}</strong></span>`).join('<span class="db-tr-sep">·</span>')}
+            </span>
+          </div>
+        ` : '')}
       </div>
     `;
   }
@@ -1267,7 +1274,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       hasErr,
       hms,
       temps,
-      sidecarKey: (st?.sidecar_sensors || []).map((s) => `${s.id}:${s.placement || 'tile'}:${s.bind || ''}:${s.label}:${s.entity_id}`).join(','),
+      sidecarKey: `${(st?.sidecar_sensors || []).map((s) => `${s.id}:${s.placement || 'tile'}:${s.bind || ''}:${s.label}:${s.entity_id}`).join(',')}|${!st?.connected && formatTempRibbonParts(temps, st?.sidecar_sensors, { connected: false }).length ? '1' : '0'}`,
     });
 
     const renderWifiMeterHtml = (wifiSignal) => {
@@ -1367,7 +1374,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       });
       const ribbonEl = el.querySelector('[data-db-live="temp-ribbon"]');
       if (ribbonEl) {
-        const nextRibbonHtml = formatTempRibbonParts(temps, st?.sidecar_sensors)
+        const nextRibbonHtml = formatTempRibbonParts(temps, st?.sidecar_sensors, { connected: Boolean(st?.connected) })
           .map((p) => `<span class="db-tr-item ${p.heating ? 'heating' : ''}"><span class="db-tr-lbl">${esc(p.label)}</span> <strong>${esc(p.value)}</strong></span>`)
           .join('<span class="db-tr-sep">·</span>');
         if (ribbonEl.innerHTML !== nextRibbonHtml) ribbonEl.innerHTML = nextRibbonHtml;

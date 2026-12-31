@@ -1789,7 +1789,7 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   assert.equal(formatTempTileSummary(24.4, 0), '24° · Off');
   assert.equal(formatTempTileSummary(215.2, 220), '215° → 220°C');
   const rib = formatTempRibbonParts(
-    { nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0 },
+    { nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0, chamber_source: 'sidecar' },
     [
       { id: 'c', label: 'Chamber', placement: 'both', bind: 'chamber_temp', display: '35°C', available: true },
       { id: 'rh', label: 'RH', placement: 'both', bind: null, display: '22%', available: true },
@@ -1805,6 +1805,19 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     ['RH', '22%', false],
     ['Door', 'Open', true],
   ]);
+  // Tile-only sidecar chamber_temp binding must NOT leak into the ribbon
+  const ribTileOnly = formatTempRibbonParts(
+    { nozzle: 24, bed: 60, chamber: 35, chamber_source: 'sidecar' },
+    [{ id: 'c', label: 'Chamber', placement: 'tile', bind: 'chamber_temp', display: '35°C', available: true }],
+  );
+  assert.deepEqual(ribTileOnly.map((x) => x.label), ['Nozzle', 'Bed']);
+  // Ribbon-only sensors remain visible when printer is disconnected
+  const ribOffline = formatTempRibbonParts(
+    { nozzle: null, bed: null, chamber: null },
+    [{ id: 'dr', label: 'Door', placement: 'ribbon', bind: null, display: 'Open', available: true, alert: true }],
+    { connected: false },
+  );
+  assert.deepEqual(ribOffline, [{ label: 'Door', value: 'Open', heating: true }]);
   const tiles = selectDashboardTileSensors([
     { id: 'c', entity_id: 'sensor.t', placement: 'both', label: 'Chamber', display: '35°C' },
     { id: 'dr', entity_id: 'binary_sensor.door', placement: 'ribbon', label: 'Door', display: 'Open' },

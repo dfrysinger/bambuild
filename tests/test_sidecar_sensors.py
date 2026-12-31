@@ -187,6 +187,112 @@ class TestSidecarSensors(unittest.TestCase):
         self.assertEqual([e["entity_id"] for e in res["entities"]], ["sensor.enclosure_temp", "binary_sensor.smoke_alarm"])
         self.assertEqual(res["entities"][1]["display"], "Clear")
 
+        # Non-sensor domains are strictly blocked
+        denied = sidecar_sensors.list_ha_sensors(domains=("person", "lock"), fetcher=lambda: fake_all)
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["entities"], [])
+
+    def test_security_redirects_scheme_and_url_override_consistency(self):
+        import http.server
+        import threading
+        import urllib.error
+
+        # Reject non-http(s) URL schemes
+        with self.assertRaises(ValueError):
+            sidecar_sensors._ha_get_json("file:///etc/passwd", "tok", "")
+
+        # Verify HTTP 302 redirects are refused so Bearer tokens are never forwarded across origins
+        seen_auth = []
+
+        class _RedirHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/api/states"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/stolen" % self.server.server_port)
+                    self.end_headers()
+                else:
+                    seen_auth.append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(urllib.error.URLError):
+                sidecar_sensors._ha_get_json("http://127.0.0.1:%d" % srv.server_port, "secret-tok", "/api/states/sensor.x", timeout=2.0)
+            self.assertEqual(seen_auth, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify providers.ha.url in sensors.json is honored by both live reads and discovery
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "sensors.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({"providers": {"ha": {"url": "http://127.0.0.1:9999"}}, "printers": {}}, fh)
+            self.assertEqual(sidecar_sensors._ha_url_override_from_config(sp), "http://127.0.0.1:9999")
+
+    def test_non_blocking_stale_while_revalidate_and_ssot(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "sensors.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": {
+                        "p1s-test": [
+                            {"id": "t1", "entity_id": "sensor.t1", "label": "T1", "placement": "tile"},
+                            {"id": "t2", "entity_id": "sensor.t2", "label": "T2", "placement": "tile"},
+                        ],
+                    },
+                }, fh)
+
+            # Inline sidecar_sensors on printer dict must NOT shadow sensors.json SSOT
+            got = sidecar_sensors.get_printer_sensors(
+                {"id": "p1s-test", "sidecar_sensors": [{"id": "stale", "entity_id": "sensor.stale"}]},
+                config_path=sp,
+            )
+            self.assertEqual([s["id"] for s in got], ["t1", "t2"])
+
+            # Non-blocking read returns immediately even if HA fetch would stall
+            gate = threading.Event()
+            calls = []
+            orig_get = sidecar_sensors._ha_get_json
+            orig_resolve = sidecar_sensors.HomeAssistantProvider.resolve_config
+
+            def _slow_get(_u, _tok, path, timeout=2.5):
+                calls.append(path)
+                gate.wait(2.0)
+                return {"state": "28.0", "attributes": {"unit_of_measurement": "°C"}}
+
+            sidecar_sensors._ha_get_json = _slow_get
+            sidecar_sensors.HomeAssistantProvider.resolve_config = staticmethod(lambda **_kw: ("http://127.0.0.1:8123", "tok"))
+            try:
+                t0 = time.monotonic()
+                res = sidecar_sensors.read_printer_sidecar_sensors({"id": "p1s-test"}, config_path=sp, blocking=False)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.3)
+                self.assertEqual(len(res["readings"]), 2)
+                self.assertFalse(res["readings"][0]["available"])
+                gate.set()
+                # Wait briefly for background thread to populate cache
+                for _ in range(30):
+                    r2 = sidecar_sensors.read_printer_sidecar_sensors({"id": "p1s-test"}, config_path=sp, blocking=False)
+                    if r2["readings"][0]["available"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(r2["readings"][0]["available"])
+                self.assertEqual(r2["readings"][0]["display"], "28°C")
+            finally:
+                gate.set()
+                sidecar_sensors._ha_get_json = orig_get
+                sidecar_sensors.HomeAssistantProvider.resolve_config = orig_resolve
+
 
 if __name__ == "__main__":
     unittest.main()

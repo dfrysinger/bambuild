@@ -3867,6 +3867,8 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   font-size: 12px; transition: background 0.14s ease;
 }
 .db-temp-ribbon:hover { background: rgba(24, 32, 46, 0.96); }
+.db-temp-ribbon.static { cursor: default; }
+.db-temp-ribbon.static:hover { background: rgba(15, 22, 34, 0.88); }
 .db-temp-ribbon-items { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .db-tr-item { display: inline-flex; align-items: baseline; gap: 4px; font-variant-numeric: tabular-nums; }
 .db-tr-lbl { color: #64748b; font-size: 11px; font-weight: 600; }

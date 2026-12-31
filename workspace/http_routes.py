@@ -971,10 +971,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
         if p == "/api/ha/sensors":
+            if not self._check_origin():
+                return
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
+                return
             q_str = (qs.get("q", [""])[0] or "").strip()
             dom_raw = (qs.get("domains", [""])[0] or "").strip()
-            doms = tuple(d.strip() for d in dom_raw.split(",") if d.strip()) if dom_raw else None
-            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str, domains=doms or sidecar_sensors.DEFAULT_HA_DOMAINS))
+            if dom_raw:
+                req_doms = tuple(d.strip().lower() for d in dom_raw.split(",") if d.strip())
+                allowed = tuple(d for d in req_doms if d in sidecar_sensors.ALLOWED_HA_DOMAINS)
+                if not allowed:
+                    self._send_json(400, {"ok": False, "error": "only sensor and binary_sensor domains are permitted"})
+                    return
+                doms = allowed
+            else:
+                doms = sidecar_sensors.DEFAULT_HA_DOMAINS
+            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str, domains=doms))
             return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
