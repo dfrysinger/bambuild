@@ -422,17 +422,3 @@ def test_view_skip_features_contract_and_index_seeded_nozzle_temp(tmp_path):
     assert len(vmap) == len(layer_payload["segs"]) == ex["seg_count"] == 3
 
 
-if __name__ == "__main__":
-    import pathlib, tempfile
-    for fn in (
-        test_clean_two_layer_box_and_baseline,
-        test_air_print_and_support_z_gap,
-        test_air_print_short_high_speed_severity,
-        test_config_and_path_lint_rules,
-        test_arc_linearization_diff_and_views,
-        test_view_skip_features_contract_and_index_seeded_nozzle_temp,
-    ):
-        with tempfile.TemporaryDirectory() as td:
-            fn(pathlib.Path(td))
-            print("PASS", fn.__name__)
-

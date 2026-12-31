@@ -2335,6 +2335,108 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(reaches),
         )
 
+    # ==================== GUARD 26: NO SILENT TOP-LEVEL TEST SKIPS IN __MAIN__ ====================
+
+    def test_guard26_no_silent_test_skip_in_main_blocks(self):
+        """Guard 26: Any tests/test_*.py with top-level `def test_*` functions AND an `if __name__ == '__main__':`
+        block must either dynamically discover all `test_*` functions (e.g. via globals()/pytest.main)
+        or explicitly reference every top-level `def test_*` function (prevents silent skipping by bin/run-tests)."""
+
+        def _is_main_guard(node):
+            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+                return False
+            if len(node.test.ops) != 1 or not isinstance(node.test.ops[0], ast.Eq) or len(node.test.comparators) != 1:
+                return False
+            left, right = node.test.left, node.test.comparators[0]
+            pair = (
+                (isinstance(left, ast.Name) and left.id == "__name__"
+                 and isinstance(right, ast.Constant) and right.value == "__main__")
+                or (isinstance(right, ast.Name) and right.id == "__name__"
+                    and isinstance(left, ast.Constant) and left.value == "__main__")
+            )
+            return pair
+
+        def _find_omitted_tests(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            top_tests = [
+                node.name
+                for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+            ]
+            if not top_tests:
+                return []
+            main_blocks = [node for node in tree.body if _is_main_guard(node)]
+            if not main_blocks:
+                return []
+
+            uses_dynamic_discovery = False
+            referenced = set()
+            for block in main_blocks:
+                has_globals_call = False
+                has_test_prefix = False
+                for sub in ast.walk(block):
+                    if isinstance(sub, ast.Name):
+                        referenced.add(sub.id)
+                    elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        if sub.value == "test_":
+                            has_test_prefix = True
+                        if sub.value.startswith("test_"):
+                            referenced.add(sub.value)
+                    elif isinstance(sub, ast.Call):
+                        if isinstance(sub.func, ast.Name) and sub.func.id in ("globals", "vars"):
+                            has_globals_call = True
+                        elif (
+                            isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "main"
+                            and isinstance(sub.func.value, ast.Name)
+                            and sub.func.value.id == "pytest"
+                        ):
+                            uses_dynamic_discovery = True
+                if has_globals_call and has_test_prefix:
+                    uses_dynamic_discovery = True
+
+            if uses_dynamic_discovery:
+                return []
+            return [f"{rel_label}: {name}" for name in top_tests if name not in referenced]
+
+        # Self-check so Guard 26 can never silently go blind
+        synthetic_skip = (
+            "def test_one():\n    pass\n"
+            "def test_forgotten():\n    pass\n"
+            "if __name__ == '__main__':\n"
+            "    test_one()\n"
+        )
+        self.assertEqual(
+            _find_omitted_tests(synthetic_skip, "<self-test>"),
+            ["<self-test>: test_forgotten"],
+        )
+        synthetic_dynamic = (
+            "def test_one():\n    pass\n"
+            "def test_two():\n    pass\n"
+            "if __name__ == '__main__':\n"
+            "    for n, f in globals().items():\n"
+            "        if n.startswith('test_'): f()\n"
+        )
+        self.assertEqual(_find_omitted_tests(synthetic_dynamic, "<self-test>"), [])
+
+        tests_dir = os.path.join(REPO_ROOT, "tests")
+        omitted = []
+        for fn in sorted(os.listdir(tests_dir)):
+            if not (fn.startswith("test_") and fn.endswith(".py")):
+                continue
+            fpath = os.path.join(tests_dir, fn)
+            rel = f"tests/{fn}"
+            with open(fpath, "r", encoding="utf-8") as fh:
+                omitted.extend(_find_omitted_tests(fh.read(), rel))
+
+        self.assertEqual(
+            omitted,
+            [],
+            "Top-level test_* function(s) omitted from manual if __name__ == '__main__' runner "
+            "(either drop the manual __main__ block or include every test_* function):\n"
+            + "\n".join(omitted),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,7 @@ jobs:
         env:
           PYTHONPATH: .
         run: |
+          python tests/test_arch_guards.py
           python tests/test_ocr_ui.py
           python tests/test_screens.py
           python bin/run-tests --run-pytest-file tests/test_gui_adversarial.py

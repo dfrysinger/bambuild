@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pre-build & CI public-repository hygiene guard (CHK-01 / I6).
 
-Scans bambu_core/, workspace/, gui/, docs/, and tests/ in BamBuild for accidental personal
-paths, Tailscale hostnames, personal smart-plug entity IDs, host hardware model
-names, or raw secrets/tokens. Exits 0 when clean, 1 on any violation.
+Scans all top-level code/config/doc directories and root scripts/docs in BamBuild for
+accidental personal paths, Tailscale hostnames, personal smart-plug entity IDs, host
+hardware model names, or raw secrets/tokens. Exits 0 when clean, 1 on any violation.
 Run with `--self-test` to prove a synthetic violation fails closed.
 """
 import argparse
@@ -13,9 +13,30 @@ import sys
 import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-SCAN_DIRS = ("bambu_core", "workspace", "gui", "docs", "tests")
+SCAN_DIRS = (
+    "bambu_core",
+    "bin",
+    "cloud",
+    "docs",
+    "gcode_inspect",
+    "gui",
+    "launchd",
+    "scripts",
+    "sim",
+    "tests",
+    "workspace",
+    ".github",
+)
+SCAN_ROOT_FILES = (
+    "agentctl",
+    "bambuild-mcp",
+    "README.md",
+    "AGENTS.md",
+)
 TEXT_EXTS = {
-    ".py", ".js", ".mjs", ".html", ".css", ".md", ".json", ".txt", ".sh", ".yml", ".yaml", ".webmanifest",
+    "",
+    ".py", ".js", ".mjs", ".html", ".css", ".md", ".json", ".txt", ".sh",
+    ".yml", ".yaml", ".webmanifest", ".in", ".plist", ".svg",
 }
 SKIP_DIRS = {"vendor", "node_modules", "__pycache__", ".git"}
 
@@ -41,8 +62,25 @@ def scan_text(rel_path, text):
     return hits
 
 
-def scan_root(root, dirs=SCAN_DIRS):
+def _scan_file(full, root):
+    rel = os.path.relpath(full, root)
+    try:
+        with open(full, "rb") as fb:
+            raw = fb.read()
+        if b"\x00" in raw[:4096]:
+            return []
+        text = raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+    return scan_text(rel, text)
+
+
+def scan_root(root, dirs=SCAN_DIRS, root_files=SCAN_ROOT_FILES):
     hits = []
+    for rf in root_files:
+        full = os.path.join(root, rf)
+        if os.path.isfile(full):
+            hits.extend(_scan_file(full, root))
     for d in dirs:
         base = os.path.join(root, d)
         if not os.path.isdir(base):
@@ -54,12 +92,7 @@ def scan_root(root, dirs=SCAN_DIRS):
                 if ext not in TEXT_EXTS:
                     continue
                 full = os.path.join(cur, fn)
-                rel = os.path.relpath(full, root)
-                try:
-                    with open(full, "r", encoding="utf-8", errors="ignore") as f:
-                        hits.extend(scan_text(rel, f.read()))
-                except OSError:
-                    continue
+                hits.extend(_scan_file(full, root))
     return hits
 
 
@@ -70,10 +103,22 @@ def run_self_test():
         bad = os.path.join(sub, "leak.txt")
         with open(bad, "w", encoding="utf-8") as f:
             f.write("bad path /" + "Users/alice/secret and host " + "Mac" + " mini\n")
-        hits = scan_root(td, dirs=("workspace",))
+        hits = scan_root(td, dirs=("workspace",), root_files=())
         rule_names = {h[2] for h in hits}
         assert "personal_home_path" in rule_names, f"missed home path: {hits}"
         assert "host_hw_model" in rule_names, f"missed host model: {hits}"
+
+        # Also prove extensionless bin/ scripts, launchd/*.plist.in, and root files are scanned
+        bin_dir = os.path.join(td, "bin")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "helper"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\necho /" + "Users/bob/bin\n")
+        with open(os.path.join(td, "README.md"), "w", encoding="utf-8") as f:
+            f.write("host host1." + "ts" + ".net\n")
+        hits_extra = scan_root(td, dirs=("bin",), root_files=("README.md",))
+        extra_paths = {h[0] for h in hits_extra}
+        assert os.path.join("bin", "helper") in extra_paths, f"missed extensionless bin file: {hits_extra}"
+        assert "README.md" in extra_paths, f"missed root file: {hits_extra}"
     return True
 
 
@@ -90,7 +135,8 @@ def main(argv=None):
         for rel, lineno, rule, snippet in hits:
             print(f"HYGIENE_FAIL {rel}:{lineno} [{rule}] matched {snippet!r}", file=sys.stderr)
         return 1
-    print("HYGIENE_PASS: zero violations across bambu_core/, workspace/, gui/, docs/, tests/")
+    scope = ", ".join([f"{d}/" for d in SCAN_DIRS] + list(SCAN_ROOT_FILES))
+    print(f"HYGIENE_PASS: zero violations across {scope}")
     return 0
 
 
