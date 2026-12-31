@@ -1643,6 +1643,10 @@ class PrinterManager:
         tray_now = (live or {}).get("tray_now") if connected else None
         active_slot = format_tray_now(tray_now, ams_units=ams_units_raw)
 
+        model_caps = printer_capabilities_for_model(printer.get("model"))
+        pr_caps = printer.get("capabilities") or {}
+        has_chamber_sensor = bool(pr_caps.get("chamber_sensor", model_caps.get("chamber_sensor", True)))
+        has_chamber_heater = bool(pr_caps.get("chamber_heater", model_caps.get("chamber_heater", False)))
         res = {
             "printer_id": printer["id"],
             "name": printer["name"],
@@ -1690,8 +1694,8 @@ class PrinterManager:
                 "nozzle_target": _opt_float(temps.get("nozzle_target")) if connected else None,
                 "nozzle_right": _opt_float(temps.get("nozzle_right")) if connected else None,
                 "nozzle_right_target": _opt_float(temps.get("nozzle_right_target")) if connected else None,
-                "chamber": _opt_float(temps.get("chamber")) if connected else None,
-                "chamber_target": _opt_float(temps.get("chamber_target")) if connected else None,
+                "chamber": _opt_float(temps.get("chamber")) if (connected and has_chamber_sensor) else None,
+                "chamber_target": _opt_float(temps.get("chamber_target")) if (connected and has_chamber_heater) else None,
             },
             "fans": {
                 "part": _opt_float(((live or {}).get("fans") or {}).get("part")) if connected else None,

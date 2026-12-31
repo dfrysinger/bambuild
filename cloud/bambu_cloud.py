@@ -667,8 +667,9 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
                     nozzle_right = float(packed & 0xFFFF)
                     nozzle_right_target = float((packed >> 16) & 0xFFFF)
 
-    # Chamber heater target (H-series / X1E / X2D via ctc.info)
-    chamber_temp = _opt_float(p.get("chamber_temper"))
+    # Chamber sensor & heater target (P1/A1 lack a chamber thermistor and send a hardcoded 5°C placeholder)
+    has_chamber_sensor = bool(caps.get("chamber_sensor", True))
+    chamber_temp = _opt_float(p.get("chamber_temper")) if has_chamber_sensor else None
     chamber_target = None
     ctc_info = ((p.get("ctc") or {}).get("info") or {}) if isinstance(p.get("ctc"), dict) else {}
     if isinstance(ctc_info, dict) and has_chamber_heater:

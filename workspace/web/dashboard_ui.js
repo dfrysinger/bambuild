@@ -1739,7 +1739,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         disabled: !st?.connected,
         renderPanel: () => renderTempOptionPanel('bed', maxBedC),
       },
-      {
+      ...(chamberControllable || temps.chamber != null ? [{
         key: 'chamber',
         title: 'Chamber',
         summary: formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }),
@@ -1748,7 +1748,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         static: !chamberControllable,
         disabled: !st?.connected,
         renderPanel: () => renderTempOptionPanel('chamber', maxChmC),
-      },
+      }] : []),
     ];
 
     // Close any open AMS editor immediately if a print starts while it is open

@@ -399,6 +399,20 @@ class TestCloudPrinterSync(unittest.TestCase):
             )
             self.assertTrue(r["ams_scanning"], f"raw_val={raw_val} should flag ams_scanning")
 
+    def test_p1s_strips_fake_5c_chamber_placeholder_while_x1c_preserves_real_sensor(self):
+        st_p1s = bambu_cloud.normalize_push_status(
+            {"gcode_state": "RUNNING", "chamber_temper": 5.0, "bed_temper": 65.0, "nozzle_temper": 220.0},
+            model="P1S", serial="SYNTH_P1S", connected=True,
+        )
+        self.assertIsNone(st_p1s["temperatures"]["chamber"])
+        self.assertEqual(st_p1s["temperatures"]["bed"], 65.0)
+
+        st_x1c = bambu_cloud.normalize_push_status(
+            {"gcode_state": "RUNNING", "chamber_temper": 38.0, "bed_temper": 65.0, "nozzle_temper": 220.0},
+            model="X1C", serial="SYNTH_X1C", connected=True,
+        )
+        self.assertEqual(st_x1c["temperatures"]["chamber"], 38.0)
+
     def test_m1_fetch_bound_devices_resolves_model_code_when_product_name_unknown(self):
         """Kills M1: unknown product suffix like 'Bambu Lab H2D Laser' falls back to dev_model_name ('O1D' -> 'H2D')."""
         payload = json.dumps({
