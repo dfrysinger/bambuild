@@ -2090,46 +2090,48 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                         <span>Motion &amp; Extruder</span>
                         <span class="db-sec-hint">${active ? 'Locked while printing' : 'Manual jog & cold pull'}</span>
                       </div>
-                      <div class="db-motion-top-row">
-                        <div class="db-home-btns">
-                          <button type="button" class="db-pill-btn" data-home="XYZ" ${active || busyAction ? 'disabled' : ''}>⌂ Home All</button>
-                          <button type="button" class="db-pill-btn" data-home="XY" ${active || busyAction ? 'disabled' : ''}>Home XY</button>
-                          <button type="button" class="db-pill-btn" data-home="Z" ${active || busyAction ? 'disabled' : ''}>Home Z</button>
+                      ${!active ? `
+                        <div class="db-motion-top-row">
+                          <div class="db-home-btns">
+                            <button type="button" class="db-pill-btn" data-home="XYZ" ${busyAction ? 'disabled' : ''}>⌂ Home All</button>
+                            <button type="button" class="db-pill-btn" data-home="XY" ${busyAction ? 'disabled' : ''}>Home XY</button>
+                            <button type="button" class="db-pill-btn" data-home="Z" ${busyAction ? 'disabled' : ''}>Home Z</button>
+                          </div>
+                          <div class="pg-chips db-step-chips">
+                            ${[0.1, 1, 10].map((mm) => `<button type="button" class="pg-chip ${jogStepMm === mm ? 'on' : ''}" data-jog-step="${mm}" ${busyAction ? 'disabled' : ''}>${mm}mm</button>`).join('')}
+                          </div>
                         </div>
-                        <div class="pg-chips db-step-chips">
-                          ${[0.1, 1, 10].map((mm) => `<button type="button" class="pg-chip ${jogStepMm === mm ? 'on' : ''}" data-jog-step="${mm}">${mm}mm</button>`).join('')}
+                        <div class="db-jog-wrap">
+                          <div class="db-xy-pad">
+                            <span></span>
+                            <button type="button" class="db-jog-btn" data-jog="Y:${jogStepMm}" ${busyAction ? 'disabled' : ''}>Y+</button>
+                            <span></span>
+                            <button type="button" class="db-jog-btn" data-jog="X:${-jogStepMm}" ${busyAction ? 'disabled' : ''}>X−</button>
+                            <button type="button" class="db-jog-btn center" data-home="XY" title="Home XY" ${busyAction ? 'disabled' : ''}>⌂</button>
+                            <button type="button" class="db-jog-btn" data-jog="X:${jogStepMm}" ${busyAction ? 'disabled' : ''}>X+</button>
+                            <span></span>
+                            <button type="button" class="db-jog-btn" data-jog="Y:${-jogStepMm}" ${busyAction ? 'disabled' : ''}>Y−</button>
+                            <span></span>
+                          </div>
+                          <div class="db-z-pad">
+                            <button type="button" class="db-jog-btn" data-jog="Z:${-jogStepMm}" title="Move bed up" ${busyAction ? 'disabled' : ''}>Z− Up</button>
+                            <button type="button" class="db-jog-btn" data-home="Z" title="Home Z" ${busyAction ? 'disabled' : ''}>⌂ Z</button>
+                            <button type="button" class="db-jog-btn" data-jog="Z:${jogStepMm}" title="Move bed down" ${busyAction ? 'disabled' : ''}>Z+ Dn</button>
+                          </div>
                         </div>
-                      </div>
-                      <div class="db-jog-wrap">
-                        <div class="db-xy-pad">
-                          <span></span>
-                          <button type="button" class="db-jog-btn" data-jog="Y:${jogStepMm}" ${active || busyAction ? 'disabled' : ''}>Y+</button>
-                          <span></span>
-                          <button type="button" class="db-jog-btn" data-jog="X:${-jogStepMm}" ${active || busyAction ? 'disabled' : ''}>X−</button>
-                          <button type="button" class="db-jog-btn center" data-home="XY" title="Home XY" ${active || busyAction ? 'disabled' : ''}>⌂</button>
-                          <button type="button" class="db-jog-btn" data-jog="X:${jogStepMm}" ${active || busyAction ? 'disabled' : ''}>X+</button>
-                          <span></span>
-                          <button type="button" class="db-jog-btn" data-jog="Y:${-jogStepMm}" ${active || busyAction ? 'disabled' : ''}>Y−</button>
-                          <span></span>
+                        <div class="db-ext-row">
+                          <button type="button" class="db-pill-btn" data-extrude="-10" ${busyAction || coldExtrudeLocked ? 'disabled' : ''}>← Retract 10mm</button>
+                          <button type="button" class="db-pill-btn" data-extrude="10" ${busyAction || coldExtrudeLocked ? 'disabled' : ''}>Extrude 10mm →</button>
+                          ${!hasRackUnit && st?.active_slot ? `
+                            <button type="button" class="db-pill-btn warn" data-act="ams-unload-active" ${busyAction ? 'disabled' : ''}>Unload ${esc(st.active_slot)}</button>
+                          ` : ''}
                         </div>
-                        <div class="db-z-pad">
-                          <button type="button" class="db-jog-btn" data-jog="Z:${-jogStepMm}" title="Move bed up" ${active || busyAction ? 'disabled' : ''}>Z− Up</button>
-                          <button type="button" class="db-jog-btn" data-home="Z" title="Home Z" ${active || busyAction ? 'disabled' : ''}>⌂ Z</button>
-                          <button type="button" class="db-jog-btn" data-jog="Z:${jogStepMm}" title="Move bed down" ${active || busyAction ? 'disabled' : ''}>Z+ Dn</button>
-                        </div>
-                      </div>
-                      <div class="db-ext-row">
-                        <button type="button" class="db-pill-btn" data-extrude="-10" ${active || busyAction || coldExtrudeLocked ? 'disabled' : ''}>← Retract 10mm</button>
-                        <button type="button" class="db-pill-btn" data-extrude="10" ${active || busyAction || coldExtrudeLocked ? 'disabled' : ''}>Extrude 10mm →</button>
-                        ${!hasRackUnit && st?.active_slot ? `
-                          <button type="button" class="db-pill-btn warn" data-act="ams-unload-active" ${active || busyAction ? 'disabled' : ''}>Unload ${esc(st.active_slot)}</button>
+                        ${coldExtrudeLocked ? `
+                          <div class="db-cold-note">
+                            <span data-db-live="cold-note-txt">Nozzle ${Math.round(nozNowNum)}°C — heat to ≥170°C to extrude or retract</span>
+                            <button type="button" class="db-link-btn" data-set-temp="nozzle:220">Heat 220°C</button>
+                          </div>
                         ` : ''}
-                      </div>
-                      ${coldExtrudeLocked && !active ? `
-                        <div class="db-cold-note">
-                          <span data-db-live="cold-note-txt">Nozzle ${Math.round(nozNowNum)}°C — heat to ≥170°C to extrude or retract</span>
-                          <button type="button" class="db-link-btn" data-set-temp="nozzle:220">Heat 220°C</button>
-                        </div>
                       ` : ''}
                     </div>
 
@@ -2686,10 +2688,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           render();
         } else if (a === 'open-temps') {
           maintOpen = true;
-          if (!openTempOpt) {
-            openTempOpt = 'nozzle';
-            animateTempOpt = 'nozzle';
-          }
           render();
           requestAnimationFrame(() => {
             $('db-maint-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });

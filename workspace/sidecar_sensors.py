@@ -334,9 +334,9 @@ class HomeAssistantProvider:
             except Exception:
                 pass
             parsed = _empty_entity_state(eid)
-            # Only auth (401/403) and server (5xx) errors indicate a provider-wide outage;
+            # Only auth (401/403), rate-limit (429), and server (5xx) errors indicate a provider-wide outage;
             # per-entity 4xx responses (e.g. 404 missing/renamed entity) must NOT trip the breaker.
-            if code in (401, 403) or code >= 500:
+            if code in (401, 403, 429) or code >= 500:
                 transport_failed = True
         except (urllib.error.URLError, TimeoutError, OSError):
             parsed = _empty_entity_state(eid)

@@ -347,6 +347,18 @@ class TestSidecarSensors(unittest.TestCase):
                 self.assertTrue(failed)
                 self.assertTrue(st_out["available"])
                 self.assertEqual(st_out["value"], 36.0)
+
+                # 3. HTTP 429 rate-limit trips the provider-wide circuit breaker and preserves stale grace
+                sidecar_sensors._provider_err_until.clear()
+                sidecar_sensors._ha_get_json = lambda _u, _tok, path, timeout=2.5: (_ for _ in ()).throw(
+                    urllib.error.HTTPError("http://127.0.0.1:8123" + path, 429, "Too Many Requests", {}, None)
+                )
+                st_429, failed_429 = sidecar_sensors.HomeAssistantProvider._refresh_entity_sync(
+                    "sensor.healthy_temp", "http://127.0.0.1:8123", "tok",
+                )
+                self.assertTrue(failed_429)
+                self.assertTrue(st_429["available"])
+                self.assertEqual(st_429["value"], 36.0)
             finally:
                 sidecar_sensors._ha_get_json = orig_get
                 sidecar_sensors.HomeAssistantProvider.resolve_config = orig_resolve
