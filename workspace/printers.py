@@ -681,6 +681,17 @@ class PrinterManager:
                 self._cloud_hub = cloud_bambu.BambuCloudMqttHub()
             return self._cloud_hub
 
+    def _get_mqtt_client(self, printer):
+        """Return unified Bambu MQTT control/status client (direct LAN or Bambu Cloud), or None."""
+        if self._is_direct_lan(printer):
+            return self._get_lan_client(printer)
+        if self._is_cloud_mqtt(printer):
+            serial = str(printer.get("serial") or "").strip()
+            hub = self._get_cloud_hub()
+            self._sync_cloud_hub_devices()
+            return hub.client_for(serial, model=printer.get("model") or "P1S")
+        return None
+
     def _sync_cloud_hub_devices(self):
         with self._config_lock:
             tracked = {}
@@ -1584,7 +1595,10 @@ class PrinterManager:
             "total_layers": (live or {}).get("total_layers") if connected else None,
             "busy": busy,
             "drying": drying,
-            "ams_dry_transport": "lan_mqtt" if self._is_direct_lan(printer) else "unsupported",
+            "ams_dry_transport": (
+                "lan_mqtt" if self._is_direct_lan(printer)
+                else ("cloud_mqtt" if self._is_cloud_mqtt(printer) else "unsupported")
+            ),
             "can_bed_dry": bool(
                 drying_gcode.supports_bed_drying(printer.get("model"))
                 and (self._is_direct_lan(printer) or printer.get("bsgui_url"))
@@ -1724,12 +1738,16 @@ class PrinterManager:
         act = str(action or "").strip().lower()
         if act not in ("pause", "resume", "stop"):
             raise ValueError("invalid print action: %r" % action)
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                res = self._get_lan_client(printer).control_print(act)
+                res = mqtt.control_print(act)
                 return {"ok": True, "action": act, "response": res}
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("print %s failed: %s" % (act, e))
+            except cloud_bambu.CloudPrinterError as e:
+                if not str((printer or {}).get("bsgui_url") or "").strip():
+                    raise AdapterError("print %s failed: %s" % (act, e))
         gw_url = str((printer or {}).get("gateway_url") or "").strip().rstrip("/")
         if gw_url:
             pnum = int(printer.get("printer_num") or 1)
@@ -1755,15 +1773,18 @@ class PrinterManager:
             if not (200 <= code < 300) or (isinstance(data, dict) and data.get("ok") is False):
                 raise AdapterError("print %s failed (%s): %s" % (act, code, data))
             return {"ok": True, "action": act, "response": data}
-        raise AdapterError("print %s requires direct LAN, gateway_url, or bsgui_url" % act)
+        raise AdapterError("print %s requires direct LAN, Bambu Cloud MQTT, gateway_url, or bsgui_url" % act)
 
     def set_light(self, printer, on):
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                res = self._get_lan_client(printer).set_light(bool(on))
+                res = mqtt.set_light(bool(on))
                 return {"ok": True, "on": bool(on), "response": res}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_light failed: %s" % e)
+        if not printer.get("gateway_url"):
+            raise AdapterError("set_light requires direct LAN, Bambu Cloud MQTT, or gateway connection")
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST", "%s/api/v1/printers/%d/light" % (printer["gateway_url"], pnum), body={"on": bool(on)}, timeout=20.0
@@ -1804,15 +1825,18 @@ class PrinterManager:
             else:
                 raise ValueError("invalid nozzle selector: %r" % (nozzle,))
         t = self._validate_target_temp(target_c, 40, max_c)
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).set_nozzle_temp(t, nozzle=noz_key)
+                data = mqtt.set_nozzle_temp(t, nozzle=noz_key)
                 res = {"ok": True, "target": t, "response": data}
                 if noz_key is not None:
                     res["nozzle"] = noz_key
                 return res
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_nozzle_temp(%d) failed: %s" % (t, e))
+        if not printer.get("gateway_url"):
+            raise AdapterError("set_nozzle_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
         pnum = int(printer.get("printer_num") or 1)
         body = {"target": t}
         if noz_key is not None:
@@ -1837,12 +1861,15 @@ class PrinterManager:
         if not caps.get("chamber_heater") or max_c <= 0:
             raise ValueError("printer does not have an active chamber heater")
         t = self._validate_target_temp(target_c, 30, max_c)
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).set_chamber_temp(t)
+                data = mqtt.set_chamber_temp(t)
                 return {"ok": True, "target": t, "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_chamber_temp(%d) failed: %s" % (t, e))
+        if not printer.get("gateway_url"):
+            raise AdapterError("set_chamber_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",
@@ -1859,12 +1886,16 @@ class PrinterManager:
         if lvl not in (1, 2, 3, 4):
             raise ValueError("invalid speed level %r (expected 1..4)" % level)
         name = SPEED_LEVEL_LABELS[lvl][0].lower()
-        if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None and (self._is_cloud_mqtt(printer) or not printer.get("bsgui_url")):
             try:
-                data = self._get_lan_client(printer).set_speed(lvl)
+                data = mqtt.set_speed(lvl)
                 return {"ok": True, "level": lvl, "name": name, "response": data}
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("set_speed(%s) failed: %s" % (name, e))
+            except cloud_bambu.CloudPrinterError as e:
+                if not printer.get("bsgui_url"):
+                    raise AdapterError("set_speed(%s) failed: %s" % (name, e))
         if not printer.get("bsgui_url"):
             raise AdapterError("bsgui_url not configured for speed control")
         bs_args = {"level": name}
@@ -1895,11 +1926,12 @@ class PrinterManager:
         if key not in ("part", "aux", "chamber"):
             raise ValueError("invalid fan channel: %r" % which)
         val = max(0.0, min(100.0, float(pct)))
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).set_fan(key, val)
+                data = mqtt.set_fan(key, val)
                 return {"ok": True, "fan": key, "pct": round(val, 1), "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_fan(%s) failed: %s" % (key, e))
         if printer.get("gateway_url"):
             pnum = int(printer.get("printer_num") or 1)
@@ -1914,27 +1946,29 @@ class PrinterManager:
             if not (200 <= code < 300):
                 raise AdapterError("set_fan(%s) failed (%s): %s" % (key, code, data))
             return {"ok": True, "fan": key, "pct": round(val, 1), "response": data}
-        raise AdapterError("fan control requires direct LAN or gateway connection")
+        raise AdapterError("fan control requires direct LAN, Bambu Cloud MQTT, or gateway connection")
 
     def home_axes(self, printer, axes="XYZ"):
         self._require_not_busy(printer, "home")
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).home(axes)
+                data = mqtt.home(axes)
                 return {"ok": True, "axes": data["axes"], "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("home failed: %s" % e)
-        raise AdapterError("homing requires direct LAN printer connection")
+        raise AdapterError("homing requires direct LAN or Bambu Cloud MQTT connection")
 
     def jog_axis(self, printer, axis, delta_mm):
         self._require_not_busy(printer, "jog")
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).jog(axis, delta_mm)
+                data = mqtt.jog(axis, delta_mm)
                 return {"ok": True, "axis": data["axis"], "delta_mm": data["delta_mm"], "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("jog failed: %s" % e)
-        raise AdapterError("axis jog requires direct LAN printer connection")
+        raise AdapterError("axis jog requires direct LAN or Bambu Cloud MQTT connection")
 
     def extrude_filament(self, printer, delta_mm):
         st = self._require_not_busy(printer, "extrude")
@@ -1944,28 +1978,29 @@ class PrinterManager:
                 "Cold extrusion blocked: heat nozzle to at least 170°C first (currently %s°C)"
                 % (int(round(noz)) if noz is not None else "?")
             )
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).extrude(delta_mm)
+                data = mqtt.extrude(delta_mm)
                 return {"ok": True, "delta_mm": data["delta_mm"], "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("extrude failed: %s" % e)
-        raise AdapterError("extruder control requires direct LAN printer connection")
+        raise AdapterError("extruder control requires direct LAN or Bambu Cloud MQTT connection")
 
     def ams_load_slots(self, printer, slots, is_load=True):
-        """Load or unload one or multiple AMS/rack slots via native Bambu LAN MQTT."""
+        """Load or unload one or multiple AMS/rack slots via Bambu LAN or Cloud MQTT."""
         st = self._require_not_busy(printer, "filament load" if is_load else "filament unload")
-        if not self._is_direct_lan(printer):
-            raise AdapterError("filament load/unload requires direct LAN printer connection")
-        lan = self._get_lan_client(printer)
-        raw_live = lan.get_status()
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is None:
+            raise AdapterError("filament load/unload requires direct LAN or Bambu Cloud MQTT connection")
+        raw_live = mqtt.get_status()
         ams_units_raw = (raw_live or {}).get("ams") or []
         slot_list = [slots] if isinstance(slots, str) else list(slots or ())
         if not slot_list and not is_load:
             try:
-                data = lan.ams_unload()
+                data = mqtt.ams_unload()
                 return {"ok": True, "is_load": False, "slots": [], "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("ams_unload failed: %s" % e)
         if not slot_list:
             raise ValueError("select at least one filament slot")
@@ -1981,30 +2016,31 @@ class PrinterManager:
 
         try:
             if len(resolved) > 1 or any_rack:
-                data = lan.ams_batch_change([(u, t) for u, t, _ in resolved], is_load=bool(is_load))
+                data = mqtt.ams_batch_change([(u, t) for u, t, _ in resolved], is_load=bool(is_load))
             elif is_load:
                 u, t, _ = resolved[0]
                 noz = (st.get("temperatures") or {}).get("nozzle") or 200
-                data = lan.ams_load(u, t, target_temp=220, curr_temp=int(round(noz)), is_rack=False)
+                data = mqtt.ams_load(u, t, target_temp=220, curr_temp=int(round(noz)), is_rack=False)
             else:
                 u, t, _ = resolved[0]
-                data = lan.ams_unload(u, t, is_rack=False)
+                data = mqtt.ams_unload(u, t, is_rack=False)
             return {
                 "ok": True,
                 "is_load": bool(is_load),
                 "slots": [norm for _, _, norm in resolved],
                 "response": data,
             }
-        except cloud_lan.LanPrinterError as e:
+        except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
             raise AdapterError("AMS %s failed: %s" % ("load" if is_load else "unload", e))
 
     def ams_control(self, printer, param):
-        if not self._is_direct_lan(printer):
-            raise AdapterError("AMS control requires direct LAN printer connection")
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is None:
+            raise AdapterError("AMS control requires direct LAN or Bambu Cloud MQTT connection")
         try:
-            data = self._get_lan_client(printer).ams_control(param)
+            data = mqtt.ams_control(param)
             return {"ok": True, "param": data["param"], "response": data}
-        except cloud_lan.LanPrinterError as e:
+        except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
             raise AdapterError("ams_control(%s) failed: %s" % (param, e))
 
     def _dispatch_drying_3mf(self, printer, *, mode, temp_c, duration_h, start=True, ams_id=0, fan_pct=40, max_temp_c=None, dry_run=False):
@@ -2043,8 +2079,10 @@ class PrinterManager:
 
     def ams_dry(self, printer, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, dry_run=False):
         st = self._require_not_busy(printer, "AMS drying")
-        if not self._is_direct_lan(printer):
-            raise AdapterError("AMS remote drying requires direct LAN MQTT connection (start from printer screen on Cloud P1S/X1C)")
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is None:
+            raise AdapterError("AMS remote drying requires direct LAN or Bambu Cloud MQTT connection")
+        method = "lan_mqtt" if self._is_direct_lan(printer) else "cloud_mqtt"
         uid = drying_gcode.validate_int_range(ams_id, "ams_id", min_val=0, max_val=255)
         unit = next((u for u in (st.get("ams_units") or ()) if int(u.get("id", -1)) == uid), None)
         if unit is None:
@@ -2062,18 +2100,18 @@ class PrinterManager:
             eff_rot = False
         if dry_run:
             return {
-                "ok": True, "method": "lan_mqtt", "dry_run": True,
+                "ok": True, "method": method, "dry_run": True,
                 "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur,
             }
         try:
-            data = self._get_lan_client(printer).ams_drying(
+            data = mqtt.ams_drying(
                 uid, start=bool(start), temp_c=eff_temp, duration_h=eff_dur, rotate_tray=eff_rot,
             )
             return {
-                "ok": True, "method": "lan_mqtt",
+                "ok": True, "method": method,
                 "ams_id": uid, "drying": bool(start), "temp_c": eff_temp, "duration_h": eff_dur, "response": data,
             }
-        except cloud_lan.LanPrinterError as e:
+        except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
             raise AdapterError("AMS drying failed: %s" % e)
 
     @staticmethod
@@ -2387,12 +2425,15 @@ class PrinterManager:
             or 100
         )
         t = self._validate_target_temp(target_c, 40, max_c)
-        if self._is_direct_lan(printer):
+        mqtt = self._get_mqtt_client(printer)
+        if mqtt is not None:
             try:
-                data = self._get_lan_client(printer).set_bed_temp(t)
+                data = mqtt.set_bed_temp(t)
                 return {"ok": True, "target": t, "response": data}
-            except cloud_lan.LanPrinterError as e:
+            except (cloud_lan.LanPrinterError, cloud_bambu.CloudPrinterError) as e:
                 raise AdapterError("set_bed_temp(%d) failed: %s" % (t, e))
+        if not printer.get("gateway_url"):
+            raise AdapterError("set_bed_temp requires direct LAN, Bambu Cloud MQTT, or gateway connection")
         pnum = int(printer.get("printer_num") or 1)
         code, data = self.http.request_json(
             "POST",
@@ -2511,10 +2552,11 @@ class PrinterManager:
             norm = normalize_bsgui_slot(slot)
             if norm == "Ext":
                 return {"ok": False, "skipped": "external"}
-            if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
-                lan = self._get_lan_client(printer)
-                live = lan.get_status()
-                uid, tid = parse_ams_slot(norm, ams_units=(live or {}).get("ams") or [])
+            mqtt = self._get_mqtt_client(printer)
+            if mqtt is not None and (self._is_cloud_mqtt(printer) or not printer.get("bsgui_url")):
+                live = mqtt.get_status()
+                ams_units = (live or {}).get("ams") or []
+                uid, tid = parse_ams_slot(norm, ams_units=ams_units)
                 mat = None
                 if preset:
                     parts = str(preset).strip().split()
@@ -2524,9 +2566,13 @@ class PrinterManager:
                             break
                     if not mat:
                         mat = str(preset).strip().upper()[:12]
-                return lan.set_ams_filament(
-                    uid, tid, color_hex=color_hex, tray_type=mat, tray_sub_brands=preset,
-                )
+                try:
+                    return mqtt.set_ams_filament(
+                        uid, tid, color_hex=color_hex, tray_type=mat, tray_sub_brands=preset,
+                    )
+                except cloud_bambu.CloudPrinterError:
+                    if not printer.get("bsgui_url"):
+                        raise
             bs_args = {"slot": norm, "colour": color_hex, "vendor": vendor, "preset": preset}
             if printer.get("name"):
                 bs_args["printer_name"] = printer["name"]

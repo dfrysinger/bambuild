@@ -277,6 +277,101 @@ class TestCloudPrinterSync(unittest.TestCase):
             self.assertFalse(by_s["SYNTH_LAN_P3C_77"]["already_added"])
             pm.close()
 
+    def test_ipcam_support_liveview_cams_hides_unattached_optional_cameras(self):
+        # P3C default spec has ["liveview", "birdseye"], but live ipcam reports only 1 cam ([4])
+        st_single = bambu_cloud.normalize_push_status(
+            {"gcode_state": "IDLE", "ipcam": {"support_liveview_cams": [4], "cam_present": [4]}},
+            model="P3C", serial="SYNTH_P3C", connected=True,
+        )
+        self.assertEqual(st_single["cameras"], ["liveview"])
+
+        # When both chamber + optional birdseye are present ([4, 5]), both remain available
+        st_dual = bambu_cloud.normalize_push_status(
+            {"gcode_state": "IDLE", "ipcam": {"support_liveview_cams": [4, 5]}},
+            model="P3C", serial="SYNTH_P3C", connected=True,
+        )
+        self.assertEqual(st_dual["cameras"], ["liveview", "birdseye"])
+
+        # When ipcam omits support_liveview_cams / cam_present, fall back to model defaults
+        st_default = bambu_cloud.normalize_push_status(
+            {"gcode_state": "IDLE"},
+            model="P3C", serial="SYNTH_P3C", connected=True,
+        )
+        self.assertEqual(st_default["cameras"], ["liveview", "birdseye"])
+
+    def test_cloud_mqtt_controls_and_rejection_error_propagation(self):
+        published = []
+
+        class _FakeHub(bambu_cloud.BambuCloudMqttHub):
+            def __init__(self, fail_cmd=None):
+                super().__init__()
+                self._fail_cmd = fail_cmd
+
+            def start(self):
+                pass
+
+            def set_devices(self, devices):
+                pass
+
+            def get_status(self, serial, model="P1S", wait_initial_s=2.5, max_age_s=400):
+                return bambu_cloud.normalize_push_status(
+                    {
+                        "gcode_state": "IDLE",
+                        "nozzle_temper": 25.0,
+                        "bed_temper": 24.0,
+                        "ams": {"ams": [{"id": "33", "info": "7", "tray": [{"id": "0", "tray_type": "PLA", "tray_color": "FFFFFF"}]}]},
+                    },
+                    model=model, serial=serial, connected=True,
+                )
+
+            def publish_command(self, serial, payload, **kwargs):
+                published.append((serial, payload))
+                sec = payload.get("system") or payload.get("print") or {}
+                if self._fail_cmd and sec.get("command") == self._fail_cmd:
+                    raise bambu_cloud.CloudPrinterError("Printer rejected command")
+                return {"result": "SUCCESS"}
+
+        with tempfile.TemporaryDirectory() as td:
+            p3c = {
+                "id": "p3c",
+                "name": "P3C",
+                "model": "P3C",
+                "source": "cloud",
+                "serial": "SYNTH_P3C_CTRL",
+                "gateway_url": "",
+                "bsgui_url": "",
+            }
+            pm = printers.PrinterManager(
+                printers=[p3c],
+                config_path=os.path.join(td, "p.json"),
+                ams_cache_path=os.path.join(td, "a.json"),
+            )
+            pm._cloud_hub = _FakeHub()
+
+            res_light = pm.set_light(p3c, True)
+            self.assertTrue(res_light["ok"])
+            self.assertEqual(published[-1][0], "SYNTH_P3C_CTRL")
+            self.assertEqual(published[-1][1]["system"]["command"], "ledctrl")
+            self.assertEqual(published[-1][1]["system"]["led_mode"], "on")
+
+            res_bed = pm.set_bed_temp(p3c, 60)
+            self.assertEqual(res_bed["target"], 60)
+            self.assertIn("M140 S60", published[-1][1]["print"]["param"])
+
+            res_load = pm.ams_load_slots(p3c, ["A1", "A3"], is_load=True)
+            self.assertTrue(res_load["ok"])
+            self.assertEqual(published[-1][1]["print"]["command"], "multi_slot_ams_change_filament")
+            self.assertEqual(
+                published[-1][1]["print"]["request_array"],
+                [{"ams_id": 33, "slot_id": 0}, {"ams_id": 33, "slot_id": 2}],
+            )
+
+            # Explicit firmware rejection raises AdapterError cleanly
+            pm._cloud_hub = _FakeHub(fail_cmd="ledctrl")
+            with self.assertRaises(printers.AdapterError):
+                pm.set_light(p3c, False)
+            pm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

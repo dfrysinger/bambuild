@@ -647,6 +647,23 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     ams_status_main = ((ams_status_raw >> 8) & 0xFF) if ams_status_raw is not None else 0
     gstate = str(p.get("gcode_state") or "IDLE").upper() if connected else "OFFLINE"
 
+    # Camera availability: respect live ipcam.support_liveview_cams / cam_present when reported
+    cameras = list(caps.get("cameras") or ["liveview"])
+    ipcam = p.get("ipcam") if isinstance(p.get("ipcam"), dict) else {}
+    live_cams = ipcam.get("support_liveview_cams")
+    if not isinstance(live_cams, list) or not live_cams:
+        live_cams = ipcam.get("cam_present")
+    if isinstance(live_cams, list) and len(live_cams) > 0:
+        uniq_ids = []
+        for cid in live_cams:
+            iv = _opt_int(cid)
+            if iv is not None and iv not in uniq_ids:
+                uniq_ids.append(iv)
+        if len(uniq_ids) == 1:
+            cameras = ["liveview"]
+        elif len(uniq_ids) > 1 and len(cameras) > len(uniq_ids):
+            cameras = cameras[:len(uniq_ids)]
+
     return {
         "connected": bool(connected),
         "online": bool(connected),
@@ -669,7 +686,7 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
         "active_nozzle": active_nozzle,
         "wifi_signal": p.get("wifi_signal"),
         "bed_mm": list(caps.get("bed_mm") or [256.0, 256.0]),
-        "cameras": list(caps.get("cameras") or ["liveview"]),
+        "cameras": cameras,
         "temperatures": {
             "bed": _opt_float(p.get("bed_temper")),
             "bed_target": _opt_float(p.get("bed_target_temper")),
@@ -693,6 +710,266 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     }
 
 
+class CloudPrinterError(RuntimeError):
+    """Raised when a Bambu Cloud MQTT command fails or is rejected by the printer."""
+
+
+class BambuMqttCommandsMixin:
+    """Single-source-of-truth Bambu MQTT command builders shared by LAN and Cloud clients.
+
+    Subclasses provide `_next_seq()` and `_publish(payload, wait_status_s=1.5, expect_cmd=None, expect_seq=None)`.
+    """
+
+    def control_print(self, action):
+        act = str(action or "").strip().lower()
+        if act not in ("pause", "resume", "stop"):
+            raise ValueError("invalid print action: %r" % action)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": act, "param": ""}})
+        return {"ok": True, "action": act}
+
+    def set_light(self, on):
+        seq = self._next_seq()
+        self._publish({
+            "system": {
+                "sequence_id": seq,
+                "command": "ledctrl",
+                "led_node": "chamber_light",
+                "led_mode": "on" if on else "off",
+                "led_on_time": 500,
+                "led_off_time": 500,
+                "loop_times": 0,
+                "interval_time": 0,
+            }
+        })
+        return {"ok": True, "on": bool(on)}
+
+    def set_nozzle_temp(self, target_c, nozzle=None):
+        t = int(target_c)
+        if nozzle == "right":
+            prefix = "M104 T1 S%d\n" % t
+        elif nozzle == "left":
+            prefix = "M104 T0 S%d\n" % t
+        else:
+            prefix = "M104 S%d\n" % t
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": prefix}})
+        return {"ok": True, "target": t}
+
+    def set_bed_temp(self, target_c):
+        t = int(target_c)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": "M140 S%d\n" % t}})
+        return {"ok": True, "target": t}
+
+    def set_chamber_temp(self, target_c):
+        t = int(target_c)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": "M141 S%d\n" % t}})
+        return {"ok": True, "target": t}
+
+    def send_gcode(self, gcode_str):
+        lines = str(gcode_str or "").strip()
+        if not lines:
+            raise ValueError("gcode_str is empty")
+        if not lines.endswith("\n"):
+            lines += "\n"
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": lines}})
+        return {"ok": True, "gcode": lines.strip()}
+
+    def set_fan(self, which, pct):
+        fan_map = {"part": 1, "aux": 2, "chamber": 3}
+        key = str(which or "").strip().lower()
+        if key not in fan_map:
+            raise ValueError("invalid fan channel: %r" % which)
+        val = max(0.0, min(100.0, float(pct)))
+        pwm = max(0, min(255, int(round(val / 100.0 * 255.0))))
+        self.send_gcode("M106 P%d S%d\n" % (fan_map[key], pwm))
+        return {"ok": True, "fan": key, "pct": round(val, 1), "pwm": pwm}
+
+    def home(self, axes="XYZ"):
+        raw = str(axes or "XYZ").strip().upper()
+        if raw in ("ALL", "XYZ", ""):
+            cmd = "G28\n"
+            norm = "XYZ"
+        elif raw == "XY":
+            cmd = "G28 X Y\n"
+            norm = "XY"
+        elif raw == "Z":
+            cmd = "G28 Z\n"
+            norm = "Z"
+        else:
+            raise ValueError("invalid home axes: %r" % axes)
+        self.send_gcode(cmd)
+        return {"ok": True, "axes": norm}
+
+    def jog(self, axis, delta_mm, feed=None):
+        ax = str(axis or "").strip().upper()
+        if ax not in ("X", "Y", "Z"):
+            raise ValueError("invalid jog axis: %r" % axis)
+        d = max(-50.0, min(50.0, float(delta_mm)))
+        if abs(d) < 1e-4:
+            raise ValueError("jog delta must be non-zero")
+        f = int(feed or (900 if ax == "Z" else 3000))
+        self.send_gcode("G91\nG0 %s%.3f F%d\nG90\n" % (ax, d, f))
+        return {"ok": True, "axis": ax, "delta_mm": round(d, 3)}
+
+    def extrude(self, delta_mm, feed=300):
+        d = max(-50.0, min(50.0, float(delta_mm)))
+        if abs(d) < 1e-4:
+            raise ValueError("extrude delta must be non-zero")
+        f = max(60, min(1200, int(feed or 300)))
+        self.send_gcode("G91\nM83\nG1 E%.3f F%d\nG90\n" % (d, f))
+        return {"ok": True, "delta_mm": round(d, 3)}
+
+    def ams_load(self, ams_id, tray_id, target_temp=220, curr_temp=200, is_rack=False):
+        from bambu_core import printer_specs
+        uid = int(ams_id)
+        tid = int(tray_id)
+        if is_rack or uid in (printer_specs.AMS3H_UNIT_ID, printer_specs.AMS3P_UNIT_ID):
+            return self.ams_batch_change([(uid, tid)], is_load=True)
+        if uid == 254:
+            target = 254
+        elif uid in printer_specs.AMS_HT_UNIT_IDS:
+            target = uid
+        else:
+            target = uid * 4 + tid
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "ams_change_filament",
+                "target": int(target),
+                "curr_temp": int(curr_temp),
+                "tar_temp": int(target_temp),
+            }
+        })
+        return {"ok": True, "ams_id": uid, "tray_id": tid, "target": target}
+
+    def ams_unload(self, ams_id=None, tray_id=None, is_rack=False):
+        from bambu_core import printer_specs
+        if is_rack or (ams_id is not None and int(ams_id) in (printer_specs.AMS3H_UNIT_ID, printer_specs.AMS3P_UNIT_ID)):
+            if ams_id is None or tray_id is None:
+                raise ValueError("rack unload requires ams_id and tray_id")
+            return self.ams_batch_change([(int(ams_id), int(tray_id))], is_load=False)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "unload_filament", "param": ""}})
+        return {"ok": True}
+
+    def ams_batch_change(self, slots, is_load=True):
+        req_arr = []
+        for pair in (slots or ()):
+            if isinstance(pair, dict):
+                uid = int(pair["ams_id"])
+                tid = int(pair.get("slot_id", pair.get("tray_id", 0)))
+            else:
+                uid, tid = int(pair[0]), int(pair[1])
+            req_arr.append({"ams_id": uid, "slot_id": tid})
+        if not req_arr:
+            raise ValueError("at least one slot is required for batch load/unload")
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "multi_slot_ams_change_filament",
+                "is_load": bool(is_load),
+                "request_array": req_arr,
+            }
+        })
+        return {"ok": True, "is_load": bool(is_load), "slots": req_arr}
+
+    def ams_control(self, param):
+        p = str(param or "").strip().lower()
+        if p not in ("resume", "pause", "reset", "done"):
+            raise ValueError("invalid ams_control param: %r" % param)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "ams_control", "param": p}})
+        return {"ok": True, "param": p}
+
+    def ams_drying(self, ams_id, start=True, temp_c=55, duration_h=8, rotate_tray=False, cooling_temp_c=45):
+        from bambu_core import drying_gcode
+        uid = drying_gcode.validate_int_range(ams_id, "ams_id", min_val=0, max_val=255)
+        mode = 1 if start else 0
+        if start:
+            t = drying_gcode.validate_int_range(temp_c, "temp_c", min_val=40, max_val=85, default=55)
+            dur = drying_gcode.validate_int_range(duration_h, "duration_h", min_val=1, max_val=48, default=8)
+            cool = drying_gcode.validate_int_range(cooling_temp_c, "cooling_temp_c", min_val=35, max_val=55, default=45)
+        else:
+            t = 0
+            dur = 0
+            cool = 0
+        seq = self._next_seq()
+        self._publish({
+            "print": {
+                "sequence_id": seq,
+                "command": "ams_filament_drying",
+                "ams_id": uid,
+                "mode": mode,
+                "temp": t,
+                "cooling_temp": cool,
+                "duration": dur,
+                "humidity": 0,
+                "rotate_tray": bool(rotate_tray) if start else False,
+            }
+        })
+        return {"ok": True, "ams_id": uid, "drying": bool(start), "temp_c": t, "duration_h": dur}
+
+    def set_speed(self, level):
+        lvl = int(level)
+        seq = self._next_seq()
+        self._publish({"print": {"sequence_id": seq, "command": "print_speed", "param": str(lvl)}})
+        return {"ok": True, "level": lvl}
+
+    def set_ams_filament(self, ams_id, tray_id, color_hex=None, tray_type=None,
+                         tray_info_idx=None, tray_sub_brands=None):
+        seq = self._next_seq()
+        body = {
+            "sequence_id": seq,
+            "command": "ams_filament_setting",
+            "ams_id": int(ams_id),
+            "tray_id": int(tray_id),
+        }
+        if color_hex:
+            hx = str(color_hex).strip().lstrip("#").upper()
+            if len(hx) == 6:
+                hx += "FF"
+            body["tray_color"] = hx
+        if tray_type:
+            body["tray_type"] = str(tray_type)
+        if tray_info_idx:
+            body["tray_info_idx"] = str(tray_info_idx)
+        if tray_sub_brands:
+            body["tray_sub_brands"] = str(tray_sub_brands)
+        self._publish({"print": body})
+        return {"ok": True, "ams_id": int(ams_id), "tray_id": int(tray_id)}
+
+
+class BambuCloudPrinterClient(BambuMqttCommandsMixin):
+    """Per-printer command/status facade backed by the shared `BambuCloudMqttHub`."""
+
+    def __init__(self, hub, serial, model="P1S"):
+        self.hub = hub
+        self.serial = str(serial or "").strip()
+        self.model = str(model or "P1S")
+
+    def _next_seq(self):
+        return self.hub.next_seq()
+
+    def get_status(self, wait_initial_s=2.5):
+        return self.hub.get_status(self.serial, model=self.model, wait_initial_s=wait_initial_s)
+
+    def _publish(self, payload, wait_status_s=1.5, expect_cmd=None, expect_seq=None, wait_cmd_s=5.0):
+        return self.hub.publish_command(
+            self.serial,
+            payload,
+            wait_status_s=wait_status_s,
+            expect_cmd=expect_cmd,
+            expect_seq=expect_seq,
+            wait_cmd_s=wait_cmd_s,
+        )
+
+
 class BambuCloudMqttHub:
     """Single TLS MQTT connection to Bambu Cloud tracking all bound printers on the account.
 
@@ -711,13 +988,25 @@ class BambuCloudMqttHub:
         self._subscribed = set()   # serials subscribed on active socket
         self._raw_prints = {}      # serial -> merged print dict
         self._updated_at = {}      # serial -> unix ts
+        self._status_seq = {}      # serial -> monotonic int per-device status counter
+        self._status_cv = threading.Condition(self._lock)
         self._lan_ips = {}         # serial -> private IPv4 str
         self._device_ready = {}    # serial -> threading.Event
+        self._waiters = {}         # (serial, cmd, seq) -> [Event, ack_dict]
+        self._cmd_seq = 1
         self._sock = None
         self._connected = False
         self._last_error = None
         self._pid_seq = 10
         self._thread = None
+
+    def next_seq(self):
+        with self._lock:
+            self._cmd_seq += 1
+            return str(self._cmd_seq)
+
+    def client_for(self, serial, model="P1S"):
+        return BambuCloudPrinterClient(self, serial, model=model)
 
     def set_devices(self, devices):
         """Update tracked cloud devices (`{serial: model}` or `{serial: {model, online}}`)."""
@@ -775,6 +1064,9 @@ class BambuCloudMqttHub:
             self._subscribed.clear()
             for ev in self._device_ready.values():
                 ev.set()
+            for waiter in list(self._waiters.values()):
+                waiter[0].set()
+            self._status_cv.notify_all()
         if sock is not None:
             try:
                 sock.close()
@@ -816,27 +1108,104 @@ class BambuCloudMqttHub:
             return
         if not isinstance(msg, dict):
             return
-        p = msg.get("print")
-        if not isinstance(p, dict):
-            return
-        cmd = str(p.get("command") or "")
-        if cmd not in ("push_status", "") and "gcode_state" not in p and "ams" not in p and "bed_temper" not in p:
-            return
-        if cmd != "push_status" and p.get("result") == "FAILED":
-            return
         now_ts = time.time()
         with self._lock:
             if serial not in self._devices:
                 return
-            cur = self._raw_prints.setdefault(serial, {})
-            merge(cur, p)
-            self._updated_at[serial] = now_ts
-            lan_ip = extract_lan_ip_from_print(cur)
-            if lan_ip:
-                self._lan_ips[serial] = lan_ip
-            ev = self._device_ready.get(serial)
-            if ev is not None:
-                ev.set()
+            for section_key in ("print", "system", "info"):
+                sec = msg.get(section_key)
+                if not isinstance(sec, dict):
+                    continue
+                cmd = str(sec.get("command") or "")
+                seq = str(sec.get("sequence_id") or "")
+                if cmd and cmd != "push_status":
+                    for wkey in ((serial, cmd, seq), (serial, cmd, "*")):
+                        if wkey in self._waiters:
+                            self._waiters[wkey][1] = copy.deepcopy(sec)
+                            self._waiters[wkey][0].set()
+            p = msg.get("print")
+            if isinstance(p, dict):
+                cmd = str(p.get("command") or "")
+                if cmd in ("push_status", "") or "gcode_state" in p or "ams" in p or "bed_temper" in p:
+                    if cmd == "push_status" or p.get("result") != "FAILED":
+                        cur = self._raw_prints.setdefault(serial, {})
+                        merge(cur, p)
+                        self._updated_at[serial] = now_ts
+                        self._status_seq[serial] = self._status_seq.get(serial, 0) + 1
+                        lan_ip = extract_lan_ip_from_print(cur)
+                        if lan_ip:
+                            self._lan_ips[serial] = lan_ip
+                        ev = self._device_ready.get(serial)
+                        if ev is not None:
+                            ev.set()
+                        self._status_cv.notify_all()
+
+    def publish_command(self, serial, payload, wait_status_s=1.5, expect_cmd=None, expect_seq=None, wait_cmd_s=5.0):
+        """Publish a Bambu MQTT request to `device/<serial>/request` over the shared Cloud MQTT connection."""
+        s = str(serial or "").strip()
+        if not s:
+            raise CloudPrinterError("missing printer serial for Cloud MQTT command")
+        self.start()
+        # Infer command & sequence_id so we catch explicit firmware FAILED acks automatically
+        inferred_cmd = expect_cmd
+        inferred_seq = expect_seq
+        if not inferred_cmd and isinstance(payload, dict):
+            for sec_key in ("print", "system", "info"):
+                sec = payload.get(sec_key)
+                if isinstance(sec, dict) and sec.get("command"):
+                    inferred_cmd = str(sec.get("command"))
+                    inferred_seq = str(sec.get("sequence_id") or "*")
+                    break
+
+        with self._lock:
+            ev = self._device_ready.get(s)
+        if ev is not None and not ev.is_set():
+            ev.wait(timeout=3.0)
+
+        waiter_key = None
+        waiter = None
+        with self._lock:
+            sock = self._sock
+            if not self._connected or sock is None:
+                raise CloudPrinterError(
+                    "Bambu Cloud MQTT is not connected (%s)" % (self._last_error or "offline")
+                )
+            prev_seq = self._status_seq.get(s, 0)
+            if inferred_cmd:
+                waiter_key = (s, str(inferred_cmd), str(inferred_seq or "*"))
+                waiter = [threading.Event(), None]
+                self._waiters[waiter_key] = waiter
+
+        topic = "device/%s/request" % s
+        raw = json.dumps(payload).encode("utf-8")
+        try:
+            with self._send_lock:
+                sock.sendall(pkt_publish(topic, raw))
+        except OSError as e:
+            if waiter_key is not None:
+                with self._lock:
+                    self._waiters.pop(waiter_key, None)
+            raise CloudPrinterError("Bambu Cloud MQTT publish failed: %s" % str(e)[:160])
+
+        ack = None
+        if waiter is not None:
+            waiter[0].wait(timeout=wait_cmd_s if expect_cmd else min(wait_status_s, 1.5))
+            with self._lock:
+                self._waiters.pop(waiter_key, None)
+            ack = waiter[1]
+            if isinstance(ack, dict) and str(ack.get("result") or "").upper() == "FAILED":
+                reason = ack.get("reason") or ("err_code=%s" % ack.get("err_code"))
+                raise CloudPrinterError("Printer rejected command %r: %s" % (inferred_cmd, reason))
+
+        if wait_status_s > 0 and ack is None:
+            deadline = time.monotonic() + wait_status_s
+            with self._status_cv:
+                while self._status_seq.get(s, 0) == prev_seq and self._connected:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._status_cv.wait(timeout=rem)
+        return ack
 
     def _run_loop(self):
         backoff = 2.0

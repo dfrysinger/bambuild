@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 
 _LAUNCHER_C = r"""
 #include <errno.h>
@@ -210,7 +212,7 @@ def update_launchagent_plist(plist_path, app_exe, bundle_id, python_bin, repo_di
     env.setdefault("PYTHONPATH", env["BAMBUILD_REPO"])
     data["EnvironmentVariables"] = env
 
-    tmp_path = plist_path + ".tmp"
+    tmp_path = "%s.tmp.%d.%d.%s" % (plist_path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
     with open(tmp_path, "wb") as fh:
         plistlib.dump(data, fh)
     os.replace(tmp_path, plist_path)
