@@ -64,6 +64,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     slot_to_gateway_index,
 )
 from workspace import filaments
+from workspace import sidecar_sensors
 from workspace.camera_pool import CameraPool, _CameraStreamWorker  # noqa: F401
 from cloud import bambu_cloud as cloud_bambu
 from cloud import camera as cloud_camera
@@ -1074,6 +1075,7 @@ class PrinterManager:
             "has_access_code": bool(str(p.get("access_code") or "").strip()),
             "cameras": printer_cameras(p),
             "camera_labels": camera_labels_for_printer(p),
+            "sidecar_sensors": list(p.get("sidecar_sensors") or ()),
             "capabilities": caps,
         }
 
@@ -1282,6 +1284,23 @@ class PrinterManager:
                 old_lan[1].close()
             except Exception:
                 pass
+        return pub
+
+    def set_sidecar_sensors(self, printer_id, sensors):
+        """Validate, assign, and persist (0o600, lock-free disk I/O) sidecar HA sensors for a printer."""
+        pid = str(printer_id or "").strip()
+        cleaned = sidecar_sensors.sanitize_sidecar_sensors(sensors)
+        with self._config_lock:
+            if not pid or pid not in self.by_id:
+                raise KeyError("unknown printer_id: %r" % printer_id)
+            pr = self.by_id[pid]
+            if cleaned:
+                pr["sidecar_sensors"] = cleaned
+            else:
+                pr.pop("sidecar_sensors", None)
+            self._last_status.pop(pid, None)
+            pub = self._public_printer(pr)
+        self._persist_printers_config()
         return pub
 
     def _read_ams_cache_disk(self):
@@ -1647,6 +1666,12 @@ class PrinterManager:
         pr_caps = printer.get("capabilities") or {}
         has_chamber_sensor = bool(pr_caps.get("chamber_sensor", model_caps.get("chamber_sensor", True)))
         has_chamber_heater = bool(pr_caps.get("chamber_heater", model_caps.get("chamber_heater", False)))
+        sc = sidecar_sensors.read_printer_sidecar_sensors(printer)
+        chamber_val = _opt_float(temps.get("chamber")) if (connected and has_chamber_sensor) else None
+        chamber_source = "native" if chamber_val is not None else None
+        if chamber_val is None and sc["chamber_temp_c"] is not None:
+            chamber_val = sc["chamber_temp_c"]
+            chamber_source = "sidecar"
         res = {
             "printer_id": printer["id"],
             "name": printer["name"],
@@ -1694,9 +1719,12 @@ class PrinterManager:
                 "nozzle_target": _opt_float(temps.get("nozzle_target")) if connected else None,
                 "nozzle_right": _opt_float(temps.get("nozzle_right")) if connected else None,
                 "nozzle_right_target": _opt_float(temps.get("nozzle_right_target")) if connected else None,
-                "chamber": _opt_float(temps.get("chamber")) if (connected and has_chamber_sensor) else None,
+                "chamber": chamber_val,
                 "chamber_target": _opt_float(temps.get("chamber_target")) if (connected and has_chamber_heater) else None,
+                "chamber_source": chamber_source,
             },
+            "chamber_humidity": sc["chamber_humidity_pct"],
+            "sidecar_sensors": sc["readings"],
             "fans": {
                 "part": _opt_float(((live or {}).get("fans") or {}).get("part")) if connected else None,
                 "aux": _opt_float(((live or {}).get("fans") or {}).get("aux")) if connected else None,

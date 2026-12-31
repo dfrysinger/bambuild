@@ -253,7 +253,7 @@ export function formatTempTileSummary(nowC, targetC, { offLabel = 'Off' } = {}) 
   return `${nowStr} · ${offLabel}`;
 }
 
-export function formatTempRibbonParts(temps = {}) {
+export function formatTempRibbonParts(temps = {}, sidecarSensors = []) {
   const parts = [];
   const fmt = (lbl, now, tgt) => {
     const n = now != null && Number.isFinite(Number(now)) ? `${Math.round(Number(now))}°` : '—';
@@ -269,6 +269,12 @@ export function formatTempRibbonParts(temps = {}) {
   parts.push(fmt('Bed', temps.bed, temps.bed_target));
   if (temps.chamber != null) {
     parts.push(fmt('Chamber', temps.chamber, temps.chamber_target));
+  }
+  for (const sc of (Array.isArray(sidecarSensors) ? sidecarSensors : [])) {
+    if (!sc || !sc.available || !sc.display || sc.display === '—') continue;
+    if (sc.role === 'chamber_temp') continue; // already shown natively as Chamber
+    const lbl = sc.role === 'chamber_humidity' ? 'RH' : (sc.label || 'Sensor');
+    parts.push({ label: lbl, value: sc.display, heating: false });
   }
   return parts;
 }

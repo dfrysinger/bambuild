@@ -4022,6 +4022,93 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .db-chip-act.open { background: rgba(56, 189, 248, 0.2); border-color: rgba(56, 189, 248, 0.48); color: #e0f2fe; }
 .db-chip-act.drying { background: rgba(56, 189, 248, 0.22); border-color: rgba(56, 189, 248, 0.55); color: #bae6fd; }
 
+.db-sc-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+}
+.db-sc-wired {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.db-sc-row, .db-sc-pick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.db-sc-row-info, .db-sc-pick-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.db-sc-row-info strong, .db-sc-pick-info strong {
+  font-size: 12.5px;
+  color: #f1f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-sc-row-info small, .db-sc-pick-info small {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-sc-role {
+  font-size: 10px;
+  font-weight: 600;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  padding: 1px 5px;
+  border-radius: 5px;
+  margin-left: 4px;
+}
+.db-sc-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px;
+  border-radius: 10px;
+  background: rgba(8, 13, 22, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.db-sc-roles {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.db-sc-search {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 17, 27, 0.85);
+  color: #f1f5f9;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+}
+.db-sc-search:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.db-sc-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+}
 .db-tray-btn.is-locked {
   cursor: default;
 }

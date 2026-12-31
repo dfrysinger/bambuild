@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from workspace import assembly, filaments, printers, slicer_catalog, threemf
+from workspace import assembly, filaments, printers, sidecar_sensors, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 
@@ -970,6 +970,10 @@ class Handler(BaseHTTPRequestHandler):
             except (KeyError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             return
+        if p == "/api/ha/sensors":
+            q_str = (qs.get("q", [""])[0] or "").strip()
+            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str))
+            return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
             return
@@ -1490,6 +1494,14 @@ class Handler(BaseHTTPRequestHandler):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/video/config")])
                 body = self._read_json()
                 self._send_json(200, {"ok": True, "video": hub.video_mgr.set_mode(pr_id, body.get("mode"))})
+                return
+            if p.startswith("/api/printers/") and p.endswith("/sensors"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/sensors")])
+                body = self._read_json()
+                raw_sensors = body.get("sidecar_sensors") if isinstance(body, dict) else None
+                pub = hub.printer_mgr.set_sidecar_sensors(pr_id, raw_sensors)
+                st = hub.printer_mgr.get_status(hub.printer_mgr.get(pr_id), include_plug=False)
+                self._send_json(200, {"ok": True, "printer": pub, "status": st})
                 return
             if p.startswith("/api/printers/") and p.endswith("/ams/override"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
