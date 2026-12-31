@@ -536,8 +536,9 @@ try {
     );
     await page.waitForTimeout(600);
 
-    // Verify 3D canvas has non-blank rendered geometry
+    // Verify 3D canvas has non-blank rendered geometry and progress bar settles hidden
     const canvasStats = await assertCanvasNonBlank(page, '#assembly-host canvas', 'J1_hummingbird_3d');
+    await page.waitForSelector('#canvas-progress', { state: 'hidden', timeout: 10000 });
     const finalLabel = (await page.locator('#file-label').textContent())?.trim() || '';
     const cpHidden = await page.locator('#canvas-progress').evaluate((el) => el.classList.contains('hidden'));
     assert(cpHidden, 'J1: #canvas-progress must be hidden after convergence');

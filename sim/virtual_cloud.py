@@ -358,6 +358,12 @@ class VirtualBambuCloud:
             self._subscriptions.clear()
             for w in writers:
                 try:
+                    raw_sock = w.get_extra_info("socket")
+                    if raw_sock is not None:
+                        try:
+                            raw_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
                     if w.transport is not None:
                         w.transport.abort()
                     else:
