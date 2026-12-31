@@ -1052,10 +1052,11 @@ export function createGcodeInspector(ctx) {
     return out;
   }
 
-  async function step(delta) {
+  async function step(delta, stepOpts = {}) {
+    const animateStep = stepOpts.animateStep !== false;
     const activeLayerProg = getActiveLayerProg();
     if (!gcodeOpen) {
-      setLayerProgression(activeLayerProg + delta, { trackNozzle: true });
+      setLayerProgression(activeLayerProg + delta, { trackNozzle: true, animateStep });
       return;
     }
     if (!gcodeCurrentData) await loadForActiveLayer();
@@ -1139,7 +1140,7 @@ export function createGcodeInspector(ctx) {
       }
     }
     updateDashboard(target.item);
-    setLayerProgression(target.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: target.item });
+    setLayerProgression(target.item.seg, { fromGcodeClick: true, trackNozzle: true, nozzleItem: target.item, animateStep });
     highlightForSeg(target.item.seg, true, target.item.ln);
   }
 
@@ -1184,10 +1185,10 @@ export function createGcodeInspector(ctx) {
       initialDelay: 300,
       interval: (ms) => (gcodeMode === 'raw' ? (ms > 1400 ? 55 : 90) : (ms > 1500 ? 90 : 145)),
     };
-    bindHoldRepeat($('btn-gcode-prev'), () => step(-1), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-next'), () => step(+1), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-mob-prev'), () => step(-1), gcodeHoldOpts);
-    bindHoldRepeat($('btn-gcode-mob-next'), () => step(+1), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-prev'), (c) => step(-1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-next'), (c) => step(+1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-mob-prev'), (c) => step(-1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
+    bindHoldRepeat($('btn-gcode-mob-next'), (c) => step(+1, { animateStep: (c?.tick || 0) === 0 }), gcodeHoldOpts);
     document.querySelectorAll('#gcode-mode-seg .gc-mode-btn').forEach((btn) => {
       btn.onclick = () => {
         const next = btn.dataset.gcmode === 'raw' ? 'raw' : 'plain';

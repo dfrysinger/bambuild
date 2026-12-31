@@ -7,6 +7,8 @@ import { reportTelemetry, setTelemetryBreadcrumb } from '../telemetry.js';
 import {
   heatRgb,
   pointToSegDistSq2D,
+  computeStepAnimDurationMs,
+  samplePolylineProgress,
   makeBeadGeometry,
   makeLeanBeadGeometry,
   makeJointCapGeometry,
@@ -309,6 +311,7 @@ export const sliceEngineMethods = {
   },
 
   clearSlice3D({ keepViewMode = false } = {}) {
+    this.cancelStepAnimation();
     this._disposeSlice3DMeshes();
     this.slice3dGroup.clear();
     this.slice3dGroup.position.set(0, 0, 0);
@@ -812,6 +815,8 @@ export const sliceEngineMethods = {
 
     // Dedicated full-detail opaque InstancedMesh for ONLY the active top layer (mitered watertight curves!)
     const topSegLimitUniform = { value: 1e9 };
+    const topActiveSegUniform = { value: -1 };
+    const topActiveFracUniform = { value: 1.0 };
     const topMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
       clearcoat: 0.38, clearcoatRoughness: 0.22,
@@ -819,6 +824,8 @@ export const sliceEngineMethods = {
     topMat.onBeforeCompile = (shader) => {
       bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY']);
       shader.uniforms.uSegLimit = topSegLimitUniform;
+      shader.uniforms.uActiveSegIdx = topActiveSegUniform;
+      shader.uniforms.uActiveSegFrac = topActiveFracUniform;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -827,6 +834,8 @@ export const sliceEngineMethods = {
           attribute vec2 aMiterPartner;
           uniform float uProjScaleY;
           uniform float uSegLimit;
+          uniform float uActiveSegIdx;
+          uniform float uActiveSegFrac;
           ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
@@ -845,8 +854,11 @@ export const sliceEngineMethods = {
             _tLen = max(0.001, length(_tvx));
             float _tHy = max(0.01, length(instanceMatrix[1].xyz));
             _tW = max(0.05, length(instanceMatrix[2].xyz));
+            bool _tIsPartial = (uActiveSegIdx >= 0.0 && abs(float(gl_InstanceID) - uActiveSegIdx) < 0.5 && uActiveSegFrac < 0.999);
+            float _tPartFrac = _tIsPartial ? clamp(uActiveSegFrac, 0.001, 1.0) : 1.0;
             vec3 _tp0 = _tc - _thx;
-            vec3 _tp1 = _tc + _thx;
+            vec3 _tp1Full = _tc + _thx;
+            vec3 _tp1 = _tIsPartial ? mix(_tp0, _tp1Full, _tPartFrac) : _tp1Full;
             float _td0 = _bamViewDepth(_tp0);
             float _td1 = _bamViewDepth(_tp1);
             // Only miter a joint when its partner segment is already printed (< uSegLimit);
@@ -856,7 +868,7 @@ export const sliceEngineMethods = {
             float _tPartner0 = _tFlatP0 ? (-aMiterPartner.x - 2.0) : aMiterPartner.x;
             float _tPartner1 = _tFlatP1 ? (-aMiterPartner.y - 2.0) : aMiterPartner.y;
             bool _tMissing0 = (_tPartner0 >= uSegLimit);
-            bool _tMissing1 = (_tPartner1 >= uSegLimit);
+            bool _tMissing1 = (_tPartner1 >= uSegLimit) || _tIsPartial;
             bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing0;
             bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing1;
             bool _tRoundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD}) || (_tMissing0 && !_tFlatP0);
@@ -888,7 +900,7 @@ export const sliceEngineMethods = {
               float _tRmNz = normal.z;
               _bamEvalRoundMiter(
                 position.x, position.z, normal.z,
-                (_tu0 - 0.5) * _tLen, (_tu1 - 0.5) * _tLen, _tW,
+                (_tu0 * _tPartFrac - 0.5) * _tLen, (_tu1 * _tPartFrac - 0.5) * _tLen, _tW,
                 _tm0, _tm1, _tCut0, _tCut1, _tOpen0, _tOpen1,
                 _tRoundCap0, _tRoundCap1, ${SLICE_CUTAWAY_CONSTS.WELD_OV_FINE},
                 _tRmLx, _tRmLz, _tRmNx, _tRmNz
@@ -929,7 +941,7 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v10';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v11';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
     beadGeo.setAttribute('aMiter', topMiterAttr);
@@ -1123,7 +1135,7 @@ export const sliceEngineMethods = {
       interiorChunks, interiorCount,
       hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
-      topMesh, topMiterAttr, topMiterPartnerAttr, topSegLimitUniform, topJointMesh, topJointAdjAttr, topSegJointCount, maxTopJoints,
+      topMesh, topMiterAttr, topMiterPartnerAttr, topSegLimitUniform, topActiveSegUniform, topActiveFracUniform, topJointMesh, topJointAdjAttr, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
       rawActiveLayer: null, // Optional 100% raw unsimplified active layer override when hdr.simplified is true
       colorMode: 'feature',
@@ -1222,6 +1234,7 @@ export const sliceEngineMethods = {
     const prevCount = s.rawActiveLayer?.layer === layerNum ? s.rawActiveLayer.count : (curLay.count || 0);
     const wasAtEnd = (s.segInLayer == null || s.segInLayer >= prevCount);
     const frac = prevCount > 0 ? Math.max(0, Math.min(1, (s.segInLayer ?? prevCount) / prevCount)) : 1;
+    this.cancelStepAnimation();
     s.rawActiveLayer = { layer: layerNum, count: cnt, coords, attrs, dims, env, scarfU8 };
     this._syncTopLayerBuffers(true);
     const nextSeg = wasAtEnd ? cnt : Math.max(0, Math.min(cnt, Math.round(frac * cnt)));
@@ -1995,6 +2008,7 @@ export const sliceEngineMethods = {
     const layers = s.hdr.layers;
     const prevIdx = s.layerIdx;
     const clamped = Math.max(0, Math.min(layers.length - 1, idx));
+    if (clamped !== prevIdx) this.cancelStepAnimation();
     const lay = layers[clamped];
     if (s.rawActiveLayer && s.rawActiveLayer.layer !== lay.layer) {
       s.rawActiveLayer = null;
@@ -2175,6 +2189,156 @@ export const sliceEngineMethods = {
         this._amsWiperMesh.material.opacity = atWiper ? 0.92 : 0.30;
       }
     }
+  },
+
+  cancelStepAnimation({ snapToEnd = false } = {}) {
+    const a = this._stepAnim;
+    this._stepAnim = null;
+    const s = this.slice3d;
+    if (!s) return;
+    if (s.topActiveSegUniform) s.topActiveSegUniform.value = -1;
+    if (s.topActiveFracUniform) s.topActiveFracUniform.value = 1.0;
+    if (snapToEnd && a && s.layerIdx === a.layerIdx) {
+      const lay = s.hdr.layers?.[a.layerIdx];
+      s.topMesh.count = a.toSeg;
+      if (s.topSegLimitUniform) s.topSegLimitUniform.value = a.toSeg;
+      if (s.topJointMesh && s.topSegJointCount) {
+        const src = this._layerSource(a.layerIdx);
+        const totalCnt = src ? src.count : (lay?.count || 0);
+        s.topJointMesh.count = (a.toSeg > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, a.toSeg - 1)] || 0) : 0;
+      }
+      if (lay) this._updateNozzleMarker(lay, a.toSeg);
+      this.markDirty(2);
+    }
+  },
+
+  /**
+   * Smoothly animate a G-code step (extrusion run growing/un-drawing out of the nozzle,
+   * or a pure travel/wipe/Z-hop glide) using a length-adaptive eye-trackable duration.
+   * Returns duration in ms (0 if instant, e.g. tiny < 0.35mm curve facet or huge jump).
+   */
+  animateSliceStep(layerIdx, fromSeg, toSeg, { prevPosWorld = null, nextPosWorld = null } = {}) {
+    const s = this.slice3d;
+    if (!s || this.view3dMode === 'model' || s.layerIdx !== layerIdx) return 0;
+    const src = this._layerSource(layerIdx);
+    if (!src || !src.count) return 0;
+    const lay = src.lay;
+    const lo = Math.max(0, Math.min(src.count, Math.round(fromSeg)));
+    const hi = Math.max(0, Math.min(src.count, Math.round(toSeg)));
+
+    // Case 1: Pure travel / wipe / Z-hop (no segment count change, nozzle moved >= 0.35mm)
+    if (lo === hi) {
+      if (!prevPosWorld || !nextPosWorld || !this.nozzleGroup.visible) return 0;
+      const dist = prevPosWorld.distanceTo(nextPosWorld);
+      const dur = computeStepAnimDurationMs(dist);
+      if (dur <= 0) return 0;
+      this._stepAnim = {
+        kind: 'travel',
+        t0: performance.now(),
+        dur,
+        layerIdx,
+        toSeg: hi,
+        p0: prevPosWorld.clone(),
+        p1: nextPosWorld.clone(),
+      };
+      this.nozzleGroup.position.copy(prevPosWorld);
+      this.markDirty(2);
+      return dur;
+    }
+
+    // Case 2: Forward or reverse extrusion step across 1..64 segments
+    const baseSeg = Math.min(lo, hi);
+    const endSeg = Math.max(lo, hi);
+    const m = endSeg - baseSeg;
+    if (m <= 0 || m > 64) return 0;
+
+    const coords = src.coords;
+    const cSc = src.coordScale || 0;
+    const cOx = src.coordOx || 0;
+    const cOy = src.coordOy || 0;
+    const { cx, cy, cz } = this.originOffset;
+    const adx = this.sliceAlign?.dx || 0;
+    const ady = this.sliceAlign?.dy || 0;
+    const layZWorld = lay.z - cz;
+    const segPts = new Float32Array(m * 4); // [wx0, wz0, wx1, wz1]
+    const cumLen = new Float32Array(m + 1);
+    let totalLen = 0;
+    for (let k = 0; k < m; k++) {
+      const c4 = (src.start + baseSeg + k) * 4;
+      const rx0 = cSc ? (cOx + coords[c4] * cSc) : coords[c4];
+      const ry0 = cSc ? (cOy + coords[c4 + 1] * cSc) : coords[c4 + 1];
+      const rx1 = cSc ? (cOx + coords[c4 + 2] * cSc) : coords[c4 + 2];
+      const ry1 = cSc ? (cOy + coords[c4 + 3] * cSc) : coords[c4 + 3];
+      const wx0 = (rx0 + adx) - cx;
+      const wz0 = -((ry0 + ady) - cy);
+      const wx1 = (rx1 + adx) - cx;
+      const wz1 = -((ry1 + ady) - cy);
+      segPts[k * 4 + 0] = wx0;
+      segPts[k * 4 + 1] = wz0;
+      segPts[k * 4 + 2] = wx1;
+      segPts[k * 4 + 3] = wz1;
+      totalLen += Math.hypot(wx1 - wx0, wz1 - wz0);
+      cumLen[k + 1] = totalLen;
+    }
+    const dur = computeStepAnimDurationMs(totalLen);
+    if (dur <= 0) return 0;
+
+    this._stepAnim = {
+      kind: 'extrude',
+      t0: performance.now(),
+      dur,
+      layerIdx,
+      fromSeg: lo,
+      toSeg: hi,
+      forward: hi > lo,
+      baseSeg,
+      segPts,
+      cumLen,
+      totalLen,
+      layZWorld,
+    };
+    this._tickStepAnim(this._stepAnim.t0);
+    return dur;
+  },
+
+  _tickStepAnim(now) {
+    const a = this._stepAnim;
+    if (!a) return false;
+    const s = this.slice3d;
+    if (!s || this.view3dMode === 'model' || s.layerIdx !== a.layerIdx) {
+      this.cancelStepAnimation();
+      return false;
+    }
+    const t = Math.max(0, Math.min(1, (now - a.t0) / Math.max(1, a.dur)));
+    const ease = t * t * (3 - 2 * t);
+    if (t >= 1) {
+      this.cancelStepAnimation({ snapToEnd: true });
+      return false;
+    }
+    if (a.kind === 'travel') {
+      this.nozzleGroup.position.lerpVectors(a.p0, a.p1, ease);
+      this.nozzleGroup.visible = true;
+      return true;
+    }
+    const targetDist = a.forward ? (ease * a.totalLen) : ((1 - ease) * a.totalLen);
+    const { segOffset, frac } = samplePolylineProgress(a.cumLen, a.totalLen, targetDist);
+    const activeSeg = a.baseSeg + segOffset;
+    const visCount = activeSeg + 1;
+    s.topMesh.count = visCount;
+    if (s.topSegLimitUniform) s.topSegLimitUniform.value = visCount;
+    if (s.topActiveSegUniform) s.topActiveSegUniform.value = activeSeg;
+    if (s.topActiveFracUniform) s.topActiveFracUniform.value = Math.max(0.001, frac);
+    if (s.topJointMesh && s.topSegJointCount) {
+      const src = this._layerSource(a.layerIdx);
+      const totalCnt = src ? src.count : 0;
+      s.topJointMesh.count = (visCount > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, visCount - 1)] || 0) : 0;
+    }
+    const o4 = segOffset * 4;
+    const wx = a.segPts[o4 + 0] + (a.segPts[o4 + 2] - a.segPts[o4 + 0]) * frac;
+    const wz = a.segPts[o4 + 1] + (a.segPts[o4 + 3] - a.segPts[o4 + 1]) * frac;
+    this.nozzleGroup.position.set(wx, a.layZWorld, wz);
+    this.nozzleGroup.visible = true;
+    return true;
   },
 
   setSlice3DColorMode(colorMode) {

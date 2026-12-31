@@ -146,6 +146,7 @@ export class AssemblyView {
     this._liveScaleOrigin = null;
     this._lastTap = { t: 0, x: 0, y: 0 };
     this._anim = null;               // smooth camera tween { t0, dur, p0, p1, c0, c1 }
+    this._stepAnim = null;           // smooth G-code step extrusion / travel glide animation
     this._nozzleKeepVisibleAtEnd = false;
     this._nozzlePoseOverride = null; // optional { pos: [x,y,z], retracted: bool, forceVisible: bool }
     this._pivotHideTimer = null;
@@ -1010,7 +1011,7 @@ export class AssemblyView {
       activeMotion = true;
       const a = this._anim;
       const t = Math.min(1, (performance.now() - a.t0) / a.dur);
-      const ease = 1 - Math.pow(1 - t, 3);
+      const ease = a.easeInOut ? (t * t * (3 - 2 * t)) : (1 - Math.pow(1 - t, 3));
       if (a.spherical) {
         const az = a.az0 + a.dAz * ease;
         const polar = THREE.MathUtils.lerp(a.polar0, a.polar1, ease);
@@ -1046,6 +1047,9 @@ export class AssemblyView {
       }
     } else {
       this.controls.update();
+    }
+    if (this._tickStepAnim?.(performance.now())) {
+      activeMotion = true;
     }
     if (this._pinDropAnim && this.previewPinMesh.visible) {
       activeMotion = true;
@@ -1402,14 +1406,19 @@ export class AssemblyView {
         this.camera.lookAt(p1Target);
         this._syncClipPlanes();
       } else {
+        const panDist = this.camera.position.distanceTo(p1);
+        const smoothDur = opts.onlyIfOutOfFrame
+          ? Math.max(dur, Math.min(820, Math.round(280 + 38 * Math.sqrt(panDist))))
+          : dur;
         this._anim = {
           t0: performance.now(),
-          dur,
+          dur: smoothDur,
           p0: this.camera.position.clone(),
           p1,
           c0: this.controls.target.clone(),
           c1: p1Target,
           isNozzleReframe: !!opts.onlyIfOutOfFrame,
+          easeInOut: !!opts.onlyIfOutOfFrame,
         };
       }
       if (opts.showPivot) this._showPivotDot(worldPt, 750);
@@ -1517,7 +1526,7 @@ export class AssemblyView {
       onlyIfOutOfFrame: true,
       lookAheadLead,
       insets: opts.insets || null,
-      dur: 260,
+      dur: Math.max(320, opts.minDur || 0),
       animate: true,
     });
   }

@@ -30,6 +30,36 @@ export function pointToSegDistSq2D(px, py, x0, y0, x1, y1) {
   return dx * dx + dy * dy;
 }
 
+/**
+ * Length-adaptive eye-trackable duration for G-code step animation:
+ * - Tiny arc facets (< 0.35mm) stay instant (0ms) so curved walls remain snappy.
+ * - Straight runs & travel moves follow a sub-linear sqrt curve (150ms .. 760ms) so
+ *   both 2mm tabs and 50mm straight walls glide comfortably with the eye.
+ */
+export function computeStepAnimDurationMs(distMm) {
+  if (!Number.isFinite(distMm) || distMm < 0.35) return 0;
+  return Math.round(Math.max(150, Math.min(760, 120 + 78 * Math.sqrt(distMm))));
+}
+
+/**
+ * Sample a multi-segment cumulative arc-length polyline [0, l0, l0+l1, ...] at distance `dist`,
+ * returning { segOffset, frac } for O(1)/O(log N) forward or reverse extrusion playback.
+ */
+export function samplePolylineProgress(cumLen, totalLen, dist) {
+  const segCount = Math.max(0, (cumLen?.length || 1) - 1);
+  if (segCount <= 0 || !(totalLen > 1e-6)) return { segOffset: 0, frac: 1 };
+  const d = Math.max(0, Math.min(totalLen, dist));
+  let lo = 0, hi = segCount - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cumLen[mid + 1] < d) lo = mid + 1;
+    else hi = mid;
+  }
+  const segLen = cumLen[lo + 1] - cumLen[lo];
+  const frac = segLen > 1e-6 ? Math.max(0, Math.min(1, (d - cumLen[lo]) / segLen)) : 1;
+  return { segOffset: lo, frac };
+}
+
 // Closed 3D extruded filament stadium bead with gently arched crown, baked inter-bead groove AO,
 // and bisector-split round-miter end rings (3 arc steps per corner half -> 6 smooth facets per corner).
 // Unit X encodes end & arc parameter k = clamp((|x| - 0.30) / 0.20, 0, 1):

@@ -265,6 +265,8 @@ export function createScrubbers(ctx) {
     if (!opts.fromGcodeClick) onClearActiveGcodeLine?.();
     renderProgTrack();
     if (printView.slice3d) {
+      printView.cancelStepAnimation?.({ snapToEnd: true });
+      const prevNozzlePos = printView.nozzleGroup?.visible ? printView.nozzleGroup.position.clone() : null;
       const ni = opts.nozzleItem || null;
       if (ni) {
         printView._nozzlePoseOverride = {
@@ -278,11 +280,20 @@ export function createScrubbers(ctx) {
         printView._nozzlePoseOverride = null;
       }
       printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
+      const nextNozzlePos = printView.nozzleGroup?.visible ? printView.nozzleGroup.position.clone() : null;
+      let stepDurMs = 0;
+      if (opts.animateStep) {
+        stepDurMs = printView.animateSliceStep?.(activeLayerIdx, prevProg, activeLayerProg, {
+          prevPosWorld: prevNozzlePos,
+          nextPosWorld: nextNozzlePos,
+        }) || 0;
+      }
       if (opts.trackNozzle) {
         const dirSign = activeLayerProg < prevProg ? -1 : 1;
         printView.panToNozzle(activeLayerIdx, activeLayerProg, {
           dirSign,
           overridePosMm: ni?.pos || null,
+          minDur: stepDurMs,
         });
       }
     }
@@ -761,7 +772,7 @@ export function createScrubbers(ctx) {
         else stride = 2;
       }
       const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir * stride));
-      setLayerProgression(next, { trackNozzle: 'soft' });
+      setLayerProgression(next, { trackNozzle: 'soft', animateStep: tick === 0 });
       flashProgTooltip();
       return dir < 0 ? next > 0 : next < activeLayerSegMax;
     };

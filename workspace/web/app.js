@@ -3886,7 +3886,10 @@ window.addEventListener('keydown', async (e) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
-      scrubbers.setLayerProgression(scrubbers.getActiveLayerProg() + (e.key === 'ArrowRight' ? step : -step), { trackNozzle: 'soft' });
+      scrubbers.setLayerProgression(
+        scrubbers.getActiveLayerProg() + (e.key === 'ArrowRight' ? step : -step),
+        { trackNozzle: 'soft', animateStep: !e.repeat && step === 1 }
+      );
       return;
     }
   }

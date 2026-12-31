@@ -42,6 +42,8 @@ import {
 import {
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
+  computeStepAnimDurationMs,
+  samplePolylineProgress,
   evalRoundMiterLocal,
   makeBeadGeometry,
   makeLeanBeadGeometry,
@@ -467,6 +469,21 @@ import {
     assert.equal(pPartner[2], -2, 'Scarf seg 1 start encodes partner 0 as -(0+2)=-2');
     assert.equal(pPartner[3], -4, 'Scarf seg 1 end encodes partner 2 as -(2+2)=-4');
     assert.equal(pPartner[7], 0, 'Closing end of seg 3 depends on seg 0');
+
+    // 3c-6. Step animation duration curve & multi-segment polyline sampler
+    assert.equal(computeStepAnimDurationMs(0), 0, 'Zero-length move must not animate');
+    assert.equal(computeStepAnimDurationMs(0.20), 0, 'Tiny <0.35mm curve facet must stay snappy (0ms)');
+    const d2 = computeStepAnimDurationMs(2);
+    const d22 = computeStepAnimDurationMs(22);
+    const d120 = computeStepAnimDurationMs(120);
+    assert.ok(d2 >= 150 && d2 < d22 && d22 < d120 && d120 <= 760, `Expected monotonic sub-linear duration curve, got ${d2}, ${d22}, ${d120}`);
+    const cum = new Float32Array([0, 4, 10, 20]);
+    const sMid = samplePolylineProgress(cum, 20, 7);
+    assert.equal(sMid.segOffset, 1, 'Distance 7mm must land in segment 1 [4..10]');
+    assert(Math.abs(sMid.frac - 0.5) < 1e-6, 'Distance 7mm must be 50% along segment 1');
+    const sEnd = samplePolylineProgress(cum, 20, 20);
+    assert.equal(sEnd.segOffset, 2);
+    assert.equal(sEnd.frac, 1);
   }
 
   // 3d. Pure math helpers sanity
@@ -3124,6 +3141,8 @@ import {
   }
   assert.ok(seSrc.includes('MITER_ROUND_CAP_THRESHOLD') && seSrc.includes('_roundCap0') && seSrc.includes('_tRoundCap0'), 'Both lower-layer and top-layer bead shaders must wire unified rounded open nozzle caps');
   assert.ok(seSrc.includes('attribute vec2 aMiterPartner;') && seSrc.includes('uniform float uSegLimit;'), 'topMat must gate miters against uSegLimit via aMiterPartner so partially printed beads stay solid-capped');
+  assert.ok(seSrc.includes('uniform float uActiveSegIdx;') && seSrc.includes('uniform float uActiveSegFrac;'), 'topMat must support smooth GPU partial-extrusion animation via uActiveSegIdx/uActiveSegFrac');
+  assert.ok(avSrc.includes('this._tickStepAnim?.(') && avSrc.includes('easeInOut: !!opts.onlyIfOutOfFrame'), 'AssemblyView must tick step animations and use smoothstep ease-in-out on nozzle reframes');
   const stylesSrc = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
   assert.ok(stylesSrc.includes('.pd-issue-txt > span {') && !stylesSrc.includes('.pd-issue-txt span {'), 'styles.css must scope .pd-issue-txt > span to direct children so inline .pd-cluster-cnt badges do not stretch full-width');
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
