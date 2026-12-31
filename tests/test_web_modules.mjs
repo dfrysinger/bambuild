@@ -2290,9 +2290,13 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   const kHot170 = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 170, nozzle_target: 0 } });
   const kHeating = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 25, nozzle_target: 220 } });
   const kSlotB2 = computeDashboardTopoKey({ ...baseArgs(), st: { connected: true, state: 'IDLE', active_slot: 'B2' } });
+  const kRunA1 = computeDashboardTopoKey({ ...baseArgs(), active: true, st: { connected: true, state: 'RUNNING', active_slot: 'A1' } });
+  const kRunA2 = computeDashboardTopoKey({ ...baseArgs(), active: true, st: { connected: true, state: 'RUNNING', active_slot: 'A2' } });
   assert.equal(kCold25, kCold169, 'Temperatures below 170C stay on fast incremental patch path');
   assert.notEqual(kCold169, kHot170, 'Crossing 170C cold-extrude guard must change topo key');
   assert.notEqual(kCold25, kHeating, 'Enabling nozzle target temp must change topo key');
+  assert.notEqual(kCold25, kSlotB2, 'Changing active_slot while IDLE must change topo key');
+  assert.equal(kRunA1, kRunA2, 'Changing active_slot during an active RUNNING print must stay on fast incremental patch path');
   // 24c. Kills M10: sidecarKey changes and temps.chamber null <-> non-null transitions bust topo key
   const kSidecarNone = computeDashboardTopoKey({ ...baseArgs(), sidecarKey: '' });
   const kSidecarAdded = computeDashboardTopoKey({ ...baseArgs(), sidecarKey: 's1:tile::Chamber:sensor.c|0' });

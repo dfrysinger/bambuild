@@ -767,7 +767,21 @@ def test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache():
                 assert not sync_calls
                 raise_on_status[0] = False
 
-                # 5. Offline printer (clean OFFLINE dict, no active job) succeeds with 200
+                # 5. Concurrent start_print registering during get_status() is caught by post-status recheck -> 409
+                def _racing_get_status(pr, include_plug=True, overrides=None):
+                    live_calls.append((pr["id"], include_plug))
+                    active_job[0] = {"job_id": "j-race", "printer_id": "p1", "state": "booting"}
+                    return {"connected": True, "state": "IDLE", "busy": False}
+
+                pm.get_status = _racing_get_status
+                code, data = _post_override(body)
+                assert code == 409, f"expected 409 on concurrent orchestrator race, got {code}: {data}"
+                assert not os.path.exists(ov_path)
+                assert not sync_calls
+                active_job[0] = None
+                pm.get_status = _fake_get_status
+
+                # 6. Offline printer (clean OFFLINE dict, no active job) succeeds with 200
                 live_status[0] = {"connected": False, "state": "OFFLINE", "busy": False}
                 code, data = _post_override(body)
                 assert code == 200 and data.get("ok") is True, f"expected 200 when OFFLINE, got {code}: {data}"
@@ -775,11 +789,100 @@ def test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache():
                 assert filaments.load_ams_overrides(ov_path)["p1"]["A1"]["color_hex"] == "#FF0000"
                 assert len(sync_calls) == 1
 
-                # 6. gui/device.py ams_set also refuses when cloud.read() reports a busy print state
+                # 7. Real PrinterManager.get_status transport error (swallowed into gateway_error):
+                #    - without plug OFF -> MUST fail closed with 409 and zero writes
+                #    - with smart plug positively OFF -> MUST allow offline edit with 200
+                os.remove(ov_path)
+                real_sync_calls = []
+
+                class _FailingGatewayHttp:
+                    def __init__(self, plug_state=None):
+                        self.plug_state = plug_state
+
+                    def request_json(self, method, url, body=None, timeout=15.0):
+                        if "/smart-plugs/" in url and url.endswith("/status"):
+                            if self.plug_state is None:
+                                raise printers.AdapterError("plug unreachable")
+                            return 200, {"state": self.plug_state, "reachable": True}
+                        raise printers.AdapterError("gateway timeout")
+
+                http_fail = _FailingGatewayHttp(plug_state="ON")
+                pm_real = printers.PrinterManager(
+                    printers=[
+                        {
+                            "id": "p-gw-on",
+                            "name": "P1S GW",
+                            "model": "P1S",
+                            "gateway_url": "http://127.0.0.1:19999",
+                            "printer_num": 1,
+                            "smart_plug_id": 1,
+                        },
+                        {
+                            "id": "p-gw-noplug",
+                            "name": "X1C GW",
+                            "model": "X1C",
+                            "gateway_url": "http://127.0.0.1:19999",
+                            "printer_num": 2,
+                            "smart_plug_id": None,
+                        },
+                    ],
+                    http_client=http_fail,
+                    ams_cache_path=os.path.join(td, "ams_cache_real.json"),
+                )
+                pm_real.ams_set_best_effort = lambda pr, slot, **kw: (real_sync_calls.append((pr["id"], slot)), {"ok": True})[1]
+
+                class _RealHub:
+                    printer_mgr = pm_real
+                    orchestrator = _FakeOrch()
+
+                srv_real = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(_RealHub()))
+                port_real = srv_real.server_address[1]
+                th_real = threading.Thread(target=srv_real.serve_forever, daemon=True)
+                th_real.start()
+                try:
+                    def _post_real(pid, payload):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port_real}/api/printers/{pid}/ams/override",
+                            data=json.dumps(payload).encode("utf-8"),
+                            method="POST",
+                            headers={"Content-Type": "application/json"},
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                return resp.status, json.loads(resp.read().decode("utf-8"))
+                        except urllib.error.HTTPError as e:
+                            return e.code, json.loads(e.read().decode("utf-8"))
+
+                    # 7a. Gateway timeout on printer without smart plug -> 409, zero writes
+                    c1, d1 = _post_real("p-gw-noplug", body)
+                    assert c1 == 409, f"expected 409 on gateway_error without plug, got {c1}: {d1}"
+                    assert not os.path.exists(ov_path)
+                    assert not real_sync_calls
+
+                    # 7b. Gateway timeout on printer with smart plug ON -> 409, zero writes
+                    c2, d2 = _post_real("p-gw-on", body)
+                    assert c2 == 409, f"expected 409 on gateway_error with plug ON, got {c2}: {d2}"
+                    assert not os.path.exists(ov_path)
+                    assert not real_sync_calls
+
+                    # 7c. Gateway timeout when smart plug is positively OFF -> 200 (offline edit allowed)
+                    http_fail.plug_state = "OFF"
+                    c3, d3 = _post_real("p-gw-on", body)
+                    assert c3 == 200 and d3.get("ok") is True, f"expected 200 when plug_state==OFF, got {c3}: {d3}"
+                    assert os.path.isfile(ov_path)
+                    assert filaments.load_ams_overrides(ov_path)["p-gw-on"]["A1"]["color_hex"] == "#FF0000"
+                    assert len(real_sync_calls) == 1
+                finally:
+                    srv_real.shutdown()
+                    srv_real.server_close()
+
+                # 8. gui/device.py ams_set refuses when cloud.read() reports busy OR when cloud is None & icon_state != idle
                 from gui import bsapp, cloud as gui_cloud, device as gui_device
                 d = gui_device.Device.__new__(gui_device.Device)
                 opened_dialog = []
                 d._open_slot_dialog = lambda slot: opened_dialog.append(slot)
+                d.show_device_tab = lambda: None
+                d.icon_state = lambda: "running"
                 orig_cloud_read = gui_cloud.read
                 try:
                     gui_cloud.read = lambda: {"state": "RUNNING"}
@@ -789,6 +892,14 @@ def test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache():
                     except bsapp.GuiError as e:
                         assert e.exit_code == 4
                     assert not opened_dialog, "ams_set must fail before opening slot dialog"
+
+                    gui_cloud.read = lambda: None
+                    try:
+                        d.ams_set("A1", colour="FF0000", dry_run=True)
+                        raise AssertionError("expected GuiError when cloud is None and icon_state is running")
+                    except bsapp.GuiError as e:
+                        assert e.exit_code == 4
+                    assert not opened_dialog, "ams_set must fail before opening slot dialog on icon_state != idle"
                 finally:
                     gui_cloud.read = orig_cloud_read
             finally:

@@ -51,6 +51,7 @@ _CACHE_TTL_S = 10.0
 _STALE_GRACE_S = 120.0
 _CACHE_ERR_TTL_S = 15.0
 _MAX_CACHE_ENTRIES = 512
+_MAX_INFLIGHT_ENTITIES = 64
 _MAX_ENTITY_BYTES = 256 * 1024
 _MAX_STATES_BYTES = 8 * 1024 * 1024
 
@@ -64,6 +65,11 @@ _refresh_executor = concurrent.futures.ThreadPoolExecutor(
     max_workers=2,
     thread_name_prefix="ha-sidecar",
 )
+
+
+def _touch_cache_locked(cache_dict, key):
+    if key in cache_dict:
+        cache_dict[key] = cache_dict.pop(key)
 
 
 def _prune_cache_locked(cache_dict, max_entries=_MAX_CACHE_ENTRIES):
@@ -206,6 +212,7 @@ def load_sensors_config(config_path=None):
     with _cache_lock:
         hit = _cfg_cache.get(path)
         if hit is not None and hit[0] == sig:
+            _touch_cache_locked(_cfg_cache, path)
             return copy.deepcopy(hit[1])
 
     try:
@@ -222,6 +229,7 @@ def load_sensors_config(config_path=None):
         return {}
 
     with _cache_lock:
+        _cfg_cache.pop(path, None)
         _cfg_cache[path] = (sig, data)
         _prune_cache_locked(_cfg_cache)
     return copy.deepcopy(data)
@@ -276,6 +284,9 @@ def _ha_get_json(base_url, token, path, timeout=2.5, max_bytes=_MAX_ENTITY_BYTES
     )
     cap = max(1, int(max_bytes))
     with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        if status != 200:
+            raise ValueError("unexpected HTTP status %s" % status)
         body = resp.read(cap + 1)
         if len(body) > cap:
             raise ValueError("Home Assistant response exceeded %d bytes" % cap)
@@ -393,8 +404,10 @@ class HomeAssistantProvider(SensorProvider):
         ttl = _CACHE_TTL_S if cached.get("available") else _CACHE_ERR_TTL_S
         age = now_m - ts
         if age < ttl:
+            _touch_cache_locked(_state_cache, ckey)
             return dict(cached), True
         if cached.get("available") and age < _STALE_GRACE_S:
+            _touch_cache_locked(_state_cache, ckey)
             return dict(cached), False
         return None, False
 
@@ -461,9 +474,11 @@ class HomeAssistantProvider(SensorProvider):
                     and (done_m - prev[0]) < _STALE_GRACE_S
                 )
                 if not keep_stale:
+                    _state_cache.pop(ckey, None)
                     _state_cache[ckey] = (done_m, dict(parsed))
                     _prune_state_cache_locked(done_m)
                 if transport_failed and fetcher is None:
+                    _provider_err_until.pop(pkey, None)
                     _provider_err_until[pkey] = done_m + _CACHE_ERR_TTL_S
                     _prune_err_cache_locked(done_m)
                 elif succeeded and fetcher is None:
@@ -486,17 +501,20 @@ class HomeAssistantProvider(SensorProvider):
                 if now_m < err_until or pkey in _half_open_probes:
                     return
                 # Half-open: permit at most ONE single-entity probe until it succeeds or re-trips.
-                for eid in entity_ids:
-                    ckey = (cls.id, str(base_url or "custom"), eid)
-                    if ckey in _inflight_entities:
-                        continue
-                    _inflight_entities.add(ckey)
-                    _half_open_probes.add(pkey)
-                    owns_probe = True
-                    to_fetch.append(eid)
-                    break
+                if len(_inflight_entities) < _MAX_INFLIGHT_ENTITIES:
+                    for eid in entity_ids:
+                        ckey = (cls.id, str(base_url or "custom"), eid)
+                        if ckey in _inflight_entities:
+                            continue
+                        _inflight_entities.add(ckey)
+                        _half_open_probes.add(pkey)
+                        owns_probe = True
+                        to_fetch.append(eid)
+                        break
             else:
                 for eid in entity_ids:
+                    if len(_inflight_entities) >= _MAX_INFLIGHT_ENTITIES:
+                        break
                     ckey = (cls.id, str(base_url or "custom"), eid)
                     if ckey in _inflight_entities:
                         continue
@@ -785,16 +803,17 @@ def list_ha_sensors(query=None, domains=DEFAULT_HA_DOMAINS, limit=200, *, base_u
     )
 
 
-def sanitize_sidecar_sensors(raw_list, *, strict=True):
-    """Validate and normalize a printer's external sensor extension list."""
+def _sanitize_sidecar_sensors_impl(raw_list, *, strict=True):
+    """Validate and normalize a printer's external sensor extension list, returning `(entries, explicit_ids)`."""
     if not raw_list:
-        return []
+        return [], set()
     if not isinstance(raw_list, list):
         if strict:
             raise ValueError("sidecar_sensors must be a list")
-        return []
+        return [], set()
     out = []
     seen_ids = set()
+    explicit_ids = set()
     for idx, item in enumerate(raw_list):
         if not isinstance(item, dict):
             if strict:
@@ -826,7 +845,9 @@ def sanitize_sidecar_sensors(raw_list, *, strict=True):
                     % (bind, ", ".join(sorted(TELEMETRY_BINDINGS.keys())))
                 )
             bind = None
-        raw_id = str(item.get("id") or "").strip().lower()
+        explicit_raw = str(item.get("id") or "").strip().lower()
+        has_explicit_id = bool(explicit_raw and _SAFE_ID_RE.fullmatch(explicit_raw))
+        raw_id = explicit_raw
         if not raw_id:
             raw_id = re.sub(r"[^a-z0-9_-]+", "-", entity_id.split(".", 1)[-1]).strip("-")[:40]
         if not raw_id or not _SAFE_ID_RE.fullmatch(raw_id):
@@ -837,6 +858,8 @@ def sanitize_sidecar_sensors(raw_list, *, strict=True):
             sid = "%s-%d" % (raw_id[:40], suffix)
             suffix += 1
         seen_ids.add(sid)
+        if has_explicit_id:
+            explicit_ids.add(sid)
         default_label = (
             TELEMETRY_BINDINGS[bind]["label"].replace(" Temp", "")
             if bind == "chamber_temp"
@@ -855,6 +878,12 @@ def sanitize_sidecar_sensors(raw_list, *, strict=True):
         if unit:
             entry["unit"] = unit
         out.append(entry)
+    return out, explicit_ids
+
+
+def sanitize_sidecar_sensors(raw_list, *, strict=True):
+    """Validate and normalize a printer's external sensor extension list."""
+    out, _ = _sanitize_sidecar_sensors_impl(raw_list, strict=strict)
     return out
 
 
@@ -873,14 +902,29 @@ def get_printer_sensors(printer, *, config_path=None):
 
     # Sanitize printer-specific and shared "*" entries first so canonical IDs are derived
     # and invalid printer-specific entries never clobber valid "*" entries.
-    san_printer = sanitize_sidecar_sensors(raw_printer, strict=False)
-    san_global = sanitize_sidecar_sensors(raw_global, strict=False)
+    san_printer, explicit_pr_ids = _sanitize_sidecar_sensors_impl(raw_printer, strict=False)
+    san_global, _ = _sanitize_sidecar_sensors_impl(raw_global, strict=False)
     if not san_printer:
         return san_global
     if not san_global:
         return san_printer
-    pr_ids = {s["id"] for s in san_printer}
-    return san_printer + [g for g in san_global if g["id"] not in pr_ids]
+    pr_entities = {(s["provider"], s["entity_id"]) for s in san_printer}
+    used_ids = {s["id"] for s in san_printer}
+    merged = list(san_printer)
+    for g in san_global:
+        if g["id"] in explicit_pr_ids or (g["provider"], g["entity_id"]) in pr_entities:
+            continue
+        item = dict(g)
+        base_id = item["id"]
+        sid = base_id
+        suffix = 2
+        while sid in used_ids:
+            sid = "%s-%d" % (base_id[:40], suffix)
+            suffix += 1
+        item["id"] = sid
+        used_ids.add(sid)
+        merged.append(item)
+    return merged
 
 
 def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_path=None, blocking=None):

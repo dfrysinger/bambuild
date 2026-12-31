@@ -3379,6 +3379,101 @@ class ArchGuardsTest(unittest.TestCase):
             "/ams/override fail-closed safety guard failed:\n" + "\n".join(violations),
         )
 
+        # 33b. Behavioral verification on the real route handler:
+        #      busy job, busy live status, AND gateway_error transport failure must all reject with 409
+        #      and NEVER call save_ams_override.
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from workspace import filaments, http_routes, printers
+
+        with tempfile.TemporaryDirectory(prefix="bam_guard33_") as td:
+            ov_path = os.path.join(td, "ams_overrides.json")
+            saved_env = os.environ.get("BAM_AMS_OVERRIDES")
+            os.environ["BAM_AMS_OVERRIDES"] = ov_path
+            try:
+                mode = {"http": "running", "job": None}
+
+                class _Guard33Http:
+                    def request_json(self, method, url, body=None, timeout=15.0):
+                        if mode["http"] == "running":
+                            return 200, {"connected": True, "online": True, "state": "RUNNING", "busy": True}
+                        if mode["http"] == "timeout":
+                            raise printers.AdapterError("gateway timeout")
+                        return 200, {"connected": True, "online": True, "state": "IDLE", "busy": False}
+
+                pm = printers.PrinterManager(
+                    printers=[{
+                        "id": "p-guard33",
+                        "name": "P1S",
+                        "model": "P1S",
+                        "gateway_url": "http://127.0.0.1:19999",
+                        "printer_num": 1,
+                        "smart_plug_id": None,
+                    }],
+                    http_client=_Guard33Http(),
+                    ams_cache_path=os.path.join(td, "ams_cache.json"),
+                )
+
+                class _Guard33Orch:
+                    def get_job(self, pid):
+                        return dict(mode["job"]) if mode["job"] else None
+
+                class _Guard33Hub:
+                    printer_mgr = pm
+                    orchestrator = _Guard33Orch()
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(_Guard33Hub()))
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                save_calls = []
+                orig_save = filaments.save_ams_override
+                filaments.save_ams_override = lambda *a, **kw: (save_calls.append(a), orig_save(*a, **kw))[1]
+                try:
+                    def _post():
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/printers/p-guard33/ams/override",
+                            data=json.dumps({
+                                "slot": "A1", "material": "PLA", "color_hex": "#FF0000", "sync_printer": False,
+                            }).encode("utf-8"),
+                            method="POST",
+                            headers={"Content-Type": "application/json"},
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                return resp.status
+                        except urllib.error.HTTPError as e:
+                            return e.code
+
+                    # (1) Active orchestrator job -> 409
+                    mode["http"] = "idle"
+                    mode["job"] = {"job_id": "g33", "printer_id": "p-guard33", "state": "sending"}
+                    self.assertEqual(_post(), 409)
+
+                    # (2) Busy live printer status -> 409
+                    mode["job"] = None
+                    mode["http"] = "running"
+                    self.assertEqual(_post(), 409)
+
+                    # (3) Real PrinterManager.get_status gateway_error transport failure -> 409
+                    mode["job"] = None
+                    mode["http"] = "timeout"
+                    self.assertEqual(_post(), 409)
+
+                    self.assertEqual(save_calls, [], "save_ams_override must NEVER be called on busy/error rejections")
+                    self.assertFalse(os.path.exists(ov_path))
+                finally:
+                    filaments.save_ams_override = orig_save
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                if saved_env is None:
+                    os.environ.pop("BAM_AMS_OVERRIDES", None)
+                else:
+                    os.environ["BAM_AMS_OVERRIDES"] = saved_env
+
 
 if __name__ == "__main__":
     unittest.main()

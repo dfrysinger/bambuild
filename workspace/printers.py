@@ -284,6 +284,10 @@ def load_printers(config_path=None):
         has_legacy_gateway_hint = bool(item_dict.get("gateway_url") or item_dict.get("printer_num") is not None)
         if not is_default_entry and "video_mode_file" not in item_dict:
             base["video_mode_file"] = None
+        if not is_default_entry and "smart_plug_id" not in item_dict:
+            base["smart_plug_id"] = None
+        if not is_default_entry and "printer_num" not in item_dict:
+            base["printer_num"] = None
         if (is_direct_lan or is_cloud_entry or (not is_default_entry and not has_legacy_gateway_hint)) and not item_dict.get("gateway_url"):
             base["gateway_url"] = ""
             base["bsgui_url"] = ""

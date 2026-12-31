@@ -693,6 +693,7 @@ export function createPrintUI(ctx) {
   }
 
   let pollTicks = 0;
+  let amsStatusPolling = false;
   function startPolling() {
     stopPolling();
     pollTicks = 0;
@@ -712,6 +713,36 @@ export function createPrintUI(ctx) {
         if (!cleanlyOff || (pollTicks % 4) === 0) {
           refreshContext().catch(() => {});
         }
+        return;
+      }
+      if (subView === 'ams_edit' || subView === 'ams_list') {
+        const pid = printCtx?.printer?.id;
+        if (!pid || amsStatusPolling) return;
+        amsStatusPolling = true;
+        apiGet(`/api/printers/${encodeURIComponent(pid)}/status`)
+          .then((res) => {
+            if (!drawerOpen || !printCtx || printCtx.printer?.id !== pid) return;
+            const freshSt = res?.status;
+            if (!freshSt) return;
+            const wasLocked = isPrinterBusyState(printCtx.status);
+            printCtx.status = freshSt;
+            const jobNowActive = Boolean(
+              res?.job && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(res.job.state)
+            );
+            if (res?.job) activeJob = res.job;
+            const nowLocked = isPrinterBusyState(freshSt) || jobNowActive;
+            if (subView === 'ams_edit' && nowLocked) {
+              editState = null;
+              subView = 'ams_list';
+              renderDrawer();
+            } else if (subView === 'ams_list' && (nowLocked !== wasLocked || jobNowActive)) {
+              renderDrawer();
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            amsStatusPolling = false;
+          });
       }
     }, 3000);
   }

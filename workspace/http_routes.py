@@ -1500,12 +1500,26 @@ class Handler(BaseHTTPRequestHandler):
                 job = hub.orchestrator.get_job(pid)
                 if job and job.get("state") in busy_job_states:
                     raise printers.PrinterBusyError("AMS slots cannot be edited while a print job is active")
+                has_plug = bool(
+                    getattr(hub.printer_mgr, "has_smart_plug", printers.PrinterManager.has_smart_plug)(pr)
+                )
                 try:
-                    st = hub.printer_mgr.get_status(pr, include_plug=False)
+                    st = hub.printer_mgr.get_status(pr, include_plug=has_plug)
                 except Exception as e:
                     raise printers.PrinterBusyError("AMS slots cannot be edited while printer status is unavailable: %s" % e)
                 if st.get("busy") or str(st.get("state") or "").upper() in printers.BUSY_STATES:
                     raise printers.PrinterBusyError("AMS slots cannot be edited while printing")
+                if (
+                    not st.get("connected")
+                    and st.get("gateway_error")
+                    and str(st.get("plug_state") or "").upper() != "OFF"
+                ):
+                    raise printers.PrinterBusyError(
+                        "AMS slots cannot be edited while printer status is unavailable: %s" % st.get("gateway_error")
+                    )
+                job_after = hub.orchestrator.get_job(pid)
+                if job_after and job_after.get("state") in busy_job_states:
+                    raise printers.PrinterBusyError("AMS slots cannot be edited while a print job is active")
                 slot = body["slot"]
                 ov = filaments.save_ams_override(pid, slot, {
                     "profile_id": body.get("profile_id"),

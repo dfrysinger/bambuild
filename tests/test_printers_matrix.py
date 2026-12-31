@@ -129,6 +129,28 @@ def test_printer_model_capabilities_in_load_printers(tmp_path):
     assert pub_p3c["enclosed"] is True and pub_p3c["capabilities"]["enclosed"] is True
 
 
+def test_load_printers_non_default_gateway_entry_never_inherits_default_smart_plug(tmp_path):
+    """Non-default gateway-backed printers must never inherit p1s-default's smart_plug_id=1 or printer_num=1."""
+    cfg = tmp_path / "printers.json"
+    cfg.write_text(json.dumps({"printers": [
+        {"id": "p1s-default", "name": "P1S", "model": "P1S"},
+        {"id": "x1c", "name": "X1C", "model": "X1C", "gateway_url": "http://127.0.0.1:8010", "printer_num": 2},
+        {"id": "h2d", "name": "H2D", "model": "H2D", "gateway_url": "http://127.0.0.1:8010"},
+        {"id": "p2", "name": "P2", "model": "X1C", "gateway_url": "http://127.0.0.1:8010", "printer_num": 3, "smart_plug_id": 2},
+    ]}), encoding="utf-8")
+    loaded = {p["id"]: p for p in printers.load_printers(str(cfg))}
+    assert loaded["p1s-default"]["smart_plug_id"] == 1
+    assert printers.PrinterManager.has_smart_plug(loaded["p1s-default"]) is True
+    assert loaded["x1c"]["smart_plug_id"] is None
+    assert loaded["x1c"]["printer_num"] == 2
+    assert printers.PrinterManager.has_smart_plug(loaded["x1c"]) is False
+    assert loaded["h2d"]["smart_plug_id"] is None
+    assert loaded["h2d"]["printer_num"] is None
+    assert printers.PrinterManager.has_smart_plug(loaded["h2d"]) is False
+    assert loaded["p2"]["smart_plug_id"] == 2
+    assert printers.PrinterManager.has_smart_plug(loaded["p2"]) is True
+
+
 def test_studio_capability_matrix_and_multicam_urls():
     """Verify full Bambu Studio capability matrix flags and multi-camera URL generation."""
     p1s = printers.printer_capabilities_for_model("P1S")

@@ -802,6 +802,119 @@ class TestSidecarSensors(unittest.TestCase):
             sidecar_sensors._prune_state_cache_locked(now_m)
             self.assertLessEqual(len(sidecar_sensors._state_cache), sidecar_sensors._MAX_CACHE_ENTRIES)
 
+    def test_http_206_does_not_clear_breaker_lru_eviction_inflight_cap_and_wildcard_collisions(self):
+        import http.server
+
+        # 1. HTTP 206 Partial Content must raise ValueError in _ha_get_json and MUST NOT clear an open breaker
+        class _Status206Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(206)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"state":"25.0","attributes":{"unit_of_measurement":"\xc2\xb0C"}}')
+
+            def log_message(self, *_args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Status206Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base_url = "http://127.0.0.1:%d" % srv.server_port
+            with self.assertRaises(ValueError):
+                sidecar_sensors._ha_get_json(base_url, "tok", "/api/states/sensor.partial", timeout=2.0)
+
+            pkey = ("ha", base_url)
+            with sidecar_sensors._cache_lock:
+                sidecar_sensors._provider_err_until[pkey] = 1000.0
+            st_206, failed_206 = sidecar_sensors.HomeAssistantProvider._refresh_entity_sync(
+                "sensor.partial", base_url, "tok", now_mono=1001.0,
+            )
+            self.assertTrue(failed_206)
+            self.assertFalse(st_206["available"])
+            self.assertIn(pkey, sidecar_sensors._provider_err_until)
+            self.assertGreater(sidecar_sensors._provider_err_until[pkey], 1001.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. True LRU eviction preserves recently-read hot sensors while evicting cold entries
+        sidecar_sensors.clear_cache()
+        base = "http://127.0.0.1:8123"
+        hot_key = ("ha", base, "sensor.hot")
+        cold_key = ("ha", base, "sensor.cold")
+        with sidecar_sensors._cache_lock:
+            now_m = 5000.0
+            sidecar_sensors._state_cache[hot_key] = (now_m, {"available": True, "value": 42.0})
+            sidecar_sensors._state_cache[cold_key] = (now_m, {"available": True, "value": 10.0})
+            for i in range(sidecar_sensors._MAX_CACHE_ENTRIES - 2):
+                sidecar_sensors._state_cache[("ha", base, f"sensor.fill_{i}")] = (now_m, {"available": True})
+            # Touch hot_key via cache lookup so it becomes most-recently-used
+            hit, fresh = sidecar_sensors.HomeAssistantProvider._cache_lookup_locked(hot_key, now_m + 1.0)
+            self.assertTrue(fresh and hit["value"] == 42.0)
+            # Adding one more entry past _MAX_CACHE_ENTRIES must evict cold_key, NOT hot_key
+            sidecar_sensors._state_cache[("ha", base, "sensor.overflow")] = (now_m + 1.0, {"available": True})
+            sidecar_sensors._prune_state_cache_locked(now_m + 1.0)
+            self.assertIn(hot_key, sidecar_sensors._state_cache)
+            self.assertNotIn(cold_key, sidecar_sensors._state_cache)
+
+        # 3. _schedule_background_refresh bounds _inflight_entities at _MAX_INFLIGHT_ENTITIES
+        sidecar_sensors.clear_cache()
+        gate = threading.Event()
+        orig_get = sidecar_sensors._ha_get_json
+        sidecar_sensors._ha_get_json = lambda *_a, **_kw: (gate.wait(2.0), {"state": "20.0", "attributes": {}})[1]
+        try:
+            many = [f"sensor.cap_{i}" for i in range(sidecar_sensors._MAX_INFLIGHT_ENTITIES + 30)]
+            sidecar_sensors.HomeAssistantProvider._schedule_background_refresh(many, base, "tok")
+            with sidecar_sensors._cache_lock:
+                self.assertLessEqual(len(sidecar_sensors._inflight_entities), sidecar_sensors._MAX_INFLIGHT_ENTITIES)
+        finally:
+            gate.set()
+            for _ in range(100):
+                with sidecar_sensors._cache_lock:
+                    if not sidecar_sensors._inflight_entities:
+                        break
+                time.sleep(0.02)
+            sidecar_sensors._ha_get_json = orig_get
+
+        # 4. get_printer_sensors() preserves both entries on positional or cross-domain "*" auto-ID collisions
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "sensors.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": {
+                        "*": [
+                            # Same object name ("foo") in different domain (binary_sensor vs sensor) -> keep BOTH
+                            {"entity_id": "binary_sensor.foo", "label": "Global Door", "placement": "tile"},
+                            # Positional fallback ("sensor-1") colliding with printer's positional "sensor-1" -> keep BOTH
+                            {"id": "!!!", "entity_id": "sensor.global_pos", "label": "Global Pos", "placement": "tile"},
+                            # Explicit ID override -> suppress global
+                            {"id": "explicit-id", "entity_id": "sensor.global_exp", "label": "Global Exp", "placement": "tile"},
+                            # Same (provider, entity_id) without explicit id -> suppress global
+                            {"entity_id": "sensor.same_entity", "label": "Global Same", "placement": "tile"},
+                        ],
+                        "p1s-test": [
+                            {"entity_id": "sensor.foo", "label": "Printer Foo", "placement": "tile"},
+                            {"id": "@@@", "entity_id": "sensor.printer_pos", "label": "Printer Pos", "placement": "tile"},
+                            {"id": "explicit-id", "entity_id": "sensor.printer_exp", "label": "Printer Exp", "placement": "tile"},
+                            {"entity_id": "sensor.same_entity", "label": "Printer Same", "placement": "tile"},
+                        ],
+                    },
+                }, fh)
+            merged = sidecar_sensors.get_printer_sensors({"id": "p1s-test"}, config_path=sp)
+            entities = [s["entity_id"] for s in merged]
+            ids = [s["id"] for s in merged]
+            self.assertEqual(len(ids), len(set(ids)), f"duplicate IDs in merged sensors: {ids}")
+            self.assertIn("sensor.foo", entities)
+            self.assertIn("binary_sensor.foo", entities)
+            self.assertIn("sensor.printer_pos", entities)
+            self.assertIn("sensor.global_pos", entities)
+            self.assertIn("sensor.printer_exp", entities)
+            self.assertNotIn("sensor.global_exp", entities)
+            self.assertEqual(entities.count("sensor.same_entity"), 1)
+            self.assertIn("foo-2", ids)
+            self.assertIn("sensor-2-2", ids)
+
 
 if __name__ == "__main__":
     unittest.main()

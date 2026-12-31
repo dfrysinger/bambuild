@@ -193,7 +193,7 @@ export function computeDashboardTopoKey({
     clipsSig,
     amsEditKey,
     coldExtrudeLocked ? '1' : '0',
-    String(st?.active_slot || ''),
+    active ? '' : String(st?.active_slot || ''),
     tempTargetsKey,
     confirmAction ? confirmAction.action : '',
     errSig,
@@ -1047,13 +1047,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const reqPid = printerId;
     try {
       const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/auto-power`, patch);
-      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
-      if (dash && r.auto_power) dash.auto_power = r.auto_power;
       if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
         window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
           detail: { printerId: reqPid, kind: 'auto_power', auto_power: r.auto_power || null },
         }));
       }
+      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
+      if (dash && r.auto_power) dash.auto_power = r.auto_power;
       if (msg) toast(msg, 2200);
       render();
     } catch (e) {
@@ -1067,13 +1067,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const reqPid = printerId;
     try {
       const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/video/config`, { mode });
-      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
-      if (dash && r.video) dash.video = r.video;
       if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
         window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
           detail: { printerId: reqPid, kind: 'video', video: r.video || { mode } },
         }));
       }
+      if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
+      if (dash && r.video) dash.video = r.video;
       const labels = { hifps: 'Recording all prints', hifps_fail: 'Recording failures only', off: 'Video recording off' };
       toast(labels[mode] || mode, 2000);
       render();
@@ -1246,6 +1246,14 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       ? (hasPowerReading ? 'meter' : 'none')
       : (powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off'));
     const printerOff = Boolean(!st?.connected && st?.plug_state === 'OFF');
+    // Close any open AMS editor or batch rack selection immediately if a print starts while open
+    if (active && amsEditState) {
+      amsEditState = null;
+    }
+    if (active && amsSelectUnitKey) {
+      amsSelectUnitKey = null;
+      amsBatchSelected.clear();
+    }
     const renderTopoKey = computeDashboardTopoKey({
       dash,
       printerId,
@@ -1681,7 +1689,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           const primaryUnit = matchedUnits[0] || null;
           const isRackGrp = Boolean(grp.key === 'RACK' || primaryUnit?.is_rack);
           const isManualAssist = Boolean(primaryUnit?.is_manual_assist);
-          const inThisBatch = Boolean(amsSelectUnitKey && amsSelectUnitKey === grp.key);
+          const inThisBatch = Boolean(!active && amsSelectUnitKey && amsSelectUnitKey === grp.key);
           const selectableInGrp = inThisBatch
             ? grp.trays.filter((t) => Boolean(t.material || t.color_hex || t.name) && String(t.slot || '').toUpperCase() !== 'EXT')
             : [];
@@ -1794,11 +1802,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     ];
 
     const tileSensors = selectDashboardTileSensors(st?.sidecar_sensors);
-
-    // Close any open AMS editor immediately if a print starts while it is open
-    if (active && amsEditState) {
-      amsEditState = null;
-    }
 
     // Slot-sheet Load / Unload bar (shown when connected & idle for non-EXT slots)
     const editTrayObj = amsEditState

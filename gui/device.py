@@ -1333,6 +1333,12 @@ class Device:
         c = cloud.read()
         if c is not None and str(c.get("state") or "").upper() in cloud.BUSY_STATES:
             raise bsapp.GuiError("cannot edit AMS slot during a print (%s)" % c.get("state"), exit_code=4)
+        if c is None:
+            self.show_device_tab()
+            if getattr(self, "im", None) is not None or "icon_state" in getattr(self, "__dict__", {}):
+                st_icon = self.icon_state()
+                if st_icon != "idle":
+                    raise bsapp.GuiError("cannot edit AMS slot during a print (%s)" % st_icon, exit_code=4)
         w, slot_idx, slot_label = self._open_slot_dialog(slot)
         before = self._read_slot_dialog(w)
         dlg_open = bsapp.capture(w["id"])
