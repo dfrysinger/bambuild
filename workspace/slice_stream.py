@@ -261,6 +261,68 @@ def _s3d_disk_cache_path(cache_dir, file_sig, plate_num, mesh_bbox):
     return os.path.join(cache_dir, f"s3d_{ck_h}.v4.bin")
 
 
+_PACK_H4 = struct.Struct("<hhhh").pack_into
+_PACK_F4 = struct.Struct("<ffff").pack_into
+_PACK_U2U2 = struct.Struct("<HH").pack_into
+_PACK_U2 = struct.Struct("<H").pack_into
+
+
+def _pack_segment_record(
+    s,
+    idx,
+    layer_z,
+    lh_fallback,
+    sp_lo,
+    sp_span,
+    fl_lo,
+    fl_span,
+    scarf_top_ids,
+    attrs,
+    dims,
+    env,
+    include_seams=True,
+):
+    """Unified per-segment attrs/dims/env binary packer shared by full-stack, layer, and region payloads.
+
+    Returns `(phys_h, is_scarf)` so callers needing height-range stats can track them without duplicating math.
+    """
+    fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
+    fil = max(0, min(255, int(s[SEG_FIL])))
+    sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
+    fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
+    aoff = idx * 4
+    attrs[aoff] = fi
+    attrs[aoff + 1] = fil
+    attrs[aoff + 2] = sp_u8
+    attrs[aoff + 3] = fl_u8
+    w_mm = s[SEG_W] or 0.42
+    is_scarf = include_seams and abs(s[SEG_DZ]) > 1e-4
+    is_scarf_top = include_seams and (not is_scarf) and (id(s) in scarf_top_ids)
+    w_code = max(1, min(16383, int(round(w_mm * 100.0))))
+    if is_scarf:
+        w_code |= 0x8000
+    elif is_scarf_top:
+        w_code |= 0x4000
+    denom = w_mm * s[SEG_SPEED]
+    h_min = 0.015 if (is_scarf or (include_seams and s[SEG_FEAT] == "Outer wall")) else 0.06
+    if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
+        phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
+    else:
+        phys_h = max(0.06, min(0.80, lh_fallback))
+    h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
+    zoff_u8 = 0
+    if include_seams and not is_scarf and len(s) > SEG_ZTOP:
+        z_diff = layer_z - s[SEG_ZTOP]
+        if z_diff > 0.004:
+            zoff_u8 = min(255, int(round(z_diff * 200.0)))
+    h_code = h_u8 | (zoff_u8 << 8)
+    _PACK_U2U2(dims, aoff, w_code, h_code)
+    t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
+    f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
+    _PACK_U2U2(env, aoff, t_code, f_code)
+    return phys_h, is_scarf
+
+
 def _extract_scarf_top_ids(segs, lh_est):
     scarf_top_ids = set()
     for ch in gc_lint._extract_wall_chains(segs, "Outer wall"):
@@ -414,22 +476,9 @@ def pack_slice_3d(
                     lay_seams.append((sc_s_seg, sc_sx, sc_sy, z_mid, 1))
                     if (sc_ex - sc_sx) ** 2 + (sc_ey - sc_sy) ** 2 > 0.04:
                         lay_seams.append((sc_e_seg, sc_ex, sc_ey, z_mid, 4))
-                    sc_mids = [((ss[SEG_X0] + ss[SEG_X1]) * 0.5, (ss[SEG_Y0] + ss[SEG_Y1]) * 0.5) for ss in scarf_segs]
-                    for ts in reversed(ch):
-                        if abs(ts[SEG_DZ]) > 1e-4:
-                            break
-                        tw = ts[SEG_W] or 0.42
-                        td = tw * ts[SEG_SPEED]
-                        th = (ts[SEG_FLOW] / td / 0.90) if (td > 1e-4 and ts[SEG_FLOW] > 1e-4) else lh_est
-                        mx = (ts[SEG_X0] + ts[SEG_X1]) * 0.5
-                        my = (ts[SEG_Y0] + ts[SEG_Y1]) * 0.5
-                        near_floor = any((mx - fx) ** 2 + (my - fy) ** 2 <= 0.65 for fx, fy in sc_mids)
-                        if th < lh_est * 0.92 or near_floor:
-                            scarf_top_ids.add(id(ts))
-                        else:
-                            break
                 else:
                     lay_seams.append((end_seg, sx, sy, z_mid, 0))
+            scarf_top_ids.update(_extract_scarf_top_ids(ld["segs"], lh_est))
             lay_seams.sort(key=lambda item: item[0])
             for s_seg, sx, sy, z_mid, flg in lay_seams:
                 packed_flag = float(((int(s_seg) & 0x1FFFFF) << 3) | (int(flg) & 7))
@@ -512,65 +561,33 @@ def pack_slice_3d(
     dims = bytearray(seg_total * 4)  # [uint16 w_code, uint16 h_x200]
     env = bytearray(seg_total * 4)   # [uint16 temp_x10, uint16 fan_x10]
     seam_buf = bytearray(len(seams_all) * 16)
-    pack_h4 = struct.Struct("<hhhh").pack_into
-    pack_f4 = struct.Struct("<ffff").pack_into
-    pack_u2u2 = struct.Struct("<HH").pack_into
 
     idx = 0
     for ld, segs in filtered_layers:
         lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+        lay_z = ld["z"]
         for s in segs:
             qx0 = max(-32767, min(32767, int(round((s[SEG_X0] - coord_ox) * 100.0))))
             qy0 = max(-32767, min(32767, int(round((s[SEG_Y0] - coord_oy) * 100.0))))
             qx1 = max(-32767, min(32767, int(round((s[SEG_X1] - coord_ox) * 100.0))))
             qy1 = max(-32767, min(32767, int(round((s[SEG_Y1] - coord_oy) * 100.0))))
-            pack_h4(coords, idx * 8, qx0, qy0, qx1, qy1)
-            fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-            fil = max(0, min(255, int(s[SEG_FIL])))
-            sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-            fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-            aoff = idx * 4
-            attrs[aoff] = fi
-            attrs[aoff + 1] = fil
-            attrs[aoff + 2] = sp_u8
-            attrs[aoff + 3] = fl_u8
-            w_mm = s[SEG_W] or 0.42
-            is_scarf = include_seams and abs(s[SEG_DZ]) > 1e-4
-            is_scarf_top = include_seams and (not is_scarf) and (id(s) in scarf_top_ids)
-            w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-            if is_scarf:
-                w_code |= 0x8000
-            elif is_scarf_top:
-                w_code |= 0x4000
-            denom = w_mm * s[SEG_SPEED]
-            h_min = 0.015 if (is_scarf or (include_seams and s[SEG_FEAT] == "Outer wall")) else 0.06
-            if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-            else:
-                phys_h = max(0.06, min(0.80, lh_fallback))
+            _PACK_H4(coords, idx * 8, qx0, qy0, qx1, qy1)
+            phys_h, is_scarf = _pack_segment_record(
+                s, idx, lay_z, lh_fallback, sp_lo, sp_span, fl_lo, fl_span,
+                scarf_top_ids, attrs, dims, env, include_seams=include_seams,
+            )
             if not is_scarf:
                 if phys_h < h_lo:
                     h_lo = phys_h
                 if phys_h > h_hi:
                     h_hi = phys_h
-            h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-            zoff_u8 = 0
-            if include_seams and not is_scarf and len(s) > SEG_ZTOP:
-                z_diff = ld["z"] - s[SEG_ZTOP]
-                if z_diff > 0.004:
-                    zoff_u8 = min(255, int(round(z_diff * 200.0)))
-            h_code = h_u8 | (zoff_u8 << 8)
-            pack_u2u2(dims, idx * 4, w_code, h_code)
-            t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-            f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-            pack_u2u2(env, idx * 4, t_code, f_code)
             idx += 1
 
     if h_lo > h_hi:
         h_lo, h_hi = 0.08, 0.24
 
     for si, (sx, sy, sz, sflags) in enumerate(seams_all):
-        pack_f4(seam_buf, si * 16, sx, sy, sz, sflags)
+        _PACK_F4(seam_buf, si * 16, sx, sy, sz, sflags)
 
     # Compute exact XY alignment offset between sliced G-code and 3MF plate meshes
     align_dx, align_dy = 0.0, 0.0
@@ -792,44 +809,13 @@ def build_slice_layer_3d_payload(p, layer_num, ranges=None):
     attrs = bytearray(cnt * 4)
     dims = bytearray(cnt * 4)
     env = bytearray(cnt * 4)
-    pack_f4 = struct.Struct("<ffff").pack_into
-    pack_u2u2 = struct.Struct("<HH").pack_into
+    lay_z = ld["z"]
     for idx, s in enumerate(raw_segs):
-        pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
-        fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-        fil = max(0, min(255, int(s[SEG_FIL])))
-        sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-        fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-        aoff = idx * 4
-        attrs[aoff] = fi
-        attrs[aoff + 1] = fil
-        attrs[aoff + 2] = sp_u8
-        attrs[aoff + 3] = fl_u8
-        w_mm = s[SEG_W] or 0.42
-        is_scarf = abs(s[SEG_DZ]) > 1e-4
-        is_scarf_top = (not is_scarf) and (id(s) in scarf_top_ids)
-        w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-        if is_scarf:
-            w_code |= 0x8000
-        elif is_scarf_top:
-            w_code |= 0x4000
-        denom = w_mm * s[SEG_SPEED]
-        h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
-        if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-            phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-        else:
-            phys_h = max(0.06, min(0.80, lh_fallback))
-        h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-        zoff_u8 = 0
-        if not is_scarf and len(s) > SEG_ZTOP:
-            z_diff = ld["z"] - s[SEG_ZTOP]
-            if z_diff > 0.004:
-                zoff_u8 = min(255, int(round(z_diff * 200.0)))
-        h_code = h_u8 | (zoff_u8 << 8)
-        pack_u2u2(dims, idx * 4, w_code, h_code)
-        t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-        f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-        pack_u2u2(env, idx * 4, t_code, f_code)
+        _PACK_F4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+        _pack_segment_record(
+            s, idx, lay_z, lh_fallback, sp_lo, sp_span, fl_lo, fl_span,
+            scarf_top_ids, attrs, dims, env, include_seams=True,
+        )
 
     hdr = {"layer": int(layer_num), "z": round(ld["z"], 3), "height": round(lh_fallback, 3), "count": cnt}
     hdr_bytes = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
@@ -880,7 +866,7 @@ def build_slice_region_3d_payload(
     rx0, rx1 = (float(x0), float(x1)) if x0 <= x1 else (float(x1), float(x0))
     ry0, ry1 = (float(y0), float(y1)) if y0 <= y1 else (float(y1), float(y0))
     _ov = max(0.0, min(8.0, float(overlap_mm)))
-    cap = max(10000, min(400000, int(max_segs)))
+    cap = max(1, min(400000, int(max_segs)))
 
     if ranges:
         sp_lo, sp_span, fl_lo, fl_span, default_lh = ranges
@@ -1273,6 +1259,7 @@ def build_slice_region_3d_payload(
         return out_map, tot
 
     deep_cap = int(cap * 0.72)
+    any_oversized = False
     for bid, fsc, is_deep in ordered_bricks:
         if used_segs >= (deep_cap if is_deep else cap):
             break
@@ -1289,8 +1276,9 @@ def build_slice_region_3d_payload(
         if btot <= 0:
             continue
         lim = deep_cap if is_deep else cap
-        if accepted_shell and (used_segs + btot > lim):
-            # Escalate tolerance once on oversized bricks so neighboring visible chunks don't stay rough!
+        if used_segs + btot > lim:
+            # Escalate tolerance once on oversized bricks (including the very first brick!) so
+            # we never partially clip a brick while masking it out of the base stack.
             if tol < 0.075:
                 tol = 0.075
                 sm, scnt = _extract_brick_segs(shell_bricks[bid], li0, li1, tol)
@@ -1301,6 +1289,7 @@ def build_slice_region_3d_payload(
                     im, icnt = {}, 0
                 btot = scnt + icnt
             if btot <= 0 or (used_segs + btot > lim):
+                any_oversized = True
                 continue
         accepted_shell += 1
         if icnt > 0:
@@ -1329,61 +1318,29 @@ def build_slice_region_3d_payload(
             per_layer.append((li_k, layers_dict[layer_nums[li_k]], segs_k))
 
     cnt = min(used_segs, cap)
-    truncated = False
+    truncated = (used_segs > cap) or (accepted_shell == 0 and any_oversized)
     patch_tol = max_tol_used
     coords = bytearray(cnt * 16)
     attrs = bytearray(cnt * 4)
     dims = bytearray(cnt * 4)
     env = bytearray(cnt * 4)
     lay_idx = bytearray(cnt * 2)
-    pack_f4 = struct.Struct("<ffff").pack_into
-    pack_u2u2 = struct.Struct("<HH").pack_into
-    pack_u2 = struct.Struct("<H").pack_into
 
     idx = 0
     scarf_tops_by_li = grid.get("scarf_top_ids") or {}
     for li, ld, segs in per_layer:
         lh_fallback = ld["height"] if (ld["height"] and ld["height"] >= 0.06) else default_lh
+        lay_z = ld["z"]
         layer_scarf_tops = scarf_tops_by_li.get(li) or ()
         for s in segs:
             if idx >= cnt:
                 break
-            pack_f4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
-            fi = FEAT_INDEX.get(s[SEG_FEAT], 255)
-            fil = max(0, min(255, int(s[SEG_FIL])))
-            sp_u8 = max(0, min(255, int(round(((s[SEG_SPEED] - sp_lo) / sp_span) * 255.0))))
-            fl_u8 = max(0, min(255, int(round(((s[SEG_FLOW] - fl_lo) / fl_span) * 255.0))))
-            aoff = idx * 4
-            attrs[aoff] = fi
-            attrs[aoff + 1] = fil
-            attrs[aoff + 2] = sp_u8
-            attrs[aoff + 3] = fl_u8
-            w_mm = s[SEG_W] or 0.42
-            is_scarf = abs(s[SEG_DZ]) > 1e-4
-            is_scarf_top = (not is_scarf) and (id(s) in layer_scarf_tops)
-            w_code = max(1, min(16383, int(round(w_mm * 100.0))))
-            if is_scarf:
-                w_code |= 0x8000
-            elif is_scarf_top:
-                w_code |= 0x4000
-            denom = w_mm * s[SEG_SPEED]
-            h_min = 0.015 if (is_scarf or s[SEG_FEAT] == "Outer wall") else 0.06
-            if denom > 1e-4 and s[SEG_FLOW] > 1e-4:
-                phys_h = max(h_min, min(0.80, s[SEG_FLOW] / denom / 0.90))
-            else:
-                phys_h = max(0.06, min(0.80, lh_fallback))
-            h_u8 = max(1, min(255, int(round(phys_h * 200.0))))
-            zoff_u8 = 0
-            if not is_scarf and len(s) > SEG_ZTOP:
-                z_diff = ld["z"] - s[SEG_ZTOP]
-                if z_diff > 0.004:
-                    zoff_u8 = min(255, int(round(z_diff * 200.0)))
-            h_code = h_u8 | (zoff_u8 << 8)
-            pack_u2u2(dims, idx * 4, w_code, h_code)
-            t_code = max(0, min(65535, int(round(s[SEG_TEMP] * 10.0))))
-            f_code = max(0, min(1000, int(round(s[SEG_FAN] * 10.0))))
-            pack_u2u2(env, idx * 4, t_code, f_code)
-            pack_u2(lay_idx, idx * 2, li)
+            _PACK_F4(coords, idx * 16, s[SEG_X0], s[SEG_Y0], s[SEG_X1], s[SEG_Y1])
+            _pack_segment_record(
+                s, idx, lay_z, lh_fallback, sp_lo, sp_span, fl_lo, fl_span,
+                layer_scarf_tops, attrs, dims, env, include_seams=True,
+            )
+            _PACK_U2(lay_idx, idx * 2, li)
             idx += 1
         if idx >= cnt:
             break

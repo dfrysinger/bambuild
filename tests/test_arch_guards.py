@@ -2839,6 +2839,56 @@ class ArchGuardsTest(unittest.TestCase):
             f"workspace/camera_pool.py must not import printers or server: {bad_cam_imports}",
         )
 
+    # ==================== GUARD 31: SLICE SHADER BIAS, SCARF CAP & CACHE KEY SSOT ====================
+
+    def test_guard31_slice_shader_bias_and_cache_ssot(self):
+        bead_geo_path = os.path.join(WEB_DIR, "three", "bead_geometry.js")
+        slice_eng_path = os.path.join(WEB_DIR, "three", "slice_engine.js")
+        with open(bead_geo_path, "r", encoding="utf-8") as fh:
+            bg_src = _strip_js_comments(fh.read())
+        with open(slice_eng_path, "r", encoding="utf-8") as fh:
+            se_src = _strip_js_comments(fh.read())
+
+        # 31a. Forbid hardcoded numeric featIdx comparisons in bead_geometry.js and hardcoded fi === 0 in slice_engine.js
+        self.assertIsNone(
+            re.search(r"\bfeatIdx\s*===\s*\d+", bg_src),
+            "workspace/web/three/bead_geometry.js must not hardcode numeric featIdx === <N> bias lookups; use buildFeatHyBiasLut(featNames)",
+        )
+        self.assertIsNone(
+            re.search(r"\bfi\s*===\s*0\b", se_src),
+            "workspace/web/three/slice_engine.js must not hardcode fi === 0 for Outer wall; use s.outerWallFeatIdx derived from hdr.feat_names",
+        )
+        self.assertIn(
+            "buildFeatHyBiasLut(",
+            se_src,
+            "workspace/web/three/slice_engine.js must build feature depth bias LUT via buildFeatHyBiasLut(hdr.feat_names)",
+        )
+
+        # 31b. Require topMat to gate partner-missing round caps on !_tWasOpen0 / !_tWasOpen1
+        self.assertIn(
+            "!_tWasOpen0",
+            se_src,
+            "topMat vertex shader must gate missing-partner round cap 0 on !_tWasOpen0 so flat open scarf segments never bulge",
+        )
+        self.assertIn(
+            "!_tWasOpen1",
+            se_src,
+            "topMat vertex shader must gate missing-partner round cap 1 on !_tWasOpen1 so flat open scarf segments never bulge",
+        )
+
+        # 31c. Require ONE shared compact-bead shader cache key across patch/int/shell materials
+        compact_keys = sorted(set(re.findall(r"compact-bead-[a-z0-9-]+", se_src)))
+        self.assertEqual(
+            len(compact_keys),
+            1,
+            f"makeCompactBeadMat must use ONE shared compact-bead-v* customProgramCacheKey across shell/interior/patch, found: {compact_keys}",
+        )
+        self.assertRegex(
+            compact_keys[0],
+            r"^compact-bead-v\d+$",
+            f"Shared compact bead cache key must follow compact-bead-v<N> (not per-variant patch/int/shell), found: {compact_keys[0]}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

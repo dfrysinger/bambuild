@@ -376,9 +376,7 @@ export function createGcodeInspector(ctx) {
   let gcodeChapters = [];
   const gcodeExpandedChapters = new Set();
   let gcodeAutoOpenedChapterId = null;
-  let gcodeActiveRowEl = null;
   let activeGcodeLineLn = null;
-  let gcodeGlossDismissed = false;
   let gcodeSelectedTokEl = null;
 
   const filInfoCache = new Map();
@@ -584,7 +582,6 @@ export function createGcodeInspector(ctx) {
     const inner = rawVirt.inner;
     inner.style.transform = `translateY(${first * rowH}px)`;
     inner.innerHTML = '';
-    gcodeActiveRowEl = null;
     gcodeSelectedTokEl = null;
 
     const frag = document.createDocumentFragment();
@@ -596,7 +593,6 @@ export function createGcodeInspector(ctx) {
       row.dataset.ln = String(item.ln);
       row.dataset.seg = String(item.seg);
       row.dataset.kind = item.kind;
-      if (isRowActive) gcodeActiveRowEl = row;
 
       const lnSpan = document.createElement('span');
       lnSpan.className = 'gc-ln';
@@ -764,7 +760,6 @@ export function createGcodeInspector(ctx) {
     }
 
     list.innerHTML = '';
-    gcodeActiveRowEl = null;
     gcodeSelectedTokEl = null;
     if (!gcodeCurrentData || !gcodeCurrentData.lines?.length) {
       gcodeChapters = [];
@@ -1063,7 +1058,7 @@ export function createGcodeInspector(ctx) {
     if (!gcodeCurrentData) await loadForActiveLayer();
     const steps = getSteppableGcodeItems();
     const layers = getLayerList();
-    if (!steps.length) return;
+    if (!steps.length) return false;
 
     let curIdx = -1;
     if (activeGcodeLineLn != null) {
@@ -1100,6 +1095,7 @@ export function createGcodeInspector(ctx) {
         toast(`Layer ${layers[getActiveLayerIdx()].layer}`, 1100);
       } else {
         toast('End of print', 1100);
+        return false;
       }
       return;
     }
@@ -1123,13 +1119,13 @@ export function createGcodeInspector(ctx) {
         toast(`Layer ${layers[getActiveLayerIdx()].layer}`, 1100);
       } else {
         toast('Start of print', 1100);
+        return false;
       }
       return;
     }
 
     const target = steps[nextIdx];
     activeGcodeLineLn = target.item.ln;
-    gcodeGlossDismissed = false;
     if (gcodeMode === 'plain' && target.ch && target.ch.type !== 'setting') {
       if (!gcodeExpandedChapters.has(target.ch.id)) {
         if (gcodeAutoOpenedChapterId && gcodeAutoOpenedChapterId !== target.ch.id) {

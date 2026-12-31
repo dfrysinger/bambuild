@@ -2393,6 +2393,11 @@ export class AssemblyView {
     return box;
   }
 
+  cancelTransientMotion() {
+    this.cancelStepAnimation?.({ snapToEnd: true });
+    this._anim = null;
+  }
+
   setView3DMode(mode) {
     const next = (mode === 'sliced' || (mode === 'overlay' && this.slice3d)) ? mode : 'model';
     this.view3dMode = next;
@@ -2418,6 +2423,7 @@ export class AssemblyView {
     // so frozen shadowMap textures from a previous plate can never bleed onto the build plate!
     this._syncGroundShadowVisibility();
     if (next === 'model') {
+      this.cancelStepAnimation?.({ snapToEnd: true });
       this.nozzleGroup.visible = false;
       if (this._transitionTrail) this._transitionTrail.visible = false;
       if (this._amsStations) this._amsStations.visible = false;

@@ -423,7 +423,10 @@ def _parse_model_settings(ms_xml):
         md = {m.get("key"): m.get("value") for m in pl.findall("metadata")}
         pid = md.get("plater_id")
         if pid:
-            pid_int = int(pid)
+            try:
+                pid_int = int(pid)
+            except ValueError:
+                continue
             seq = {k: v for k, v in md.items() if "print_sequence" in k}
             if seq:
                 out["plate_sequences"][pid_int] = seq
@@ -432,8 +435,7 @@ def _parse_model_settings(ms_xml):
                 for m in mi.findall("metadata"):
                     if m.get("key") == "object_id" and m.get("value"):
                         p_oids.add(m.get("value"))
-            if p_oids:
-                out["plate_object_ids"][pid_int] = p_oids
+            out["plate_object_ids"][pid_int] = p_oids
     return out
 
 

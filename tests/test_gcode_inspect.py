@@ -422,3 +422,113 @@ def test_view_skip_features_contract_and_index_seeded_nozzle_temp(tmp_path):
     assert len(vmap) == len(layer_payload["segs"]) == ex["seg_count"] == 3
 
 
+def test_region_3d_scarf_bits_and_truncation_safety(tmp_path):
+    """Kills M8: region payload dims preserve 0x8000/0x4000 matching pack_slice_3d, and tiny max_segs never masks clipped bricks."""
+    import struct
+    from workspace import slice_stream
+
+    # Construct a closed outer-wall loop with a Z-ramped scarf floor at the start AND a low-flow scarf top at the end
+    g = "\n".join([
+        "; HEADER_BLOCK_START",
+        "; total layer number: 2",
+        "; max_z_height: 0.40",
+        "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X50.000 Y50.000 Z0.050 F12000",
+        "G1 X55.000 Y50.000 Z0.125 E0.10 F3600",   # scarf floor 1 (abs(dz) > 0 -> 0x8000)
+        "G1 X60.000 Y50.000 Z0.200 E0.15 F3600",   # scarf floor 2 (abs(dz) > 0 -> 0x8000)
+        "G1 X60.000 Y60.000 E0.34 F3600",          # normal outer wall
+        "G1 X50.000 Y60.000 E0.34 F3600",          # normal outer wall
+        "G1 X50.000 Y50.000 E0.34 F3600",          # normal outer wall returning to scarf start
+        "G1 X55.000 Y50.000 E0.08 F3600",          # scarf top closing over scarf floor (low flow + near floor -> 0x4000)
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.40", "; LAYER_HEIGHT: 0.20",
+        _square_loop(50, 50, 10, speed_mm_min=3600),
+    ])
+    p = parser.parse(_write_3mf(tmp_path / "scarf_region.gcode.3mf", g))
+
+    blob_full, ranges, _ = slice_stream.pack_slice_3d(p, include_seams=True)
+    hlen_f = struct.unpack_from("<I", blob_full, 0)[0]
+    hdr_f = json.loads(blob_full[4:4 + hlen_f].decode("utf-8"))
+    n_f = hdr_f["seg_total"]
+    off_dims_f = 4 + hlen_f + n_f * 8 + n_f * 4
+    dims_full = [struct.unpack_from("<HH", blob_full, off_dims_f + i * 4)[0] for i in range(n_f)]
+    scarf_floor_full = sum(1 for w in dims_full if (w & 0x8000) != 0)
+    scarf_top_full = sum(1 for w in dims_full if (w & 0x4000) != 0)
+    assert scarf_floor_full >= 2, f"Expected scarf floor (0x8000) segs in pack_slice_3d, got {scarf_floor_full}"
+    assert scarf_top_full >= 1, f"Expected scarf top (0x4000) segs in pack_slice_3d, got {scarf_top_full}"
+
+    grid = slice_stream.ensure_region_grid(p)
+    blob_reg = slice_stream.build_slice_region_3d_payload(
+        p, grid, 40.0, 40.0, 70.0, 70.0, lmin=0, lmax=1, max_segs=10000, ranges=ranges,
+    )
+    hlen_r = struct.unpack_from("<I", blob_reg, 0)[0]
+    hdr_r = json.loads(blob_reg[4:4 + hlen_r].decode("utf-8"))
+    n_r = hdr_r["count"]
+    assert n_r == n_f
+    off_dims_r = 4 + hlen_r + n_r * 16 + n_r * 4
+    dims_reg = [struct.unpack_from("<HH", blob_reg, off_dims_r + i * 4)[0] for i in range(n_r)]
+    scarf_floor_reg = sum(1 for w in dims_reg if (w & 0x8000) != 0)
+    scarf_top_reg = sum(1 for w in dims_reg if (w & 0x4000) != 0)
+    assert scarf_floor_reg == scarf_floor_full, f"Region 0x8000 mismatch: {scarf_floor_reg} != {scarf_floor_full}"
+    assert scarf_top_reg == scarf_top_full, f"Region 0x4000 mismatch: {scarf_top_reg} != {scarf_top_full}"
+
+    # Tiny max_segs smaller than the dense brick must NOT mask a clipped brick with truncated=False
+    blob_tiny = slice_stream.build_slice_region_3d_payload(
+        p, grid, 40.0, 40.0, 70.0, 70.0, lmin=0, lmax=1, max_segs=2, ranges=ranges,
+    )
+    hlen_t = struct.unpack_from("<I", blob_tiny, 0)[0]
+    hdr_t = json.loads(blob_tiny[4:4 + hlen_t].decode("utf-8"))
+    n_t = hdr_t["count"]
+    lay_pad = 2 if ((n_t * 2) & 3) else 0
+    off_mask_t = 4 + hlen_t + n_t * 16 + n_t * 4 + n_t * 4 + n_t * 4 + n_t * 2 + lay_pad
+    mask_t = blob_tiny[off_mask_t:off_mask_t + 4096]
+    assert len(mask_t) == 4096
+    if n_t == 0:
+        assert hdr_t["truncated"] is True, "Oversized first brick skipped with cnt=0 must set truncated=True"
+        assert max(mask_t) == 0, "Skipped oversized brick must NEVER set mask[bid] != 0"
+    else:
+        assert hdr_t["truncated"] is False
+        # Every masked brick must have been fully included without partial clipping
+        assert n_t <= 2
+
+
+def test_scarf_noop_hardening_malformed_empty_and_per_object_none(tmp_path):
+    """Hardens SCARF_NOOP against malformed plater_id, empty plate_object_ids, and per-object seam_slope_type='none'."""
+    gcode = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 1", "; max_z_height: 0.20", "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 31",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X50 Y50 F12000", "G1 X60 Y50 E0.5 F3600", "G1 X60 Y60 E0.5", "G1 X50 Y60 E0.5", "G1 X50 Y50 E0.5",
+        "; stop printing object, unique label id: 31",
+    ])
+    # 1. Malformed plater_id + empty plate 2 + plate 3 with object 31 explicitly overriding seam_slope_type="none"
+    ms = (
+        '<config>'
+        '<object id="31"><metadata key="name" value="NoScarfObj"/><metadata key="seam_slope_type" value="none"/></object>'
+        '<plate><metadata key="plater_id" value="not_an_int"/></plate>'
+        '<plate><metadata key="plater_id" value="2"/></plate>'
+        '<plate><metadata key="plater_id" value="3"/><model_instance><metadata key="object_id" value="31"/></model_instance></plate>'
+        '</config>'
+    )
+    cfg = {"seam_slope_type": "contour"}
+    p3 = parser.parse(_write_3mf(tmp_path / "obj_none.gcode.3mf", gcode, cfg=cfg, model_settings=ms, plate=3), plate=3)
+    assert 2 in p3["model_settings"]["plate_object_ids"]
+    assert p3["model_settings"]["plate_object_ids"][2] == set()
+    rep3 = lint.lint(p3)
+    assert "SCARF_NOOP" not in rep3["summary"]["by_category"], (
+        "Explicit per-object seam_slope_type='none' on plate must suppress SCARF_NOOP even when global is 'contour'"
+    )
+
+    # 2. Empty plate (plate 2 has no model_instance -> plate_object_ids[2] == set()) must NOT trigger SCARF_NOOP
+    p2 = parser.parse(_write_3mf(tmp_path / "empty_plate.gcode.3mf", gcode, cfg=cfg, model_settings=ms, plate=2), plate=2)
+    rep2 = lint.lint(p2)
+    assert "SCARF_NOOP" not in rep2["summary"]["by_category"], (
+        "Empty plate with explicit empty plate_object_ids[2] must not fall back to global SCARF_NOOP"
+    )
+
+
+

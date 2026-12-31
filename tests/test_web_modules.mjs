@@ -49,6 +49,8 @@ import {
   computeNozzlePanDurationMs,
   samplePolylineProgress,
   evalRoundMiterLocal,
+  evalTopCapFlags,
+  buildFeatHyBiasLut,
   makeBeadGeometry,
   makeLeanBeadGeometry,
   _MITER_OPEN_FLAT_I8,
@@ -88,6 +90,7 @@ import {
   printerAssetForModel,
   checkScaleZLimit,
 } from '../workspace/web/shared/printer_ui_helpers.js';
+import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
 
 // 1. shared/utils.js — escaping & sanitization
 {
@@ -3172,7 +3175,283 @@ import {
   const regFnIdx = ssPySrc.indexOf('def build_slice_region_3d_payload(');
   assert.ok(regFnIdx > 0);
   const regFnSrc = ssPySrc.slice(regFnIdx);
-  assert.ok(regFnSrc.includes('0x4000') && regFnSrc.includes('scarf_top_ids'), 'build_slice_region_3d_payload must preserve scarf_top_ids (0x4000) so close-up lower layers keep scarf colors');
+  assert.ok(
+    ssPySrc.includes('def _pack_segment_record(')
+    && ssPySrc.includes('0x4000')
+    && regFnSrc.includes('_pack_segment_record(')
+    && regFnSrc.includes('scarf_top_ids'),
+    'build_slice_region_3d_payload must delegate to unified _pack_segment_record with scarf_top_ids (0x4000)'
+  );
+
+  // 31g. Kills M6: evalTopCapFlags truth table + GLSL !wasOpen / brick-mask roundCap clearing guards
+  {
+    // Open flat scarf segment while partially animating MUST stay flat-capped (roundCap === false!)
+    const scarfOpen = evalTopCapFlags({
+      aMiter0: _MITER_OPEN_FLAT_I8,
+      aMiter1: _MITER_OPEN_FLAT_I8,
+      partner0: -1,
+      partner1: -1,
+      segLimit: 50,
+      activeSegIdx: 12,
+      activeSegFrac: 0.4,
+      isPartial: true,
+    });
+    assert.equal(scarfOpen.open0, true);
+    assert.equal(scarfOpen.open1, true);
+    assert.equal(scarfOpen.roundCap0, false, 'Open flat scarf start must NOT bulge into round cap during step animation');
+    assert.equal(scarfOpen.roundCap1, false, 'Open flat scarf end must NOT bulge into round cap during step animation');
+
+    // Open round nozzle stop preserves roundCap === true
+    const openStop = evalTopCapFlags({
+      aMiter0: _MITER_OPEN_I8,
+      aMiter1: _MITER_OPEN_I8,
+      partner0: -1,
+      partner1: -1,
+      segLimit: 50,
+      isPartial: false,
+    });
+    assert.equal(openStop.open0, true);
+    assert.equal(openStop.roundCap0, true);
+    assert.equal(openStop.open1, true);
+    assert.equal(openStop.roundCap1, true);
+
+    // Growing partner opens mitered joint into roundCap when not flat, flat when partner encoded flat (< -1.5)
+    const growingRound = evalTopCapFlags({
+      aMiter0: 62,
+      aMiter1: -62,
+      partner0: 5,
+      partner1: 7,
+      segLimit: 20,
+      activeSegIdx: 5,
+      activeSegFrac: 0.5,
+      isPartial: false,
+    });
+    assert.equal(growingRound.open0, true);
+    assert.equal(growingRound.roundCap0, true);
+    assert.equal(growingRound.open1, false);
+    assert.equal(growingRound.roundCap1, false);
+
+    const growingFlat = evalTopCapFlags({
+      aMiter0: 62,
+      aMiter1: -62,
+      partner0: -(5 + 2),
+      partner1: 7,
+      segLimit: 20,
+      activeSegIdx: 5,
+      activeSegFrac: 0.5,
+      isPartial: false,
+    });
+    assert.equal(growingFlat.open0, true);
+    assert.equal(growingFlat.roundCap0, false, 'Flat-encoded scarf partner must stay flat-capped while growing');
+
+    // Unprinted partner (partner >= segLimit) opens joint with roundCap
+    const unprinted = evalTopCapFlags({
+      aMiter0: 62,
+      aMiter1: -62,
+      partner0: 4,
+      partner1: 12,
+      segLimit: 10,
+      activeSegIdx: -1,
+      activeSegFrac: 1.0,
+      isPartial: false,
+    });
+    assert.equal(unprinted.open0, false);
+    assert.equal(unprinted.roundCap0, false);
+    assert.equal(unprinted.open1, true);
+    assert.equal(unprinted.roundCap1, true);
+
+    // Completed miter joint stays welded (open === false, roundCap === false)
+    const welded = evalTopCapFlags({
+      aMiter0: 62,
+      aMiter1: -62,
+      partner0: 4,
+      partner1: 6,
+      segLimit: 20,
+      activeSegIdx: -1,
+      activeSegFrac: 1.0,
+      isPartial: false,
+    });
+    assert.equal(welded.open0, false);
+    assert.equal(welded.open1, false);
+    assert.equal(welded.roundCap0, false);
+    assert.equal(welded.roundCap1, false);
+
+    // Static GLSL mirror guards in slice_engine.js
+    assert.ok(seSrc.includes('!_tWasOpen0') && seSrc.includes('!_tWasOpen1'), 'topMat must gate missing-partner round caps on !_tWasOpen0 / !_tWasOpen1');
+    const clipIdx = seSrc.indexOf('bool _bamApplyBrickMaskClip(');
+    assert.ok(clipIdx > 0);
+    const clipBlock = seSrc.slice(clipIdx, clipIdx + 1200);
+    assert.ok(
+      clipBlock.includes('inout bool roundCap0, inout bool roundCap1')
+      && clipBlock.includes('roundCap0 = false')
+      && clipBlock.includes('roundCap1 = false'),
+      '_bamApplyBrickMaskClip must clear roundCap0/roundCap1 on bisected brick ends'
+    );
+  }
+
+  // 31h. Name-based feature depth-bias SSOT + static forbidden hardcoded-index guards
+  {
+    const featNames = [
+      'Outer wall',
+      'Inner wall',
+      'Overhang wall',
+      'Bridge',
+      'Internal Bridge',
+      'Top surface',
+      'Bottom surface',
+      'Floating vertical shell',
+      'Internal solid infill',
+      'Sparse infill',
+      'Gap infill',
+      'Support',
+    ];
+    const lut = buildFeatHyBiasLut(featNames);
+    const idxOf = (nm) => featNames.indexOf(nm);
+    assert.ok(lut[idxOf('Outer wall')] > lut[idxOf('Inner wall')], 'Outer wall must outrank Inner wall');
+    assert.ok(lut[idxOf('Inner wall')] > lut[idxOf('Top surface')], 'Inner wall must outrank Top surface');
+    assert.ok(
+      lut[idxOf('Internal solid infill')] > lut[idxOf('Sparse infill')],
+      'Internal solid infill must strictly outrank Sparse infill'
+    );
+    assert.ok(
+      lut[idxOf('Floating vertical shell')] > lut[idxOf('Sparse infill')],
+      'Floating vertical shell must strictly outrank Sparse infill'
+    );
+    assert.equal(lut[idxOf('Gap infill')], lut[idxOf('Top surface')]);
+    // Reordered feature table still maps strictly by name, never by index!
+    const shuffled = ['Sparse infill', 'Internal solid infill', 'Outer wall', 'Floating vertical shell'];
+    const sLut = buildFeatHyBiasLut(shuffled);
+    assert.equal(sLut[2], 0.0, 'Outer wall must map to 0.0 regardless of index');
+    assert.ok(sLut[1] > sLut[0], 'Internal solid infill must outrank Sparse infill at any index');
+    assert.ok(sLut[3] > sLut[0], 'Floating vertical shell must outrank Sparse infill at any index');
+
+    assert.ok(!/featIdx\s*===\s*\d+/.test(bgSrc), 'bead_geometry.js must not hardcode numeric featIdx comparisons');
+    assert.ok(!/\bfi\s*===\s*0\b/.test(seSrc), 'slice_engine.js must not hardcode fi === 0 for Outer wall');
+  }
+
+  // 31i. Kills M7: bindHoldRepeat async generation guard, false termination, disabled & visibilitychange stop
+  {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const fakeWin = new EventTarget();
+    const fakeDoc = new EventTarget();
+    fakeDoc.hidden = false;
+    globalThis.window = fakeWin;
+    globalThis.document = fakeDoc;
+
+    const makeFakeBtn = () => {
+      const btn = new EventTarget();
+      btn.disabled = false;
+      btn.isConnected = true;
+      btn.offsetParent = {};
+      btn.classList = {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        has(c) { return this._set.has(c); },
+      };
+      btn.setPointerCapture = () => {};
+      btn.releasePointerCapture = () => {};
+      return btn;
+    };
+    const mkPtrEvt = (type, pointerId = 1) => {
+      const e = new Event(type);
+      e.button = 0;
+      e.pointerId = pointerId;
+      e.preventDefault = () => {};
+      return e;
+    };
+
+    try {
+      // (a) stepFn returning false terminates immediately (no subsequent timer ticks)
+      {
+        const btn = makeFakeBtn();
+        let calls = 0;
+        const teardown = bindHoldRepeat(btn, () => {
+          calls += 1;
+          return false;
+        }, { initialDelay: 35, interval: 35 });
+        btn.dispatchEvent(mkPtrEvt('pointerdown', 1));
+        await new Promise((r) => setTimeout(r, 110));
+        assert.equal(calls, 1, 'bindHoldRepeat must stop immediately when stepFn returns false');
+        assert.equal(btn.classList.has('holding'), false);
+        teardown();
+      }
+
+      // (b) rapid release + re-press across in-flight async stepFn NEVER spawns two concurrent timer chains
+      {
+        const btn = makeFakeBtn();
+        let resolveHold1 = null;
+        let hold1Calls = 0;
+        const tickTimestamps = [];
+        let mode = 'hold1';
+        const teardown = bindHoldRepeat(btn, async () => {
+          if (mode === 'hold1') {
+            hold1Calls += 1;
+            await new Promise((r) => { resolveHold1 = r; });
+            return true;
+          }
+          tickTimestamps.push(performance.now());
+          return true;
+        }, { initialDelay: 40, interval: 40 });
+
+        // Start hold 1 (in-flight async promise), release, immediately start hold 2
+        btn.dispatchEvent(mkPtrEvt('pointerdown', 10));
+        assert.equal(hold1Calls, 1);
+        btn.dispatchEvent(mkPtrEvt('pointerup', 10));
+        mode = 'hold2';
+        btn.dispatchEvent(mkPtrEvt('pointerdown', 11));
+        // Now resolve stale hold 1 promise while hold 2 is active!
+        resolveHold1();
+        await new Promise((r) => setTimeout(r, 155));
+        btn.dispatchEvent(mkPtrEvt('pointerup', 11));
+        const countAfterRelease = tickTimestamps.length;
+        await new Promise((r) => setTimeout(r, 90));
+        assert.equal(tickTimestamps.length, countAfterRelease, 'No stale timer chain may continue after pointerup');
+        // With 40ms interval over 155ms: tick 0 + at most 4 ticks (~3-4); two overlapping chains would produce 6-8+
+        assert.ok(countAfterRelease >= 2 && countAfterRelease <= 5, `Expected single timer chain (2..5 ticks), got ${countAfterRelease}`);
+        teardown();
+      }
+
+      // (c) el.disabled = true stops active hold cleanly
+      {
+        const btn = makeFakeBtn();
+        let calls = 0;
+        const teardown = bindHoldRepeat(btn, () => {
+          calls += 1;
+          if (calls === 2) btn.disabled = true;
+          return true;
+        }, { initialDelay: 35, interval: 35 });
+        btn.dispatchEvent(mkPtrEvt('pointerdown', 20));
+        await new Promise((r) => setTimeout(r, 140));
+        assert.equal(calls, 2, 'bindHoldRepeat must stop immediately once button becomes disabled');
+        assert.equal(btn.classList.has('holding'), false);
+        teardown();
+      }
+
+      // (d) document.hidden = true + visibilitychange stops active hold cleanly
+      {
+        const btn = makeFakeBtn();
+        let calls = 0;
+        const teardown = bindHoldRepeat(btn, () => {
+          calls += 1;
+          return true;
+        }, { initialDelay: 35, interval: 35 });
+        btn.dispatchEvent(mkPtrEvt('pointerdown', 30));
+        await new Promise((r) => setTimeout(r, 55));
+        fakeDoc.hidden = true;
+        fakeDoc.dispatchEvent(new Event('visibilitychange'));
+        const frozenCalls = calls;
+        await new Promise((r) => setTimeout(r, 110));
+        assert.equal(calls, frozenCalls, 'visibilitychange with document.hidden=true must stop active hold');
+        assert.equal(btn.classList.has('holding'), false);
+        teardown();
+      }
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
+      if (prevDocument === undefined) delete globalThis.document; else globalThis.document = prevDocument;
+    }
+  }
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

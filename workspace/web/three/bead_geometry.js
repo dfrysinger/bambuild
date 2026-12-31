@@ -384,13 +384,71 @@ function _packMiterI8(a) {
   return a < 0 ? -clamped : clamped;
 }
 // Visual-priority height bias (5-micron Int16 steps matching hy*200 packing) so coplanar overlapping
-// Outer Wall > Inner/Overhang Wall > Top/Bottom Surface/Bridge/Gap > Infill cleanly win depth tests
-// with zero Z-fighting on BOTH top crowns and first-layer undersides!
-export function _featHyBias(featIdx) {
-  if (featIdx === 0) return 0.0;
-  if (featIdx === 1 || featIdx === 2) return -0.005;
-  if (featIdx === 3 || featIdx === 4 || featIdx === 5 || featIdx === 6 || featIdx === 9 || featIdx === 10) return -0.010;
-  return -0.015;
+// Outer Wall > Inner/Overhang Wall > Top/Bottom Surface/Bridge/Gap/Solid/Shell > Sparse/Support
+// cleanly win depth tests with zero Z-fighting on BOTH top crowns and first-layer undersides!
+export const _FEAT_HY_BIAS_DEFAULT = -0.015;
+
+export function buildFeatHyBiasLut(featNames) {
+  const names = Array.isArray(featNames) ? featNames : [];
+  const lut = new Float64Array(Math.max(256, names.length));
+  lut.fill(_FEAT_HY_BIAS_DEFAULT);
+  for (let i = 0; i < names.length; i++) {
+    const key = String(names[i] || '').trim().toLowerCase();
+    if (key === 'outer wall') {
+      lut[i] = 0.0;
+    } else if (key.includes('wall')) {
+      lut[i] = -0.005;
+    } else if (
+      key.includes('surface')
+      || key.includes('bridge')
+      || key.includes('gap')
+      || key.includes('solid')
+      || key.includes('shell')
+      || key.includes('ironing')
+    ) {
+      lut[i] = -0.010;
+    }
+  }
+  return lut;
+}
+
+/**
+ * Pure JS reference evaluator mirroring `topMat`'s exact cap-flag truth table in slice_engine.js.
+ * Accepts raw Int8 miter codes (`aMiter0`/`aMiter1` in [-128..127], where 126 = flat open,
+ * 127 = round open) and partner indices (`< -1.5` encodes flat-cap partner `-(partnerIdx + 2)`).
+ * Gating partner-missing round caps on `!wasOpen` ensures open-ended flat scarf segments never
+ * bulge into rounded caps while partially animating.
+ */
+export function evalTopCapFlags({
+  aMiter0 = 0,
+  aMiter1 = 0,
+  partner0 = -1,
+  partner1 = -1,
+  segLimit = 1e9,
+  activeSegIdx = -1,
+  activeSegFrac = 1.0,
+  isPartial = false,
+} = {}) {
+  const openThresh = (_MITER_OPEN_FLAT_I8 - 1) / 127;
+  const roundCapThresh = (_MITER_OPEN_I8 - 0.5) / 127;
+  const mNorm0 = aMiter0 / 127;
+  const mNorm1 = aMiter1 / 127;
+  const hasActiveAnim = activeSegIdx >= 0 && activeSegFrac < 0.999;
+  const flatP0 = partner0 < -1.5;
+  const flatP1 = partner1 < -1.5;
+  const p0 = flatP0 ? (-partner0 - 2) : partner0;
+  const p1 = flatP1 ? (-partner1 - 2) : partner1;
+  const partnerGrowing0 = hasActiveAnim && Math.abs(p0 - activeSegIdx) < 0.5;
+  const partnerGrowing1 = hasActiveAnim && Math.abs(p1 - activeSegIdx) < 0.5;
+  const missing0 = (p0 >= segLimit) || Boolean(isPartial) || partnerGrowing0;
+  const missing1 = (p1 >= segLimit) || Boolean(isPartial) || partnerGrowing1;
+  const wasOpen0 = mNorm0 > openThresh;
+  const wasOpen1 = mNorm1 > openThresh;
+  const open0 = wasOpen0 || missing0;
+  const open1 = wasOpen1 || missing1;
+  const roundCap0 = (mNorm0 > roundCapThresh) || (!wasOpen0 && missing0 && !flatP0);
+  const roundCap1 = (mNorm1 > roundCapThresh) || (!wasOpen1 && missing1 && !flatP1);
+  return { open0, open1, roundCap0, roundCap1, wasOpen0, wasOpen1, missing0, missing1 };
 }
 
 /**
@@ -686,12 +744,9 @@ const SRGB_TO_LINEAR_U8 = (() => {
   return lut;
 })();
 
-// Compute smooth normals on curves while keeping CAD edges sharper than `creaseDeg` razor-sharp,
-// AND extract crisp feature-edge LineSegments geometry in the same pass using integer edge keys
-// (~50x faster than THREE.EdgesGeometry on large non-indexed CAD meshes, so first-click highlight is instant).
-export function buildCreaseGeometry(THREE, posArr, idxArr, creaseDeg = 35, edgeDeg = 28, triRgb = null) {
+// Compute smooth normals on curves while keeping CAD edges sharper than `creaseDeg` razor-sharp.
+export function buildCreaseGeometry(THREE, posArr, idxArr, creaseDeg = 35, _edgeDeg = 28, triRgb = null) {
   const cosThresh = Math.cos((creaseDeg * Math.PI) / 180);
-  const cosEdge = Math.cos((edgeDeg * Math.PI) / 180);
   const nTris = idxArr ? (idxArr.length / 3) : (posArr.length / 9);
   const fNormals = new Float32Array(nTris * 3);
 
@@ -711,7 +766,6 @@ export function buildCreaseGeometry(THREE, posArr, idxArr, creaseDeg = 35, edgeD
 
   const outPos = new Float32Array(nTris * 9);
   const outNorm = new Float32Array(nTris * 9);
-  let edgesGeo = null;
 
   if (idxArr) {
     // Build vertex -> incident triangle list using compact CSR arrays (fast even for 100k+ tris)
@@ -780,5 +834,5 @@ export function buildCreaseGeometry(THREE, posArr, idxArr, creaseDeg = 35, edgeD
     geo.setAttribute('color', new THREE.BufferAttribute(outCol, 3, true));
   }
   geo.computeBoundingBox();
-  return { geo, edgesGeo };
+  return { geo, edgesGeo: null };
 }

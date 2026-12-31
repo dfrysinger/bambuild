@@ -2255,6 +2255,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   $('empty-state').classList.toggle('hidden', hasContent);
 
   if (inAsm) {
+    printView.cancelTransientMotion?.();
     $('plates-bulk-bar')?.classList.add('hidden');
     $('print-host').classList.add('hidden');
     $('plate-view-switcher').classList.add('hidden');

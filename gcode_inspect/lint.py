@@ -276,14 +276,25 @@ def _check_config(parsed, expect_plate=None):
 
     # 1c. Scarf seam requested vs actually emitted in G-code (scoped strictly to objects on THIS plate)
     plate_id = parsed.get("plate")
-    plate_oids = (ms.get("plate_object_ids") or {}).get(plate_id)
-    if plate_oids is None and parsed.get("objects"):
+    plate_oids_map = ms.get("plate_object_ids") or {}
+    if plate_id in plate_oids_map:
+        plate_oids = plate_oids_map[plate_id]
+    elif parsed.get("objects"):
         plate_oids = set(parsed["objects"])
-    scarf_requested = (cfg.get("seam_slope_type") not in (None, "", "none")) or any(
-        ov.get("seam_slope_type") not in (None, "", "none")
-        for oid, ov in ms["object_overrides"].items()
-        if plate_oids is None or oid in plate_oids
-    )
+    else:
+        plate_oids = None
+    global_scarf = cfg.get("seam_slope_type")
+    obj_overrides = ms.get("object_overrides") or {}
+    if plate_oids is not None:
+        scarf_requested = any(
+            obj_overrides.get(oid, {}).get("seam_slope_type", global_scarf) not in (None, "", "none")
+            for oid in plate_oids
+        )
+    else:
+        scarf_requested = (global_scarf not in (None, "", "none")) or any(
+            ov.get("seam_slope_type") not in (None, "", "none")
+            for ov in obj_overrides.values()
+        )
     scarf_segs = sum(
         1 for ld in parsed["layers"].values() for s in ld["segs"]
         if s[SEG_FEAT] == "Outer wall" and abs(s[SEG_DZ]) > 1e-4

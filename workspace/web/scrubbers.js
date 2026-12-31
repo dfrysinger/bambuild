@@ -50,30 +50,37 @@ export function resolveScrubGear(maxSteps, trackPx, pullPx, { fineLabel = '1-Ste
 
 // Press-and-hold auto-repeat playback for slider & G-code stepper arrows (async-safe, zero overlap, iOS-clean!)
 export function bindHoldRepeat(el, stepFn, opts = {}) {
-  if (!el) return;
+  if (!el) return () => {};
   const initialDelay = opts.initialDelay ?? 300;
   const getInterval = typeof opts.interval === 'function' ? opts.interval : () => (opts.interval ?? 110);
   let active = false;
+  let holdGen = 0;
   let pointerId = null;
   let timer = null;
   let holdStart = 0;
   let tickCount = 0;
   let suppressClickUntil = 0;
 
+  const isButtonUnavailable = () => Boolean(el.disabled || !el.isConnected || el.offsetParent === null);
+
   const stop = () => {
+    holdGen += 1;
     if (!active) return;
     active = false;
     clearTimeout(timer);
     timer = null;
-    el.classList.remove('holding');
+    el.classList?.remove?.('holding');
     if (pointerId != null) {
-      try { el.releasePointerCapture(pointerId); } catch (_) {}
+      try { el.releasePointerCapture?.(pointerId); } catch (_) {}
       pointerId = null;
     }
   };
 
-  const runTick = async () => {
-    if (!active) return;
+  const runTick = async (myGen) => {
+    if (!active || myGen !== holdGen || isButtonUnavailable()) {
+      if (myGen === holdGen) stop();
+      return;
+    }
     tickCount += 1;
     const elapsedMs = performance.now() - holdStart;
     let cont = true;
@@ -83,59 +90,93 @@ export function bindHoldRepeat(el, stepFn, opts = {}) {
     } catch (_) {
       cont = false;
     }
-    if (!active || !cont) {
+    if (myGen !== holdGen) return;
+    if (!active || !cont || isButtonUnavailable()) {
       stop();
       return;
     }
     const waitMs = Math.max(32, getInterval(elapsedMs, tickCount));
-    timer = setTimeout(runTick, waitMs);
+    timer = setTimeout(() => runTick(myGen), waitMs);
   };
 
-  el.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || el.disabled) return;
-    e.preventDefault();
+  const onPointerDown = (e) => {
+    if (e.button !== 0 || isButtonUnavailable()) return;
+    e.preventDefault?.();
     stop();
     active = true;
+    holdGen += 1;
+    const myGen = holdGen;
     pointerId = e.pointerId;
     holdStart = performance.now();
     tickCount = 0;
     suppressClickUntil = holdStart + 800;
-    el.classList.add('holding');
-    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    el.classList?.add?.('holding');
+    try { el.setPointerCapture?.(e.pointerId); } catch (_) {}
     Promise.resolve(stepFn({ tick: 0, elapsedMs: 0 })).then((res) => {
-      if (!active || res === false) { stop(); return; }
+      if (myGen !== holdGen) return;
+      if (!active || res === false || isButtonUnavailable()) {
+        stop();
+        return;
+      }
       const firstWait = Math.max(initialDelay, getInterval(0, 0));
-      timer = setTimeout(runTick, firstWait);
-    }).catch(() => stop());
-  });
+      timer = setTimeout(() => runTick(myGen), firstWait);
+    }).catch(() => {
+      if (myGen === holdGen) stop();
+    });
+  };
 
-  el.addEventListener('pointermove', (e) => {
+  const onPointerMove = (e) => {
     if (!active || e.pointerId !== pointerId) return;
+    if (typeof el.getBoundingClientRect !== 'function') return;
     const r = el.getBoundingClientRect();
     const pad = 56;
     if (e.clientX < r.left - pad || e.clientX > r.right + pad || e.clientY < r.top - pad || e.clientY > r.bottom + pad) {
       stop();
     }
-  });
+  };
 
-  el.addEventListener('pointerup', (e) => {
+  const onPointerUp = (e) => {
     if (e.pointerId === pointerId) {
       suppressClickUntil = performance.now() + 450;
       stop();
     }
-  });
-  el.addEventListener('pointercancel', (e) => { if (e.pointerId === pointerId) stop(); });
-  el.addEventListener('lostpointercapture', (e) => { if (e.pointerId === pointerId) stop(); });
-  window.addEventListener('blur', stop);
+  };
+  const onPointerCancel = (e) => { if (e.pointerId === pointerId) stop(); };
+  const onLostPointerCapture = (e) => { if (e.pointerId === pointerId) stop(); };
+  const onVis = () => {
+    if (typeof document !== 'undefined' && document.hidden) stop();
+  };
 
   // Preserve keyboard Enter/Space accessibility while suppressing duplicate pointer clicks
-  el.addEventListener('click', (e) => {
+  const onClick = (e) => {
     if (performance.now() < suppressClickUntil) {
-      e.preventDefault();
+      e.preventDefault?.();
       return;
     }
+    if (isButtonUnavailable()) return;
     stepFn({ tick: 0, elapsedMs: 0 });
-  });
+  };
+
+  el.addEventListener('pointerdown', onPointerDown);
+  el.addEventListener('pointermove', onPointerMove);
+  el.addEventListener('pointerup', onPointerUp);
+  el.addEventListener('pointercancel', onPointerCancel);
+  el.addEventListener('lostpointercapture', onLostPointerCapture);
+  el.addEventListener('click', onClick);
+  if (typeof window !== 'undefined') window.addEventListener('blur', stop);
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+
+  return () => {
+    stop();
+    el.removeEventListener('pointerdown', onPointerDown);
+    el.removeEventListener('pointermove', onPointerMove);
+    el.removeEventListener('pointerup', onPointerUp);
+    el.removeEventListener('pointercancel', onPointerCancel);
+    el.removeEventListener('lostpointercapture', onLostPointerCapture);
+    el.removeEventListener('click', onClick);
+    if (typeof window !== 'undefined') window.removeEventListener('blur', stop);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+  };
 }
 
 export function createScrubbers(ctx) {
@@ -569,7 +610,7 @@ export function createScrubbers(ctx) {
     renderProgTrack();
 
     if (printView.slice3d) {
-      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg, { avoidClipping: opts.avoidClipping !== false });
+      printView.setSlice3DLayerIndex(activeLayerIdx, activeLayerProg);
       if (printView.slice3d.hdr?.simplified) {
         scheduleRawActiveLayerFetch(lay, Boolean(opts.immediateRaw || isGcodeOpen()));
         scheduleRegionPatchFetch(220);
@@ -772,7 +813,7 @@ export function createScrubbers(ctx) {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
       const dir = (e.deltaY > 0 || e.deltaX > 0) ? -1 : 1;
-      setLayerProgression(activeLayerProg + dir * step, { trackNozzle: 'soft' });
+      setLayerProgression(activeLayerProg + dir * step, { trackNozzle: true });
     }, { passive: false });
 
     const stepTimelineByHold = (dir) => {
@@ -780,7 +821,7 @@ export function createScrubbers(ctx) {
       if (dir < 0 && activeLayerProg <= 0) { flashProgTooltip(); return false; }
       if (dir > 0 && activeLayerProg >= activeLayerSegMax) { flashProgTooltip(); return false; }
       const next = Math.max(0, Math.min(activeLayerSegMax, activeLayerProg + dir));
-      setLayerProgression(next, { trackNozzle: 'soft', animateStep: true });
+      setLayerProgression(next, { trackNozzle: true, animateStep: true });
       flashProgTooltip();
       return dir < 0 ? next > 0 : next < activeLayerSegMax;
     };
@@ -791,13 +832,17 @@ export function createScrubbers(ctx) {
 
   let lastArrowHoldStepTs = 0;
   function stepByArrow(dir, { isRepeat = false, isShift = false } = {}) {
+    if (activeLayerSegMax <= 0) return false;
+    if ((dir < 0 && activeLayerProg <= 0) || (dir > 0 && activeLayerProg >= activeLayerSegMax)) {
+      return false;
+    }
     const stride = isShift ? 10 : 1;
     const now = performance.now();
     if (isRepeat && stride === 1) {
       if (printView.isStepAnimating?.() || (now - lastArrowHoldStepTs < HOLD_STEP_INTERVAL_MS)) return false;
     }
     lastArrowHoldStepTs = now;
-    setLayerProgression(activeLayerProg + dir * stride, { trackNozzle: 'soft', animateStep: stride === 1 });
+    setLayerProgression(activeLayerProg + dir * stride, { trackNozzle: true, animateStep: stride === 1 });
     return true;
   }
 
