@@ -688,15 +688,23 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     if isinstance(ctc_info, dict) and (has_chamber_heater or has_chamber_sensor):
         raw_ctc_temp = ctc_info.get("temp")
         raw_ctc_tgt = ctc_info.get("target")
-        if raw_ctc_tgt is not None:
+        packed_ctc_iv = None
+        if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool) and raw_ctc_temp > 0xFFFF:
+            packed_ctc_iv = raw_ctc_temp
+        elif raw_ctc_temp is not None and not isinstance(raw_ctc_temp, bool):
+            fv_ctc = _opt_float(raw_ctc_temp)
+            if fv_ctc is not None and fv_ctc > 65535:
+                packed_ctc_iv = int(fv_ctc)
+        if packed_ctc_iv is not None:
+            if has_chamber_sensor and chamber_temp is None:
+                chamber_temp = float(packed_ctc_iv & 0xFFFF)
+            if has_chamber_heater:
+                chamber_target = float((packed_ctc_iv >> 16) & 0xFFFF)
+        elif raw_ctc_tgt is not None:
             if has_chamber_heater:
                 chamber_target = _opt_float(raw_ctc_tgt)
             if has_chamber_sensor and chamber_temp is None and raw_ctc_temp is not None:
-                iv = _opt_int(raw_ctc_temp)
-                if iv is not None and iv > 0xFFFF:
-                    chamber_temp = float(iv & 0xFFFF)
-                else:
-                    chamber_temp = _opt_float(raw_ctc_temp)
+                chamber_temp = _opt_float(raw_ctc_temp)
         elif raw_ctc_temp is not None:
             if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool):
                 if has_chamber_sensor and chamber_temp is None:
@@ -705,13 +713,7 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
                     chamber_target = float((raw_ctc_temp >> 16) & 0xFFFF)
             else:
                 fv = _opt_float(raw_ctc_temp)
-                if fv is not None and fv > 65535:
-                    iv = int(fv)
-                    if has_chamber_sensor and chamber_temp is None:
-                        chamber_temp = float(iv & 0xFFFF)
-                    if has_chamber_heater:
-                        chamber_target = float((iv >> 16) & 0xFFFF)
-                elif has_chamber_sensor and chamber_temp is None:
+                if has_chamber_sensor and chamber_temp is None:
                     chamber_temp = fv
 
     ams_status_raw = _opt_int(p.get("ams_status"))
@@ -1420,6 +1422,15 @@ class BambuCloudMqttHub:
                     if rem <= 0:
                         break
                     self._status_cv.wait(timeout=rem)
+                # If a streaming push_status arrived before an explicit command ack, give a
+                # brief bounded grace window so a matching FAILED rejection is not dropped.
+                if self._connected and waiter is not None and not waiter[0].is_set():
+                    ack_grace_deadline = min(deadline, time.monotonic() + 0.25)
+                    while self._connected and not waiter[0].is_set():
+                        rem = ack_grace_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._status_cv.wait(timeout=rem)
         if waiter is not None:
             with self._lock:
                 self._remove_waiter_locked(waiter_key, waiter)

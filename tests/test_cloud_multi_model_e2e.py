@@ -871,6 +871,62 @@ class TestLayer3ProfilesAndOrchestratorDryRun(unittest.TestCase):
                     finally:
                         pm.close()
 
+    def test_publish_command_catches_failed_ack_after_unrelated_push_status(self):
+        """An unrelated streaming push_status before a FAILED ack must still raise CloudPrinterError."""
+        hub = bambu_cloud.BambuCloudMqttHub()
+        hub.start = lambda: None  # Unit test: do not spawn background network thread
+        serial = "01P00A000000777"
+        hub.set_devices({serial: {"model": "H2D", "online": True}})
+
+        class _FakeSock:
+            def sendall(self, data):
+                pass
+
+        with hub._lock:
+            hub._connected = True
+            hub._sock = _FakeSock()
+            if serial in hub._device_ready:
+                hub._device_ready[serial].set()
+
+        def _deliver():
+            time.sleep(0.02)
+            # First deliver an unrelated telemetry push_status
+            hub._handle_publish(
+                f"device/{serial}/report",
+                json.dumps({"print": {"command": "push_status", "gcode_state": "RUNNING", "bed_temper": 60}}).encode(),
+            )
+            time.sleep(0.04)
+            # Then deliver the matching FAILED ack for sequence_id "77"
+            hub._handle_publish(
+                f"device/{serial}/report",
+                json.dumps({"print": {"command": "gcode_line", "sequence_id": "77", "result": "FAILED", "reason": "busy"}}).encode(),
+            )
+
+        t = threading.Thread(target=_deliver, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(bambu_cloud.CloudPrinterError) as ctx:
+                hub.publish_command(
+                    serial,
+                    {"print": {"command": "gcode_line", "sequence_id": "77", "param": "M141 S55\n"}},
+                    wait_status_s=1.0,
+                )
+            self.assertIn("busy", str(ctx.exception))
+        finally:
+            t.join(timeout=2.0)
+
+    def test_packed_ctc_temp_overrides_stale_explicit_target_key(self):
+        """Bit-packed ctc.info.temp (>0xFFFF) takes precedence over a stale merged 'target' key."""
+        packed = (60 << 16) | 45
+        st = bambu_cloud.normalize_push_status(
+            {"gcode_state": "IDLE", "device": {"ctc": {"info": {"temp": packed, "target": 30}}}},
+            model="H2D",
+            serial="09480A000000888",
+            connected=True,
+        )
+        self.assertEqual(st["temperatures"]["chamber"], 45.0)
+        self.assertEqual(st["temperatures"]["chamber_target"], 60.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
