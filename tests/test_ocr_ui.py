@@ -318,6 +318,147 @@ def _render_connect_send_modal(
     return im, (mx0, my0, mx0 + mw, my0 + mh)
 
 
+def _render_studio_send_dialog(
+    printer_name="Bambu Lab H2D",
+    job_title="part.gcode_Plate 1",
+    time_str="1h24m",
+    weight_str="42.50g",
+    slots=("A1", "B2", "HT1"),
+    nozzle_groups=None,
+    timelapse_on=False,
+    bed_level_on=True,
+    extra_checkboxes=(),
+    size=(700, 692),
+):
+    """Render a crisp synthetic Bambu Studio dark-mode 'Send print job' dialog matching real window geometry."""
+    W, H = size
+    im = Image.new("RGB", (W, H), (36, 38, 43))
+    dr = ImageDraw.Draw(im)
+
+    f_hdr = _load_font(18, script="latin")
+    f_med = _load_font(15, script="latin")
+    f_sm = _load_font(14, script="latin")
+    f_chip = _load_font(15, script="latin")
+
+    green = (51, 184, 100)
+    muted = (212, 216, 222)
+
+    # Title bar
+    dr.rectangle((0, 0, W, 44), fill=(28, 30, 34))
+    dr.text((22, 12), "Send print job", fill=(240, 242, 246), font=f_hdr)
+
+    # Plate preview thumbnail + job title / time / weight (title band: 0.12*H..0.18*H, x > 0.25*W)
+    dr.rounded_rectangle((24, 66, 196, 182), radius=6, fill=(48, 52, 58), outline=(72, 76, 84))
+    dr.text((216, int(H * 0.135)), job_title, fill=(240, 242, 246), font=f_med)
+    dr.text((216, int(H * 0.185)), f"{time_str}   {weight_str}", fill=(196, 202, 210), font=f_sm)
+
+    # Printer selector row (upper half < 0.52*H)
+    dr.text((24, 214), "Printer", fill=(224, 228, 234), font=f_med)
+    dr.rounded_rectangle((116, 202, 560, 240), radius=6, fill=(24, 26, 30), outline=(76, 80, 88))
+    dr.text((132, 212), printer_name, fill=(242, 244, 248), font=f_med)
+    dr.text((536, 212), "v", fill=(180, 184, 192), font=f_sm)
+
+    # Filament mapping strip band (0.50*H .. 0.74*H -> y in [346, 512])
+    dr.text((24, 314), "Enable AMS", fill=(224, 228, 234), font=f_med)
+    dr.rounded_rectangle((20, 342, W - 20, 502), radius=8, fill=(44, 46, 52), outline=(68, 72, 80))
+
+    if nozzle_groups:
+        # Dual-nozzle layout (e.g. H2D: "Nozzle L" group on left, "Nozzle R" group on right)
+        cur_x = 34
+        for grp_lbl, grp_slots in nozzle_groups:
+            dr.text((cur_x, 352), grp_lbl, fill=(188, 210, 235), font=f_sm)
+            for idx_s, sl in enumerate(grp_slots):
+                cx = cur_x + idx_s * 112
+                cy = 378
+                dr.rounded_rectangle((cx, cy, cx + 96, cy + 78), radius=6, fill=(56, 60, 68), outline=(92, 96, 106))
+                dr.rectangle((cx, cy, cx + 96, cy + 22), fill=(96, 104, 118))
+                dr.text((cx + 30, cy + 3), "PLA", fill=(245, 245, 245), font=f_sm)
+                dr.text((cx + 30, cy + 38), sl, fill=(242, 244, 248), font=f_chip)
+            cur_x += len(grp_slots) * 112 + 44
+    else:
+        # Single-row (<=5) or wrapped 2-row (6..9) strip for AMS Lite / 7-slot P3C / 9-slot H3C
+        per_row = 5 if len(slots) > 4 else max(1, len(slots))
+        chip_w = 104 if per_row <= 4 else 112
+        chip_h = 74 if len(slots) <= 5 else 62
+        step_x = 126 if per_row <= 4 else 124
+        for idx, sl in enumerate(slots):
+            row = idx // per_row
+            col = idx % per_row
+            cx = 36 + col * step_x
+            cy = 354 + row * (chip_h + 10)
+            dr.rounded_rectangle((cx, cy, cx + chip_w, cy + chip_h), radius=6, fill=(56, 60, 68), outline=(92, 96, 106))
+            dr.rectangle((cx, cy, cx + chip_w, cy + 20), fill=(96, 104, 118))
+            dr.text((cx + 34, cy + 2), "PLA", fill=(245, 245, 245), font=f_sm)
+            dr.text((cx + 34, cy + 30), sl, fill=(242, 244, 248), font=f_chip)
+
+    # Print Options band (0.72*H .. 0.90*H -> y in [498, 623])
+    opt_y1 = int(H * 0.755)
+    dr.text((28, opt_y1), "Timelapse", fill=(232, 236, 242), font=f_med)
+    tl_pill_x = 196
+    dr.rounded_rectangle((tl_pill_x, opt_y1 - 4, tl_pill_x + 112, opt_y1 + 24), radius=4, fill=(58, 61, 68))
+    dr.text((tl_pill_x + 12, opt_y1), "On", fill=green if timelapse_on else muted, font=f_sm)
+    dr.text((tl_pill_x + 64, opt_y1), "Off", fill=muted if timelapse_on else green, font=f_sm)
+
+    bl_lbl_x = int(W * 0.52)
+    bl_pill_x = W - 134
+    dr.text((bl_lbl_x, opt_y1), "Auto Bed Leveling", fill=(232, 236, 242), font=f_med)
+    dr.rounded_rectangle((bl_pill_x, opt_y1 - 4, bl_pill_x + 112, opt_y1 + 24), radius=4, fill=(58, 61, 68))
+    dr.text((bl_pill_x + 12, opt_y1), "On", fill=green if bed_level_on else muted, font=f_sm)
+    dr.text((bl_pill_x + 64, opt_y1), "Off", fill=muted if bed_level_on else green, font=f_sm)
+
+    # Extra model-specific option checkboxes (Row 2: e.g. Flow Dynamics Calibration, Vision Encoder, Nozzle Clumping Detection)
+    opt_y2 = int(H * 0.83)
+    checkbox_boxes = {}
+    for idx_cb, (cb_label, cb_checked) in enumerate(extra_checkboxes):
+        col = idx_cb % 2
+        row = idx_cb // 2
+        bx = 28 if col == 0 else int(W * 0.52)
+        by = opt_y2 + row * 32
+        box = (bx, by, bx + 18, by + 18)
+        if cb_checked:
+            dr.rounded_rectangle(box, radius=3, fill=green, outline=green)
+            dr.line([(bx + 4, by + 9), (bx + 8, by + 14), (bx + 14, by + 4)], fill=(250, 252, 250), width=2)
+        else:
+            dr.rounded_rectangle(box, radius=3, fill=(48, 50, 56), outline=(120, 124, 132))
+        dr.text((bx + 28, by), cb_label, fill=(232, 236, 242), font=f_sm)
+        checkbox_boxes[cb_label] = box
+
+    # Footer Cancel / Send buttons
+    fy = H - 52
+    dr.rounded_rectangle((W - 224, fy, W - 130, fy + 34), radius=6, fill=(72, 75, 82))
+    dr.text((W - 202, fy + 8), "Cancel", fill=(236, 240, 244), font=f_sm)
+    dr.rounded_rectangle((W - 116, fy, W - 24, fy + 34), radius=6, fill=green)
+    dr.text((W - 90, fy + 8), "Send", fill=(250, 252, 250), font=f_sm)
+
+    return im, checkbox_boxes
+
+
+def _render_studio_mapping_popup(rows, size=(560, 320)):
+    """Render a crisp synthetic Bambu Studio filament mapping popup and return `(im, expected_boxes)`."""
+    W, H = size
+    im = Image.new("RGB", (W, H), (44, 46, 52))
+    dr = ImageDraw.Draw(im)
+    f_hdr = _load_font(14, script="latin")
+    f_lbl = _load_font(18, script="latin")
+    f_mat = _load_font(13, script="latin")
+
+    expected = {}
+    y = 18
+    for row_title, tiles in rows:
+        dr.text((20, y), row_title, fill=(196, 202, 212), font=f_hdr)
+        y += 24
+        for idx, (slot_lbl, mat_lbl, bg_rgb, fg_rgb) in enumerate(tiles):
+            tx = 20 + idx * 104
+            ty = y
+            tw, th = 90, 56
+            dr.rounded_rectangle((tx, ty, tx + tw, ty + th), radius=6, fill=bg_rgb, outline=(96, 100, 110))
+            dr.text((tx + 24, ty + 8), slot_lbl, fill=fg_rgb, font=f_lbl)
+            dr.text((tx + 24, ty + 34), mat_lbl, fill=fg_rgb, font=f_mat)
+            expected[slot_lbl] = (tx, ty, tx + tw, ty + th)
+        y += 72
+    return im, expected
+
+
 class TestOcrUiRobustness(unittest.TestCase):
     def test_hsv_green_accent_works_in_light_dark_and_night_shift(self):
         # Light-theme Bambu Studio, dark-theme Bambu Connect, and warm Night-Shift shifted green
@@ -1258,6 +1399,228 @@ class TestOcrUiRobustness(unittest.TestCase):
                 self.assertEqual(st["layer_num"], 12)
                 self.assertEqual(st["total_layers"], 40)
                 self.assertEqual(st["remaining_time"], 25)
+
+    @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
+    def test_studio_send_dialog_ocr_h2d_dual_nozzle_and_popup(self):
+        """Real Vision OCR on Bambu Studio H2D dual-nozzle Send-Print dialog & multi-AMS+HT mapping popup."""
+        im, cb_boxes = _render_studio_send_dialog(
+            printer_name="Bambu Lab H2D",
+            job_title="dual_enclosure.gcode_Plate 1",
+            time_str="1h24m",
+            weight_str="62.45g",
+            nozzle_groups=[
+                ("Nozzle L", ["A1", "B2"]),
+                ("Nozzle R", ["HT1"]),
+            ],
+            timelapse_on=False,
+            bed_level_on=True,
+            extra_checkboxes=[
+                ("Flow Dynamics Calibration", True),
+                ("Vision Encoder", True),
+            ],
+        )
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+        with mock.patch.object(printjob.bsapp, "capture", return_value=im):
+            st = printjob.read_send_dialog({"id": 1}, catalog=cat_en)
+
+        self.assertEqual(st["printer"], "Bambu Lab H2D")
+        self.assertEqual(st["mapping"], ["A1", "B2", "HT1"])
+        self.assertEqual(st["timelapse"], "off")
+        self.assertEqual(st["bed_leveling"], "on")
+        self.assertEqual(st["time"], "1h24m")
+        self.assertAlmostEqual(st["weight_g"], 62.45, places=2)
+        self.assertEqual(len(st["chip_xy"]), 3)
+
+        # Verify real Vision OCR detects dual-nozzle labels & H2D-specific checkboxes cleanly
+        words = screen_status.ocr(im, scale=2, languages=("en-US",))
+        full_txt = " ".join(t for t, _ in words)
+        for expected_tok in ("Nozzle L", "Nozzle R", "Flow Dynamics Calibration", "Auto Bed Leveling", "Vision Encoder"):
+            self.assertIn(expected_tok, full_txt, f"Vision OCR missed {expected_tok!r} in H2D Send dialog: {full_txt}")
+        for cb_name, (x0, y0, x1, y1) in cb_boxes.items():
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            self.assertGreater(
+                ocr_ui.green_score_around(im, (cx, cy), rx=10, ry=10), 20,
+                f"checked H2D checkbox {cb_name!r} missing green accent",
+            )
+
+        # Verify H2D mapping popup resolves A1, B2, HT1, and Ext accurately via _find_popup_slot_in_image
+        pop, exp_boxes = _render_studio_mapping_popup(
+            rows=[
+                ("AMS A", [
+                    ("A1", "PLA", (70, 74, 82), (245, 245, 245)),
+                    ("A2", "PLA", (70, 74, 82), (245, 245, 245)),
+                    ("A3", "PETG", (70, 74, 82), (245, 245, 245)),
+                    ("A4", "PLA", (70, 74, 82), (245, 245, 245)),
+                ]),
+                ("AMS B", [
+                    ("B1", "PLA", (64, 72, 86), (245, 245, 245)),
+                    ("B2", "PETG", (64, 72, 86), (245, 245, 245)),
+                    ("B3", "ASA", (64, 72, 86), (245, 245, 245)),
+                    ("B4", "PLA", (64, 72, 86), (245, 245, 245)),
+                ]),
+                ("AMS HT / External", [
+                    ("HT1", "ABS", (88, 66, 56), (245, 245, 245)),
+                    ("Ext", "TPU", (184, 102, 24), (250, 250, 250)),
+                ]),
+            ],
+            size=(520, 320),
+        )
+        for slot in ("A1", "B2", "HT1", "Ext"):
+            xy = printjob._find_popup_slot_in_image(pop, slot)
+            self.assertIsNotNone(xy, f"H2D popup failed to locate {slot}")
+            bx0, by0, bx1, by1 = exp_boxes[slot]
+            self.assertTrue(
+                bx0 <= xy[0] <= bx1 and by0 <= xy[1] <= by1,
+                f"H2D popup slot {slot} coord {xy} outside box {exp_boxes[slot]}",
+            )
+
+    @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
+    def test_studio_send_dialog_ocr_h3c_9slot_and_p3c_7slot_rack_no_r1_a1_confusion(self):
+        """Real Vision OCR on 9-slot H3C & 7-slot P3C Send dialogs and R1..R9/Ext popup without R1/A1 confusion."""
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+
+        # 1. 9-slot H3C Send-Print dialog (wrapped R1..R9 strip)
+        r9_slots = tuple(f"R{i}" for i in range(1, 10))
+        im_h3c, _ = _render_studio_send_dialog(
+            printer_name="Bambu Lab H3C",
+            job_title="nine_color_rack.gcode_Plate 1",
+            time_str="2h15m",
+            weight_str="118.60g",
+            slots=r9_slots,
+            timelapse_on=True,
+            bed_level_on=True,
+        )
+        with mock.patch.object(printjob.bsapp, "capture", return_value=im_h3c):
+            st_h3c = printjob.read_send_dialog({"id": 1}, catalog=cat_en)
+        self.assertEqual(st_h3c["printer"], "Bambu Lab H3C")
+        self.assertEqual(st_h3c["mapping"], list(r9_slots))
+        self.assertEqual(st_h3c["timelapse"], "on")
+        self.assertEqual(st_h3c["bed_leveling"], "on")
+
+        # 2. 7-slot P3C Send-Print dialog (R1..R7 + Ext)
+        r7_slots = tuple(f"R{i}" for i in range(1, 8)) + ("Ext",)
+        im_p3c, _ = _render_studio_send_dialog(
+            printer_name="Bambu Lab P3C",
+            job_title="seven_color_rack.gcode_Plate 1",
+            time_str="48m30s",
+            weight_str="34.10g",
+            slots=r7_slots,
+            timelapse_on=False,
+            bed_level_on=False,
+        )
+        with mock.patch.object(printjob.bsapp, "capture", return_value=im_p3c):
+            st_p3c = printjob.read_send_dialog({"id": 1}, catalog=cat_en)
+        self.assertEqual(st_p3c["printer"], "Bambu Lab P3C")
+        self.assertEqual(st_p3c["mapping"], list(r7_slots))
+        self.assertEqual(st_p3c["timelapse"], "off")
+        self.assertEqual(st_p3c["bed_leveling"], "off")
+
+        # 3. Coexisting AMS (A1..A4) + 9-slot Rack (R1..R9) + Ext popup: R1..R9 & Ext resolve with zero R1/A1 confusion!
+        pop, exp_boxes = _render_studio_mapping_popup(
+            rows=[
+                ("AMS A", [
+                    ("A1", "PLA", (72, 76, 84), (245, 245, 245)),
+                    ("A2", "PLA", (72, 76, 84), (245, 245, 245)),
+                    ("A3", "PLA", (72, 76, 84), (245, 245, 245)),
+                    ("A4", "PLA", (72, 76, 84), (245, 245, 245)),
+                ]),
+                ("Rack R1-R5", [
+                    ("R1", "PLA", (58, 78, 92), (245, 245, 245)),
+                    ("R2", "PETG", (58, 78, 92), (245, 245, 245)),
+                    ("R3", "ASA", (58, 78, 92), (245, 245, 245)),
+                    ("R4", "ABS", (58, 78, 92), (245, 245, 245)),
+                    ("R5", "PLA", (58, 78, 92), (245, 245, 245)),
+                ]),
+                ("Rack R6-R9 / External", [
+                    ("R6", "PLA", (58, 78, 92), (245, 245, 245)),
+                    ("R7", "PETG", (58, 78, 92), (245, 245, 245)),
+                    ("R8", "PA", (58, 78, 92), (245, 245, 245)),
+                    ("R9", "PLA", (58, 78, 92), (245, 245, 245)),
+                    ("Ext", "TPU", (184, 102, 24), (250, 250, 250)),
+                ]),
+            ],
+            size=(560, 320),
+        )
+        a1_xy = printjob._find_popup_slot_in_image(pop, "A1")
+        self.assertIsNotNone(a1_xy, "failed to locate A1 in coexisting AMS+Rack popup")
+        ax0, ay0, ax1, ay1 = exp_boxes["A1"]
+        self.assertTrue(ax0 <= a1_xy[0] <= ax1 and ay0 <= a1_xy[1] <= ay1, f"A1 {a1_xy} outside {exp_boxes['A1']}")
+
+        for slot in r9_slots + ("Ext",):
+            xy = printjob._find_popup_slot_in_image(pop, slot)
+            self.assertIsNotNone(xy, f"failed to locate rack slot {slot} in popup")
+            bx0, by0, bx1, by1 = exp_boxes[slot]
+            self.assertTrue(
+                bx0 <= xy[0] <= bx1 and by0 <= xy[1] <= by1,
+                f"slot {slot} coord {xy} outside box {exp_boxes[slot]}",
+            )
+            if slot == "R1":
+                self.assertGreater(abs(xy[1] - a1_xy[1]), 50.0, f"R1 {xy} confused with A1 {a1_xy}")
+
+    @unittest.skipIf(screen_status.Vision is None, "macOS Vision framework not available")
+    def test_studio_send_dialog_ocr_a1_mini_ams_lite_and_options(self):
+        """Real Vision OCR on A1 mini Send-Print dialog (AMS Lite A1..A4, Nozzle Clumping Detection, Auto Bed Leveling)."""
+        im, cb_boxes = _render_studio_send_dialog(
+            printer_name="Bambu Lab A1 mini",
+            job_title="mini_bracket.gcode_Plate 1",
+            time_str="28m15s",
+            weight_str="14.20g",
+            slots=("A1", "A2", "A3", "A4"),
+            timelapse_on=True,
+            bed_level_on=True,
+            extra_checkboxes=[
+                ("Nozzle Clumping Detection", True),
+                ("Flow Dynamics Calibration", False),
+            ],
+        )
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+        with mock.patch.object(printjob.bsapp, "capture", return_value=im):
+            st = printjob.read_send_dialog({"id": 1}, catalog=cat_en)
+
+        self.assertEqual(st["printer"], "Bambu Lab A1 mini")
+        self.assertEqual(st["mapping"], ["A1", "A2", "A3", "A4"])
+        self.assertEqual(st["timelapse"], "on")
+        self.assertEqual(st["bed_leveling"], "on")
+        self.assertEqual(st["time"], "28m15s")
+        self.assertAlmostEqual(st["weight_g"], 14.20, places=2)
+
+        words = screen_status.ocr(im, scale=2, languages=("en-US",))
+        full_txt = " ".join(t for t, _ in words)
+        self.assertIn("Nozzle Clumping Detection", full_txt)
+        self.assertIn("Auto Bed Leveling", full_txt)
+
+        # Checked vs unchecked checkbox green-accent separation
+        clump_box = cb_boxes["Nozzle Clumping Detection"]
+        flow_box = cb_boxes["Flow Dynamics Calibration"]
+        self.assertGreater(
+            ocr_ui.green_score_around(im, ((clump_box[0] + clump_box[2]) / 2.0, (clump_box[1] + clump_box[3]) / 2.0), rx=10, ry=10),
+            20,
+        )
+        self.assertEqual(
+            ocr_ui.green_score_around(im, ((flow_box[0] + flow_box[2]) / 2.0, (flow_box[1] + flow_box[3]) / 2.0), rx=10, ry=10),
+            0,
+        )
+
+        # Verify AMS Lite popup locates A1..A4 and Ext cleanly
+        pop, exp_boxes = _render_studio_mapping_popup(
+            rows=[
+                ("AMS Lite", [
+                    ("A1", "PLA", (72, 76, 84), (245, 245, 245)),
+                    ("A2", "PLA", (72, 76, 84), (245, 245, 245)),
+                    ("A3", "PETG", (72, 76, 84), (245, 245, 245)),
+                    ("A4", "PLA", (72, 76, 84), (245, 245, 245)),
+                ]),
+                ("External", [
+                    ("Ext", "TPU", (184, 102, 24), (250, 250, 250)),
+                ]),
+            ],
+            size=(480, 220),
+        )
+        for slot in ("A1", "A2", "A3", "A4", "Ext"):
+            xy = printjob._find_popup_slot_in_image(pop, slot)
+            self.assertIsNotNone(xy, f"A1 mini popup failed to locate {slot}")
+            bx0, by0, bx1, by1 = exp_boxes[slot]
+            self.assertTrue(bx0 <= xy[0] <= bx1 and by0 <= xy[1] <= by1)
 
 
 if __name__ == "__main__":

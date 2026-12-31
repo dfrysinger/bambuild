@@ -37,7 +37,7 @@ from bambu_core import bambu_profiles, printer_specs
 from cloud import bambu_cloud, camera as cloud_camera
 from sim import virtual_cloud as vc
 from sim import virtual_printer as vp
-from workspace import print_pipeline, printers
+from workspace import auto_power, print_pipeline, printers
 
 
 def _le_ipv4_int(ip_str):
@@ -926,6 +926,473 @@ class TestLayer3ProfilesAndOrchestratorDryRun(unittest.TestCase):
         )
         self.assertEqual(st["temperatures"]["chamber"], 45.0)
         self.assertEqual(st["temperatures"]["chamber_target"], 60.0)
+
+
+# ==============================================================================
+# LAYER 4: Real-World Cloud Chaos Fault Injection (4 Scenarios)
+# ==============================================================================
+
+class TestLayer4CloudChaosFaultInjection(unittest.TestCase):
+    """Deterministic wire-level Cloud Chaos scenarios (<5s total)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._cert_tmp = tempfile.TemporaryDirectory(prefix="bam-chaos-certs-")
+        cls._cert_dir = cls._cert_tmp.name
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._cert_tmp.cleanup()
+
+    @staticmethod
+    def _wait_until(pred, timeout=5.0, interval=0.05):
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            val = pred()
+            if val:
+                return val
+            time.sleep(interval)
+        return pred()
+
+    def test_chaos_1_mid_print_mqtt_disconnect_reconnect_no_false_auto_power_off(self):
+        """Chaos 1: Hard TCP/TLS MQTT drop mid-print auto-reconnects with pushall and never trips AutoPowerManager."""
+        with tempfile.TemporaryDirectory(prefix="bam-chaos1-") as td:
+            cfg_path = os.path.join(td, "printers.json")
+            ams_path = os.path.join(td, "ams_cache.json")
+            tok_path = os.path.join(td, "cloud-token.json")
+            auto_path = os.path.join(td, "automation.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+
+            with vc.VirtualBambuCloud(uid="91001001", access_token="chaos1_tok_01", cert_dir=self._cert_dir) as cloud:
+                dev = cloud.add_printer("H2D", name="Chaos H2D", ams_preset="ams_2pro")
+                dev.state.inject_fault({
+                    "gcode_state": "RUNNING",
+                    "subtask_name": "critical_midprint.gcode.3mf",
+                    "mc_percent": 50,
+                    "layer_num": 25,
+                    "total_layer_num": 50,
+                    "nozzle_temper": 220.0,
+                    "nozzle_target_temper": 220.0,
+                    "bed_temper": 65.0,
+                    "bed_target_temper": 65.0,
+                })
+                cloud.write_token_file(tok_path)
+
+                with _EnvGuard(cloud.env_vars(token_path=tok_path)):
+                    pm = printers.PrinterManager(config_path=cfg_path, ams_cache_path=ams_path)
+                    try:
+                        sync_res = pm.sync_cloud_printers(force=True)
+                        self.assertTrue(sync_res["ok"] and len(pm.printers) == 1)
+                        pr = pm.printers[0]
+
+                        # Wait for live RUNNING telemetry over TLS Cloud MQTT
+                        st0 = pm.get_status(pr, include_plug=False, overrides={})
+                        self.assertTrue(st0["connected"])
+                        self.assertEqual(st0["state"], "RUNNING")
+                        self.assertEqual(st0["progress"], 50.0)
+
+                        # Arm AutoPowerManager (on_finish=True, on_failure=True) with mocked smart plug ON
+                        plug_off_calls = []
+                        pm.get_plug_info = lambda _p: {"state": "ON", "power_w": 180.0, "reachable": True}
+                        pm.set_plug = lambda _p, on: (plug_off_calls.append(on), {"ok": True})[1]
+                        ap = auto_power.AutoPowerManager(pm, config_path=auto_path, poll_s=60.0)
+                        ap.configure(pr["id"], {
+                            "enabled": True,
+                            "on_finish": True,
+                            "on_failure": True,
+                            "delay_min": 1,
+                            "cool_nozzle_c": 50,
+                        })
+                        # Initial tick observes RUNNING state
+                        ap.tick_printer(pr)
+                        self.assertFalse(ap.get_state(pr["id"])["armed"])
+
+                        connects_before = cloud._mqtt_connect_count
+                        pushalls_before = cloud._mqtt_pushall_count
+
+                        # Inject hard mid-print TCP/TLS socket reset on Cloud MQTT broker!
+                        dropped = cloud.drop_all_mqtt_clients()
+                        self.assertGreaterEqual(dropped, 1)
+
+                        # Observe transient disconnect and tick AutoPowerManager while disconnected
+                        disconnected = self._wait_until(
+                            lambda: not pm._cloud_hub._connected, timeout=1.5, interval=0.02,
+                        )
+                        self.assertTrue(disconnected, "hub must detect mid-print socket drop")
+                        ap.tick_printer(pr)
+                        self.assertFalse(ap.get_state(pr["id"])["armed"])
+                        self.assertEqual(plug_off_calls, [])
+
+                        # Verify BambuCloudMqttHub automatically reconnects (without manual wake),
+                        # re-subscribes, issues pushall, and recovers RUNNING @ 50%
+                        reconnected = self._wait_until(
+                            lambda: (
+                                cloud._mqtt_connect_count > connects_before
+                                and cloud._mqtt_pushall_count > pushalls_before
+                                and pm.get_status(pr, include_plug=False, overrides={})["connected"]
+                            ),
+                            timeout=4.5,
+                            interval=0.05,
+                        )
+                        self.assertTrue(reconnected, "Cloud MQTT hub did not auto-reconnect and pushall in time")
+
+                        st_rec = pm.get_status(pr, include_plug=False, overrides={})
+                        self.assertTrue(st_rec["connected"])
+                        self.assertEqual(st_rec["state"], "RUNNING")
+                        self.assertEqual(st_rec["progress"], 50.0)
+                        self.assertEqual(st_rec["layer_num"], 25)
+
+                        # Tick AutoPowerManager again after recovery -> zero false arming or power-off!
+                        ap.tick_printer(pr)
+                        ap_state = ap.get_state(pr["id"])
+                        self.assertFalse(ap_state["armed"])
+                        self.assertEqual(ap_state["fired_count"], 0)
+                        self.assertEqual(plug_off_calls, [])
+                    finally:
+                        pm.close()
+
+    def test_chaos_2_expired_cloud_token_preserves_printers_and_recovers(self):
+        """Chaos 2: HTTP 401 + MQTT CONNACK(4) surfaces clean error without wiping printers, then recovers cleanly."""
+        with tempfile.TemporaryDirectory(prefix="bam-chaos2-") as td:
+            cfg_path = os.path.join(td, "printers.json")
+            ams_path = os.path.join(td, "ams_cache.json")
+            tok_path = os.path.join(td, "cloud-token.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+
+            with vc.VirtualBambuCloud(uid="91002002", access_token="chaos2_tok_02", cert_dir=self._cert_dir) as cloud:
+                cloud.add_printer("P1S", name="Chaos P1S", ams_preset="ams_1")
+                cloud.add_printer("P3C", name="Chaos P3C", ams_preset="ams_3p")
+                cloud.add_printer("H2D", name="Chaos H2D", ams_preset="ams_2pro")
+                cloud.write_token_file(tok_path)
+
+                with _EnvGuard(cloud.env_vars(token_path=tok_path)):
+                    pm = printers.PrinterManager(config_path=cfg_path, ams_cache_path=ams_path)
+                    try:
+                        # 1. Initial sync binds all 3 cloud models cleanly
+                        s1 = pm.sync_cloud_printers(force=True)
+                        self.assertTrue(s1["ok"] and s1["cloud_count"] == 3)
+                        self.assertEqual({p["model"] for p in pm.printers}, {"P1S", "P3C", "H2D"})
+                        for pr in pm.printers:
+                            self.assertTrue(pm.get_status(pr, include_plug=False, overrides={})["connected"])
+                        with open(cfg_path, encoding="utf-8") as fh:
+                            disk_before = json.load(fh)["printers"]
+                        self.assertEqual(len(disk_before), 3)
+
+                        # 2. Expire cloud token (HTTP 401 + MQTT CONNACK 4) and drop live MQTT socket
+                        cloud.set_auth_expired(True)
+                        cloud.drop_all_mqtt_clients()
+                        pm._cloud_hub.wake()
+
+                        got_connack4 = self._wait_until(
+                            lambda: cloud._mqtt_connack_rejects >= 1 and not pm._cloud_hub._connected,
+                            timeout=3.0,
+                            interval=0.05,
+                        )
+                        self.assertTrue(got_connack4, "expected MQTT CONNACK(4) refusal on expired token")
+                        self.assertIn("bad credentials", (pm._cloud_hub._last_error or "").lower())
+
+                        # 3. Sync during expired token -> clean error, ZERO wiping/pruning of bound printers!
+                        s_err = pm.sync_cloud_printers(force=True)
+                        self.assertFalse(s_err["ok"])
+                        self.assertFalse(s_err["synced"])
+                        self.assertTrue(s_err.get("error"))
+                        self.assertEqual(len(pm.printers), 3)
+                        self.assertEqual({p["model"] for p in pm.printers}, {"P1S", "P3C", "H2D"})
+                        with open(cfg_path, encoding="utf-8") as fh:
+                            disk_during = json.load(fh)["printers"]
+                        self.assertEqual(len(disk_during), 3)
+
+                        # 4. Restore valid token -> sync + Cloud MQTT recover cleanly across all 3 models!
+                        cloud.set_auth_expired(False)
+                        s_rec = pm.sync_cloud_printers(force=True)
+                        self.assertTrue(s_rec["ok"] and s_rec["synced"] and s_rec["cloud_count"] == 3)
+                        self.assertEqual(len(pm.printers), 3)
+
+                        recovered = self._wait_until(
+                            lambda: all(
+                                pm.get_status(pr, include_plug=False, overrides={})["connected"]
+                                for pr in pm.printers
+                            ),
+                            timeout=3.0,
+                            interval=0.05,
+                        )
+                        self.assertTrue(recovered, "all 3 cloud printers must recover MQTT after token restore")
+                    finally:
+                        pm.close()
+
+    def test_chaos_3_dhcp_lan_ip_rotation_and_single_client_6000_camera_contention(self):
+        """Chaos 3: DHCP net.info LAN IP rotation updates get_status/camera source, and :6000 contention recovers cleanly."""
+        with tempfile.TemporaryDirectory(prefix="bam-chaos3-") as td:
+            cfg_path = os.path.join(td, "printers.json")
+            ams_path = os.path.join(td, "ams_cache.json")
+            tok_path = os.path.join(td, "cloud-token.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+
+            with vc.VirtualBambuCloud(uid="91003003", access_token="chaos3_tok_03", cert_dir=self._cert_dir) as cloud:
+                dev = cloud.add_printer(
+                    "P1S",
+                    name="Chaos Cam P1S",
+                    ams_preset="ams_1",
+                    lan_ip="192.168.68.91",
+                    camera_mode="tls_jpeg",
+                    camera_fps=12.0,
+                )
+                cloud.write_token_file(tok_path)
+
+                with _EnvGuard(cloud.env_vars(token_path=tok_path)):
+                    pm = printers.PrinterManager(config_path=cfg_path, ams_cache_path=ams_path)
+                    try:
+                        sync_res = pm.sync_cloud_printers(force=True)
+                        self.assertTrue(sync_res["ok"] and len(pm.printers) == 1)
+                        pr = pm.printers[0]
+                        serial = pr["serial"]
+
+                        # 1. Verify initial LAN IP in hub.get_status() and resolve_camera_source()
+                        st_init = pm.get_status(pr, include_plug=False, overrides={})
+                        self.assertTrue(st_init["connected"])
+                        hub_st0 = pm._cloud_hub.get_status(serial, model="P1S")
+                        self.assertEqual(hub_st0["lan_ip"], "192.168.68.91")
+                        self.assertEqual(pm._cloud_hub.get_lan_ip(serial), "192.168.68.91")
+                        self.assertEqual(pm.resolve_camera_source(pr)["ip"], "192.168.68.91")
+
+                        # 2. Emit DHCP net.info LAN IP rotation delta: 192.168.68.91 -> 192.168.68.142
+                        seq_before = pm._cloud_hub._status_seq.get(serial, 0)
+                        cloud.set_printer_lan_ip(serial, "192.168.68.142", broadcast=True)
+                        rotated = self._wait_until(
+                            lambda: pm._cloud_hub._status_seq.get(serial, 0) > seq_before,
+                            timeout=2.0,
+                            interval=0.02,
+                        )
+                        self.assertTrue(rotated, "net.info delta was not received by Cloud MQTT hub")
+
+                        hub_st1 = pm._cloud_hub.get_status(serial, model="P1S")
+                        self.assertEqual(hub_st1["lan_ip"], "192.168.68.142")
+                        self.assertEqual(pm._cloud_hub.get_lan_ip(serial), "192.168.68.142")
+                        self.assertEqual(pm.resolve_camera_source(pr)["ip"], "192.168.68.142")
+
+                        # 3. Single-client :6000 TLS camera contention on loopback camera_port
+                        self.assertIsNotNone(dev.camera_port)
+                        cam_src = {
+                            "type": "bambu_tls_jpeg",
+                            "ip": "127.0.0.1",
+                            "port": dev.camera_port,
+                            "code": dev.state.access_code,
+                        }
+                        cache_key = (pr["id"], "liveview")
+
+                        # External viewer connects and holds the single :6000 TLS slot
+                        ext_viewer = cloud_camera.tls_jpeg_frames(
+                            ip="127.0.0.1",
+                            code=dev.state.access_code,
+                            port=dev.camera_port,
+                            timeout=3.0,
+                        )
+                        try:
+                            ext_frame = next(ext_viewer)
+                            self.assertTrue(ext_frame.startswith(b"\xff\xd8") and ext_frame.endswith(b"\xff\xd9"))
+
+                            # While external viewer holds :6000, snapshot and stream MUST fail fast without deadlocking
+                            t0 = time.monotonic()
+                            snap_jpg, _ = pm._camera_pool.fetch_snapshot(cache_key, cam_src, timeout=1.5)
+                            self.assertIsNone(snap_jpg)
+                            self.assertLess(time.monotonic() - t0, 1.5, "snapshot deadlocked during :6000 contention")
+
+                            t1 = time.monotonic()
+                            stream_gen = pm._camera_pool.iter_mjpeg_frames(cache_key, cam_src, timeout=1.5)
+                            try:
+                                with self.assertRaises(cloud_camera.AuthDropped):
+                                    next(stream_gen)
+                            finally:
+                                stream_gen.close()
+                            self.assertLess(time.monotonic() - t1, 1.5, "stream deadlocked during :6000 contention")
+                            self.assertFalse(pm._camera_pool._active_tls_streams.get(cache_key))
+                        finally:
+                            ext_viewer.close()
+
+                        # Wait briefly for virtual camera server to release _tls_cam_busy, then confirm full recovery!
+                        rec_jpg = self._wait_until(
+                            lambda: pm._camera_pool.fetch_snapshot(cache_key, cam_src, timeout=1.5)[0],
+                            timeout=2.0,
+                            interval=0.05,
+                        )
+                        self.assertIsNotNone(rec_jpg, "snapshot failed to recover after external viewer released :6000")
+                        self.assertTrue(rec_jpg.startswith(b"\xff\xd8") and rec_jpg.endswith(b"\xff\xd9"))
+
+                        rec_stream = pm._camera_pool.iter_mjpeg_frames(cache_key, cam_src, timeout=2.0)
+                        try:
+                            s_frame = next(rec_stream)
+                            self.assertTrue(s_frame.startswith(b"\xff\xd8") and s_frame.endswith(b"\xff\xd9"))
+                        finally:
+                            rec_stream.close()
+                    finally:
+                        pm.close()
+
+    def test_chaos_4_fragmented_out_of_order_mqtt_deltas_dual_nozzle_multi_ams(self):
+        """Chaos 4: Fragmented sequential H2D deltas merge losslessly across AMS units, vt_tray, dual nozzles, and ctc."""
+        with tempfile.TemporaryDirectory(prefix="bam-chaos4-") as td:
+            cfg_path = os.path.join(td, "printers.json")
+            ams_path = os.path.join(td, "ams_cache.json")
+            tok_path = os.path.join(td, "cloud-token.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+
+            with vc.VirtualBambuCloud(uid="91004004", access_token="chaos4_tok_04", cert_dir=self._cert_dir) as cloud:
+                dev = cloud.add_printer("H2D", name="Chaos Delta H2D", ams_preset="none")
+                dev.state.inject_fault({
+                    "nozzle_temper": 218.0,
+                    "nozzle_target_temper": 220.0,
+                    "bed_temper": 70.0,
+                    "bed_target_temper": 70.0,
+                })
+                cloud.write_token_file(tok_path)
+
+                with _EnvGuard(cloud.env_vars(token_path=tok_path)):
+                    pm = printers.PrinterManager(config_path=cfg_path, ams_cache_path=ams_path)
+                    try:
+                        sync_res = pm.sync_cloud_printers(force=True)
+                        self.assertTrue(sync_res["ok"] and len(pm.printers) == 1)
+                        pr = pm.printers[0]
+                        serial = pr["serial"]
+
+                        # Wait for initial baseline push_status
+                        st_init = pm.get_status(pr, include_plug=False, overrides={})
+                        self.assertTrue(st_init["connected"])
+                        self.assertEqual(st_init["temperatures"]["nozzle"], 218.0)
+
+                        def _send_delta(raw_print):
+                            seq0 = pm._cloud_hub._status_seq.get(serial, 0)
+                            cloud.inject_raw_mqtt_delta(serial, raw_print)
+                            ok = self._wait_until(
+                                lambda: pm._cloud_hub._status_seq.get(serial, 0) > seq0,
+                                timeout=2.0,
+                                interval=0.02,
+                            )
+                            self.assertTrue(ok, f"delta not applied: {list(raw_print.keys())}")
+
+                        # Delta 1: ams.ams unit 0 only (A1..A4)
+                        _send_delta({
+                            "ams": {
+                                "ams": [{
+                                    "id": "0",
+                                    "info": "3",
+                                    "humidity": "4",
+                                    "humidity_raw": "22",
+                                    "temp": "26.5",
+                                    "dry_time": 0,
+                                    "tray": [
+                                        {"id": "0", "tray_type": "PLA", "tray_sub_brands": "Bambu PLA Basic", "tray_color": "FF0000FF", "remain": 90},
+                                        {"id": "1", "tray_type": "PETG", "tray_sub_brands": "Bambu PETG HF", "tray_color": "00FF00FF", "remain": 75},
+                                        {"id": "2", "tray_type": "ASA", "tray_sub_brands": "Bambu ASA", "tray_color": "0000FFFF", "remain": 60},
+                                        {"id": "3", "tray_type": "PLA", "tray_sub_brands": "Bambu PLA Matte", "tray_color": "F5F5F5FF", "remain": 45},
+                                    ],
+                                }],
+                                "tray_now": "1",
+                            }
+                        })
+
+                        # Delta 2: vt_tray + ams.ams unit 128 (HT1) ONLY (unit 0 omitted!)
+                        _send_delta({
+                            "vt_tray": {
+                                "id": "254",
+                                "tray_type": "TPU",
+                                "tray_sub_brands": "Bambu TPU 95A",
+                                "tray_color": "FF6600FF",
+                                "remain": -1,
+                            },
+                            "ams": {
+                                "ams": [{
+                                    "id": "128",
+                                    "info": "4",
+                                    "humidity": "5",
+                                    "humidity_raw": "11",
+                                    "temp": "29.0",
+                                    "dry_time": 0,
+                                    "tray": [
+                                        {"id": "0", "tray_type": "ABS", "tray_sub_brands": "Bambu ABS", "tray_color": "224488FF", "remain": 82},
+                                    ],
+                                }],
+                            },
+                        })
+
+                        # Delta 3: device.extruder.info right-nozzle ONLY + bit-packed device.ctc.info.temp
+                        _send_delta({
+                            "device": {
+                                "extruder": {
+                                    "state": 1,
+                                    "info": [
+                                        {"id": 1, "temp": _pack_temp(206, 215)},
+                                    ],
+                                },
+                                "ctc": {
+                                    "info": {
+                                        "temp": _pack_temp(48, 55),
+                                    },
+                                },
+                            },
+                        })
+
+                        # Delta 4: print progress + RUNNING state ONLY
+                        _send_delta({
+                            "mc_percent": 64,
+                            "layer_num": 32,
+                            "total_layer_num": 50,
+                            "gcode_state": "RUNNING",
+                            "subtask_name": "dual_h2d_chaos.gcode.3mf",
+                        })
+
+                        # Delta 5: partial single-tray update using integer IDs (must merge into unit "0"/tray "2", never duplicate!)
+                        _send_delta({
+                            "ams": {
+                                "ams": [{
+                                    "id": 0,
+                                    "tray": [{"id": 2, "remain": 37}],
+                                }],
+                            },
+                        })
+
+                        st = pm.get_status(pr, include_plug=False, overrides={})
+                        self.assertTrue(st["connected"])
+                        self.assertEqual(st["state"], "RUNNING")
+                        self.assertEqual(st["progress"], 64.0)
+                        self.assertEqual(st["layer_num"], 32)
+                        self.assertEqual(st["total_layers"], 50)
+                        self.assertEqual(st["subtask_name"], "dual_h2d_chaos.gcode.3mf")
+                        self.assertEqual(st["active_nozzle"], 1)
+
+                        # Verify ALL AMS units (0 and 128, no duplicates) and trays survived losslessly
+                        self.assertEqual(len(st["ams_units"]), 2)
+                        self.assertEqual([u["id"] for u in st["ams_units"]], [0, 128])
+                        ams_trays = [t for t in st["trays"] if t["slot"] != "EXT"]
+                        trays_by_slot = {t["slot"]: t for t in ams_trays}
+                        self.assertEqual(list(trays_by_slot.keys()), ["A1", "A2", "A3", "A4", "HT1"])
+                        self.assertEqual(trays_by_slot["A1"]["color_hex"].upper(), "#FF0000")
+                        self.assertEqual(trays_by_slot["A2"]["material"], "PETG")
+                        self.assertEqual(trays_by_slot["A3"]["material"], "ASA")
+                        self.assertEqual(trays_by_slot["A3"]["color_hex"].upper(), "#0000FF")
+                        self.assertEqual(trays_by_slot["A3"]["remain_pct"], 37)
+                        self.assertEqual(trays_by_slot["HT1"]["material"], "ABS")
+                        self.assertEqual(trays_by_slot["HT1"]["color_hex"].upper(), "#224488")
+
+                        # Verify vt_tray from Delta 2 survived
+                        self.assertIsNotNone(st["ext_tray"])
+                        self.assertEqual(st["ext_tray"]["material"], "TPU")
+                        self.assertEqual(st["ext_tray"]["color_hex"].upper(), "#FF6600")
+
+                        # Verify dual-nozzle & bit-packed chamber temps merged without losing left nozzle or bed!
+                        temps = st["temperatures"]
+                        self.assertEqual(temps["bed"], 70.0)
+                        self.assertEqual(temps["bed_target"], 70.0)
+                        self.assertEqual(temps["nozzle"], 218.0)
+                        self.assertEqual(temps["nozzle_target"], 220.0)
+                        self.assertEqual(temps["nozzle_right"], 206.0)
+                        self.assertEqual(temps["nozzle_right_target"], 215.0)
+                        self.assertEqual(temps["chamber"], 48.0)
+                        self.assertEqual(temps["chamber_target"], 55.0)
+                    finally:
+                        pm.close()
 
 
 if __name__ == "__main__":

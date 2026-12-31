@@ -154,6 +154,12 @@ def fetch_bound_devices(token_path=None, timeout=15.0):
             if resp.status != 200:
                 return None, None
             payload = json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except Exception:
+            pass
+        return None, None
     except Exception:
         return None, None
     raw_devs = payload.get("devices") if isinstance(payload, dict) else None
@@ -410,14 +416,15 @@ def merge(base, delta):
             merge(b, v)
         elif (isinstance(v, list) and isinstance(b, list) and v and all(isinstance(x, dict) and "id" in x for x in v)
               and all(isinstance(x, dict) and "id" in x for x in b)):
-            by = {x["id"]: x for x in b}
+            by = {str(x["id"]): x for x in b}
             for x in v:
-                if x["id"] in by:
-                    merge(by[x["id"]], x)
+                xk = str(x["id"])
+                if xk in by:
+                    merge(by[xk], x)
                 else:
-                    b.append(x)
+                    b.append(copy.deepcopy(x))
         else:
-            base[k] = v
+            base[k] = copy.deepcopy(v) if isinstance(v, (dict, list)) else v
     return base
 
 
@@ -679,24 +686,34 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     has_chamber_sensor = bool(caps.get("chamber_sensor", True))
     chamber_temp = _opt_float(p.get("chamber_temper")) if has_chamber_sensor else None
     chamber_target = None
-    ctc_block = p.get("ctc") if isinstance(p.get("ctc"), dict) else None
-    if not ctc_block or not isinstance(ctc_block.get("info"), dict):
-        dev_ctc = dev_block.get("ctc") if isinstance(dev_block, dict) else None
-        if isinstance(dev_ctc, dict):
-            ctc_block = dev_ctc
-    ctc_info = (ctc_block.get("info") or {}) if isinstance(ctc_block, dict) else {}
+
+    def _packed_ctc_int(raw_val):
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0xFFFF:
+            return raw_val
+        if raw_val is not None and not isinstance(raw_val, bool):
+            fv_ctc = _opt_float(raw_val)
+            if fv_ctc is not None and fv_ctc > 65535:
+                return int(fv_ctc)
+        return None
+
+    top_ctc = p.get("ctc") if isinstance(p.get("ctc"), dict) else None
+    dev_ctc = dev_block.get("ctc") if isinstance(dev_block, dict) and isinstance(dev_block.get("ctc"), dict) else None
+    dev_ctc_info = (dev_ctc.get("info") or {}) if isinstance(dev_ctc, dict) else {}
+    top_ctc_info = (top_ctc.get("info") or {}) if isinstance(top_ctc, dict) else {}
+    if isinstance(dev_ctc_info, dict) and _packed_ctc_int(dev_ctc_info.get("temp")) is not None:
+        ctc_info = dev_ctc_info
+    elif isinstance(top_ctc_info, dict) and top_ctc_info:
+        ctc_info = top_ctc_info
+    elif isinstance(dev_ctc_info, dict):
+        ctc_info = dev_ctc_info
+    else:
+        ctc_info = {}
     if isinstance(ctc_info, dict) and (has_chamber_heater or has_chamber_sensor):
         raw_ctc_temp = ctc_info.get("temp")
         raw_ctc_tgt = ctc_info.get("target")
-        packed_ctc_iv = None
-        if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool) and raw_ctc_temp > 0xFFFF:
-            packed_ctc_iv = raw_ctc_temp
-        elif raw_ctc_temp is not None and not isinstance(raw_ctc_temp, bool):
-            fv_ctc = _opt_float(raw_ctc_temp)
-            if fv_ctc is not None and fv_ctc > 65535:
-                packed_ctc_iv = int(fv_ctc)
+        packed_ctc_iv = _packed_ctc_int(raw_ctc_temp)
         if packed_ctc_iv is not None:
-            if has_chamber_sensor and chamber_temp is None:
+            if has_chamber_sensor:
                 chamber_temp = float(packed_ctc_iv & 0xFFFF)
             if has_chamber_heater:
                 chamber_target = float((packed_ctc_iv >> 16) & 0xFFFF)
@@ -778,6 +795,7 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
         "ams_status_main": ams_status_main,
         "active_nozzle": active_nozzle,
         "wifi_signal": p.get("wifi_signal"),
+        "lan_ip": extract_lan_ip_from_print(p),
         "bed_mm": list(caps.get("bed_mm") or [256.0, 256.0]),
         "cameras": cameras,
         "temperatures": {
@@ -1241,6 +1259,10 @@ class BambuCloudMqttHub:
             self._fail_fast_waiters_locked()
         if sock is not None:
             try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 sock.close()
             except OSError:
                 pass
@@ -1512,6 +1534,8 @@ class BambuCloudMqttHub:
                     self._raw_prints.clear()
                     self._updated_at.clear()
                     self._status_seq.clear()
+                    for ev in self._device_ready.values():
+                        ev.clear()
                     init_serials = list(self._devices.keys())
 
                 self._subscribe_and_pushall(sock, init_serials)
@@ -1612,6 +1636,7 @@ class BambuCloudMqttHub:
             err = self._last_error
             meta = self._devices.get(s) or {}
             eff_model = str(model or meta.get("model") or "P1S")
+            cached_lan_ip = self._lan_ips.get(s)
         now_ts = time.time()
         fresh = bool(upd is not None and (now_ts - upd) <= float(max_age_s))
         gstate_raw = str(raw.get("gcode_state") or "").strip().upper()
@@ -1620,6 +1645,8 @@ class BambuCloudMqttHub:
         out = normalize_push_status(
             raw, model=eff_model, serial=s, connected=is_connected, updated_at=upd, now=now_ts,
         )
+        if not out.get("lan_ip") and cached_lan_ip:
+            out["lan_ip"] = cached_lan_ip
         if err and not is_connected:
             out["cloud_error"] = err
         return out

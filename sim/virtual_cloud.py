@@ -169,6 +169,10 @@ class VirtualBambuCloud:
         self._subscriptions = {}    # writer -> set(serials)
         self._writers = set()       # connected authenticated writers
         self._bind_requests = 0
+        self._auth_expired = False
+        self._mqtt_connect_count = 0
+        self._mqtt_connack_rejects = 0
+        self._mqtt_pushall_count = 0
 
     @property
     def api_url(self):
@@ -331,6 +335,95 @@ class VirtualBambuCloud:
             dev.state.access_code = str(new_code)
             return dev.state.access_code
 
+    # ------------------------------------------------------------------ Chaos Fault Injection Hooks
+    def set_auth_expired(self, expired=True):
+        """Simulate an expired cloud OAuth token (HTTP 401 on /user/bind + MQTT CONNACK(4))."""
+        with self._lock:
+            self._auth_expired = bool(expired)
+            return self._auth_expired
+
+    def _is_auth_expired(self):
+        with self._lock:
+            return bool(self._auth_expired)
+
+    def drop_all_mqtt_clients(self):
+        """Hard-reset all active Cloud MQTT TLS sockets to simulate a mid-print network/broker drop."""
+        if not self._started or self._loop is None:
+            return 0
+
+        async def _drop():
+            writers = list(self._writers)
+            count = len(writers)
+            self._writers.clear()
+            self._subscriptions.clear()
+            for w in writers:
+                try:
+                    if w.transport is not None:
+                        w.transport.abort()
+                    else:
+                        w.close()
+                except Exception:
+                    pass
+            return count
+
+        fut = asyncio.run_coroutine_threadsafe(_drop(), self._loop)
+        try:
+            return int(fut.result(timeout=3.0))
+        except Exception:
+            return 0
+
+    def set_printer_lan_ip(self, serial, new_ip, broadcast=True):
+        """Simulate DHCP LAN IP rotation by updating `dev.lan_ip` and emitting a `net.info` MQTT delta."""
+        s = str(serial)
+        ip_str = str(new_ip).strip()
+        with self._lock:
+            dev = self._devices.get(s)
+            if dev is None:
+                raise KeyError(f"unknown cloud device serial: {serial!r}")
+            dev.lan_ip = ip_str
+        if broadcast and self._started and self._loop is not None:
+            delta = {
+                "print": {
+                    "command": "push_status",
+                    "net": {
+                        "conf": 16,
+                        "info": [
+                            {"ip": _le_ipv4_int(ip_str), "mask": _le_ipv4_int("255.255.255.0")},
+                        ],
+                    },
+                }
+            }
+            fut = asyncio.run_coroutine_threadsafe(self._broadcast(s, delta), self._loop)
+            fut.result(timeout=3.0)
+        return ip_str
+
+    def inject_raw_mqtt_delta(self, serial, raw_print_dict):
+        """Broadcast an arbitrary raw `print` delta packet verbatim to subscribers of `serial`."""
+        s = str(serial)
+        with self._lock:
+            if s not in self._devices:
+                raise KeyError(f"unknown cloud device serial: {serial!r}")
+        if not self._started or self._loop is None:
+            return False
+        payload = {"print": copy.deepcopy(raw_print_dict)}
+        fut = asyncio.run_coroutine_threadsafe(self._broadcast(s, payload), self._loop)
+        fut.result(timeout=3.0)
+        return True
+
+    def broadcast_push_status(self, serial):
+        """Broadcast the device's current full `build_cloud_push_status()` payload to subscribers."""
+        s = str(serial)
+        with self._lock:
+            dev = self._devices.get(s)
+            if dev is None:
+                raise KeyError(f"unknown cloud device serial: {serial!r}")
+            payload = dev.build_cloud_push_status()
+        if not self._started or self._loop is None:
+            return False
+        fut = asyncio.run_coroutine_threadsafe(self._broadcast(s, payload), self._loop)
+        fut.result(timeout=3.0)
+        return True
+
     def _start_camera_for_device(self, dev, camera_fps=6.0):
         mode = str(dev.camera_mode or "").strip().lower()
         if mode not in ("tls_jpeg", "rtsps") or self._loop is None:
@@ -382,6 +475,9 @@ class VirtualBambuCloud:
                     return
                 auth = str(self.headers.get("Authorization") or "").strip()
                 expected = f"Bearer {cloud.access_token}"
+                if cloud._is_auth_expired():
+                    self._send_json(401, {"message": "token expired"})
+                    return
                 if auth != expected:
                     self._send_json(401, {"message": "unauthorized"})
                     return
@@ -419,12 +515,16 @@ class VirtualBambuCloud:
                 ptype = b0 >> 4
                 if ptype == 1:  # CONNECT
                     user, pwd = vp._parse_connect_credentials(payload)
-                    if user == expected_user and pwd == self.access_token:
+                    if not self._is_auth_expired() and user == expected_user and pwd == self.access_token:
                         authed = True
+                        with self._lock:
+                            self._mqtt_connect_count += 1
                         self._writers.add(writer)
                         writer.write(b"\x20\x02\x00\x00")  # CONNACK accepted
                         await writer.drain()
                     else:
+                        with self._lock:
+                            self._mqtt_connack_rejects += 1
                         writer.write(b"\x20\x02\x00\x04")  # CONNACK bad credentials
                         await writer.drain()
                         break
@@ -480,6 +580,9 @@ class VirtualBambuCloud:
                         dev = self.get_device(serial)
                         if dev is None or not dev.online:
                             continue
+                        if isinstance(msg.get("pushing"), dict) and msg["pushing"].get("command") == "pushall":
+                            with self._lock:
+                                self._mqtt_pushall_count += 1
                         resp = dev.state.handle_command(msg)
                         if resp is not None:
                             if isinstance(resp.get("print"), dict) and resp["print"].get("command") == "push_status":
@@ -507,7 +610,7 @@ class VirtualBambuCloud:
         self.http_port = self._httpd.server_address[1]
         self._http_thread = threading.Thread(
             target=self._httpd.serve_forever,
-            kwargs={"poll_interval": 0.1},
+            kwargs={"poll_interval": 0.05},
             name="virtual-bambu-cloud-http",
             daemon=True,
         )
