@@ -183,7 +183,7 @@ print(sys.argv[1])
         log "  [dry-run] render ${tpl} -> ${dest}"
       else
         "${PYTHON_BIN}" - "${tpl}" "${dest}" "${VENV_PYTHON}" "${REPO_ROOT}" "${HOME}" "${VENV_SITE_PACKAGES}" "${PYTHON_APP_EXECUTABLE}" <<'PYEOF'
-import os, re, sys
+import os, re, sys, threading, uuid
 
 src, dst, venv_py, repo, home, site_pkgs, py_app = sys.argv[1:8]
 with open(src, "r", encoding="utf-8") as fh:
@@ -204,12 +204,46 @@ leftover = re.findall(r"@@[A-Z0-9_]+@@", text)
 if leftover:
     raise SystemExit(f"Unrendered template placeholders in {src}: {sorted(set(leftover))}")
 
-tmp = f"{dst}.tmp.{os.getpid()}"
-with open(tmp, "w", encoding="utf-8") as fh:
-    fh.write(text)
-os.replace(tmp, dst)
+tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+try:
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, dst)
+except Exception:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
 PYEOF
         log "  [write]  ${dest}"
+      fi
+
+      if [[ "${base}" == "workspace" || "${base}" == "camera" ]]; then
+        if [[ -x "/usr/bin/clang" && -x "/usr/bin/codesign" && -f "${REPO_ROOT}/scripts/build_macos_app.py" ]]; then
+          if [[ "${base}" == "workspace" ]]; then
+            APP_DEST="${HOME}/Applications/BamBuild.app"
+            APP_NAME="BamBuild"
+            APP_BUNDLE_ID="com.bambuild.workspace"
+            APP_SCRIPT="workspace/server.py"
+          else
+            APP_DEST="${HOME}/Applications/BamBuildCamera.app"
+            APP_NAME="BamBuildCamera"
+            APP_BUNDLE_ID="com.bambuild.camera"
+            APP_SCRIPT="cloud/camera.py"
+          fi
+          if [[ "${DRY_RUN}" -eq 1 ]]; then
+            log "  [dry-run] build ${APP_DEST} (${APP_BUNDLE_ID}) and update ${dest}"
+          else
+            "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build_macos_app.py" \
+              --dest "${APP_DEST}" \
+              --name "${APP_NAME}" \
+              --python "${VENV_PYTHON}" \
+              --repo "${REPO_ROOT}" \
+              --script "${APP_SCRIPT}" \
+              --bundle-id "${APP_BUNDLE_ID}" \
+              --update-launchagent "${dest}"
+            log "  [wrap]   ${dest} -> ${APP_DEST}"
+          fi
+        fi
       fi
     done
   fi

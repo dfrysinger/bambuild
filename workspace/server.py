@@ -3998,14 +3998,22 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
     HUB.video_mgr.start()
     HUB.auto_power.start()
 
-    # Graceful SIGTERM/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly
+    # Graceful SIGTERM/SIGHUP/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly
     if threading.current_thread() is threading.main_thread():
+        _shutting_down = threading.Event()
+
         def _handle_term(signum, _frame):
-            threading.Thread(target=srv.shutdown, daemon=True).start()
-        try:
-            signal.signal(signal.SIGTERM, _handle_term)
-        except Exception:
-            pass
+            if not _shutting_down.is_set():
+                _shutting_down.set()
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        for _sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if _sig is None:
+                continue
+            try:
+                signal.signal(_sig, _handle_term)
+            except Exception:
+                pass
 
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
     try:

@@ -1736,11 +1736,38 @@ class ArchGuardsTest(unittest.TestCase):
                         bad.append(f"{rel_label}:{lineno}: non-thread-unique pathlib tempfile: {line_txt.strip()}")
             return bad
 
-        # Self-check: ensure synthetic fixed and PID-only tempfiles are caught
+        def _iter_shell_embedded_python(sh_text):
+            """Yield (start_lineno, py_code) for embedded Python heredocs in a shell script."""
+            sh_lines = sh_text.splitlines()
+            idx = 0
+            heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+            py_hint_re = re.compile(r"(?:python\d*|PYTHON_BIN|PROBE_PY|VENV_PYTHON)", re.I)
+            while idx < len(sh_lines):
+                line = sh_lines[idx]
+                m = heredoc_re.search(line)
+                if m and py_hint_re.search(line[: m.start()]):
+                    delim = m.group(1)
+                    start_line = idx + 2
+                    body = []
+                    idx += 1
+                    while idx < len(sh_lines) and sh_lines[idx].strip() != delim:
+                        body.append(sh_lines[idx])
+                        idx += 1
+                    yield start_line, "\n".join(body) + "\n"
+                idx += 1
+
+        # Self-check: ensure synthetic fixed and PID-only tempfiles (including in .sh embedded Python) are caught
         self.assertTrue(_find_fixed_tmp_violations('tmp = dst + ".tmp"\n', "<self-test>"))
         self.assertTrue(_find_fixed_tmp_violations('tmp = f"{dst}.{os.getpid()}.tmp"\n', "<self-test>"))
         self.assertTrue(_find_fixed_tmp_violations('tmp = out + ".tmp.%d" % os.getpid()\n', "<self-test>"))
         self.assertTrue(_find_fixed_tmp_violations('tmp = p.with_suffix(".json.tmp")\n', "<self-test>"))
+        synthetic_sh = '"${PYTHON_BIN}" - <<\'PYEOF\'\nimport os\ntmp = f"{dst}.tmp.{os.getpid()}"\nPYEOF\n'
+        sh_self_hits = [
+            hit
+            for start_ln, py_blk in _iter_shell_embedded_python(synthetic_sh)
+            for hit in _find_fixed_tmp_violations(py_blk, f"<self-test.sh>:L{start_ln}")
+        ]
+        self.assertTrue(sh_self_hits, "Embedded Python PID-only .tmp self-check failed")
 
         tmp_violations = []
         for root_name in ("bambu_core", "cloud", "gcode_inspect", "gui", "sim", "workspace", "scripts", "bin"):
@@ -1751,6 +1778,15 @@ class ArchGuardsTest(unittest.TestCase):
                 dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
                 for fn in sorted(filenames):
                     fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    if fn.endswith(".sh") and root_name == "scripts":
+                        with open(fpath, "r", encoding="utf-8") as fh:
+                            sh_src = fh.read()
+                        for start_ln, py_blk in _iter_shell_embedded_python(sh_src):
+                            tmp_violations.extend(
+                                _find_fixed_tmp_violations(py_blk, f"{rel}:embedded-py@L{start_ln}")
+                            )
+                        continue
                     is_py = fn.endswith(".py")
                     if not is_py and root_name == "bin" and os.path.isfile(fpath):
                         try:
@@ -1760,7 +1796,6 @@ class ArchGuardsTest(unittest.TestCase):
                             is_py = False
                     if not is_py:
                         continue
-                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
                     with open(fpath, "r", encoding="utf-8") as fh:
                         tmp_violations.extend(_find_fixed_tmp_violations(fh.read(), rel))
         self.assertEqual(
@@ -2435,6 +2470,78 @@ class ArchGuardsTest(unittest.TestCase):
             "Top-level test_* function(s) omitted from manual if __name__ == '__main__' runner "
             "(either drop the manual __main__ block or include every test_* function):\n"
             + "\n".join(omitted),
+        )
+
+    # ==================== GUARD 27: MACOS WRAPPER SECURITY & .SH EMBEDDED TEMPFILES ====================
+
+    def test_guard27_macos_wrapper_security_and_shell_embedded_tempfiles(self):
+        """Guard 27: Signed BamBuild.app Mach-O launcher must NEVER redirect execution via env vars,
+        must guard posix_spawn with sigprocmask + sig_atomic_t, must set LimitLoadToSessionType=Aqua,
+        must not pass deprecated --deep to codesign, and scripts/*.sh must not use PID-only .tmp paths."""
+        import importlib.util
+
+        builder_path = os.path.join(REPO_ROOT, "scripts", "build_macos_app.py")
+        with open(builder_path, "r", encoding="utf-8") as fh:
+            builder_src = fh.read()
+
+        spec = importlib.util.spec_from_file_location("_bam_guard27_builder", builder_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        launcher_c = mod._LAUNCHER_C
+
+        # 27a. Zero TCC trampoline env-var redirection in compiled Mach-O launcher
+        self.assertNotIn("BAMBUILD_PYTHON", launcher_c, "_LAUNCHER_C must never read BAMBUILD_PYTHON")
+        self.assertNotIn("BAMBUILD_REPO", launcher_c, "_LAUNCHER_C must never read BAMBUILD_REPO")
+        self.assertNotIn("getenv", launcher_c, "_LAUNCHER_C must never call getenv() for executable/script selection")
+
+        # 27b. Signal forwarding race protection
+        self.assertIn("sig_atomic_t", launcher_c, "_LAUNCHER_C must store child PID in volatile sig_atomic_t")
+        self.assertIn("sigprocmask", launcher_c, "_LAUNCHER_C must block signals via sigprocmask across posix_spawn")
+        self.assertIn(
+            "POSIX_SPAWN_SETSIGMASK",
+            launcher_c,
+            "_LAUNCHER_C must restore child signal mask via POSIX_SPAWN_SETSIGMASK",
+        )
+
+        # 27c. LaunchAgent Aqua session type, strict codesign verification, no deprecated --deep
+        self.assertIn("LimitLoadToSessionType", builder_src)
+        self.assertIn('"Aqua"', builder_src)
+        self.assertIn('"--verify"', builder_src)
+        self.assertIn('"--strict"', builder_src)
+        self.assertNotIn('"--deep"', builder_src, "codesign must not use deprecated --deep flag")
+
+        # 27d. LaunchAgent templates for Local Network services declare LimitLoadToSessionType=Aqua
+        for tpl_name in ("workspace.plist.in", "camera.plist.in"):
+            tpl_path = os.path.join(REPO_ROOT, "launchd", tpl_name)
+            with open(tpl_path, "r", encoding="utf-8") as fh:
+                tpl_text = fh.read()
+            self.assertRegex(
+                tpl_text,
+                r"<key>LimitLoadToSessionType</key>\s*<string>Aqua</string>",
+                f"launchd/{tpl_name} must declare LimitLoadToSessionType=Aqua",
+            )
+
+        # 27e. workspace/server.py handles SIGHUP cleanly alongside SIGTERM
+        with open(os.path.join(REPO_ROOT, "workspace", "server.py"), "r", encoding="utf-8") as fh:
+            srv_src = fh.read()
+        self.assertIn("SIGHUP", srv_src, "workspace/server.py must register clean shutdown on SIGHUP")
+
+        # 27f. scripts/*.sh must not use PID-only .tmp paths in embedded Python or shell
+        scripts_dir = os.path.join(REPO_ROOT, "scripts")
+        bad_sh_tmps = []
+        uniq_re = re.compile(r"\b(?:get_ident|uuid4|uuid|mkstemp|mktemp|NamedTemporaryFile|tmp_tag)\b")
+        for fn in sorted(os.listdir(scripts_dir)):
+            if not fn.endswith(".sh"):
+                continue
+            fpath = os.path.join(scripts_dir, fn)
+            with open(fpath, "r", encoding="utf-8") as fh:
+                for lineno, line in enumerate(fh.read().splitlines(), 1):
+                    if ".tmp" in line and not uniq_re.search(line):
+                        bad_sh_tmps.append(f"scripts/{fn}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            bad_sh_tmps,
+            [],
+            "Non-unique or PID-only .tmp path found in scripts/*.sh:\n" + "\n".join(bad_sh_tmps),
         )
 
 
