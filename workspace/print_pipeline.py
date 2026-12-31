@@ -183,6 +183,35 @@ class PrintOrchestrator:
     def _persist(self):
         self.persist_cb(self.export_persisted_state())
 
+    def persist(self):
+        """Persist current orchestrator state via the configured callback."""
+        self._persist()
+
+    @property
+    def slice_timeout_s(self):
+        return self._slice_timeout_s
+
+    @slice_timeout_s.setter
+    def slice_timeout_s(self, value):
+        self._slice_timeout_s = float(value)
+
+    @property
+    def slice_running(self):
+        return self._slice_running
+
+    @property
+    def slice_queue(self):
+        return self._slice_queue
+
+    def iter_cached_slice_files(self):
+        """Return a thread-safe snapshot list of cached slice file paths."""
+        with self.lock:
+            return [
+                pkg["file"]
+                for pkg in self._slice_cache.values()
+                if isinstance(pkg, dict) and pkg.get("file")
+            ]
+
     # --- Public Read Accessors (avoid direct callers touching private caches or self.lock) ---
 
     def has_active_job(self):

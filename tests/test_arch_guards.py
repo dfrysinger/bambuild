@@ -98,10 +98,12 @@ _JS_COMMENT_OR_STRING_RE = re.compile(
 
 _JS_IMPORT_RE = re.compile(
     r"""
-    \bimport\s+
+    \bimport
     (?:
-      (?P<clause>[^;]+?)\s+from\s+
-    )?
+      (?:\s+|(?=[{*]))(?P<clause>[^;'"()=]+?)(?:\s+|(?<=[}*]))from\s*
+      |
+      \s*
+    )
     ['"](?P<spec>[^'"]+)['"]
     """,
     re.VERBOSE | re.DOTALL,
@@ -2000,15 +2002,15 @@ class ArchGuardsTest(unittest.TestCase):
             self.assertEqual(
                 bad_timeout,
                 [],
-                f"{rel} must not hardcode timeout_s: 180 (use orchestrator._slice_timeout_s): {bad_timeout}",
+                f"{rel} must not hardcode timeout_s: 180 (use orchestrator.slice_timeout_s): {bad_timeout}",
             )
             self.assertEqual(
                 bad_slice_s,
                 [],
-                f"{rel} must not hardcode slice_s: 180 (use orchestrator._slice_timeout_s): {bad_slice_s}",
+                f"{rel} must not hardcode slice_s: 180 (use orchestrator.slice_timeout_s): {bad_slice_s}",
             )
 
-        # Verify start_background_slice implementation references _slice_timeout_s or DEFAULT_SLICE_TIMEOUT_S
+        # Verify start_background_slice implementation references slice_timeout_s or DEFAULT_SLICE_TIMEOUT_S
         slice_svc_path = os.path.join(REPO_ROOT, "workspace", "slice_service.py")
         with open(slice_svc_path, "r", encoding="utf-8") as fh:
             slice_svc_src = fh.read()
@@ -2021,8 +2023,8 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertIsNotNone(sbs_node, "Expected start_background_slice in workspace/slice_service.py")
         sbs_src = ast.get_source_segment(slice_svc_src, sbs_node) or ""
         self.assertTrue(
-            "_slice_timeout_s" in sbs_src or "DEFAULT_SLICE_TIMEOUT_S" in sbs_src,
-            "start_background_slice must derive timeout_s from orchestrator._slice_timeout_s / DEFAULT_SLICE_TIMEOUT_S",
+            "slice_timeout_s" in sbs_src or "DEFAULT_SLICE_TIMEOUT_S" in sbs_src,
+            "start_background_slice must derive timeout_s from orchestrator.slice_timeout_s / DEFAULT_SLICE_TIMEOUT_S",
         )
 
     def test_guard21b_embedded_plate_thumb_templates_ssot(self):
@@ -2211,8 +2213,8 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertTrue(_find_cycles({"a": {"b"}, "b": {"c"}, "c": {"a"}}))
         self.assertEqual(_find_cycles({"a": {"b"}, "b": {"c"}, "c": set()}), [])
 
-        # 18a. Full-repo Python module & package graph
-        py_pkgs = ("bambu_core", "cloud", "gcode_inspect", "gui", "sim", "workspace")
+        # 18a. Full-repo Python module & package graph (including scripts/ and scripts/slicer_verify/)
+        py_pkgs = ("bambu_core", "cloud", "gcode_inspect", "gui", "scripts", "sim", "workspace")
         mod_to_path = {}
         for pkg in py_pkgs:
             root_dir = os.path.join(REPO_ROOT, pkg)
@@ -2229,7 +2231,9 @@ class ArchGuardsTest(unittest.TestCase):
                     mod_name = ".".join(parts[:-1]) if parts[-1] == "__init__" else ".".join(parts)
                     mod_to_path[mod_name] = fpath
 
-        self.assertGreaterEqual(len(mod_to_path), 35, f"Unexpectedly few Python modules discovered: {len(mod_to_path)}")
+        self.assertGreaterEqual(len(mod_to_path), 40, f"Unexpectedly few Python modules discovered: {len(mod_to_path)}")
+        self.assertIn("scripts.build_macos_app", mod_to_path)
+        self.assertIn("scripts.slicer_verify.tiers", mod_to_path)
 
         mod_graph = {m: set() for m in mod_to_path}
         pkg_graph = {p: set() for p in py_pkgs}
@@ -2291,11 +2295,35 @@ class ArchGuardsTest(unittest.TestCase):
             "Python package import cycle(s) detected:\n" + "\n".join(py_pkg_cycles),
         )
 
-        # 18b. Full-repo non-vendor JS ES-module import graph DFS
+        # 18b. Full-repo non-vendor JS ES-module import graph DFS (including compact ES imports)
         js_files = _iter_non_vendor_js()
         js_reexport_re = re.compile(
-            r"""\b(?:import|export)\s+(?:[^;]+?\s+from\s+)?['"](?P<spec>\.\.?/[^'"]+)['"]""",
-            re.DOTALL,
+            r"""
+            (?:
+              \bimport(?:\s*(?=['"])|(?:\s+|(?=[{*]))[^;'"()=]+?(?:\s+|(?<=[}*]))from\s*)
+              |
+              \bexport(?:\s+|(?=[{*]))[^;'"()=]+?(?:\s+|(?<=[}*]))from\s*
+            )
+            ['"](?P<spec>\.\.?/[^'"]+)['"]
+            """,
+            re.VERBOSE | re.DOTALL,
+        )
+        # Self-check compact ES import/re-export parsing so Guard 18b & Guard 3 never miss minified syntax
+        compact_sample = (
+            "import{foo} from './a.js';\n"
+            "import{bar}from'./b.js';\n"
+            "import*as ns from'./c.js';\n"
+            "export{baz}from'../d.js';\n"
+            "import'./side.js';\n"
+            "const dyn = import('./not_static.js');\n"
+        )
+        self.assertEqual(
+            [m.group("spec") for m in js_reexport_re.finditer(compact_sample)],
+            ["./a.js", "./b.js", "./c.js", "../d.js", "./side.js"],
+        )
+        self.assertEqual(
+            [m.group("spec") for m in _JS_IMPORT_RE.finditer(compact_sample)],
+            ["./a.js", "./b.js", "./c.js", "./side.js"],
         )
         js_graph = {}
         for fpath in js_files:

@@ -25,19 +25,20 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
-_REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-if _REPO not in sys.path:
-    sys.path.insert(0, _REPO)
-from bambu_core.printer_specs import DEFAULT_EXCLUDE_MM
+_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from bambu_core import printer_specs
+from bambu_core.printer_specs import DEFAULT_BED_MM, DEFAULT_EXCLUDE_MM
 
-try:
+if __package__:
     from . import bambu_cloud, status_store
-except ImportError:
-    HERE = os.path.dirname(os.path.realpath(__file__))
-    if HERE not in sys.path:
-        sys.path.insert(0, HERE)
-    import bambu_cloud  # noqa: E402
-    import status_store  # noqa: E402
+else:
+    try:
+        import bambu_cloud  # noqa: E402
+        import status_store  # noqa: E402
+    except ImportError:
+        from cloud import bambu_cloud, status_store  # noqa: E402
 
 API_BASE = "https://api.bambulab.com/v1/design-service"
 PUBLIC_DESIGN_API = "https://makerworld.com/api/v1/design-service/design/%s"
@@ -64,7 +65,6 @@ BED_TYPE_ALIASES = {
     "engineering plate": "Engineering Plate",
 }
 
-P1S_BED_MM = 256.0
 CUTTER_ZONE = DEFAULT_EXCLUDE_MM
 PRIME_TOWER_ZONE = (160.0, 195.0, 256.0, 256.0)
 
@@ -80,16 +80,12 @@ def _prime_tower_zone_for_bed(bed_w, bed_d):
 
 def _resolve_printer_geometry(printer_model=None, bed_mm=None, exclude_mm=None, bed=None):
     """Resolve (bed_w, bed_d, exclude_zone_or_None, prime_tower_zone) with P1S 256x256 backwards-compatible defaults."""
-    bw = P1S_BED_MM
-    bd = P1S_BED_MM
+    bw = float(DEFAULT_BED_MM[0])
+    bd = float(DEFAULT_BED_MM[1])
     excl = CUTTER_ZONE
     if printer_model:
         try:
-            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if repo_root not in sys.path:
-                sys.path.insert(0, repo_root)
-            from bambu_core import printer_specs as _printer_specs
-            caps = _printer_specs.printer_capabilities_for_model(printer_model)
+            caps = printer_specs.printer_capabilities_for_model(printer_model)
             cb = caps.get("bed_mm")
             if isinstance(cb, (list, tuple)) and len(cb) >= 2:
                 bw, bd = float(cb[0]), float(cb[1])
@@ -251,11 +247,7 @@ def _pick_instance(instances, instance_id=None, printer_model=None, bed_mm=None)
     norm_model = ""
     if printer_model:
         try:
-            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if repo_root not in sys.path:
-                sys.path.insert(0, repo_root)
-            from bambu_core import printer_specs as _printer_specs
-            norm_model = _printer_specs.normalize_printer_model(printer_model)
+            norm_model = printer_specs.normalize_printer_model(printer_model)
         except Exception:
             norm_model = str(printer_model).strip().upper()
 

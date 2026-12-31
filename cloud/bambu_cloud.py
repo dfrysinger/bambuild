@@ -556,7 +556,7 @@ def watch():
                     pass
 
 
-def _opt_float(val):
+def opt_float(val):
     if val is None or isinstance(val, bool):
         return None
     try:
@@ -565,7 +565,7 @@ def _opt_float(val):
         return None
 
 
-def _opt_int(val):
+def opt_int(val):
     if val is None or isinstance(val, bool):
         return None
     try:
@@ -574,14 +574,19 @@ def _opt_int(val):
         return None
 
 
-def _fan_raw_to_pct(val):
+def fan_raw_to_pct(val):
     """Convert Bambu firmware fan speed ('0'..'15' or 0..100) to 0.0..100.0%."""
-    f = _opt_float(val)
+    f = opt_float(val)
     if f is None:
         return None
     if f <= 15.0:
         return round(max(0.0, min(100.0, (f / 15.0) * 100.0)), 1)
     return round(max(0.0, min(100.0, f)), 1)
+
+
+_opt_float = opt_float
+_opt_int = opt_int
+_fan_raw_to_pct = fan_raw_to_pct
 
 
 def normalize_push_status(raw_print, model="P1S", serial="", connected=False, updated_at=None, now=None):

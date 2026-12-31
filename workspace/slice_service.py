@@ -409,10 +409,8 @@ def stash_plate_slices_for_undo_locked(hub, targets):
             if p:
                 keep_paths.add(p)
         try:
-            with hub.orchestrator.lock:
-                for pkg in hub.orchestrator._slice_cache.values():
-                    if isinstance(pkg, dict) and pkg.get("file"):
-                        keep_paths.add(pkg["file"])
+            for cached_file in hub.orchestrator.iter_cached_slice_files():
+                keep_paths.add(cached_file)
         except Exception:
             pass
         prune_undo_stash(keep_paths=keep_paths)
@@ -1143,7 +1141,7 @@ def start_background_slice(hub, body):
         "resolved_filament_profiles": prof_paths,
         "source_3mf": snap_src,
         "live_source_3mf": f,
-        "timeout_s": hub.orchestrator._slice_timeout_s,
+        "timeout_s": hub.orchestrator.slice_timeout_s,
     }
     res = hub.orchestrator.start_slice(
         req,

@@ -309,9 +309,9 @@ def upload_ftps(host, access_code, local_path, remote_name=None, port=DEFAULT_FT
         raise LanPrinterError("FTPS upload failed: %s" % _redact(e, access_code))
 
 
-_opt_float = bambu_cloud._opt_float
-_opt_int = bambu_cloud._opt_int
-_fan_raw_to_pct = bambu_cloud._fan_raw_to_pct
+opt_float = bambu_cloud.opt_float
+opt_int = bambu_cloud.opt_int
+fan_raw_to_pct = bambu_cloud.fan_raw_to_pct
 normalize_push_status = bambu_cloud.normalize_push_status
 
 
@@ -669,7 +669,7 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
                         and fresh_transition
                     ):
                         confirmed_state = gstate
-                        confirmed_layers = _opt_int(raw_p.get("total_layer_num"))
+                        confirmed_layers = opt_int(raw_p.get("total_layer_num"))
             if confirmed_state is None:
                 raise LanPrinterError("No print acknowledgement from printer")
             return {

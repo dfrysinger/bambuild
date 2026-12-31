@@ -895,7 +895,7 @@ class WorkspaceHub:
                 self.orchestrator.selected_printer_id = created["id"]
                 orch_changed = True
         if orch_changed:
-            self.orchestrator._persist()
+            self.orchestrator.persist()
         with self.lock:
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
@@ -932,7 +932,7 @@ class WorkspaceHub:
                 self.orchestrator.selected_printer_id = (
                     self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
                 )
-        self.orchestrator._persist()
+        self.orchestrator.persist()
         with self.lock:
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
@@ -3474,7 +3474,7 @@ class WorkspaceHub:
             "boot": self.orchestrator.get_boot_progress(pr["id"], status),
             "timeouts": {
                 "boot_s": self.orchestrator.boot_timeout_s,
-                "slice_s": self.orchestrator._slice_timeout_s,
+                "slice_s": self.orchestrator.slice_timeout_s,
                 "verify_ams_s": 20.0,
                 "send_s": 60.0,
             },

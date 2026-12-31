@@ -25,7 +25,9 @@ import urllib.parse
 if __package__:
     from . import bambu_connect, bsapp, device, evidence, i18n, printjob
 else:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    _d = os.path.dirname(os.path.abspath(__file__))
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
     import bambu_connect  # noqa: E402
     import bsapp          # noqa: E402
     import device         # noqa: E402

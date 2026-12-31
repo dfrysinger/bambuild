@@ -62,10 +62,10 @@ def is_plate_slicing_or_queued_locked(hub, plate_id):
         return False
     try:
         with hub.orchestrator.lock:
-            run = hub.orchestrator._slice_running
+            run = hub.orchestrator.slice_running
             if run and run.get("plate_id") == plate_id:
                 return True
-            for qj in (hub.orchestrator._slice_queue or ()):
+            for qj in (hub.orchestrator.slice_queue or ()):
                 if qj.get("plate_id") == plate_id:
                     return True
     except Exception:

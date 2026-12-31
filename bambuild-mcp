@@ -39,28 +39,28 @@ except ImportError:
         "EXT",
     )
 
-READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-READ_ONLY_CLOUD = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
-ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
-ACTION_CLOUD = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
-ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
+READ_ONLY_CLOUD = READ_ONLY
+ACTION_SAFE = {"readOnlyHint": False, "destructiveHint": False}
+ACTION_CLOUD = ACTION_SAFE
+ACTION_DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True}
 
 TOOLS = [
     {
         "name": "printer_hms",
-        "description": "Read active HMS error/warning messages from the cloud report.",
+        "description": "Read active HMS errors/warnings from cloud.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": READ_ONLY,
     },
     {
         "name": "printer_dry_status",
-        "description": "Read AMS drying state, humidity, and temperature from the cloud report.",
+        "description": "Read AMS drying state, humidity, and temperature.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": READ_ONLY,
     },
     {
         "name": "printer_load",
-        "description": "Load filament from AMS slot A1..A4 into hotend (heats nozzle ~250 C; idle only).",
+        "description": "Load AMS slot A1..A4 into hotend (~250 C; idle only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -74,11 +74,11 @@ TOOLS = [
     },
     {
         "name": "printer_unload",
-        "description": "Unload filament from hotend back to AMS slot (heats nozzle ~250 C; idle only).",
+        "description": "Unload hotend to AMS slot (~250 C; idle only).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "slot": {"type": "string", "enum": list(SLOTS), "description": "AMS slot; omit to try populated slots."},
+                "slot": {"type": "string", "enum": list(SLOTS)},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
@@ -87,10 +87,10 @@ TOOLS = [
     },
     {
         "name": "printer_file_info",
-        "description": "Inspect a .3mf/.gcode.3mf/.stl headlessly via Bambu Studio CLI (plates, layers, bbox, manifold).",
+        "description": "Inspect .3mf/.gcode.3mf/.stl via Bambu CLI.",
         "inputSchema": {
             "type": "object",
-            "properties": {"file": {"type": "string", "description": "Path to .3mf, .gcode.3mf, or .stl."}},
+            "properties": {"file": {"type": "string"}},
             "required": ["file"],
             "additionalProperties": False,
         },
@@ -98,15 +98,15 @@ TOOLS = [
     },
     {
         "name": "printer_slice",
-        "description": "Slice one plate of a .3mf/.stl headlessly via Bambu Studio CLI; returns time, grams, objects, layers, and output path.",
+        "description": "Slice one plate of .3mf/.stl headlessly via Bambu CLI.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file": {"type": "string"},
-                "plate": {"type": "integer", "minimum": 1, "description": "Plate number (required if multi-plate)."},
-                "out": {"type": "string", "description": "Output .gcode.3mf path."},
+                "plate": {"type": "integer", "minimum": 1},
+                "out": {"type": "string"},
                 "timelapse": {"type": "boolean", "default": False},
-                "skip_objects": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Object IDs to exclude."},
+                "skip_objects": {"type": "array", "items": {"type": "integer", "minimum": 1}},
             },
             "required": ["file"],
             "additionalProperties": False,
@@ -115,19 +115,18 @@ TOOLS = [
     },
     {
         "name": "printer_lint",
-        "description": "Lint a sliced .gcode.3mf/.gcode for air-prints, unclosed loops, overhang cliffs, mushrooming, seam keepouts, plate type, and baseline drift.",
+        "description": "Lint sliced .gcode.3mf/.gcode for print defects and drift.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file": {"type": "string"},
                 "plate": {"type": "integer", "minimum": 1},
-                "expect_plate": {"type": "string", "description": "Expected bed plate substring (e.g. smooth, textured)."},
+                "expect_plate": {"type": "string"},
                 "keepouts": {
                     "type": "array",
                     "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
-                    "description": "Seam keepout boxes [[x0,y0,x1,y1],...] in mm.",
                 },
-                "baseline": {"type": "string", "description": "Baseline .3mf/.json settings path."},
+                "baseline": {"type": "string"},
             },
             "required": ["file"],
             "additionalProperties": False,
@@ -136,7 +135,7 @@ TOOLS = [
     },
     {
         "name": "printer_slice_diff",
-        "description": "Diff two sliced .gcode.3mf/.gcode files: changed objects, top changed layers, config diff, and lint delta.",
+        "description": "Diff two sliced .gcode.3mf/.gcode files (layers, config, lint).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -152,7 +151,7 @@ TOOLS = [
     },
     {
         "name": "printer_layer_view",
-        "description": "Render headless PNG of a sliced layer, 2x2 finding sheet, or Before|After diff and return inline.",
+        "description": "Render headless PNG of a layer, 2x2 finding sheet, or diff.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,10 +159,10 @@ TOOLS = [
                 "layer": {"type": "integer", "minimum": 1},
                 "plate": {"type": "integer", "minimum": 1},
                 "mode": {"type": "string", "enum": ["feature", "speed", "flow", "filament", "support", "seam"], "default": "feature"},
-                "finding": {"type": "string", "description": "Finding ID (e.g. F001) for 2x2 sheet."},
-                "diff_with": {"type": "string", "description": "Older .gcode.3mf/.gcode for side-by-side diff."},
-                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Crop [x0,y0,x1,y1] mm."},
-                "obj": {"type": "string", "description": "Object label ID filter."},
+                "finding": {"type": "string"},
+                "diff_with": {"type": "string"},
+                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "obj": {"type": "string"},
                 "travels": {"type": "boolean", "default": False},
                 "ghost_prev": {"type": "boolean", "default": True},
                 "size": {"type": "integer", "minimum": 320, "maximum": 2400, "default": 900},
@@ -176,7 +175,7 @@ TOOLS = [
     },
     {
         "name": "workspace_open",
-        "description": "Open a .3mf/.gcode.3mf/.stl/.obj/.glb in the browser workspace (launches local server if needed).",
+        "description": "Open .3mf/.gcode.3mf/.stl/.obj/.glb in workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -194,7 +193,7 @@ TOOLS = [
     },
     {
         "name": "workspace_see",
-        "description": "Capture current workspace viewport (or headless fallback) as inline PNG plus state JSON.",
+        "description": "Capture workspace viewport PNG and state JSON.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -207,7 +206,7 @@ TOOLS = [
     },
     {
         "name": "workspace_render",
-        "description": "Headlessly render shaded 3D PNG of Assembly or Print Plate from any angle or 2x2 contact_sheet.",
+        "description": "Headlessly render shaded 3D PNG of Assembly or Print Plate.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,7 +235,7 @@ TOOLS = [
     },
     {
         "name": "workspace_point",
-        "description": "Direct the workspace camera/UI to a world, plate, layer, move, seam, finding, point/bbox, part, panel, or pin.",
+        "description": "Aim workspace camera/UI at a world, plate, layer, part, panel, or pin.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -275,11 +274,11 @@ TOOLS = [
     },
     {
         "name": "workspace_palette",
-        "description": "Read, live-preview, or export Assembly Color Studio part colors (JSON or recolored .3mf).",
+        "description": "Read, preview, or export Assembly part colors.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "apply": {"type": "object", "description": "part_id -> {hex, finish?, filament?, ams_slot?}."},
+                "apply": {"type": "object"},
                 "export_json": {"type": "string"},
                 "export_3mf": {"type": "string"},
             },
@@ -289,7 +288,7 @@ TOOLS = [
     },
     {
         "name": "workspace_project",
-        "description": "Manage projects: read/write 3MF metadata, read/put/delete Auxiliaries/ attachments (images inline), open/close/rename/revert projects, and list files/favorites.",
+        "description": "Manage projects, 3MF metadata, Auxiliaries/ files, and file browser.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -298,12 +297,12 @@ TOOLS = [
                     "enum": ["details", "set_details", "aux", "put_aux", "delete_aux", "recent", "open", "close", "rename", "revert", "fs_list", "fs_favorites"],
                 },
                 "project_id": {"type": "string"},
-                "updates": {"type": "object", "description": "Metadata fields for set_details."},
-                "path": {"type": "string", "description": "File path (open/fs_list/fs_favorites) or 3MF Auxiliaries/ path."},
-                "text": {"type": "string", "description": "UTF-8 text for put_aux."},
-                "source_path": {"type": "string", "description": "Local file to embed (put_aux)."},
-                "render_view": {"type": "object", "description": "Render 3D PNG to embed (put_aux)."},
-                "name": {"type": "string", "description": "New display name (rename)."},
+                "updates": {"type": "object"},
+                "path": {"type": "string"},
+                "text": {"type": "string"},
+                "source_path": {"type": "string"},
+                "render_view": {"type": "object"},
+                "name": {"type": "string"},
                 "world": {"type": "string", "enum": ["print", "assembly"], "default": "print"},
                 "append": {"type": "boolean", "default": True},
                 "fresh": {"type": "boolean", "default": False},
@@ -320,7 +319,7 @@ TOOLS = [
     },
     {
         "name": "workspace_assembly",
-        "description": "Inspect/edit 3D Assembly View: meta, subparts, features, lay_flat, mate_faces, hinge_rotate, transform/reset, rigid groups, hidden_subregions, and color.",
+        "description": "Inspect/edit 3D Assembly parts, mates, hinges, transforms, groups, colors.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -332,7 +331,7 @@ TOOLS = [
                 "hinges_for": {"type": "array", "items": {"type": "string"}},
                 "world": {"type": "string", "enum": ["assembly", "print"], "default": "assembly"},
                 "face_idx": {"type": "integer", "minimum": 0},
-                "direction": {"type": "string", "description": "Face direction e.g. +z,-z,top,bottom."},
+                "direction": {"type": "string"},
                 "moving_part_id": {"type": "string"},
                 "target_part_id": {"type": "string"},
                 "moving_face_idx": {"type": "integer", "minimum": 0, "default": 0},
@@ -362,7 +361,7 @@ TOOLS = [
     },
     {
         "name": "workspace_plate",
-        "description": "Manage Print Plates and slicer settings: list/select/create/delete/merge/consolidate plates, edit/delete parts, bed/prime_tower/violations/autofix, undo/redo/flush, slice/layer_gcode, settings/preset.",
+        "description": "Manage Print Plates, parts, slicing, slicer engines, and settings/presets.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -377,13 +376,13 @@ TOOLS = [
                         "slicer_engines", "slicer_select", "slicer_add", "slicer_remove",
                     ],
                 },
-                "engine_id": {"type": "string", "description": "Slicer engine id (e.g. 'bambu_studio', 'orca_slicer', or custom fork id)."},
-                "slicer_engine": {"type": "string", "description": "Optional slicer engine id for settings_schema."},
-                "app_path": {"type": "string", "description": "macOS .app bundle path for slicer_add."},
-                "binary": {"type": "string", "description": "CLI binary path for slicer_add (auto-inferred from app_path if omitted)."},
-                "profiles_dir": {"type": "string", "description": "Optional BBL profiles directory for slicer_add."},
-                "family": {"type": "string", "enum": ["bambu", "orca"], "description": "Slicer family for slicer_add."},
-                "notes": {"type": "string", "description": "Short description for slicer_add."},
+                "engine_id": {"type": "string"},
+                "slicer_engine": {"type": "string"},
+                "app_path": {"type": "string"},
+                "binary": {"type": "string"},
+                "profiles_dir": {"type": "string"},
+                "family": {"type": "string", "enum": ["bambu", "orca"]},
+                "notes": {"type": "string"},
                 "include_unavailable": {"type": "boolean", "default": False},
                 "scope": {"type": "string", "enum": ["project", "plate", "object", "part"]},
                 "preset_id": {"type": "string"},
@@ -400,7 +399,7 @@ TOOLS = [
                 "query": {"type": "string"},
                 "keys": {"type": "array", "items": {"type": "string"}},
                 "object_id": {"type": "string"},
-                "settings": {"type": "object", "description": "Setting key->value patch (null resets key)."},
+                "settings": {"type": "object"},
                 "name": {"type": "string"},
                 "count": {"type": "integer", "minimum": 1, "default": 2},
                 "hidden": {"type": "boolean"},
@@ -418,7 +417,7 @@ TOOLS = [
                 "split_by_material": {"type": "boolean", "default": True},
                 "split_by_color": {"type": "boolean", "default": False},
                 "engine": {"type": "string", "enum": ["outline_2d", "bambu_cli"], "default": "outline_2d"},
-                "dry_run": {"type": "boolean", "default": False, "description": "Preview only (supported only for action='duplicate')."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview only (action='duplicate')."},
                 "printer_id": {"type": "string"},
                 "timelapse": {"type": "boolean", "default": False},
                 "priority": {"type": "boolean", "default": False},
@@ -433,7 +432,7 @@ TOOLS = [
     },
     {
         "name": "workspace_pins",
-        "description": "List, add, update, comment on, resolve, or delete shared 3D/slice annotation pins.",
+        "description": "Manage shared 3D/slice annotation pins.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -460,7 +459,7 @@ TOOLS = [
     },
     {
         "name": "fleet_printer",
-        "description": "Fleet discovery, capabilities, selection, status/dashboard, camera snapshots (inline JPEG), smart plugs, auto-power, controls (pause/resume/stop/light/speed/temp/plug), and videos.",
+        "description": "Fleet printers: status, camera, smart plugs, controls, and videos.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -468,7 +467,7 @@ TOOLS = [
                     "type": "string",
                     "enum": ["list", "overview", "capabilities", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "control", "videos"],
                 },
-                "printer_id": {"type": "string", "description": "Required except for list/overview/capabilities."},
+                "printer_id": {"type": "string"},
                 "wake": {"type": "boolean", "default": True},
                 "cam": {"type": "string"},
                 "out_path": {"type": "string"},
@@ -479,8 +478,8 @@ TOOLS = [
                 },
                 "on": {"type": "boolean"},
                 "level": {"type": "integer", "minimum": 1, "maximum": 4},
-                "target": {"type": "number", "description": "Target temp C."},
-                "which": {"type": "string", "description": "Heater for set_temp (bed/nozzle/nozzle_left/nozzle_right/chamber)."},
+                "target": {"type": "number"},
+                "which": {"type": "string"},
                 "nozzle": {"type": "string"},
                 "video_mode": {"type": "string"},
                 "auto_start": {"type": "boolean", "default": False},
@@ -492,7 +491,7 @@ TOOLS = [
     },
     {
         "name": "fleet_filaments",
-        "description": "Manage fleet filaments: list AMS/My Spools/catalog, list Bambu profiles, add/remove/toggle My Spools, and save/sync AMS slot overrides.",
+        "description": "Manage AMS slots, My Spools, filament profiles, and slot overrides.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -518,7 +517,7 @@ TOOLS = [
     },
     {
         "name": "fleet_print",
-        "description": "Fleet print pipeline: inspect context & AMS match, override pick_ams, start (supports dry_run)/cancel/dismiss/inspect job, and read print history.",
+        "description": "Fleet print pipeline: AMS match, start/cancel job, and history.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -533,7 +532,7 @@ TOOLS = [
                 "mapping": {"type": "array", "items": {"type": "string", "enum": list(ALL_AMS_SLOTS)}},
                 "bed_leveling": {"type": "boolean", "default": True},
                 "timelapse": {"type": "boolean", "default": False},
-                "dry_run": {"type": "boolean", "default": False, "description": "Validate/prepare without sending (supported only for action='start')."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Validate without sending (action='start')."},
                 "kind": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                 "clip_id": {"type": "string"},
@@ -545,10 +544,10 @@ TOOLS = [
     },
     {
         "name": "makerworld_info",
-        "description": "Look up a MakerWorld model (URL or ID) via Bambu Cloud API: metadata, profiles, and plate breakdown.",
+        "description": "Look up MakerWorld model URL/ID metadata and profiles.",
         "inputSchema": {
             "type": "object",
-            "properties": {"model": {"type": "string", "description": "MakerWorld URL or numeric ID."}},
+            "properties": {"model": {"type": "string"}},
             "required": ["model"],
             "additionalProperties": False,
         },
@@ -556,7 +555,7 @@ TOOLS = [
     },
     {
         "name": "makerworld_download",
-        "description": "Download a MakerWorld profile .3mf via Bambu Cloud API and optionally open in workspace.",
+        "description": "Download MakerWorld profile .3mf via Bambu Cloud.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -574,7 +573,7 @@ TOOLS = [
     },
     {
         "name": "makerworld_parts",
-        "description": "List filaments, plates, and objects in a local .3mf file for makerworld_remix.",
+        "description": "List filaments, plates, and objects in a local .3mf.",
         "inputSchema": {
             "type": "object",
             "properties": {"file": {"type": "string"}},
@@ -585,13 +584,13 @@ TOOLS = [
     },
     {
         "name": "makerworld_remix",
-        "description": "Cherry-pick objects across plates of a .3mf ('ID[:EXTRUDER[@ROT]]'), auto-pack onto Plate 1, and optionally slice/open.",
+        "description": "Pick objects ('ID[:EXT[@ROT]]') across plates and auto-pack onto Plate 1.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file": {"type": "string"},
                 "out_path": {"type": "string"},
-                "picks": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Object picks e.g. ['8:1','34:1@90']."},
+                "picks": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 "plate_name": {"type": "string", "default": "Custom Plate"},
                 "bed": {"type": "string", "enum": ["smooth", "textured", "cool", "supertack", "engineering"]},
                 "gap_mm": {"type": "number", "minimum": 1, "default": 6},
