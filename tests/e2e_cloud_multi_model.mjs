@@ -11,6 +11,7 @@
 //      and multi-camera switchers)
 //   3. Print Drawer model switching (accurate printer selection & bed/capability updates)
 //   4. Dynamic hot-add of A2L (N9) via harness control endpoint + live UI cloud sync (no restart)
+//   5. Mobile iPhone (390×844, touch) viewport sweep across all 6 core models on Dashboard + Print Drawer
 //
 // Strict invariants: 0 console.error, 0 pageerror, 0 HTTP >= 500 responses.
 
@@ -174,6 +175,15 @@ async function verifyLoadedImages(page, selector, contextLabel) {
 }
 
 async function openPrinterSwitcherFromSidebar(page) {
+  const isMobMenuVisible = await page.locator('#btn-mob-left').isVisible().catch(() => false);
+  const leftOpen = await page.locator('#left-panel').evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && r.right > 40 && r.width > 40;
+  }).catch(() => false);
+  if (isMobMenuVisible && !leftOpen) {
+    await page.click('#btn-mob-left');
+  }
   await page.waitForSelector('#left-panel', { state: 'visible', timeout: 8000 });
   await page.waitForSelector('#sb-printers-list #btn-sb-printer-picker', { timeout: 10000 });
   const ovWait = page.waitForResponse(
@@ -272,6 +282,174 @@ async function inspectDashboardModelDom(page) {
       ribbonText,
     };
   });
+}
+
+async function inspectMobileViewportLayout(page, containerSelector, mode) {
+  return page.evaluate(({ containerSel, m }) => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const docScrollW = document.documentElement.scrollWidth;
+    const bodyScrollW = document.body ? document.body.scrollWidth : docScrollW;
+    const root = document.querySelector(containerSel);
+    if (!root) return { vw, vh, docScrollW, bodyScrollW, missingRoot: true };
+
+    const isHorizScrollable = (el) => {
+      let cur = el.parentElement;
+      while (cur && cur !== root && cur !== document.body) {
+        const ox = getComputedStyle(cur).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
+    const isVisible = (el) => {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0.5 && r.height > 0.5;
+    };
+
+    const describeEl = (el) => {
+      const id = el.id ? `#${el.id}` : '';
+      const cls = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\s+/).slice(0, 3).join('.')
+        : '';
+      const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+      return `${el.tagName.toLowerCase()}${id}${cls}("${txt}")`;
+    };
+
+    const rRoot = root.getBoundingClientRect();
+    const overflowingButtons = [];
+    for (const btn of root.querySelectorAll('button, input[type="range"], [role="button"]')) {
+      if (!isVisible(btn)) continue;
+      if (isHorizScrollable(btn)) continue;
+      const r = btn.getBoundingClientRect();
+      if (r.left < -2 || r.right > vw + 2) {
+        overflowingButtons.push({
+          el: describeEl(btn),
+          left: Math.round(r.left * 10) / 10,
+          right: Math.round(r.right * 10) / 10,
+          width: Math.round(r.width * 10) / 10,
+        });
+      }
+    }
+
+    const out = {
+      vw,
+      vh,
+      docScrollW,
+      bodyScrollW,
+      rootRect: {
+        left: Math.round(rRoot.left * 10) / 10,
+        right: Math.round(rRoot.right * 10) / 10,
+        width: Math.round(rRoot.width * 10) / 10,
+      },
+      rootScrollW: root.scrollWidth,
+      rootClientW: root.clientWidth,
+      overflowingButtons,
+    };
+
+    if (m === 'dashboard') {
+      const shell = root.querySelector('.db-shell');
+      const scroll = root.querySelector('.db-scroll');
+      const header = root.querySelector('.db-header');
+      const headLeft = root.querySelector('.db-head-left');
+      const headRight = root.querySelector('.db-head-right');
+      const ribbon = root.querySelector('.db-temp-ribbon');
+      const ribbonItems = root.querySelector('.db-temp-ribbon-items');
+      const ribbonCta = root.querySelector('.db-tr-cta');
+      const camAngles = root.querySelector('.db-cam-angles');
+      const camFsBtn = root.querySelector('.db-cam-fs-btn');
+
+      const sr = shell ? shell.getBoundingClientRect() : null;
+      const hr = header ? header.getBoundingClientRect() : null;
+      const hlr = headLeft ? headLeft.getBoundingClientRect() : null;
+      const hrr = headRight ? headRight.getBoundingClientRect() : null;
+      const rr = ribbon ? ribbon.getBoundingClientRect() : null;
+      const rir = ribbonItems ? ribbonItems.getBoundingClientRect() : null;
+      const rcr = ribbonCta ? ribbonCta.getBoundingClientRect() : null;
+
+      const trays = [...root.querySelectorAll('.db-tray')].filter(isVisible).map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          slot: el.getAttribute('data-db-tray-slot') || '',
+          left: Math.round(r.left * 10) / 10,
+          right: Math.round(r.right * 10) / 10,
+          width: Math.round(r.width * 10) / 10,
+          scrollW: el.scrollWidth,
+          clientW: el.clientWidth,
+        };
+      });
+
+      const fanRows = [...root.querySelectorAll('.db-fans-list .db-fan-row')].filter(isVisible).map((el) => {
+        const r = el.getBoundingClientRect();
+        return {
+          label: el.querySelector('.db-fan-lbl')?.textContent?.trim() || '',
+          left: Math.round(r.left * 10) / 10,
+          right: Math.round(r.right * 10) / 10,
+          scrollW: el.scrollWidth,
+          clientW: el.clientWidth,
+        };
+      });
+
+      let camAnglesInfo = null;
+      if (camAngles && isVisible(camAngles)) {
+        const cr = camAngles.getBoundingClientRect();
+        const cs = getComputedStyle(camAngles);
+        const fsr = camFsBtn && isVisible(camFsBtn) ? camFsBtn.getBoundingClientRect() : null;
+        const pills = [...camAngles.querySelectorAll('[data-cam-angle]')].map((p) => {
+          const pr = p.getBoundingClientRect();
+          return {
+            angle: p.getAttribute('data-cam-angle'),
+            left: Math.round(pr.left * 10) / 10,
+            right: Math.round(pr.right * 10) / 10,
+            height: Math.round(pr.height * 10) / 10,
+          };
+        });
+        camAnglesInfo = {
+          left: Math.round(cr.left * 10) / 10,
+          right: Math.round(cr.right * 10) / 10,
+          height: Math.round(cr.height * 10) / 10,
+          overflowX: cs.overflowX,
+          scrollW: camAngles.scrollWidth,
+          clientW: camAngles.clientWidth,
+          fsBtnLeft: fsr ? Math.round(fsr.left * 10) / 10 : null,
+          pills,
+        };
+      }
+
+      out.dashboard = {
+        shellRect: sr ? { left: Math.round(sr.left * 10) / 10, right: Math.round(sr.right * 10) / 10, width: Math.round(sr.width * 10) / 10 } : null,
+        shellScrollW: shell ? shell.scrollWidth : 0,
+        shellClientW: shell ? shell.clientWidth : 0,
+        scrollScrollW: scroll ? scroll.scrollWidth : 0,
+        scrollClientW: scroll ? scroll.clientWidth : 0,
+        header: hr ? {
+          height: Math.round(hr.height * 10) / 10,
+          right: Math.round(hr.right * 10) / 10,
+          leftRightGap: hlr && hrr ? Math.round((hrr.left - hlr.right) * 10) / 10 : null,
+          headRightRight: hrr ? Math.round(hrr.right * 10) / 10 : null,
+        } : null,
+        ribbon: rr ? {
+          height: Math.round(rr.height * 10) / 10,
+          right: Math.round(rr.right * 10) / 10,
+          scrollW: ribbon.scrollWidth,
+          clientW: ribbon.clientWidth,
+          text: (ribbon.textContent || '').replace(/\s+/g, ' ').trim(),
+          itemsRight: rir ? Math.round(rir.right * 10) / 10 : null,
+          itemsHeight: rir ? Math.round(rir.height * 10) / 10 : null,
+          ctaLeft: rcr ? Math.round(rcr.left * 10) / 10 : null,
+          ctaRight: rcr ? Math.round(rcr.right * 10) / 10 : null,
+        } : null,
+        trays,
+        fanRows,
+        camAngles: camAnglesInfo,
+      };
+    }
+
+    return out;
+  }, { containerSel: containerSelector, m: mode });
 }
 
 // ==================== MAIN RUN ====================
@@ -697,6 +875,235 @@ try {
 
   await ctx.close();
 
+  // ------------------------------------------------------------------
+  // 5. Mobile iPhone Viewport (390×844, touch) Sweep across all 6 core cloud models
+  //    (Dashboard + Print Drawer: zero horizontal overflow, header/temp-ribbon bounds,
+  //     AMS/rack cards, multi-cam pills, and fan controls)
+  // ------------------------------------------------------------------
+  const mobCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+  });
+  const mobPage = await mobCtx.newPage();
+  mobPage.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(`[mobile] ${msg.text()}`);
+  });
+  mobPage.on('pageerror', (err) => {
+    pageErrors.push(`[mobile] ${err.message || String(err)}`);
+  });
+  mobPage.on('response', (resp) => {
+    if (resp.status() >= 500) {
+      http5xxErrors.push(`[mobile] ${resp.status()} ${resp.url()}`);
+    }
+  });
+
+  await mobPage.goto(BASE_URL, { waitUntil: 'networkidle' });
+  await mobPage.waitForSelector('#loading-overlay', { state: 'hidden', timeout: 20000 });
+  await mobPage.waitForSelector('#btn-top-print:not(.hidden):not([disabled])', { timeout: 20000 });
+
+  const landingOverflow = await mobPage.evaluate(() => ({
+    vw: window.innerWidth,
+    docScrollW: document.documentElement.scrollWidth,
+  }));
+  assert(
+    landingOverflow.docScrollW <= landingOverflow.vw + 2,
+    `[Mobile/Landing] Horizontal overflow: scrollWidth=${landingOverflow.docScrollW} > innerWidth=${landingOverflow.vw}`
+  );
+
+  const MOBILE_MODELS = ['A1_MINI', 'P1S', 'X1C', 'P3C', 'H2D', 'H3C'];
+  const mobileMetrics = {};
+
+  // 5a. Mobile Dashboard Sweep across all 6 core models
+  for (const modelKey of MOBILE_MODELS) {
+    const pr = byModel.get(modelKey);
+    await openDashboardForPrinter(mobPage, pr.id, pr.name);
+    await ensureMaintExpanded(mobPage);
+
+    const m = await inspectMobileViewportLayout(mobPage, '#printer-dashboard', 'dashboard');
+    assert(!m.missingRoot, `[Mobile/Dashboard/${modelKey}] Missing #printer-dashboard`);
+    assert(
+      m.docScrollW <= m.vw + 2,
+      `[Mobile/Dashboard/${modelKey}] Page horizontal overflow: scrollWidth=${m.docScrollW} > innerWidth=${m.vw}`
+    );
+    const db = m.dashboard;
+    assert(
+      db.shellRect && db.shellRect.left >= -2 && db.shellRect.right <= m.vw + 2,
+      `[Mobile/Dashboard/${modelKey}] .db-shell outside 390px viewport: ${JSON.stringify(db.shellRect)}`
+    );
+    assert(
+      db.shellScrollW <= db.shellClientW + 2,
+      `[Mobile/Dashboard/${modelKey}] .db-shell horizontal overflow: scrollW=${db.shellScrollW} > clientW=${db.shellClientW}`
+    );
+    assert(
+      db.scrollScrollW <= db.scrollClientW + 2,
+      `[Mobile/Dashboard/${modelKey}] .db-scroll horizontal overflow: scrollW=${db.scrollScrollW} > clientW=${db.scrollClientW}`
+    );
+    // Header checks: fits container, compact height, no right-edge clipping or left/right overlap
+    assert(
+      db.header && db.header.right <= db.shellRect.right + 2 && db.header.headRightRight <= db.shellRect.right + 2,
+      `[Mobile/Dashboard/${modelKey}] .db-header clips right edge: ${JSON.stringify(db.header)} shell=${JSON.stringify(db.shellRect)}`
+    );
+    assert(
+      db.header.height <= 88,
+      `[Mobile/Dashboard/${modelKey}] .db-header wrapped too tall (${db.header.height}px > 88px): ${JSON.stringify(db.header)}`
+    );
+    assert(
+      db.header.leftRightGap === null || db.header.leftRightGap >= -2,
+      `[Mobile/Dashboard/${modelKey}] .db-head-left overlaps .db-head-right: ${JSON.stringify(db.header)}`
+    );
+    // Temp ribbon checks: fits container, no clipping, no runaway multi-line vertical wrap
+    assert(db.ribbon, `[Mobile/Dashboard/${modelKey}] Missing .db-temp-ribbon`);
+    assert(
+      db.ribbon.right <= db.shellRect.right + 2 && db.ribbon.scrollW <= db.ribbon.clientW + 2,
+      `[Mobile/Dashboard/${modelKey}] .db-temp-ribbon overflows horizontally: ${JSON.stringify(db.ribbon)}`
+    );
+    assert(
+      db.ribbon.height <= 68,
+      `[Mobile/Dashboard/${modelKey}] .db-temp-ribbon wrapped awkwardly (${db.ribbon.height}px > 68px): ${JSON.stringify(db.ribbon)}`
+    );
+    if (db.ribbon.ctaRight !== null) {
+      assert(
+        db.ribbon.ctaRight <= db.shellRect.right + 2 && db.ribbon.itemsRight <= db.ribbon.ctaLeft + 2,
+        `[Mobile/Dashboard/${modelKey}] .db-temp-ribbon CTA clipped or overlapping items: ${JSON.stringify(db.ribbon)}`
+      );
+    }
+    // AMS / Rack cards fit cleanly inside viewport & shell
+    assert(db.trays.length > 0, `[Mobile/Dashboard/${modelKey}] Expected visible AMS/rack tray cards`);
+    for (const tr of db.trays) {
+      assert(
+        tr.left >= -2 && tr.right <= m.vw + 2 && tr.right <= db.shellRect.right + 2,
+        `[Mobile/Dashboard/${modelKey}] Tray card ${tr.slot} overflows 390px viewport: ${JSON.stringify(tr)}`
+      );
+      assert(
+        tr.scrollW <= tr.clientW + 2,
+        `[Mobile/Dashboard/${modelKey}] Tray card ${tr.slot} has internal horizontal overflow: ${JSON.stringify(tr)}`
+      );
+    }
+    if (modelKey === 'P3C') {
+      for (const s of expectedRanges('R', 7)) {
+        assert(db.trays.some((t) => t.slot === s), `[Mobile/Dashboard/P3C] Missing rack card ${s}`);
+      }
+    } else if (modelKey === 'H3C') {
+      for (const s of expectedRanges('R', 9)) {
+        assert(db.trays.some((t) => t.slot === s), `[Mobile/Dashboard/H3C] Missing rack card ${s}`);
+      }
+    }
+    // Multi-camera switcher pills fit inside shell or cleanly scroll inside overflow-x: auto strip
+    if (['P3C', 'H2D', 'H3C'].includes(modelKey)) {
+      assert(db.camAngles, `[Mobile/Dashboard/${modelKey}] Missing .db-cam-angles switcher`);
+      assert(
+        db.camAngles.left >= db.shellRect.left - 2 && db.camAngles.right <= db.shellRect.right + 2 && db.camAngles.right <= m.vw + 2,
+        `[Mobile/Dashboard/${modelKey}] .db-cam-angles overflows viewport: ${JSON.stringify(db.camAngles)}`
+      );
+      if (db.camAngles.fsBtnLeft !== null) {
+        assert(
+          db.camAngles.right <= db.camAngles.fsBtnLeft + 2,
+          `[Mobile/Dashboard/${modelKey}] .db-cam-angles overlaps fullscreen button: ${JSON.stringify(db.camAngles)}`
+        );
+      }
+      const isScrollableStrip = db.camAngles.overflowX === 'auto' || db.camAngles.overflowX === 'scroll';
+      for (const pill of db.camAngles.pills) {
+        assert(
+          isScrollableStrip || (pill.left >= -2 && pill.right <= m.vw + 2),
+          `[Mobile/Dashboard/${modelKey}] Cam pill ${pill.angle} overflows without scroll strip: ${JSON.stringify(db.camAngles)}`
+        );
+      }
+    }
+    // Fan rows fit cleanly inside viewport & shell
+    assert(db.fanRows.length > 0, `[Mobile/Dashboard/${modelKey}] Expected visible fan rows`);
+    for (const fr of db.fanRows) {
+      assert(
+        fr.left >= -2 && fr.right <= m.vw + 2 && fr.right <= db.shellRect.right + 2 && fr.scrollW <= fr.clientW + 2,
+        `[Mobile/Dashboard/${modelKey}] Fan row "${fr.label}" overflows 390px viewport: ${JSON.stringify(fr)}`
+      );
+    }
+    // No visible interactive button outside non-scroll containers overflows 390px viewport
+    assert(
+      m.overflowingButtons.length === 0,
+      `[Mobile/Dashboard/${modelKey}] Interactive controls overflow 390px viewport: ${JSON.stringify(m.overflowingButtons)}`
+    );
+
+    mobileMetrics[modelKey] = {
+      headerH: db.header.height,
+      ribbonH: db.ribbon.height,
+      trays: db.trays.length,
+      fans: db.fanRows.length,
+      camPills: db.camAngles ? db.camAngles.pills.length : 0,
+    };
+  }
+
+  // Close Dashboard cleanly before Mobile Print Drawer Sweep
+  await mobPage.click('#printer-dashboard [data-act="close"]');
+  await mobPage.waitForSelector('#printer-dashboard.hidden', { state: 'attached', timeout: 6000 });
+
+  // 5b. Mobile Print Drawer Sweep across all 6 core models
+  await mobPage.waitForSelector('#btn-top-print:not(.hidden):not([disabled])', { timeout: 15000 });
+  await mobPage.click('#btn-top-print');
+  await mobPage.waitForSelector('#print-drawer.open:not(.hidden) #pd-printer-card', { timeout: 12000 });
+
+  for (const modelKey of MOBILE_MODELS) {
+    const pr = byModel.get(modelKey);
+    await mobPage.click('#pd-printer-card');
+    await mobPage.waitForSelector(`#print-drawer .pd-pr-card[data-pr-card="${pr.id}"]`, { timeout: 10000 });
+    const swLayout = await inspectMobileViewportLayout(mobPage, '#print-drawer', 'drawer');
+    assert(
+      swLayout.docScrollW <= swLayout.vw + 2 && swLayout.rootScrollW <= swLayout.rootClientW + 2,
+      `[Mobile/PrinterSwitcher/${modelKey}] Horizontal overflow: ${JSON.stringify(swLayout)}`
+    );
+
+    await mobPage.click(`#print-drawer .pd-pr-card[data-pr-card="${pr.id}"]`);
+    await mobPage.waitForFunction(
+      async ({ expectedId, expectedName }) => {
+        const cardName = document.querySelector('#pd-printer-card .pd-hw-meta strong')?.textContent?.trim() || '';
+        if (!cardName.startsWith(expectedName)) return false;
+        const st = await (await fetch('/api/state', { cache: 'no-store' })).json();
+        return st.selected_printer_id === expectedId;
+      },
+      { expectedId: pr.id, expectedName: pr.name },
+      { timeout: 12000 }
+    );
+
+    const pdLayout = await inspectMobileViewportLayout(mobPage, '#print-drawer', 'drawer');
+    assert(
+      pdLayout.docScrollW <= pdLayout.vw + 2,
+      `[Mobile/PrintDrawer/${modelKey}] Page horizontal overflow: scrollWidth=${pdLayout.docScrollW} > innerWidth=${pdLayout.vw}`
+    );
+    assert(
+      pdLayout.rootRect.left >= -2 && pdLayout.rootRect.right <= pdLayout.vw + 2,
+      `[Mobile/PrintDrawer/${modelKey}] #print-drawer outside 390px viewport: ${JSON.stringify(pdLayout.rootRect)}`
+    );
+    assert(
+      pdLayout.rootScrollW <= pdLayout.rootClientW + 2,
+      `[Mobile/PrintDrawer/${modelKey}] #print-drawer horizontal overflow: scrollW=${pdLayout.rootScrollW} > clientW=${pdLayout.rootClientW}`
+    );
+    assert(
+      pdLayout.overflowingButtons.length === 0,
+      `[Mobile/PrintDrawer/${modelKey}] Interactive controls overflow 390px viewport: ${JSON.stringify(pdLayout.overflowingButtons)}`
+    );
+
+    // Also open AMS dropdown on H2D (multi-AMS + HT1) and H3C (9-slot rack) to check mobile bounds
+    if (modelKey === 'H2D' || modelKey === 'H3C') {
+      const toggle = mobPage.locator('#print-drawer [data-ams-toggle]').first();
+      if (await toggle.count()) {
+        await toggle.click();
+        await mobPage.waitForSelector('#print-drawer .pd-ams-dd', { timeout: 6000 });
+        const ddLayout = await inspectMobileViewportLayout(mobPage, '#print-drawer', 'drawer');
+        assert(
+          ddLayout.docScrollW <= ddLayout.vw + 2 && ddLayout.rootScrollW <= ddLayout.rootClientW + 2,
+          `[Mobile/PrintDrawer/${modelKey}/AMS-Dropdown] Horizontal overflow: ${JSON.stringify(ddLayout)}`
+        );
+        await toggle.click();
+      }
+    }
+  }
+
+  await mobPage.click('#pd-close');
+  await mobPage.waitForSelector('#print-drawer.hidden', { state: 'attached', timeout: 6000 });
+  await mobCtx.close();
+  checks.push('mobile_390x844_sweep_all_6_models');
+
   // Strict zero-error gates
   assert(consoleErrors.length === 0, `Console errors (${consoleErrors.length}): ${consoleErrors.join(' | ')}`);
   assert(pageErrors.length === 0, `Page errors (${pageErrors.length}): ${pageErrors.join(' | ')}`);
@@ -705,6 +1112,7 @@ try {
   console.log(JSON.stringify({
     ok: true,
     models_verified: ['A1_MINI', 'P1S', 'X1C', 'P3C', 'H2D', 'H3C', 'A2L'],
+    mobile_390x844_metrics: mobileMetrics,
     checks,
     console_errors: 0,
     page_errors: 0,

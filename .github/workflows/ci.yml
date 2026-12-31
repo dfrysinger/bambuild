@@ -54,3 +54,47 @@ jobs:
           python tests/test_ocr_ui.py
           python tests/test_screens.py
           python bin/run-tests --run-pytest-file tests/test_gui_adversarial.py
+
+  playwright-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure ffmpeg is installed for RTSPS camera streaming
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Install Playwright and Chromium outside repository
+        run: |
+          PW_DIR="${RUNNER_TEMP}/pw-runner"
+          mkdir -p "${PW_DIR}"
+          printf '{"private":true}\n' > "${PW_DIR}/package.json"
+          npm --prefix "${PW_DIR}" install --no-audit --no-fund playwright
+          "${PW_DIR}/node_modules/.bin/playwright" install --with-deps chromium
+          echo "PLAYWRIGHT_MODULE=${PW_DIR}/node_modules/playwright/index.mjs" >> "${GITHUB_ENV}"
+
+      - name: Run Playwright multi-model cloud & mobile 390x844 E2E sweep
+        env:
+          PYTHON_BIN: python3
+        run: node tests/e2e_cloud_multi_model.mjs
+
+      - name: Run Playwright 7-journey user catalog E2E suite
+        env:
+          PYTHON_BIN: python3
+        run: node tests/e2e_user_journeys.mjs
