@@ -1,0 +1,60 @@
+{
+  "revision": "rev-2",
+  "topic": "Cross-platform Linux/Windows port + Tauri v2 desktop app with installers",
+  "decisions": [
+    {
+      "event_id": "ev-000",
+      "question": "Initial user direction",
+      "recommended_answer": null,
+      "user_answer": "lets do all that except the gui automation for linux or windows yet. tauri app sounds great, but lets oreserve the web view for remote access for mobile and desktops",
+      "context": "Follow-up after cross-platform porting & packaging estimate; user chose Tauri desktop wrapper, Linux + Windows + macOS support, installers, preserving remote web access for mobile & desktop browsers, and deferring Windows/Linux GUI automation.",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "ev-001",
+      "question": "How should the Tauri app expose the web server for remote mobile/desktop browser access? Today workspace/server.py binds 127.0.0.1:8012 (so Tailscale Serve works safely with no open LAN port).",
+      "recommended_answer": "(Recommended) Default to 127.0.0.1:8012 with an in-app toggle to enable LAN access (0.0.0.0:8012)",
+      "user_answer": "1 but with instructions or recommendations for running tailscale and warnings about other kinds of access",
+      "context": "User selected default localhost 127.0.0.1:8012 + opt-in LAN toggle (0.0.0.0:8012), explicitly requesting Tailscale setup recommendations/instructions and clear security warnings about exposing LAN/non-Tailscale access.",
+      "authority": "scoped",
+      "resolved": true
+    },
+    {
+      "event_id": "ev-002",
+      "question": "Window close & background behavior: when you close the BamBuild desktop window (for example, before walking away to check a print from your phone), what should happen to the local web server? (On macOS, if your existing launchd service is already running on :8012, Tauri can also attach to it instead of conflicting.)",
+      "recommended_answer": "(Recommended) Keep running in the system tray when the window closes so mobile/remote access stays live until you click Quit in the tray",
+      "user_answer": "(Recommended) Keep running in the system tray when the window closes so mobile/remote access stays live until you click Quit in the tray",
+      "context": "User confirmed tray-resident background lifecycle so closing the desktop window keeps the web server and mobile/remote access alive until explicit Quit from tray.",
+      "authority": "scoped",
+      "resolved": true
+    },
+    {
+      "event_id": "ev-003",
+      "question": "Cloud print sending on Windows & Linux (without GUI automation yet): on macOS BamBuild keeps full unattended GUI automation for Bambu Studio and Bambu Connect. On Windows and Linux, when you click Print for a cloud-mode printer, what should happen?",
+      "recommended_answer": "(Recommended) Slice normally, save the .gcode.3mf, and open it in Bambu Studio / Bambu Connect with a clear prompt to click Send there (LAN-mode printers still print directly)",
+      "user_answer": "(Recommended) Slice normally, save the .gcode.3mf, and open it in Bambu Studio / Bambu Connect with a clear prompt to click Send there (LAN-mode printers still print directly)",
+      "context": "User confirmed slice + handoff to Bambu Studio / Bambu Connect for cloud printers on Windows/Linux, while keeping direct LAN-mode printing and full macOS GUI automation intact.",
+      "authority": "scoped",
+      "resolved": true
+    },
+    {
+      "event_id": "ev-004",
+      "question": "Installers, ffmpeg, and signing: how should the cross-platform GitHub Actions release build handle installer signing and ffmpeg (needed only for RTSPS cameras on X1/H2/P3 printers)?",
+      "recommended_answer": "(Recommended) Build unsigned CI installers now (.dmg, .msi/.exe, .AppImage/.deb) with ready-to-enable signing hooks, and detect system ffmpeg (with clear setup hint if missing) instead of inflating installers by ~40 MB",
+      "user_answer": "couldnt we do 1 but also the installer installs ffmpeg if needed?",
+      "context": "User wants unsigned CI installers with signing hooks ready AND automatic/guided ffmpeg installation when missing (without bloating installers by 40 MB): e.g. Linux .deb recommends/depends on ffmpeg, Windows NSIS installer optionally installs ffmpeg if missing, and macOS/AppImage offer one-click in-app install/detection.",
+      "authority": "scoped",
+      "resolved": true
+    },
+    {
+      "event_id": "ev-005",
+      "question": "Follow-up user clarification on workflow and Phase 2 GUI automation",
+      "recommended_answer": null,
+      "user_answer": "please use development loop skill for this work\nalso to be clear i want to add gui automation for linux and windows soon this is just phase 1 so lets not close that door with this architecture",
+      "context": "User explicitly directed using development-loop end-to-end (continuing into implementation after design-doc review) AND clarified that Linux/Windows GUI automation is planned soon as Phase 2, so Phase 1 must keep the print-send/GUI-automation transport boundary clean and extensible rather than closing that door.",
+      "authority": "top-level",
+      "resolved": true
+    }
+  ]
+}
