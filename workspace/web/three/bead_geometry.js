@@ -869,15 +869,16 @@ export function computeIroningPassWidths(
   return out;
 }
 
-/** Convenience wrapper returning the layer-wide median ironing pass spacing (mm), or null if none. */
-export function computeIroningPassWidth(
-  x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth = 0.42
-) {
-  const arr = computeIroningPassWidths(x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth);
-  for (let i = 0; i < arr.length; i++) {
-    if (arr[i] > 0) return arr[i];
+/**
+ * Resolve final physical display width (mm) for an ironing segment from its G-code header width,
+ * per-run measured step-over spacing, and optional cached per-layer fallback (for cropped patches).
+ */
+export function resolveIroningBeadWidth(rawW, runW, layerFallbackW = 0) {
+  const spaced = runW > 0 ? runW : (layerFallbackW > 0 ? layerFallbackW : 0);
+  if (spaced > 0) {
+    return Math.max(0.06, Math.min(rawW > 0 ? rawW : 0.40, spaced));
   }
-  return null;
+  return Math.max(0.06, rawW > 0 ? rawW : 0.15);
 }
 
 /**

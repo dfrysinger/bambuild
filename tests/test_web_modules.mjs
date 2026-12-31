@@ -55,8 +55,8 @@ import {
   buildFeatPriorityLut,
   buildFeatAlphaLut,
   buildFeatHyBiasLut,
-  computeIroningPassWidth,
   computeIroningPassWidths,
+  resolveIroningBeadWidth,
   buildActiveLayerNozzlePaths,
   makeBeadGeometry,
   makeLeanBeadGeometry,
@@ -3440,9 +3440,15 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     const ix1 = new Float32Array([10, 66.462, 66.312, 66.312, 66.162, 66.162, 66.012, 66.012]);
     const iz1 = new Float32Array([0, 173.0,  173.0,  170.0,  170.0,  173.0,  173.0,  170.0]);
     const iFeat = new Uint8Array([0, 5, 5, 5, 5, 5, 5, 5]);
-    const spacing = computeIroningPassWidth(ix0, iz0, ix1, iz1, iFeat, ix0.length, 5, 0.40);
-    assert.ok(spacing != null && Math.abs(spacing - 0.15) < 0.002, `expected ~0.15mm ironing spacing, got ${spacing}`);
-    assert.equal(computeIroningPassWidth(ix0, iz0, ix1, iz1, new Uint8Array([0, 5, 0, 0, 0, 0, 0, 0]), 8, 5, 0.40), null);
+    const singleRun = computeIroningPassWidths(ix0, iz0, ix1, iz1, iFeat, ix0.length, 5, 0.40);
+    assert.equal(singleRun[0], 0, 'non-ironing segment should report 0 ironing width');
+    assert.ok(Math.abs(singleRun[1] - 0.15) < 0.002, `expected ~0.15mm ironing spacing, got ${singleRun[1]}`);
+    const isolated = computeIroningPassWidths(ix0, iz0, ix1, iz1, new Uint8Array([0, 5, 0, 0, 0, 0, 0, 0]), 8, 5, 0.40);
+    assert.equal(isolated[1], 0, 'isolated single ironing pass should report 0 spacing');
+    // Cropped hiResPatch fallback preserves cached per-layer spacing instead of ballooning to raw header width
+    assert.ok(Math.abs(resolveIroningBeadWidth(0.40, 0, 0.15) - 0.15) < 1e-6, 'layerFallbackW must clamp cropped patch ironing width');
+    assert.ok(Math.abs(resolveIroningBeadWidth(0.40, 0.12, 0.15) - 0.12) < 1e-6, 'measured runW must win over layerFallbackW');
+    assert.ok(Math.abs(resolveIroningBeadWidth(0.10, 0.15, 0.15) - 0.10) < 1e-6, 'rawW narrower than spacing must not be inflated');
     // Multi-object layer: Run A (0.10mm spacing at X=10) + >3mm jump + Run B (0.22mm spacing at X=40)
     const mx0 = new Float32Array([10.0, 10.10, 10.20, 40.0, 40.22, 40.44]);
     const mz0 = new Float32Array([0.0,  3.0,   0.0,   0.0,  3.0,   0.0]);

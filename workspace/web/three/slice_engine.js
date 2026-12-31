@@ -27,6 +27,7 @@ import {
   buildFeatAlphaLut,
   buildFeatHyBiasLut,
   computeIroningPassWidths,
+  resolveIroningBeadWidth,
   buildActiveLayerNozzlePaths,
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
@@ -53,6 +54,14 @@ export const SLICE_CUTAWAY_CONSTS = Object.freeze({
 });
 
 const GLSL_CULL_CLIP_POS = 'vec4(2.0, 2.0, 2.0, 1.0)';
+
+// Shared ironing appearance tuning SSOT across compact-bead (lower chunks/patch) and topMesh shaders
+const SLICE_IRONING_CONSTS = Object.freeze({
+  FLAT_AO: '0.84',
+  FADE_MIN_PX: '1.6',
+  FADE_MAX_PX: '4.8',
+  ROUGHNESS: '0.88',
+});
 
 // Shared flat-ironing surface with shallow edge micro-dimples (identical on active topMesh and lower chunks/patches):
 // - Inner ~72% of each ironing pass stays dead-flat so it reads as ironed plastic, not a cylindrical bead
@@ -573,9 +582,9 @@ export const sliceEngineMethods = {
               _isIron = mod(_fCode, 2.0);
               float _isIronTop = _isIron * step(0.01, position.y);
               _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
-              float _ironPxFade = smoothstep(1.6, 4.8, _pxPerBead);
+              float _ironPxFade = smoothstep(${SLICE_IRONING_CONSTS.FADE_MIN_PX}, ${SLICE_IRONING_CONSTS.FADE_MAX_PX}, _pxPerBead);
               vIronData = vec3(sign(position.z), _isIronTop * _ironPxFade, _isIronTop);
-              vec3 _baseAo = mix(mix(vec3(0.74), vColor.rgb, _beadFade), vec3(0.84), _isIronTop);
+              vec3 _baseAo = mix(mix(vec3(0.74), vColor.rgb, _beadFade), vec3(${SLICE_IRONING_CONSTS.FLAT_AO}), _isIronTop);
               vColor.rgb = _isCutFace
                 ? (aCol.rgb * 0.72)
                 : (_baseAo * aCol.rgb);
@@ -658,7 +667,7 @@ export const sliceEngineMethods = {
             diffuseColor.rgb *= _bamIronShadeFactor();`
           );
       };
-      mat.customProgramCacheKey = () => 'compact-bead-v41';
+      mat.customProgramCacheKey = () => 'compact-bead-v42';
       return mat;
     };
 
@@ -757,6 +766,7 @@ export const sliceEngineMethods = {
     const intCells = allocCells(intCellCounts);
 
     const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
+    const layerIronDefaultW = new Float32Array(nLayers);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     let tmpCap = Math.max(64, maxLaySegs);
     let lx0 = new Float32Array(tmpCap), lz0 = new Float32Array(tmpCap);
@@ -798,6 +808,14 @@ export const sliceEngineMethods = {
       }
       computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyTop, cnt, lMit, null, null, lFeat, lFlat);
       const ironPassWidths = computeIroningPassWidths(lx0, lz0, lx1, lz1, lFeat, cnt, ironingFeatIdx, 0.42);
+      if (ironingFeatIdx >= 0) {
+        for (let si = 0; si < cnt; si++) {
+          if (ironPassWidths[si] > 0) {
+            layerIronDefaultW[li] = ironPassWidths[si];
+            break;
+          }
+        }
+      }
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -810,9 +828,8 @@ export const sliceEngineMethods = {
         const fi = attrs[c4];
         const rawW = (dims[d2] & 0x3fff) / 100.0;
         const isIron = ironingFeatIdx >= 0 && fi === ironingFeatIdx;
-        const runW = isIron ? ironPassWidths[si] : 0;
         const w = isIron
-          ? Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15))
+          ? resolveIroningBeadWidth(rawW, ironPassWidths[si], layerIronDefaultW[li])
           : Math.max(0.15, rawW);
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
@@ -985,7 +1002,7 @@ export const sliceEngineMethods = {
               float _tPxPerBead = (_tPitchMm / max(1.0, _tViewDepth)) * uProjScaleY;
               _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead);
               float _tIsIronTop = step(0.5, aIroning) * step(-0.01, position.y);
-              float _tIronPxFade = smoothstep(1.6, 4.8, _tPxPerBead);
+              float _tIronPxFade = smoothstep(${SLICE_IRONING_CONSTS.FADE_MIN_PX}, ${SLICE_IRONING_CONSTS.FADE_MAX_PX}, _tPxPerBead);
               vIronData = vec3(clamp(position.z * 2.0, -1.0, 1.0), _tIsIronTop * _tIronPxFade, _tIsIronTop);
               float _tRmNx = 0.0;
               float _tRmNz = normal.z;
@@ -1024,7 +1041,7 @@ export const sliceEngineMethods = {
               }
               #ifdef USE_COLOR
                 vec3 _tAo = (aIroning > 0.5 && position.y >= -0.01)
-                  ? vec3(0.84)
+                  ? vec3(${SLICE_IRONING_CONSTS.FLAT_AO})
                   : mix(vec3(0.74), color.rgb, _tBeadFade);
                 #ifdef USE_INSTANCING_COLOR
                   vColor.rgb = _tAo * instanceColor.rgb;
@@ -1054,7 +1071,7 @@ export const sliceEngineMethods = {
         .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
-          if (vIronData.z > 0.5) { roughnessFactor = 0.88; }`
+          if (vIronData.z > 0.5) { roughnessFactor = ${SLICE_IRONING_CONSTS.ROUGHNESS}; }`
         )
         .replace(
           '#include <clearcoat_fragment>',
@@ -1062,7 +1079,7 @@ export const sliceEngineMethods = {
           if (vIronData.z > 0.5) { material.clearcoat = 0.0; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v16';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v17';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
     const topIroningAttr = new THREE.InstancedBufferAttribute(new Uint8Array(maxLaySegs), 1, true);
@@ -1286,7 +1303,7 @@ export const sliceEngineMethods = {
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
       hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
-      featHyBiasLut, featAlphaLut, outerWallFeatIdx, ironingFeatIdx,
+      featHyBiasLut, featAlphaLut, outerWallFeatIdx, ironingFeatIdx, layerIronDefaultW,
       belowGeo: fastBeadGeo,
       baseBelowGeo,
       makeCompactBeadMat,
@@ -1639,9 +1656,8 @@ export const sliceEngineMethods = {
           const isIron = s.ironingFeatIdx >= 0 && fiTop === s.ironingFeatIdx;
           if (topIroningArr) topIroningArr[si] = isIron ? 255 : 0;
           const rawW = (dims[d2] & 0x3fff) / 100.0;
-          const runW = isIron ? ironPassWidths[si] : 0;
           const w = isIron
-            ? Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15))
+            ? resolveIroningBeadWidth(rawW, ironPassWidths[si], s.layerIronDefaultW?.[s.layerIdx] || 0)
             : Math.max(0.15, rawW);
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
@@ -1937,11 +1953,11 @@ export const sliceEngineMethods = {
         );
         if (s.ironingFeatIdx >= 0) {
           const ironWidths = computeIroningPassWidths(subX0, subZ0, subX1, subZ1, pFeat.subarray(pStart, pEnd), pLen, s.ironingFeatIdx, 0.42);
+          const layerFallbackW = s.layerIronDefaultW?.[li] || 0;
           for (let pk = pStart; pk < pEnd; pk++) {
             if (pFeat[pk] !== s.ironingFeatIdx) continue;
-            const runW = ironWidths[pk - pStart];
             const rawW = (dims[pk * 2] & 0x3fff) / 100.0;
-            const effW = Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15));
+            const effW = resolveIroningBeadWidth(rawW, ironWidths[pk - pStart], layerFallbackW);
             seg1[pk * 4 + 1] = clampI16(Math.round(effW * 200));
           }
         }
@@ -1949,6 +1965,11 @@ export const sliceEngineMethods = {
         const sentinel = pFlat[pStart] ? _MITER_OPEN_FLAT_I8 : _MITER_OPEN_I8;
         miter[pStart * 2] = sentinel;
         miter[pStart * 2 + 1] = sentinel;
+        if (s.ironingFeatIdx >= 0 && pFeat[pStart] === s.ironingFeatIdx) {
+          const rawW = (dims[pStart * 2] & 0x3fff) / 100.0;
+          const effW = resolveIroningBeadWidth(rawW, 0, s.layerIronDefaultW?.[li] || 0);
+          seg1[pStart * 4 + 1] = clampI16(Math.round(effW * 200));
+        }
       }
       pStart = pEnd;
     }
