@@ -21,9 +21,12 @@ import {
   _MITER_OPEN_FLAT_I8,
   _MITER_OPEN_I8,
   _MITER_COS_LIMIT,
+  FEAT_TOP_TIER_MAX,
+  FEAT_TOP_BIAS_STEP,
+  _FEAT_HY_BIAS_DEFAULT,
+  buildFeatAlphaLut,
   buildFeatHyBiasLut,
-  computeIroningPassWidth,
-  packIroningYMidHy,
+  computeIroningPassWidths,
   buildActiveLayerNozzlePaths,
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
@@ -433,8 +436,9 @@ export const sliceEngineMethods = {
     const beadGeo = makeBeadGeometry(THREE);
     const jointGeo = makeJointCapGeometry(THREE, 24);
 
-    // Name-based feature depth-bias LUT & special-feature indices SSOT derived from hdr.feat_names
+    // Name-based feature priority/alpha LUTs & special-feature indices SSOT derived from hdr.feat_names
     const featHyBiasLut = buildFeatHyBiasLut(hdr.feat_names);
+    const featAlphaLut = buildFeatAlphaLut(hdr.feat_names);
     const outerWallFeatIdx = (hdr.feat_names || []).indexOf('Outer wall');
     const ironingFeatIdx = (hdr.feat_names || []).findIndex((nm) => String(nm || '').trim().toLowerCase().includes('ironing'));
 
@@ -501,9 +505,13 @@ export const sliceEngineMethods = {
             vec2 _p0 = aSeg0.xy * _seg0Scale;
             vec2 _p1 = aSeg0.zw * _seg0Scale;
             vec2 _midXZ = (_p0 + _p1) * 0.5;
-            float _yMid = aSeg1.x * 0.01;
+            float _yTop = aSeg1.x * 0.01;
             float _segW = max(0.05, aSeg1.y * 0.005);
             float _segHy = max(0.01, aSeg1.z * 0.005);
+            float _yMid = _yTop - 0.48 * _segHy;
+            float _fCode = floor(aCol.a * 16.0);
+            float _fTier = floor(_fCode * 0.5);
+            float _topBias = (_fTier - ${FEAT_TOP_TIER_MAX.toFixed(1)}) * ${FEAT_TOP_BIAS_STEP.toFixed(4)};
             bool _open0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
             bool _open1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
             bool _roundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
@@ -560,9 +568,9 @@ export const sliceEngineMethods = {
               float _pxPerBead = (_pitchMm / max(1.0, _viewDepth)) * uProjScaleY;
               // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
               // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-              // Ironing passes (encoded via aCol.a < 0.75) render as a flat ironed plateau with crisp
-              // shallow edge micro-dimples via GLSL_IRONING_FRAG_HELPER (shared SSOT with topMesh).
-              _isIron = step(aCol.a, 0.75);
+              // Ironing flag + visual-priority tier decoded from aCol.a (buildFeatAlphaLut SSOT):
+              // ironing passes render as a flat plateau with crisp shallow edge micro-dimples.
+              _isIron = mod(_fCode, 2.0);
               float _isIronTop = _isIron * step(0.01, position.y);
               _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
               float _ironPxFade = smoothstep(1.6, 4.8, _pxPerBead);
@@ -623,10 +631,12 @@ export const sliceEngineMethods = {
             '#include <begin_vertex>',
             `vec3 transformed = vec3(0.0);
             if (!_bamCulled) {
-              float _ly = position.y * _segHy;
+              float _yTopW = _yTop + _topBias;
+              float _yBotW = min(_yTop - 0.98 * _segHy - _topBias, _yTopW - 0.005);
+              float _yWorld = mix(_yTopW, _yBotW, (0.48 - position.y) / 0.98);
               transformed = vec3(
                 _midXZ.x + _u.x * _rmLx + _perp.x * _rmLz,
-                _yMid + _ly,
+                _yWorld,
                 _midXZ.y + _u.y * _rmLx + _perp.y * _rmLz
               );
             }`
@@ -648,7 +658,7 @@ export const sliceEngineMethods = {
             diffuseColor.rgb *= _bamIronShadeFactor();`
           );
       };
-      mat.customProgramCacheKey = () => 'compact-bead-v40';
+      mat.customProgramCacheKey = () => 'compact-bead-v41';
       return mat;
     };
 
@@ -747,14 +757,11 @@ export const sliceEngineMethods = {
     const intCells = allocCells(intCellCounts);
 
     const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
-    const layerIronRefH = new Float32Array(nLayers);
-    const layerIronFloorQTop = new Float32Array(nLayers).fill(-Infinity);
-    const ironBiasVal = ironingFeatIdx >= 0 ? (featHyBiasLut[ironingFeatIdx] ?? -0.005) : -0.005;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     let tmpCap = Math.max(64, maxLaySegs);
     let lx0 = new Float32Array(tmpCap), lz0 = new Float32Array(tmpCap);
     let lx1 = new Float32Array(tmpCap), lz1 = new Float32Array(tmpCap);
-    let lyM = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2), lFeat = new Uint8Array(tmpCap), lFlat = new Uint8Array(tmpCap);
+    let lyTop = new Float32Array(tmpCap), lMit = new Int8Array(tmpCap * 2), lFeat = new Uint8Array(tmpCap), lFlat = new Uint8Array(tmpCap);
     for (let li = 0; li < nLayers; li++) {
       const lay = hdr.layers[li];
       const cnt = Math.max(0, lay.count || 0);
@@ -765,11 +772,8 @@ export const sliceEngineMethods = {
         tmpCap = cnt;
         lx0 = new Float32Array(tmpCap); lz0 = new Float32Array(tmpCap);
         lx1 = new Float32Array(tmpCap); lz1 = new Float32Array(tmpCap);
-        lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap); lFlat = new Uint8Array(tmpCap);
+        lyTop = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap); lFlat = new Uint8Array(tmpCap);
       }
-      let topRefH = layH;
-      let floorQTop = -Infinity;
-      let hasLayerIron = false;
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -788,41 +792,17 @@ export const sliceEngineMethods = {
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
         const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const segZTop = lay.z - zOff;
-        const fiL = attrs[c4];
-        const ymL = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-        lyM[si] = ymL;
-        lFeat[si] = fiL;
+        lyTop[si] = isScarfFloor ? ((segZTop - layH + physH) - cz) : (segZTop - cz);
+        lFeat[si] = attrs[c4];
         lFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
-        if (ironingFeatIdx >= 0) {
-          if (fiL === ironingFeatIdx) {
-            hasLayerIron = true;
-          } else if (!isScarfFloor && !isScarfTop && (featHyBiasLut[fiL] ?? -0.015) < ironBiasVal) {
-            if (physH > topRefH) topRefH = physH;
-            const hyUnder = Math.max(0.01, physH * 1.02 + (featHyBiasLut[fiL] ?? -0.015));
-            const qTopUnder = Math.round(ymL * 100) * 0.01 + 0.48 * (Math.round(hyUnder * 200) * 0.005);
-            if (qTopUnder > floorQTop) floorQTop = qTopUnder;
-          }
-        }
       }
-      layerIronRefH[li] = topRefH;
-      layerIronFloorQTop[li] = floorQTop;
-      if (hasLayerIron) {
-        for (let si = 0; si < cnt; si++) {
-          if (lFeat[si] !== ironingFeatIdx) continue;
-          const d2 = (start + si) * 2;
-          const hRaw = dims[d2 + 1] || 40;
-          const zOff = ((hRaw >> 8) & 0xff) / 200.0;
-          const segZTop = lay.z - zOff;
-          lyM[si] = (segZTop - topRefH * 0.5) - cz;
-        }
-      }
-      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat, lFlat);
-      const ironPassW = computeIroningPassWidth(lx0, lz0, lx1, lz1, lFeat, cnt, ironingFeatIdx, 0.42);
+      computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyTop, cnt, lMit, null, null, lFeat, lFlat);
+      const ironPassWidths = computeIroningPassWidths(lx0, lz0, lx1, lz1, lFeat, cnt, ironingFeatIdx, 0.42);
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
         const x0 = lx0[si], z0 = lz0[si], x1 = lx1[si], z1 = lz1[si];
-        let yMid = lyM[si];
+        const yTop = lyTop[si];
         const d2 = i * 2;
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
@@ -830,25 +810,18 @@ export const sliceEngineMethods = {
         const fi = attrs[c4];
         const rawW = (dims[d2] & 0x3fff) / 100.0;
         const isIron = ironingFeatIdx >= 0 && fi === ironingFeatIdx;
+        const runW = isIron ? ironPassWidths[si] : 0;
         const w = isIron
-          ? Math.max(0.06, ironPassW != null ? Math.min(rawW || 0.40, ironPassW) : (rawW || 0.15))
+          ? Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15))
           : Math.max(0.15, rawW);
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-        let hy;
-        if (isIron) {
-          const zOff = ((hRaw >> 8) & 0xff) / 200.0;
-          const segZTop = lay.z - zOff;
-          const packed = packIroningYMidHy(segZTop, cz, topRefH, ironBiasVal, zOff < 1e-4 ? floorQTop : -Infinity);
-          yMid = packed.yMid;
-          hy = packed.hy;
-        } else {
-          hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (featHyBiasLut[fi] ?? -0.015));
-        }
+        const hy = Math.max(0.01, isScarfAny ? (physH * 0.96) : (physH * 1.02));
+        const yBot = yTop - hy;
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
-        if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
+        if (yBot < minY) minY = yBot; if (yTop > maxY) maxY = yTop;
         if (mz < minZ) minZ = mz; if (mz > maxZ) maxZ = mz;
 
         const isInt = interiorFeatSet.has(fi);
@@ -860,7 +833,7 @@ export const sliceEngineMethods = {
         bucket.seg0[o4 + 1] = clampI16(Math.round(z0 * 100));
         bucket.seg0[o4 + 2] = clampI16(Math.round(x1 * 100));
         bucket.seg0[o4 + 3] = clampI16(Math.round(z1 * 100));
-        bucket.seg1[o4 + 0] = clampI16(Math.round(yMid * 100));
+        bucket.seg1[o4 + 0] = clampI16(Math.round(yTop * 100));
         bucket.seg1[o4 + 1] = clampI16(Math.round(w * 200));
         bucket.seg1[o4 + 2] = clampI16(Math.round(hy * 200));
         bucket.seg1[o4 + 3] = clampI16(li);
@@ -869,7 +842,7 @@ export const sliceEngineMethods = {
         bucket.srcIdx[k] = i;
         if (x0 < bucket.minX) bucket.minX = x0; if (x0 > bucket.maxX) bucket.maxX = x0;
         if (x1 < bucket.minX) bucket.minX = x1; if (x1 > bucket.maxX) bucket.maxX = x1;
-        if (yMid < bucket.minY) bucket.minY = yMid; if (yMid > bucket.maxY) bucket.maxY = yMid;
+        if (yBot < bucket.minY) bucket.minY = yBot; if (yTop > bucket.maxY) bucket.maxY = yTop;
         if (z0 < bucket.minZ) bucket.minZ = z0; if (z0 > bucket.maxZ) bucket.maxZ = z0;
         if (z1 < bucket.minZ) bucket.minZ = z1; if (z1 > bucket.maxZ) bucket.maxZ = z1;
         bucket.cur = k + 1;
@@ -1313,8 +1286,7 @@ export const sliceEngineMethods = {
     const topIdx = Math.max(0, hdr.layers.length - 1);
     this.slice3d = {
       hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
-      featHyBiasLut, outerWallFeatIdx, ironingFeatIdx,
-      layerIronRefH, layerIronFloorQTop,
+      featHyBiasLut, featAlphaLut, outerWallFeatIdx, ironingFeatIdx,
       belowGeo: fastBeadGeo,
       baseBelowGeo,
       makeCompactBeadMat,
@@ -1594,11 +1566,9 @@ export const sliceEngineMethods = {
         const cOy = src.coordOy || 0;
         const tx0 = new Float32Array(cnt), tz0 = new Float32Array(cnt);
         const tx1 = new Float32Array(cnt), tz1 = new Float32Array(cnt);
-        const tyM = new Float32Array(cnt), tyTop = new Float32Array(cnt);
+        const tyTop = new Float32Array(cnt);
         const tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
         const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
-        const topIronBias = s.ironingFeatIdx >= 0 ? (s.featHyBiasLut?.[s.ironingFeatIdx] ?? -0.005) : -0.005;
-        let topIronRefH = Math.max(layH, s.layerIronRefH?.[s.layerIdx] || layH);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
           const c4 = i * 4;
@@ -1617,22 +1587,15 @@ export const sliceEngineMethods = {
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
           const zOff = ((hRaw >> 8) & 0xff) / 200.0;
           const segZTop = lay.z - zOff;
-          tyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-          tyTop[si] = isScarfFloor ? (tyM[si] + physH * 0.5) : ((segZTop + 0.0508 * Math.max(layH, physH)) - cz);
-          if (tFeat) {
-            const fiT = src.attrs[c4];
-            tFeat[si] = fiT;
-            if (s.ironingFeatIdx >= 0 && fiT !== s.ironingFeatIdx && !isScarfFloor && !isScarfTop && (s.featHyBiasLut?.[fiT] ?? -0.015) < topIronBias && physH > topIronRefH) {
-              topIronRefH = physH;
-            }
-          }
+          tyTop[si] = isScarfFloor ? ((segZTop - layH + physH) - cz) : (segZTop - cz);
+          if (tFeat) tFeat[si] = src.attrs[c4];
           tFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
         const topMiterPartners = s.topMiterPartnerAttr ? s.topMiterPartnerAttr.array : null;
         const topIroningArr = s.topIroningAttr ? s.topIroningAttr.array : null;
-        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat, topMiterPartners);
-        const ironPassW = computeIroningPassWidth(tx0, tz0, tx1, tz1, tFeat, cnt, s.ironingFeatIdx, 0.42);
+        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyTop, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat, topMiterPartners);
+        const ironPassWidths = computeIroningPassWidths(tx0, tz0, tx1, tz1, tFeat, cnt, s.ironingFeatIdx, 0.42);
         s._topPathCoords = { tx0, tz0, tx1, tz1, tyTop, cnt };
         s._nozzlePathDirty = true;
 
@@ -1676,18 +1639,21 @@ export const sliceEngineMethods = {
           const isIron = s.ironingFeatIdx >= 0 && fiTop === s.ironingFeatIdx;
           if (topIroningArr) topIroningArr[si] = isIron ? 255 : 0;
           const rawW = (dims[d2] & 0x3fff) / 100.0;
+          const runW = isIron ? ironPassWidths[si] : 0;
           const w = isIron
-            ? Math.max(0.06, ironPassW != null ? Math.min(rawW || 0.40, ironPassW) : (rawW || 0.15))
+            ? Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15))
             : Math.max(0.15, rawW);
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-          const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiTop] ?? -0.015));
-          // topMesh uses makeBeadGeometry whose rounded crown peaks at y=+0.54 (+0.0508*topIronRefH for Outer wall,
-          // +0.0508*topIronRefH - 0.0054 for Top surface), while flattened ironing ribbons peak at y=+0.50. Place the
-          // flat ironing top at the midpoint between Top surface and Outer wall crests (+0.000mm added height).
-          const yMid = isIron
-            ? ((tyM[si] + physH * 0.5) + (0.0508 * topIronRefH - 0.0027) - hy * 0.5)
-            : tyM[si];
+          const topBias = s.featHyBiasLut?.[fiTop] ?? _FEAT_HY_BIAS_DEFAULT;
+          const baseHy = isScarfAny ? (physH * 0.96) : (physH * 1.02);
+          // Anchor every non-scarf bead's crown directly to tyTop[si] + topBias (identical to compact shader):
+          // Outer wall (+0um) > Inner wall (-4um) > Ironing (-8um) > Top surface (-12um) > Sparse (-16um),
+          // completely invariant to physH, layH, and zOff, while shrinking lower tiers slightly for Layer 0 undersides.
+          const hy = Math.max(0.01, isIron ? baseHy : (baseHy + topBias * 2.0));
+          const yMid = isScarfFloor
+            ? (tyTop[si] - physH * 0.5)
+            : ((tyTop[si] + topBias) - (isIron ? 0.50 : 0.54) * hy);
           const puff = isHi ? 1.32 : 1.0;
           const mx = (x0 + x1) * 0.5;
           const mz = (z0 + z1) * 0.5;
@@ -1895,11 +1861,12 @@ export const sliceEngineMethods = {
     const col = new Uint8Array(cnt * 4);
     const px0 = new Float32Array(cnt), pz0 = new Float32Array(cnt);
     const px1 = new Float32Array(cnt), pz1 = new Float32Array(cnt);
-    const pyM = new Float32Array(cnt);
+    const pyTop = new Float32Array(cnt);
     const pFeat = new Uint8Array(cnt);
     const pFlat = new Uint8Array(cnt);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     const colorFnSrc = s._colorFnSrc;
+    const featAlphaLut = s.featAlphaLut;
     const patchScarfU8 = computeScarfProgressU8(coords, dims, cnt, { layerIdx: layIdx });
     const patchSrc = { attrs, dims, env, scarfU8: patchScarfU8 };
 
@@ -1922,24 +1889,13 @@ export const sliceEngineMethods = {
       const segZTop = lay.z - zOff;
       const layH = lay.height || 0.2;
       const fiP = attrs[c4];
-      const isIronP = s.ironingFeatIdx >= 0 && fiP === s.ironingFeatIdx;
-      let yMid;
-      let hy;
-      if (isIronP) {
-        const refH = s.layerIronRefH?.[li] || layH;
-        const ironBiasP = s.featHyBiasLut?.[fiP] ?? -0.005;
-        const floorQ = zOff < 1e-4 ? (s.layerIronFloorQTop?.[li] ?? -Infinity) : -Infinity;
-        const packed = packIroningYMidHy(segZTop, cz, refH, ironBiasP, floorQ);
-        yMid = packed.yMid;
-        hy = packed.hy;
-      } else {
-        yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-        hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiP] ?? -0.015));
-      }
-      px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
+      const yTop = isScarfFloor ? ((segZTop - layH + physH) - cz) : (segZTop - cz);
+      const hy = Math.max(0.01, (isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02));
+      const yBot = yTop - hy;
+      px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyTop[k] = yTop;
       pFeat[k] = fiP;
       pFlat[k] = (isScarfFloor || isScarfTop) ? 1 : 0;
-      seg1[c4 + 0] = clampI16(Math.round(yMid * 100));
+      seg1[c4 + 0] = clampI16(Math.round(yTop * 100));
       seg1[c4 + 1] = clampI16(Math.round(w * 200));
       seg1[c4 + 2] = clampI16(Math.round(hy * 200));
       seg1[c4 + 3] = clampI16(li);
@@ -1948,11 +1904,11 @@ export const sliceEngineMethods = {
         col[c4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         col[c4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         col[c4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        col[c4 + 3] = (s.ironingFeatIdx >= 0 && fiP === s.ironingFeatIdx) ? 128 : 255;
+        col[c4 + 3] = featAlphaLut ? (featAlphaLut[fiP] ?? 8) : 8;
       }
       if (x0 < minX) minX = x0; if (x0 > maxX) maxX = x0;
       if (x1 < minX) minX = x1; if (x1 > maxX) maxX = x1;
-      if (yMid < minY) minY = yMid; if (yMid > maxY) maxY = yMid;
+      if (yBot < minY) minY = yBot; if (yTop > maxY) maxY = yTop;
       if (z0 < minZ) minZ = z0; if (z0 > maxZ) maxZ = z0;
       if (z1 < minZ) minZ = z1; if (z1 > maxZ) maxZ = z1;
     }
@@ -1971,7 +1927,7 @@ export const sliceEngineMethods = {
         const subZ1 = pz1.subarray(pStart, pEnd);
         computeLayerMitersFromCoords(
           subX0, subZ0, subX1, subZ1,
-          pyM.subarray(pStart, pEnd),
+          pyTop.subarray(pStart, pEnd),
           pLen,
           miter.subarray(pStart * 2, pEnd * 2),
           null,
@@ -1979,12 +1935,13 @@ export const sliceEngineMethods = {
           pFeat.subarray(pStart, pEnd),
           pFlat.subarray(pStart, pEnd)
         );
-        const ironPassW = computeIroningPassWidth(subX0, subZ0, subX1, subZ1, pFeat.subarray(pStart, pEnd), pLen, s.ironingFeatIdx, 0.42);
-        if (s.ironingFeatIdx >= 0 && ironPassW != null) {
+        if (s.ironingFeatIdx >= 0) {
+          const ironWidths = computeIroningPassWidths(subX0, subZ0, subX1, subZ1, pFeat.subarray(pStart, pEnd), pLen, s.ironingFeatIdx, 0.42);
           for (let pk = pStart; pk < pEnd; pk++) {
             if (pFeat[pk] !== s.ironingFeatIdx) continue;
+            const runW = ironWidths[pk - pStart];
             const rawW = (dims[pk * 2] & 0x3fff) / 100.0;
-            const effW = Math.max(0.06, Math.min(rawW || 0.40, ironPassW));
+            const effW = Math.max(0.06, runW > 0 ? Math.min(rawW || 0.40, runW) : (rawW || 0.15));
             seg1[pk * 4 + 1] = clampI16(Math.round(effW * 200));
           }
         }
@@ -2789,7 +2746,7 @@ export const sliceEngineMethods = {
       if (!mesh || count <= 0) return;
       const colAttr = mesh.geometry.attributes.aCol;
       const arr = colAttr.array;
-      const ironFi = s.ironingFeatIdx;
+      const alphaLut = s.featAlphaLut;
       for (let k = 0; k < count; k++) {
         const si = srcIdxArr[k];
         const rgb = colorFn(si);
@@ -2797,7 +2754,7 @@ export const sliceEngineMethods = {
         arr[o4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         arr[o4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         arr[o4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        arr[o4 + 3] = (ironFi >= 0 && attrs[si * 4] === ironFi) ? 128 : 255;
+        arr[o4 + 3] = alphaLut ? (alphaLut[attrs[si * 4]] ?? 8) : 8;
       }
       colAttr.needsUpdate = true;
     };
@@ -2806,7 +2763,7 @@ export const sliceEngineMethods = {
     if (hiResPatch && hiResPatch.count > 0) {
       const colAttr = hiResPatch.mesh.geometry.attributes.aCol;
       const arr = colAttr.array;
-      const ironFi = s.ironingFeatIdx;
+      const alphaLut = s.featAlphaLut;
       const patchSrc = { attrs: hiResPatch.attrs, dims: hiResPatch.dims, env: hiResPatch.env, scarfU8: hiResPatch.scarfU8 || null };
       for (let k = 0; k < hiResPatch.count; k++) {
         const rgb = colorFnSrc(patchSrc, k);
@@ -2814,7 +2771,7 @@ export const sliceEngineMethods = {
         arr[o4 + 0] = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
         arr[o4 + 1] = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
         arr[o4 + 2] = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
-        arr[o4 + 3] = (ironFi >= 0 && hiResPatch.attrs[k * 4] === ironFi) ? 128 : 255;
+        arr[o4 + 3] = alphaLut ? (alphaLut[hiResPatch.attrs[k * 4]] ?? 8) : 8;
       }
       colAttr.needsUpdate = true;
     }

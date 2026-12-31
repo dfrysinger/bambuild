@@ -383,21 +383,27 @@ function _packMiterI8(a) {
   const clamped = q > _MITER_I8_MAX ? _MITER_I8_MAX : q;
   return a < 0 ? -clamped : clamped;
 }
-// Visual-priority height bias (5-micron Int16 steps matching hy*200 packing) so coplanar overlapping
-// Outer Wall > Inner/Overhang Wall > Top/Bottom Surface/Bridge/Gap/Solid/Shell > Sparse/Support
-// cleanly win depth tests with zero Z-fighting on BOTH top crowns and first-layer undersides!
-export const _FEAT_HY_BIAS_DEFAULT = -0.015;
+// Visual-priority tier contract (Float32 shader-side 4-micron top/bottom offsets, zero Int16 drift):
+//   4: Outer wall
+//   3: Inner / Overhang wall
+//   2: Ironing
+//   1: Top / Bottom surface, Bridge, Gap infill, Internal solid infill, Floating vertical shell
+//   0: Sparse infill, Support, Skirt, Brim, Prime tower, default
+export const FEAT_TOP_TIER_MAX = 4;
+export const FEAT_TOP_BIAS_STEP = 0.004;
+export const _FEAT_HY_BIAS_DEFAULT = -FEAT_TOP_TIER_MAX * FEAT_TOP_BIAS_STEP;
 
-export function buildFeatHyBiasLut(featNames) {
+export function buildFeatPriorityLut(featNames) {
   const names = Array.isArray(featNames) ? featNames : [];
-  const lut = new Float64Array(Math.max(256, names.length));
-  lut.fill(_FEAT_HY_BIAS_DEFAULT);
+  const lut = new Uint8Array(Math.max(256, names.length));
   for (let i = 0; i < names.length; i++) {
     const key = String(names[i] || '').trim().toLowerCase();
     if (key === 'outer wall') {
-      lut[i] = 0.0;
-    } else if (key.includes('wall') || key.includes('ironing')) {
-      lut[i] = -0.005;
+      lut[i] = 4;
+    } else if (key.includes('wall')) {
+      lut[i] = 3;
+    } else if (key.includes('ironing')) {
+      lut[i] = 2;
     } else if (
       key.includes('surface')
       || key.includes('bridge')
@@ -405,8 +411,35 @@ export function buildFeatHyBiasLut(featNames) {
       || key.includes('solid')
       || key.includes('shell')
     ) {
-      lut[i] = -0.010;
+      lut[i] = 1;
+    } else {
+      lut[i] = 0;
     }
+  }
+  return lut;
+}
+
+/**
+ * Pack feature visual-priority tier (0..4) + ironing flag (0..1) into normalized aCol.a byte:
+ *   code = tier * 2 + isIron (0..9), byte = code * 16 + 8 (dead-center of each 1/16 bucket)
+ * Decoded in GLSL via: _fCode = floor(aCol.a * 16.0); _fTier = floor(_fCode * 0.5); _isIron = mod(_fCode, 2.0);
+ */
+export function buildFeatAlphaLut(featNames) {
+  const names = Array.isArray(featNames) ? featNames : [];
+  const prio = buildFeatPriorityLut(names);
+  const lut = new Uint8Array(prio.length);
+  for (let i = 0; i < lut.length; i++) {
+    const isIron = i < names.length && String(names[i] || '').trim().toLowerCase().includes('ironing') ? 1 : 0;
+    lut[i] = (prio[i] * 2 + isIron) * 16 + 8;
+  }
+  return lut;
+}
+
+export function buildFeatHyBiasLut(featNames) {
+  const prio = buildFeatPriorityLut(featNames);
+  const lut = new Float64Array(prio.length);
+  for (let i = 0; i < prio.length; i++) {
+    lut[i] = (prio[i] - FEAT_TOP_TIER_MAX) * FEAT_TOP_BIAS_STEP;
   }
   return lut;
 }
@@ -744,71 +777,107 @@ const SRGB_TO_LINEAR_U8 = (() => {
 })();
 
 /**
- * Measure the physical step-over spacing (mm) between parallel ironing passes in a layer
- * directly from G-code coordinates. Rendering ironing passes at min(lineWidth, spacing)
- * centered on their exact unmodified G-code centerlines matches the real physical visible
- * track width left after each pass re-melts the prior pass's overlap — eliminating coplanar
- * ironing-vs-ironing Z-fighting with zero Z-height distortion.
+ * Measure the physical step-over spacing (mm) per contiguous ironing run in a layer directly from
+ * G-code coordinates. Splitting runs whenever ironing breaks or jumps > 3mm handles multi-object
+ * plates where different objects use different ironing line spacings on the same layer.
  *
- * Returns median spacing in [0.06, fallbackWidth] mm, or null when no parallel passes exist.
+ * Returns a Float32Array(cnt) where each ironing segment stores its run's median spacing in
+ * [0.06, fallbackWidth] mm (falling back to layer-wide median for single-pass runs, or 0 if none).
  */
+export function computeIroningPassWidths(
+  x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth = 0.42
+) {
+  const n = Math.max(0, Number(cnt) || 0);
+  const out = new Float32Array(n);
+  if (!featArr || ironingFeatIdx < 0 || n <= 1) return out;
+  const maxStep = Math.max(0.10, Number(fallbackWidth || 0.42)) * 0.95;
+  const jumpSq = 3.0 * 3.0;
+  const allSpacings = [];
+  const runs = [];
+
+  let runStart = -1;
+  let lastX1 = 0, lastZ1 = 0;
+  const flushRun = (runEnd) => {
+    if (runStart < 0 || runEnd <= runStart) {
+      runStart = -1;
+      return;
+    }
+    const spacings = [];
+    let hasPrev = false;
+    let pUx = 0, pUz = 0, pMx = 0, pMz = 0;
+    for (let i = runStart; i < runEnd; i++) {
+      const dx = x1Arr[i] - x0Arr[i];
+      const dz = z1Arr[i] - z0Arr[i];
+      const len = Math.hypot(dx, dz);
+      if (len < 0.25) continue;
+      const ux = dx / len;
+      const uz = dz / len;
+      const mx = (x0Arr[i] + x1Arr[i]) * 0.5;
+      const mz = (z0Arr[i] + z1Arr[i]) * 0.5;
+      if (hasPrev) {
+        const dot = Math.abs(pUx * ux + pUz * uz);
+        if (dot >= 0.96) {
+          const dPerp = Math.abs((mx - pMx) * (-pUz) + (mz - pMz) * pUx);
+          if (dPerp >= 0.04 && dPerp < maxStep) {
+            spacings.push(dPerp);
+            allSpacings.push(dPerp);
+          }
+        }
+      }
+      hasPrev = true;
+      pUx = ux; pUz = uz; pMx = mx; pMz = mz;
+    }
+    let runMed = 0;
+    if (spacings.length) {
+      spacings.sort((a, b) => a - b);
+      runMed = Math.max(0.06, Math.min(fallbackWidth, spacings[Math.floor(spacings.length * 0.5)]));
+    }
+    runs.push([runStart, runEnd, runMed]);
+    runStart = -1;
+  };
+
+  for (let i = 0; i < n; i++) {
+    if (featArr[i] !== ironingFeatIdx) {
+      flushRun(i);
+      continue;
+    }
+    if (runStart < 0) {
+      runStart = i;
+    } else {
+      const jx = x0Arr[i] - lastX1;
+      const jz = z0Arr[i] - lastZ1;
+      if (jx * jx + jz * jz > jumpSq) {
+        flushRun(i);
+        runStart = i;
+      }
+    }
+    lastX1 = x1Arr[i];
+    lastZ1 = z1Arr[i];
+  }
+  flushRun(n);
+
+  let globalMed = 0;
+  if (allSpacings.length) {
+    allSpacings.sort((a, b) => a - b);
+    globalMed = Math.max(0.06, Math.min(fallbackWidth, allSpacings[Math.floor(allSpacings.length * 0.5)]));
+  }
+  for (let r = 0; r < runs.length; r++) {
+    const [rs, re, med] = runs[r];
+    const w = med > 0 ? med : globalMed;
+    if (w > 0) out.fill(w, rs, re);
+  }
+  return out;
+}
+
+/** Convenience wrapper returning the layer-wide median ironing pass spacing (mm), or null if none. */
 export function computeIroningPassWidth(
   x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth = 0.42
 ) {
-  if (!featArr || ironingFeatIdx < 0 || cnt <= 1) return null;
-  const maxStep = Math.max(0.10, Number(fallbackWidth || 0.42)) * 0.95;
-  const spacings = [];
-  let hasPrev = false;
-  let pUx = 0, pUz = 0, pMx = 0, pMz = 0;
-  for (let i = 0; i < cnt; i++) {
-    if (featArr[i] !== ironingFeatIdx) {
-      hasPrev = false;
-      continue;
-    }
-    const dx = x1Arr[i] - x0Arr[i];
-    const dz = z1Arr[i] - z0Arr[i];
-    const len = Math.hypot(dx, dz);
-    if (len < 0.25) continue;
-    const ux = dx / len;
-    const uz = dz / len;
-    const mx = (x0Arr[i] + x1Arr[i]) * 0.5;
-    const mz = (z0Arr[i] + z1Arr[i]) * 0.5;
-    if (hasPrev) {
-      const dot = Math.abs(pUx * ux + pUz * uz);
-      if (dot >= 0.96) {
-        const dPerp = Math.abs((mx - pMx) * (-pUz) + (mz - pMz) * pUx);
-        if (dPerp >= 0.04 && dPerp < maxStep) {
-          spacings.push(dPerp);
-        }
-      }
-    }
-    hasPrev = true;
-    pUx = ux; pUz = uz; pMx = mx; pMz = mz;
+  const arr = computeIroningPassWidths(x0Arr, z0Arr, x1Arr, z1Arr, featArr, cnt, ironingFeatIdx, fallbackWidth);
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] > 0) return arr[i];
   }
-  if (!spacings.length) return null;
-  spacings.sort((a, b) => a - b);
-  const med = spacings[Math.floor(spacings.length * 0.5)];
-  return Math.max(0.06, Math.min(fallbackWidth, med));
-}
-
-/**
- * Compute (yMid, hy) for a compact Int16-packed ironing ribbon (`makeLeanBeadGeometry`) so it
- * tracks the layer's actual underlying surface height (`effH`) instead of interleaved delta `layH`,
- * and guarantees strictly >= 2.4um quantized top clearance above `floorQTop` (the max quantized
- * top Y of under-ironing surfaces on that layer) even on adaptive/multi-object Z-interleaved layers.
- */
-export function packIroningYMidHy(segZTop, cz, effH, ironBias, floorQTop = -Infinity) {
-  const yMid = (segZTop - effH * 0.5) - cz;
-  let hy = Math.max(0.01, effH * 1.02 + ironBias);
-  if (Number.isFinite(floorQTop)) {
-    const qYm = Math.round(yMid * 100) * 0.01;
-    const qTop = qYm + 0.48 * (Math.round(hy * 200) * 0.005);
-    if (qTop < floorQTop + 0.0022) {
-      const minHy = (floorQTop + 0.0024 - qYm) / 0.48;
-      hy = Math.max(hy, Math.ceil(minHy * 200 - 1e-6) * 0.005);
-    }
-  }
-  return { yMid, hy };
+  return null;
 }
 
 /**

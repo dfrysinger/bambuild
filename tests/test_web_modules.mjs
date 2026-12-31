@@ -50,9 +50,13 @@ import {
   samplePolylineProgress,
   evalRoundMiterLocal,
   evalTopCapFlags,
+  FEAT_TOP_TIER_MAX,
+  FEAT_TOP_BIAS_STEP,
+  buildFeatPriorityLut,
+  buildFeatAlphaLut,
   buildFeatHyBiasLut,
   computeIroningPassWidth,
-  packIroningYMidHy,
+  computeIroningPassWidths,
   buildActiveLayerNozzlePaths,
   makeBeadGeometry,
   makeLeanBeadGeometry,
@@ -3411,11 +3415,26 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     const lut = buildFeatHyBiasLut(featNames);
     const idxOf = (nm) => featNames.indexOf(nm);
     assert.ok(lut[idxOf('Outer wall')] > lut[idxOf('Inner wall')], 'Outer wall must outrank Inner wall');
-    assert.ok(lut[idxOf('Inner wall')] > lut[idxOf('Top surface')], 'Inner wall must outrank Top surface');
+    assert.ok(lut[idxOf('Inner wall')] > lut[idxOf('Ironing')], 'Inner wall must strictly outrank Ironing');
     assert.ok(lut[idxOf('Ironing')] > lut[idxOf('Top surface')], 'Ironing must strictly outrank Top surface');
     assert.ok(lut[idxOf('Outer wall')] > lut[idxOf('Ironing')], 'Outer wall must strictly outrank Ironing');
 
-    // Ironing step-over spacing measurement ignores short turnarounds & non-ironing features
+    // Exact 16-bucket aCol.a encoding round-trip matching compact shader floor(aCol.a * 16.0)
+    const prioLut = buildFeatPriorityLut(featNames);
+    const alphaLut = buildFeatAlphaLut(featNames);
+    for (let i = 0; i < featNames.length; i++) {
+      const normA = alphaLut[i] / 255.0;
+      const fCode = Math.floor(normA * 16.0);
+      const decTier = Math.floor(fCode * 0.5);
+      const decIron = fCode % 2;
+      assert.equal(decTier, prioLut[i], `aCol.a tier round-trip failed for ${featNames[i]}`);
+      assert.equal(decIron, featNames[i].toLowerCase().includes('ironing') ? 1 : 0, `aCol.a ironing flag failed for ${featNames[i]}`);
+      const shaderTopBias = (decTier - FEAT_TOP_TIER_MAX) * FEAT_TOP_BIAS_STEP;
+      assert.ok(Math.abs(shaderTopBias - lut[i]) < 1e-9, `shader topBias must match buildFeatHyBiasLut for ${featNames[i]}`);
+    }
+
+    // Ironing step-over spacing measurement ignores short turnarounds & non-ironing features,
+    // and resolves independent spacings per contiguous ironing run on multi-object layers
     const ix0 = new Float32Array([0, 66.462, 66.462, 66.312, 66.312, 66.162, 66.162, 66.012]);
     const iz0 = new Float32Array([0, 170.0,  173.0,  173.0,  170.0,  170.0,  173.0,  173.0]);
     const ix1 = new Float32Array([10, 66.462, 66.312, 66.312, 66.162, 66.162, 66.012, 66.012]);
@@ -3424,17 +3443,15 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     const spacing = computeIroningPassWidth(ix0, iz0, ix1, iz1, iFeat, ix0.length, 5, 0.40);
     assert.ok(spacing != null && Math.abs(spacing - 0.15) < 0.002, `expected ~0.15mm ironing spacing, got ${spacing}`);
     assert.equal(computeIroningPassWidth(ix0, iz0, ix1, iz1, new Uint8Array([0, 5, 0, 0, 0, 0, 0, 0]), 8, 5, 0.40), null);
-
-    // Adaptive/multi-object Z-interleaved ironing packing must stay strictly above quantized Top surface
-    // even when layH=0.04mm while Top surface physH=0.165mm (or mixed 0.165mm + 0.200mm on same Z!)
-    const qTop165 = Math.round((0.52 - 0.165 * 0.5) * 100) * 0.01 + 0.48 * (Math.round((0.165 * 1.02 - 0.010) * 200) * 0.005);
-    const ir11 = packIroningYMidHy(0.52, 0, 0.165, -0.005, qTop165);
-    const ir11QTop = Math.round(ir11.yMid * 100) * 0.01 + 0.48 * (Math.round(ir11.hy * 200) * 0.005);
-    assert.ok(ir11QTop >= qTop165 + 0.0023, `L11 ironing qTop (${ir11QTop}) must clear Top surface (${qTop165}) by >= 2.3um`);
-    const qTopMix = Math.round((3.88 - 0.165 * 0.5) * 100) * 0.01 + 0.48 * (Math.round((0.165 * 1.02 - 0.010) * 200) * 0.005);
-    const ir73 = packIroningYMidHy(3.88, 0, 0.200, -0.005, qTopMix);
-    const ir73QTop = Math.round(ir73.yMid * 100) * 0.01 + 0.48 * (Math.round(ir73.hy * 200) * 0.005);
-    assert.ok(ir73QTop >= qTopMix + 0.0023, `L73 mixed-height ironing qTop (${ir73QTop}) must clear 0.165mm Top surface (${qTopMix})`);
+    // Multi-object layer: Run A (0.10mm spacing at X=10) + >3mm jump + Run B (0.22mm spacing at X=40)
+    const mx0 = new Float32Array([10.0, 10.10, 10.20, 40.0, 40.22, 40.44]);
+    const mz0 = new Float32Array([0.0,  3.0,   0.0,   0.0,  3.0,   0.0]);
+    const mx1 = new Float32Array([10.0, 10.10, 10.20, 40.0, 40.22, 40.44]);
+    const mz1 = new Float32Array([3.0,  0.0,   3.0,   3.0,  0.0,   3.0]);
+    const mFeat = new Uint8Array([5, 5, 5, 5, 5, 5]);
+    const perRun = computeIroningPassWidths(mx0, mz0, mx1, mz1, mFeat, 6, 5, 0.40);
+    assert.ok(Math.abs(perRun[0] - 0.10) < 0.002 && Math.abs(perRun[2] - 0.10) < 0.002, `Run A expected ~0.10mm, got ${perRun[0]}`);
+    assert.ok(Math.abs(perRun[3] - 0.22) < 0.002 && Math.abs(perRun[5] - 0.22) < 0.002, `Run B expected ~0.22mm, got ${perRun[3]}`);
 
     // Active-layer nozzle path overlay builds exact extrusion centerlines + travel gaps + cumulative draw ranges
     const px0 = new Float32Array([0, 10, 20]);
