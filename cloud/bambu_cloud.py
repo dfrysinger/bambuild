@@ -648,11 +648,14 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
             break
 
     # Dual-nozzle & rack extruder telemetry from print.device.extruder
+    nozzle_left = None
+    nozzle_left_target = None
     nozzle_right = None
     nozzle_right_target = None
     nozzle_rack = []
     active_nozzle = None
-    dev_ext = ((p.get("device") or {}).get("extruder") or {}) if isinstance(p.get("device"), dict) else {}
+    dev_block = p.get("device") if isinstance(p.get("device"), dict) else {}
+    dev_ext = (dev_block.get("extruder") or {}) if isinstance(dev_block, dict) else {}
     if isinstance(dev_ext, dict):
         active_nozzle = _opt_int(dev_ext.get("state"))
         ext_info = dev_ext.get("info") if isinstance(dev_ext.get("info"), list) else []
@@ -661,22 +664,55 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
                 continue
             if "snow" in entry:
                 nozzle_rack.append(copy.deepcopy(entry))
-            if nozzle_count == 2 and _opt_int(entry.get("id")) == 1 and entry.get("temp") is not None:
+            eid = _opt_int(entry.get("id"))
+            if entry.get("temp") is not None:
                 packed = _opt_int(entry.get("temp"))
                 if packed is not None:
-                    nozzle_right = float(packed & 0xFFFF)
-                    nozzle_right_target = float((packed >> 16) & 0xFFFF)
+                    if eid == 0:
+                        nozzle_left = float(packed & 0xFFFF)
+                        nozzle_left_target = float((packed >> 16) & 0xFFFF)
+                    elif nozzle_count >= 2 and eid == 1:
+                        nozzle_right = float(packed & 0xFFFF)
+                        nozzle_right_target = float((packed >> 16) & 0xFFFF)
 
     # Chamber sensor & heater target (P1/A1 lack a chamber thermistor and send a hardcoded 5°C placeholder)
     has_chamber_sensor = bool(caps.get("chamber_sensor", True))
     chamber_temp = _opt_float(p.get("chamber_temper")) if has_chamber_sensor else None
     chamber_target = None
-    ctc_info = ((p.get("ctc") or {}).get("info") or {}) if isinstance(p.get("ctc"), dict) else {}
-    if isinstance(ctc_info, dict) and has_chamber_heater:
-        if chamber_temp is None and ctc_info.get("temp") is not None:
-            chamber_temp = _opt_float(ctc_info.get("temp"))
-        if ctc_info.get("target") is not None:
-            chamber_target = _opt_float(ctc_info.get("target"))
+    ctc_block = p.get("ctc") if isinstance(p.get("ctc"), dict) else None
+    if not ctc_block or not isinstance(ctc_block.get("info"), dict):
+        dev_ctc = dev_block.get("ctc") if isinstance(dev_block, dict) else None
+        if isinstance(dev_ctc, dict):
+            ctc_block = dev_ctc
+    ctc_info = (ctc_block.get("info") or {}) if isinstance(ctc_block, dict) else {}
+    if isinstance(ctc_info, dict) and (has_chamber_heater or has_chamber_sensor):
+        raw_ctc_temp = ctc_info.get("temp")
+        raw_ctc_tgt = ctc_info.get("target")
+        if raw_ctc_tgt is not None:
+            if has_chamber_heater:
+                chamber_target = _opt_float(raw_ctc_tgt)
+            if has_chamber_sensor and chamber_temp is None and raw_ctc_temp is not None:
+                iv = _opt_int(raw_ctc_temp)
+                if iv is not None and iv > 0xFFFF:
+                    chamber_temp = float(iv & 0xFFFF)
+                else:
+                    chamber_temp = _opt_float(raw_ctc_temp)
+        elif raw_ctc_temp is not None:
+            if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool):
+                if has_chamber_sensor and chamber_temp is None:
+                    chamber_temp = float(raw_ctc_temp & 0xFFFF)
+                if has_chamber_heater:
+                    chamber_target = float((raw_ctc_temp >> 16) & 0xFFFF)
+            else:
+                fv = _opt_float(raw_ctc_temp)
+                if fv is not None and fv > 65535:
+                    iv = int(fv)
+                    if has_chamber_sensor and chamber_temp is None:
+                        chamber_temp = float(iv & 0xFFFF)
+                    if has_chamber_heater:
+                        chamber_target = float((iv >> 16) & 0xFFFF)
+                elif has_chamber_sensor and chamber_temp is None:
+                    chamber_temp = fv
 
     ams_status_raw = _opt_int(p.get("ams_status"))
     ams_status_main = ((ams_status_raw >> 8) & 0xFF) if ams_status_raw is not None else 0
@@ -686,26 +722,38 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     cameras = list(caps.get("cameras") or ["liveview"])
     ipcam = p.get("ipcam") if isinstance(p.get("ipcam"), dict) else {}
     live_cams = ipcam.get("support_liveview_cams")
-    if not isinstance(live_cams, list) or not live_cams:
-        live_cams = ipcam.get("cam_present")
-    if isinstance(live_cams, list) and len(live_cams) > 0:
-        uniq_ids = []
-        for cid in live_cams:
-            iv = _opt_int(cid)
-            if iv is not None and iv not in uniq_ids:
-                uniq_ids.append(iv)
-        _explicit_cam_map = {1: "liveview", 2: "nozzle", 3: "birdseye"}
-        if uniq_ids and all(iv in _explicit_cam_map for iv in uniq_ids):
-            mapped = []
-            for iv in uniq_ids:
-                cname = _explicit_cam_map[iv]
-                if cname in cameras and cname not in mapped:
-                    mapped.append(cname)
-            cameras = mapped or ["liveview"]
-        elif len(uniq_ids) == 1:
-            cameras = ["liveview"]
-        elif len(uniq_ids) > 1 and len(cameras) > len(uniq_ids):
-            cameras = cameras[:len(uniq_ids)]
+    if isinstance(live_cams, int) and not isinstance(live_cams, bool) and live_cams > 0:
+        _bit_cam_map = ((1, "liveview"), (2, "nozzle"), (4, "birdseye"))
+        mapped = [cname for bit, cname in _bit_cam_map if (live_cams & bit) and cname in cameras]
+        cameras = mapped or ["liveview"]
+    else:
+        if not isinstance(live_cams, list) or not live_cams:
+            live_cams = ipcam.get("cam_present")
+        if isinstance(live_cams, list) and len(live_cams) > 0:
+            uniq_ids = []
+            for cid in live_cams:
+                iv = _opt_int(cid)
+                if iv is not None and iv not in uniq_ids:
+                    uniq_ids.append(iv)
+            _explicit_cam_map = {1: "liveview", 2: "nozzle", 3: "birdseye"}
+            if uniq_ids and all(iv in _explicit_cam_map for iv in uniq_ids):
+                mapped = []
+                for iv in uniq_ids:
+                    cname = _explicit_cam_map[iv]
+                    if cname in cameras and cname not in mapped:
+                        mapped.append(cname)
+                cameras = mapped or ["liveview"]
+            elif len(uniq_ids) == 1:
+                cameras = ["liveview"]
+            elif len(uniq_ids) > 1 and len(cameras) > len(uniq_ids):
+                cameras = cameras[:len(uniq_ids)]
+
+    nozzle_temp = _opt_float(p.get("nozzle_temper"))
+    if nozzle_temp is None:
+        nozzle_temp = nozzle_left
+    nozzle_target = _opt_float(p.get("nozzle_target_temper"))
+    if nozzle_target is None:
+        nozzle_target = nozzle_left_target
 
     return {
         "connected": bool(connected),
@@ -733,8 +781,8 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
         "temperatures": {
             "bed": _opt_float(p.get("bed_temper")),
             "bed_target": _opt_float(p.get("bed_target_temper")),
-            "nozzle": _opt_float(p.get("nozzle_temper")),
-            "nozzle_target": _opt_float(p.get("nozzle_target_temper")),
+            "nozzle": nozzle_temp,
+            "nozzle_target": nozzle_target,
             "nozzle_right": nozzle_right,
             "nozzle_right_target": nozzle_right_target,
             "chamber": chamber_temp,
@@ -1060,6 +1108,7 @@ class BambuCloudMqttHub:
         self._wake_pending = False
         self._devices = {}         # serial -> {"model": str, "online_hint": bool}
         self._subscribed = set()   # serials subscribed on active socket
+        self._pending_pushall = set()  # serials needing immediate pushall on connected socket
         self._raw_prints = {}      # serial -> merged print dict
         self._updated_at = {}      # serial -> unix ts
         self._status_seq = {}      # serial -> monotonic int per-device status counter
@@ -1120,8 +1169,10 @@ class BambuCloudMqttHub:
         worker thread to subscribe new serials and unsubscribe removed ones.
         """
         with self._lock:
-            prev_serials = set(self._devices.keys())
+            prev_devices = dict(self._devices)
+            prev_serials = set(prev_devices.keys())
             norm = {}
+            reonline_serials = []
             for serial, meta in (devices or {}).items():
                 s = str(serial or "").strip()
                 if not s:
@@ -1135,6 +1186,18 @@ class BambuCloudMqttHub:
                 norm[s] = {"model": model, "online_hint": online_hint}
                 if s not in self._device_ready:
                     self._device_ready[s] = threading.Event()
+                prev_meta = prev_devices.get(s)
+                if prev_meta is not None:
+                    was_online = bool(prev_meta.get("online_hint", True))
+                    if was_online and not online_hint:
+                        # Cloud /user/bind transitioned printer offline -> drop stale cached telemetry immediately
+                        self._raw_prints.pop(s, None)
+                        self._updated_at.pop(s, None)
+                        self._pending_pushall.discard(s)
+                        self._device_ready[s].clear()
+                    elif not was_online and online_hint:
+                        self._pending_pushall.add(s)
+                        reonline_serials.append(s)
             serials_changed = set(norm.keys()) != prev_serials
             removed = [s for s in self._devices if s not in norm]
             for s in removed:
@@ -1142,15 +1205,17 @@ class BambuCloudMqttHub:
                 self._updated_at.pop(s, None)
                 self._status_seq.pop(s, None)
                 self._lan_ips.pop(s, None)
+                self._pending_pushall.discard(s)
                 ev = self._device_ready.pop(s, None)
                 if ev is not None:
                     ev.set()
             self._devices = norm
             has_devices = bool(self._devices)
+            should_wake = serials_changed or (bool(reonline_serials) and self._connected)
             self._status_cv.notify_all()
         if has_devices:
             self.start()
-        if serials_changed:
+        if should_wake:
             self.wake()
 
     def start(self):
@@ -1240,6 +1305,9 @@ class BambuCloudMqttHub:
                         w = self._waiters[wild_key][0]
                         w[1] = copy.deepcopy(sec)
                         w[0].set()
+                        delivered = True
+                    if delivered:
+                        self._status_cv.notify_all()
             p = msg.get("print")
             if isinstance(p, dict):
                 cmd = str(p.get("command") or "")
@@ -1328,25 +1396,37 @@ class BambuCloudMqttHub:
             raise CloudPrinterError("Bambu Cloud MQTT publish failed: %s" % safe_err)
 
         ack = None
-        if waiter is not None:
-            waiter[0].wait(timeout=wait_cmd_s if expect_cmd else min(wait_status_s, 1.5))
+        if expect_cmd and waiter is not None:
+            waiter[0].wait(timeout=wait_cmd_s)
             with self._lock:
                 self._remove_waiter_locked(waiter_key, waiter)
             ack = waiter[1]
             if isinstance(ack, dict) and str(ack.get("result") or "").upper() == "FAILED":
                 reason = ack.get("reason") or ("err_code=%s" % ack.get("err_code"))
                 raise CloudPrinterError("Printer rejected command %r: %s" % (inferred_cmd, reason))
-            if expect_cmd and ack is None:
+            if ack is None:
                 raise CloudPrinterError("Timed out waiting for ack for %r" % expect_cmd)
+            return ack
 
-        if wait_status_s > 0 and ack is None:
+        if wait_status_s > 0:
             deadline = time.monotonic() + wait_status_s
             with self._status_cv:
-                while self._status_seq.get(s, 0) == prev_seq and self._connected:
+                while (
+                    self._connected
+                    and self._status_seq.get(s, 0) == prev_seq
+                    and (waiter is None or not waiter[0].is_set())
+                ):
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     self._status_cv.wait(timeout=rem)
+        if waiter is not None:
+            with self._lock:
+                self._remove_waiter_locked(waiter_key, waiter)
+            ack = waiter[1]
+            if isinstance(ack, dict) and str(ack.get("result") or "").upper() == "FAILED":
+                reason = ack.get("reason") or ("err_code=%s" % ack.get("err_code"))
+                raise CloudPrinterError("Printer rejected command %r: %s" % (inferred_cmd, reason))
         return ack
 
     def _run_loop(self):
@@ -1434,6 +1514,9 @@ class BambuCloudMqttHub:
                         cur_devices = set(self._devices.keys())
                         to_sub = [s for s in self._devices if s not in self._subscribed]
                         to_unsub = [s for s in self._subscribed if s not in cur_devices]
+                        to_pushall = [s for s in list(self._pending_pushall) if s in self._subscribed and s in cur_devices]
+                        for s in to_pushall:
+                            self._pending_pushall.discard(s)
                     if not cur_devices:
                         with self._lock:
                             self._connected = False
@@ -1450,6 +1533,10 @@ class BambuCloudMqttHub:
                         self._unsubscribe(sock, to_unsub)
                     if to_sub:
                         self._subscribe_and_pushall(sock, to_sub)
+                    if to_pushall:
+                        with self._send_lock:
+                            for s in to_pushall:
+                                sock.sendall(pkt_publish("device/%s/request" % s, pushall))
 
                     now_m = time.monotonic()
                     if ping_sent_at is not None and (now_m - ping_sent_at) >= PING_TIMEOUT_S:
@@ -1516,7 +1603,8 @@ class BambuCloudMqttHub:
             eff_model = str(model or meta.get("model") or "P1S")
         now_ts = time.time()
         fresh = bool(upd is not None and (now_ts - upd) <= float(max_age_s))
-        has_state = bool(raw.get("gcode_state"))
+        gstate_raw = str(raw.get("gcode_state") or "").strip().upper()
+        has_state = bool(gstate_raw and gstate_raw != "OFFLINE")
         is_connected = bool(conn and fresh and has_state)
         out = normalize_push_status(
             raw, model=eff_model, serial=s, connected=is_connected, updated_at=upd, now=now_ts,

@@ -302,8 +302,9 @@ class VirtualPrinterState:
             self.bed_target_temper = 0.0
             self.nozzle_temper = 24.0
             self.nozzle_target_temper = 0.0
-            self.nozzle_right_temper = 24.0 if spec["nozzle_count"] == 2 else None
-            self.nozzle_right_target_temper = 0.0 if spec["nozzle_count"] == 2 else None
+            has_right_nozzle = (spec["nozzle_count"] == 2) or (key == "H3C")
+            self.nozzle_right_temper = 24.0 if has_right_nozzle else None
+            self.nozzle_right_target_temper = 0.0 if has_right_nozzle else None
             self.active_nozzle = 0
             self.chamber_temper = 25.0
             self.chamber_target_temper = 0.0
@@ -1065,7 +1066,16 @@ class VirtualPrinterState:
                 "hms": copy.deepcopy(self.hms),
             }
             if self.nozzle_rack:
-                pblock["device"] = {"extruder": {"info": copy.deepcopy(self.nozzle_rack), "state": self.active_nozzle}}
+                rack_info = copy.deepcopy(self.nozzle_rack)
+                if self.nozzle_right_temper is not None:
+                    t0 = (int(round(self.nozzle_target_temper)) << 16) | int(round(self.nozzle_temper))
+                    t1 = (int(round(self.nozzle_right_target_temper or 0.0)) << 16) | int(round(self.nozzle_right_temper))
+                    for entry in rack_info:
+                        if entry.get("id") == 0:
+                            entry["temp"] = t0
+                        elif entry.get("id") == 1:
+                            entry["temp"] = t1
+                pblock["device"] = {"extruder": {"info": rack_info, "state": self.active_nozzle}}
             elif self.nozzle_right_temper is not None:
                 # Dual-nozzle firmware format (H2D/H2C/X2D): temp packs (target<<16) | actual
                 t0 = (int(round(self.nozzle_target_temper)) << 16) | int(round(self.nozzle_temper))
