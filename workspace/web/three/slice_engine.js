@@ -11,7 +11,6 @@ import {
   samplePolylineProgress,
   makeBeadGeometry,
   makeLeanBeadGeometry,
-  makeJointCapGeometry,
   _ROUND_MITER_SHOULDER_X,
   _ROUND_MITER_HALF_SPAN_X,
   _ROUND_MITER_TAN_CLAMP,
@@ -20,7 +19,6 @@ import {
   _MITER_I8_MAX,
   _MITER_OPEN_FLAT_I8,
   _MITER_OPEN_I8,
-  _MITER_COS_LIMIT,
   FEAT_TOP_TIER_MAX,
   FEAT_TOP_BIAS_STEP,
   _FEAT_HY_BIAS_DEFAULT,
@@ -34,7 +32,7 @@ import {
 } from './bead_geometry.js';
 
 // Single canonical GLSL cutaway, depth-handoff, and 3D brick-mask contract shared across
-// compact-bead (shell + interior), hiResPatch, topMesh, and topJointMesh shaders.
+// compact-bead (shell + interior), hiResPatch, and topMesh shaders.
 export const SLICE_CUTAWAY_CONSTS = Object.freeze({
   MITER_OPEN_THRESHOLD: ((_MITER_OPEN_FLAT_I8 - 1) / 127).toFixed(6),
   MITER_ROUND_CAP_THRESHOLD: ((_MITER_OPEN_I8 - 0.5) / 127).toFixed(6),
@@ -49,7 +47,6 @@ export const SLICE_CUTAWAY_CONSTS = Object.freeze({
   WELD_OV_FINE: '0.004',
   WELD_OV_COARSE: '0.010',
   BOWTIE_HALF_GAP: _ROUND_MITER_BOWTIE_HALF_GAP.toFixed(6),
-  JOINT_CUT_EPS: '0.005',
   CUT_NEAR_PAD: 0.65,
 });
 
@@ -329,11 +326,6 @@ export const sliceEngineMethods = {
       s.topMesh.material?.dispose();
       s.topMesh.dispose?.();
     }
-    if (s.topJointMesh) {
-      s.topJointMesh.geometry?.dispose();
-      s.topJointMesh.material?.dispose();
-      s.topJointMesh.dispose?.();
-    }
     if (s.seamMesh) {
       s.seamMesh.geometry?.dispose();
       s.seamMesh.material?.dispose();
@@ -443,7 +435,6 @@ export const sliceEngineMethods = {
     const fastBeadGeo = makeLeanBeadGeometry(THREE);
     const baseBelowGeo = fastBeadGeo;
     const beadGeo = makeBeadGeometry(THREE);
-    const jointGeo = makeJointCapGeometry(THREE, 24);
 
     // Name-based feature priority/alpha LUTs & special-feature indices SSOT derived from hdr.feat_names
     const featHyBiasLut = buildFeatHyBiasLut(hdr.feat_names);
@@ -1094,83 +1085,6 @@ export const sliceEngineMethods = {
     topMesh.count = 0;
     this.slice3dGroup.add(topMesh);
 
-    const topJointMat = new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
-      clearcoat: 0.38, clearcoatRoughness: 0.22,
-    });
-    topJointMat.onBeforeCompile = (shader) => {
-      bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear']);
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-          attribute vec4 aJointAdj;
-          ${GLSL_SLICE_CUTAWAY_HELPERS}`
-        )
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          bool _jointCulled = false;
-          bool _jointNearCut = false;
-          #ifdef USE_INSTANCING
-            vec3 _jc = instanceMatrix[3].xyz;
-            float _jw = max(0.05, length(instanceMatrix[0].xyz));
-            float _jd = _bamViewDepth(_jc);
-            if (_jd <= uCutNear + ${SLICE_CUTAWAY_CONSTS.JOINT_CUT_EPS}) {
-              _jointCulled = true;
-            } else {
-              float _dPrev = _bamViewDepth(vec3(aJointAdj.x, _jc.y, aJointAdj.y));
-              float _dNext = _bamViewDepth(vec3(aJointAdj.z, _jc.y, aJointAdj.w));
-              if (min(_dPrev, _dNext) < uCutNear) {
-                float _minRem = 1e6;
-                if (_dPrev < uCutNear) {
-                  float _lP = length(_jc.xz - aJointAdj.xy);
-                  float _tP = clamp((_jd - uCutNear) / max(1e-4, _jd - _dPrev), 0.0, 1.0);
-                  _minRem = min(_minRem, _lP * _tP);
-                }
-                if (_dNext < uCutNear) {
-                  float _lN = length(aJointAdj.zw - _jc.xz);
-                  float _tN = clamp((_jd - uCutNear) / max(1e-4, _jd - _dNext), 0.0, 1.0);
-                  _minRem = min(_minRem, _lN * _tN);
-                }
-                if (_minRem < _jw * 0.50) {
-                  _jointCulled = true;
-                } else {
-                  _jointNearCut = true;
-                  float _jScale = clamp(_minRem / max(0.05, _jw * 0.65), 0.0, 1.0);
-                  transformed.xz *= _jScale;
-                }
-              }
-            }
-          #endif`
-        )
-        .replace(
-          '#include <project_vertex>',
-          `vec4 mvPosition = vec4( transformed, 1.0 );
-          #ifdef USE_INSTANCING
-            mvPosition = instanceMatrix * mvPosition;
-          #endif
-          mvPosition = modelViewMatrix * mvPosition;
-          // Only clamp joint vertices onto uCutNear when an adjacent bead is actually cut; intact bends never retract!
-          if (_jointNearCut && mvPosition.z > -uCutNear) {
-            mvPosition.z = -uCutNear;
-          }
-          gl_Position = _jointCulled ? ${GLSL_CULL_CLIP_POS} : (projectionMatrix * mvPosition);`
-        );
-    };
-    topJointMat.customProgramCacheKey = () => 'top-joint-cut-v7';
-    const maxTopJoints = Math.min(Math.max(maxLaySegs, 64), 4096);
-    const topJointAdjAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 4), 4);
-    jointGeo.setAttribute('aJointAdj', topJointAdjAttr);
-    const topJointMesh = new THREE.InstancedMesh(jointGeo, topJointMat, maxTopJoints);
-    topJointMesh.frustumCulled = false;
-    topJointMesh.castShadow = false;
-    topJointMesh.receiveShadow = false;
-    topJointMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(maxTopJoints * 3), 3);
-    topJointMesh.count = 0;
-    this.slice3dGroup.add(topJointMesh);
-    const topSegJointCount = new Int32Array(maxLaySegs);
-
     // Compact 1-byte scarf progress per segment (0 = not scarf, 1..255 = normalized 0..1 gradient)
     const scarfU8 = computeScarfProgressU8(coords, dims, n, {
       layers: hdr.layers,
@@ -1313,7 +1227,6 @@ export const sliceEngineMethods = {
       hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
       topMesh, topMiterAttr, topMiterPartnerAttr, topIroningAttr, topSegLimitUniform, topActiveSegUniform, topActiveFracUniform,
-      topJointMesh, topJointGeo: jointGeo, topJointMat, topJointAdjAttr, topSegJointCount, maxTopJoints,
       pathExtMesh, pathTravelMesh, pathSegExtVertEnd: null, pathSegTravelVertEnd: null,
       _topPathCoords: null, _nozzlePathDirty: true,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
@@ -1422,9 +1335,6 @@ export const sliceEngineMethods = {
     this._refreshBelowLayerVisibility();
     s.topMesh.count = nextSeg;
     if (s.topSegLimitUniform) s.topSegLimitUniform.value = nextSeg;
-    if (s.topJointMesh && s.topSegJointCount) {
-      s.topJointMesh.count = nextSeg > 0 ? (s.topSegJointCount[Math.min(cnt - 1, nextSeg - 1)] || 0) : 0;
-    }
     this._syncNozzlePathVisibility(nextSeg);
     this._updateNozzleMarker(curLay, nextSeg);
     this.markDirty(2);
@@ -1516,68 +1426,10 @@ export const sliceEngineMethods = {
       if (cnt > 0 && colorFnSrc) {
         const topMat = s.topMesh.instanceMatrix.array;
         const topCol = s.topMesh.instanceColor.array;
-        let topJMat = s.topJointMesh.instanceMatrix.array;
-        let topJCol = s.topJointMesh.instanceColor.array;
-        let topJAdj = s.topJointAdjAttr ? s.topJointAdjAttr.array : null;
-        let topJCap = s.maxTopJoints || 1;
-        const topSegJ = s.topSegJointCount;
         const matched = this._matchedFindingSegSet(lay, src);
         const hasMatch = !!(matched && matched.size > 0);
         const hiCol = hasMatch ? new THREE.Color('#ff1f2d') : null;
 
-        let jCur = 0;
-        let prevX0 = NaN, prevZ0 = NaN;
-        let prevX1 = NaN, prevZ1 = NaN;
-        let prevUx = 0, prevUz = 0;
-        const growTopJointMesh = () => {
-          const hardMax = 180000;
-          if (topJCap >= hardMax || !s.topJointGeo || !s.topJointMat) return false;
-          const nextCap = Math.min(hardMax, Math.max(topJCap * 2, jCur + 256));
-          const nextAdjAttr = new THREE.InstancedBufferAttribute(new Float32Array(nextCap * 4), 4);
-          if (topJAdj && jCur > 0) nextAdjAttr.array.set(topJAdj.subarray(0, jCur * 4));
-          s.topJointGeo.setAttribute('aJointAdj', nextAdjAttr);
-          const nextMesh = new THREE.InstancedMesh(s.topJointGeo, s.topJointMat, nextCap);
-          nextMesh.frustumCulled = false;
-          nextMesh.castShadow = false;
-          nextMesh.receiveShadow = false;
-          nextMesh.visible = s.topJointMesh.visible;
-          nextMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(nextCap * 3), 3);
-          if (jCur > 0) {
-            nextMesh.instanceMatrix.array.set(topJMat.subarray(0, jCur * 16));
-            nextMesh.instanceColor.array.set(topJCol.subarray(0, jCur * 3));
-          }
-          nextMesh.count = 0;
-          const oldMesh = s.topJointMesh;
-          this.slice3dGroup.remove(oldMesh);
-          oldMesh.dispose?.();
-          this.slice3dGroup.add(nextMesh);
-          s.topJointMesh = nextMesh;
-          s.topJointAdjAttr = nextAdjAttr;
-          s.maxTopJoints = nextCap;
-          topJMat = nextMesh.instanceMatrix.array;
-          topJCol = nextMesh.instanceColor.array;
-          topJAdj = nextAdjAttr.array;
-          topJCap = nextCap;
-          return true;
-        };
-        const pushTopJoint = (jx, jy, jz, jw, jhy, r, g, b, isHi, ax0, az0, ax1, az1) => {
-          if (jCur >= topJCap && !growTopJointMesh()) return;
-          const sc = isHi ? 1.32 : 1.0;
-          const jm = jCur * 16;
-          topJMat[jm + 0] = jw * sc;  topJMat[jm + 1] = 0;        topJMat[jm + 2] = 0;        topJMat[jm + 3] = 0;
-          topJMat[jm + 4] = 0;        topJMat[jm + 5] = jhy * sc; topJMat[jm + 6] = 0;        topJMat[jm + 7] = 0;
-          topJMat[jm + 8] = 0;        topJMat[jm + 9] = 0;        topJMat[jm + 10] = jw * sc; topJMat[jm + 11] = 0;
-          topJMat[jm + 12] = jx;      topJMat[jm + 13] = jy;      topJMat[jm + 14] = jz;      topJMat[jm + 15] = 1;
-          const jc3 = jCur * 3;
-          topJCol[jc3] = r; topJCol[jc3 + 1] = g; topJCol[jc3 + 2] = b;
-          if (topJAdj) {
-            const ja4 = jCur * 4;
-            topJAdj[ja4] = ax0; topJAdj[ja4 + 1] = az0; topJAdj[ja4 + 2] = ax1; topJAdj[ja4 + 3] = az1;
-          }
-          jCur += 1;
-        };
-
-        const end = start + cnt;
         const cSc = src.coordScale || 0;
         const cOx = src.coordOx || 0;
         const cOy = src.coordOy || 0;
@@ -1585,7 +1437,6 @@ export const sliceEngineMethods = {
         const tx1 = new Float32Array(cnt), tz1 = new Float32Array(cnt);
         const tyTop = new Float32Array(cnt);
         const tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
-        const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
           const c4 = i * 4;
@@ -1611,7 +1462,7 @@ export const sliceEngineMethods = {
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
         const topMiterPartners = s.topMiterPartnerAttr ? s.topMiterPartnerAttr.array : null;
         const topIroningArr = s.topIroningAttr ? s.topIroningAttr.array : null;
-        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyTop, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat, topMiterPartners);
+        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyTop, cnt, topMiters, null, null, tFeat, tFlat, topMiterPartners);
         const ironPassWidths = computeIroningPassWidths(tx0, tz0, tx1, tz1, tFeat, cnt, s.ironingFeatIdx, 0.42);
         s._topPathCoords = { tx0, tz0, tx1, tz1, tyTop, cnt };
         s._nozzlePathDirty = true;
@@ -1643,7 +1494,6 @@ export const sliceEngineMethods = {
           if (len < 1e-4) {
             topMat.fill(0, m16, m16 + 16);
             topMat[m16 + 15] = 1;
-            topSegJ[si] = jCur;
             continue;
           }
           const ux = dx / len, uz = dz / len;
@@ -1677,19 +1527,6 @@ export const sliceEngineMethods = {
           topMat[m16 + 4] = 0;        topMat[m16 + 5] = hy * puff; topMat[m16 + 6] = 0;        topMat[m16 + 7] = 0;
           topMat[m16 + 8] = px * w * puff; topMat[m16 + 9] = 0;   topMat[m16 + 10] = pz * w * puff; topMat[m16 + 11] = 0;
           topMat[m16 + 12] = mx;      topMat[m16 + 13] = yMid;    topMat[m16 + 14] = mz;       topMat[m16 + 15] = 1;
-
-          // Open non-scarf ends now revolve natively into R=W/2 semicircular nozzle caps inside
-          // _bamEvalRoundMiter (shared SSOT with lower layers) -> topJointMesh only fills rare
-          // extreme >175 deg hairpin reversals without double-drawing overlapping open-end pucks!
-          const disconnected = Number.isNaN(prevX1) || Math.hypot(x0 - prevX1, z0 - prevZ1) > 0.08;
-          if (!isScarfAny && tMatchedS[si] && !disconnected) {
-            const dot = prevUx * ux + prevUz * uz;
-            if (dot <= _MITER_COS_LIMIT) {
-              pushTopJoint(x0, yMid, z0, w, hy, r, g, b, isHi, prevX0, prevZ0, x1, z1);
-            }
-          }
-          prevX0 = x0; prevZ0 = z0; prevX1 = x1; prevZ1 = z1; prevUx = ux; prevUz = uz;
-          topSegJ[si] = jCur;
         }
         const markUploadRange = (attr, elemCount) => {
           if (!attr || elemCount <= 0) return;
@@ -1705,11 +1542,6 @@ export const sliceEngineMethods = {
         markUploadRange(s.topMiterPartnerAttr, cnt);
         markUploadRange(s.topIroningAttr, cnt);
         if (s.showNozzlePath) this._rebuildActiveNozzlePaths();
-        if (jCur > 0) {
-          markUploadRange(s.topJointMesh.instanceMatrix, jCur);
-          markUploadRange(s.topJointMesh.instanceColor, jCur);
-          markUploadRange(s.topJointAdjAttr, jCur);
-        }
       }
       if (s.seamMesh && s.topSeamMesh && (lay.seam_count || 0) > 0) {
         const ss = lay.seam_start || 0;
@@ -2086,7 +1918,6 @@ export const sliceEngineMethods = {
       s.sliceCutUniforms.uIsCut.value = isCut ? 1.0 : 0.0;
     }
     if (s.topMesh) s.topMesh.visible = !patchCoversTop;
-    if (s.topJointMesh) s.topJointMesh.visible = !patchCoversTop;
     const maxBelow = patchCoversTop ? curIdx : (curIdx - 1);
     const applyChunks = (chunks) => {
       for (const ch of (chunks || [])) {
@@ -2335,15 +2166,11 @@ export const sliceEngineMethods = {
     s.layerIdx = clamped;
     s.segInLayer = segN;
     this._syncTopLayerBuffers(false);
-    // Below layers live in compact 2-draw-call GPU buffers clipped by [uMinLayer, uMaxLayer); active layer lives in topMesh + topJointMesh
+    // Below layers live in compact 2-draw-call GPU buffers clipped by [uMinLayer, uMaxLayer); active layer lives in topMesh
     this._refreshBelowLayerVisibility();
     this._refreshSeamVisibility();
     s.topMesh.count = segN;
     if (s.topSegLimitUniform) s.topSegLimitUniform.value = segN;
-    if (s.topJointMesh && s.topSegJointCount) {
-      const topJCount = (segN > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, segN - 1)] || 0) : 0;
-      s.topJointMesh.count = topJCount;
-    }
     if (s.seamMesh) {
       s.seamMesh.count = lay.seam_start || 0;
     }
@@ -2533,11 +2360,6 @@ export const sliceEngineMethods = {
       const lay = s.hdr.layers?.[a.layerIdx];
       s.topMesh.count = a.toSeg;
       if (s.topSegLimitUniform) s.topSegLimitUniform.value = a.toSeg;
-      if (s.topJointMesh && s.topSegJointCount) {
-        const src = this._layerSource(a.layerIdx);
-        const totalCnt = src ? src.count : (lay?.count || 0);
-        s.topJointMesh.count = (a.toSeg > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, a.toSeg - 1)] || 0) : 0;
-      }
       if (lay) this._updateNozzleMarker(lay, a.toSeg);
       this.markDirty(2);
     }
@@ -2663,11 +2485,6 @@ export const sliceEngineMethods = {
     if (s.topSegLimitUniform) s.topSegLimitUniform.value = visCount;
     if (s.topActiveSegUniform) s.topActiveSegUniform.value = activeSeg;
     if (s.topActiveFracUniform) s.topActiveFracUniform.value = Math.max(0.001, frac);
-    if (s.topJointMesh && s.topSegJointCount) {
-      const src = this._layerSource(a.layerIdx);
-      const totalCnt = src ? src.count : 0;
-      s.topJointMesh.count = (visCount > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, visCount - 1)] || 0) : 0;
-    }
     const o4 = segOffset * 4;
     const wx = a.segPts[o4 + 0] + (a.segPts[o4 + 2] - a.segPts[o4 + 0]) * frac;
     const wz = a.segPts[o4 + 1] + (a.segPts[o4 + 3] - a.segPts[o4 + 1]) * frac;

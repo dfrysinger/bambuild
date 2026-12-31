@@ -632,34 +632,26 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
     const gz = Math.floor(ez * invCell);
     let bestJ = -1;
     let bestD2 = tolSq;
+    const considerCandidate = (j) => {
+      if (j === i || matchedStart[j]) return;
+      if (featArr && featArr[j] !== featArr[i]) return;
+      if (yArr && Math.abs(yArr[j] - yArr[i]) > 0.04) return;
+      const dx = x0Arr[j] - ex;
+      const dz = z0Arr[j] - ez;
+      const d2 = dx * dx + dz * dz;
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        bestJ = j;
+      }
+    };
     for (let ox = -1; ox <= 1; ox++) {
       for (let oz = -1; oz <= 1; oz++) {
         const cur = startsMap.get(cellKey(gx + ox, gz + oz));
         if (cur === undefined) continue;
         if (typeof cur === 'number') {
-          if (cur !== i && !matchedStart[cur]
-              && (!featArr || featArr[cur] === featArr[i])
-              && (!yArr || Math.abs(yArr[cur] - yArr[i]) <= 0.04)) {
-            const dx = x0Arr[cur] - ex;
-            const dz = z0Arr[cur] - ez;
-            const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) {
-              bestD2 = d2; bestJ = cur;
-            }
-          }
+          considerCandidate(cur);
         } else {
-          for (let b = 0; b < cur.length; b++) {
-            const j = cur[b];
-            if (j === i || matchedStart[j]) continue;
-            if (featArr && featArr[j] !== featArr[i]) continue;
-            if (yArr && Math.abs(yArr[j] - yArr[i]) > 0.04) continue;
-            const dx = x0Arr[j] - ex;
-            const dz = z0Arr[j] - ez;
-            const d2 = dx * dx + dz * dz;
-            if (d2 <= bestD2) {
-              bestD2 = d2; bestJ = j;
-            }
-          }
+          for (let b = 0; b < cur.length; b++) considerCandidate(cur[b]);
         }
       }
     }
