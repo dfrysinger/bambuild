@@ -327,6 +327,17 @@ class HomeAssistantProvider:
                 base_url, token, "/api/states/" + urllib.parse.quote(eid, safe=""), timeout=timeout,
             )
             parsed = _parse_ha_state(eid, raw)
+        except urllib.error.HTTPError as exc:
+            code = getattr(exc, "code", 0)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            parsed = _empty_entity_state(eid)
+            # Only auth (401/403) and server (5xx) errors indicate a provider-wide outage;
+            # per-entity 4xx responses (e.g. 404 missing/renamed entity) must NOT trip the breaker.
+            if code in (401, 403) or code >= 500:
+                transport_failed = True
         except (urllib.error.URLError, TimeoutError, OSError):
             parsed = _empty_entity_state(eid)
             transport_failed = True
@@ -335,12 +346,20 @@ class HomeAssistantProvider:
 
         done_m = time.monotonic() if now_mono is None else float(now_mono)
         with _cache_lock:
-            _state_cache[ckey] = (done_m, dict(parsed))
+            prev = _state_cache.get(ckey)
+            keep_stale = (
+                transport_failed
+                and prev is not None
+                and prev[1].get("available")
+                and (done_m - prev[0]) < _STALE_GRACE_S
+            )
+            if not keep_stale:
+                _state_cache[ckey] = (done_m, dict(parsed))
             if transport_failed and fetcher is None:
                 _provider_err_until[pkey] = done_m + _CACHE_ERR_TTL_S
             elif not transport_failed and fetcher is None:
                 _provider_err_until.pop(pkey, None)
-        return parsed, transport_failed
+        return (dict(prev[1]) if keep_stale else parsed), transport_failed
 
     @classmethod
     def _schedule_background_refresh(cls, entity_ids, base_url, token, timeout=2.5):

@@ -293,6 +293,64 @@ class TestSidecarSensors(unittest.TestCase):
                 sidecar_sensors._ha_get_json = orig_get
                 sidecar_sensors.HomeAssistantProvider.resolve_config = orig_resolve
 
+    def test_http_404_does_not_trip_breaker_and_stale_grace_preserved(self):
+        import time
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "sensors.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": {
+                        "p1s-test": [
+                            {"id": "missing", "entity_id": "sensor.does_not_exist", "label": "Missing", "placement": "tile"},
+                            {"id": "healthy", "entity_id": "sensor.healthy_temp", "label": "Chamber", "placement": "both", "bind": "chamber_temp"},
+                        ],
+                    },
+                }, fh)
+
+            orig_get = sidecar_sensors._ha_get_json
+            orig_resolve = sidecar_sensors.HomeAssistantProvider.resolve_config
+            mode = {"fail_healthy": False}
+
+            def _mock_get(_u, _tok, path, timeout=2.5):
+                if "does_not_exist" in path:
+                    raise urllib.error.HTTPError("http://127.0.0.1:8123" + path, 404, "Not Found", {}, None)
+                if mode["fail_healthy"]:
+                    raise urllib.error.URLError("transient timeout")
+                return {"state": "36.0", "attributes": {"unit_of_measurement": "°C"}}
+
+            sidecar_sensors._ha_get_json = _mock_get
+            sidecar_sensors.HomeAssistantProvider.resolve_config = staticmethod(lambda **_kw: ("http://127.0.0.1:8123", "tok"))
+            try:
+                # 1. A 404 entity listed FIRST must NOT starve the healthy entity listed AFTER it
+                sidecar_sensors.read_printer_sidecar_sensors({"id": "p1s-test"}, config_path=sp, blocking=False)
+                r = None
+                for _ in range(30):
+                    r = sidecar_sensors.read_printer_sidecar_sensors({"id": "p1s-test"}, config_path=sp, blocking=False)
+                    if r["readings"][1]["available"]:
+                        break
+                    time.sleep(0.02)
+                self.assertFalse(r["readings"][0]["available"])
+                self.assertTrue(r["readings"][1]["available"])
+                self.assertEqual(r["bindings"]["chamber_temp"], 36.0)
+
+                # 2. A transient transport error past TTL preserves the last good reading within stale grace
+                ckey = ("ha", "http://127.0.0.1:8123", "sensor.healthy_temp")
+                with sidecar_sensors._cache_lock:
+                    ts, cached = sidecar_sensors._state_cache[ckey]
+                    sidecar_sensors._state_cache[ckey] = (ts - 15.0, cached)
+                mode["fail_healthy"] = True
+                st_out, failed = sidecar_sensors.HomeAssistantProvider._refresh_entity_sync(
+                    "sensor.healthy_temp", "http://127.0.0.1:8123", "tok",
+                )
+                self.assertTrue(failed)
+                self.assertTrue(st_out["available"])
+                self.assertEqual(st_out["value"], 36.0)
+            finally:
+                sidecar_sensors._ha_get_json = orig_get
+                sidecar_sensors.HomeAssistantProvider.resolve_config = orig_resolve
+
 
 if __name__ == "__main__":
     unittest.main()

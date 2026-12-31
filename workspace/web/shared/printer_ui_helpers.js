@@ -272,7 +272,7 @@ export function formatTempRibbonParts(temps = {}, sidecarSensors = [], { connect
     parts.push(fmt('Bed', temps.bed, temps.bed_target));
     if (temps.chamber != null) {
       if (temps.chamber_source === 'sidecar') {
-        const winner = scList.find((s) => s && s.available && s.bind === 'chamber_temp');
+        const winner = scList.find((s) => s && s.available && s.bind === 'chamber_temp' && s.value != null && Number.isFinite(Number(s.value)));
         const pl = String(winner?.placement || 'tile').toLowerCase();
         if (pl === 'ribbon' || pl === 'both') {
           parts.push(fmt(winner?.label || 'Chamber', temps.chamber, temps.chamber_target));

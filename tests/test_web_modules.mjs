@@ -1791,10 +1791,10 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   const rib = formatTempRibbonParts(
     { nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0, chamber_source: 'sidecar' },
     [
-      { id: 'c', label: 'Chamber', placement: 'both', bind: 'chamber_temp', display: '35°C', available: true },
-      { id: 'rh', label: 'RH', placement: 'both', bind: null, display: '22%', available: true },
-      { id: 'pw', label: 'Power', placement: 'tile', bind: 'plug_power_w', display: '140 W', available: true },
-      { id: 'dr', label: 'Door', placement: 'ribbon', bind: null, display: 'Open', available: true, alert: true },
+      { id: 'c', label: 'Chamber', placement: 'both', bind: 'chamber_temp', value: 35, display: '35°C', available: true },
+      { id: 'rh', label: 'RH', placement: 'both', bind: null, value: 22, display: '22%', available: true },
+      { id: 'pw', label: 'Power', placement: 'tile', bind: 'plug_power_w', value: 140, display: '140 W', available: true },
+      { id: 'dr', label: 'Door', placement: 'ribbon', bind: null, value: null, display: 'Open', available: true, alert: true },
     ],
   );
   assert.deepEqual(rib.map((x) => [x.label, x.value, x.heating]), [
@@ -1805,12 +1805,15 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     ['RH', '22%', false],
     ['Door', 'Open', true],
   ]);
-  // Tile-only sidecar chamber_temp binding must NOT leak into the ribbon
+  // Tile-only sidecar chamber_temp binding must NOT leak into the ribbon (even if a non-numeric ribbon chamber sensor precedes it)
   const ribTileOnly = formatTempRibbonParts(
     { nozzle: 24, bed: 60, chamber: 35, chamber_source: 'sidecar' },
-    [{ id: 'c', label: 'Chamber', placement: 'tile', bind: 'chamber_temp', display: '35°C', available: true }],
+    [
+      { id: 'c-bad', label: 'Bad', placement: 'ribbon', bind: 'chamber_temp', value: null, display: 'Error', available: true },
+      { id: 'c', label: 'Chamber', placement: 'tile', bind: 'chamber_temp', value: 35, display: '35°C', available: true },
+    ],
   );
-  assert.deepEqual(ribTileOnly.map((x) => x.label), ['Nozzle', 'Bed']);
+  assert.deepEqual(ribTileOnly.map((x) => x.label), ['Nozzle', 'Bed', 'Bad']);
   // Ribbon-only sensors remain visible when printer is disconnected
   const ribOffline = formatTempRibbonParts(
     { nozzle: null, bed: null, chamber: null },
