@@ -64,6 +64,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     slot_to_gateway_index,
 )
 from workspace import filaments
+from workspace.camera_pool import CameraPool, _CameraStreamWorker  # noqa: F401
 from cloud import bambu_cloud as cloud_bambu
 from cloud import camera as cloud_camera
 from cloud import lan_printer as cloud_lan
@@ -73,6 +74,11 @@ DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
 DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _unique_tmp(path):
+    """Build a collision-free atomic tempfile path containing PID, TID, and random UUID."""
+    return "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
 
 STAGE_NAMES = {
     0: "Printing",
@@ -476,155 +482,6 @@ class DirectPlugAdapter:
         raise RuntimeError("no smart plug backend available for printer %r" % printer.get("id"))
 
 
-class _CameraStreamWorker:
-    """On-demand lingering frame worker for RTSPS (:322) streams.
-
-    Keeps the stream warm for `LINGER_S` after the last snapshot request so live frames and
-    multi-camera angle switches return in <5 ms, then cleanly closes `ffmpeg` when idle.
-    """
-
-    LINGER_S = 15.0
-
-    def __init__(self, src, src_sig, cache=None, cache_key=None):
-        self._src = dict(src)
-        self._src_sig = src_sig
-        self._cache = cache
-        self._cache_key = cache_key
-        self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
-        self._stop = threading.Event()
-        self._last_used = time.monotonic()
-        self._latest = None  # (unix_ts, jpg_bytes, stamp)
-        self._seq = 0
-        self._proc = None
-        self._failed = False
-        self._thread = None
-
-    @staticmethod
-    def _terminate_proc(proc):
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.3)
-                except Exception:
-                    if proc.poll() is None:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=0.3)
-                        except Exception:
-                            pass
-        except OSError:
-            pass
-
-    def _set_proc(self, proc):
-        should_kill = False
-        with self._cv:
-            self._proc = proc
-            if proc is not None and self._stop.is_set():
-                should_kill = True
-        if should_kill:
-            self._terminate_proc(proc)
-
-    def is_alive_for(self, src_sig):
-        with self._lock:
-            if self._src_sig != src_sig or self._stop.is_set() or self._failed:
-                return False
-            return bool(self._thread is not None and self._thread.is_alive())
-
-    def start(self):
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop.clear()
-            self._failed = False
-            self._last_used = time.monotonic()
-            self._thread = threading.Thread(target=self._run, name="cam-stream", daemon=True)
-            self._thread.start()
-
-    def stop(self):
-        self._stop.set()
-        with self._cv:
-            proc = self._proc
-            self._cv.notify_all()
-        if proc is not None:
-            self._terminate_proc(proc)
-
-    def wait_frame(self, timeout=5.0):
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        with self._cv:
-            self._last_used = time.monotonic()
-            if self._latest and (time.time() - self._latest[0]) < 8.0:
-                return self._latest[1], self._latest[2]
-            while not self._stop.is_set() and not self._failed:
-                if self._latest and (time.time() - self._latest[0]) < 8.0:
-                    return self._latest[1], self._latest[2]
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._cv.wait(timeout=min(rem, 0.25))
-            if self._latest:
-                return self._latest[1], self._latest[2]
-            return None, None
-
-    def wait_next_frame(self, last_seq=0, timeout=15.0):
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        with self._cv:
-            self._last_used = time.monotonic()
-            while not self._stop.is_set() and not self._failed:
-                if self._latest and self._seq != last_seq:
-                    return self._seq, self._latest[1], self._latest[2]
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                self._cv.wait(timeout=min(rem, 0.25))
-            if self._latest and self._seq != last_seq:
-                return self._seq, self._latest[1], self._latest[2]
-            return last_seq, None, None
-
-    def _run(self):
-        gen = None
-        try:
-            try:
-                gen = cloud_camera.open_camera_frames(self._src, timeout=12.0, on_proc=self._set_proc)
-            except TypeError:
-                gen = cloud_camera.open_camera_frames(self._src, timeout=12.0)
-            for jpg in gen:
-                if self._stop.is_set():
-                    break
-                if (time.monotonic() - self._last_used) > self.LINGER_S:
-                    break
-                if jpg:
-                    now_ts = time.time()
-                    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
-                    with self._cv:
-                        self._latest = (now_ts, jpg, stamp)
-                        self._seq += 1
-                        if self._cache is not None and self._cache_key is not None:
-                            self._cache[self._cache_key] = self._latest
-                        self._cv.notify_all()
-        except Exception as e:
-            safe_err = cloud_camera.redact_credentials(str(e), secret=self._src.get("code"))
-            print("[cam-stream] %s/%s failed: %s" % (
-                (self._cache_key[0] if self._cache_key else "?"),
-                (self._cache_key[1] if self._cache_key else "?"),
-                safe_err[:240],
-            ), flush=True)
-            with self._cv:
-                self._failed = True
-                self._cv.notify_all()
-        finally:
-            if gen is not None:
-                try:
-                    gen.close()
-                except Exception:
-                    pass
-            with self._cv:
-                self._proc = None
-                self._failed = True
-                self._cv.notify_all()
-
-
 class PrinterManager:
     """Stateless-plus-AMS-cache adapter to printer_gateway (:8010) and bsgui (:8011)."""
 
@@ -633,26 +490,30 @@ class PrinterManager:
             config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_CONFIG_PATH
         )
         self._config_lock = threading.Lock()
+        self._config_io_lock = threading.Lock()
         self.printers = list(printers) if printers is not None else load_printers(self.config_path)
         self.by_id = {p["id"]: p for p in self.printers}
         self.ams_cache_path = os.path.expanduser(
             ams_cache_path or os.environ.get("BAM_AMS_CACHE") or DEFAULT_AMS_CACHE_PATH
         )
         self._ams_cache_lock = threading.Lock()
+        self._ams_cache_io_lock = threading.Lock()
+        self._ams_cache_mem = None
         self.http = http_client or DefaultHttpClient()
         self._plug_on_since = {}     # printer_id -> unix ts when plug transitioned OFF->ON (blocks stale pre-boot MQTT)
         self._last_plug_state = {}   # printer_id -> last observed 'ON'/'OFF'
         self._last_status = {}       # printer_id -> (unix ts, status_dict) for instant non-blocking Print Drawer open
         self._refresh_lock = threading.Lock()
         self._refreshing = set()     # printer_ids with an in-flight background status refresh
-        self._cam_cache = {}         # (printer_id, cam) -> (unix_ts, jpeg_bytes, stamp)
-        self._cam_frame_seq = {}     # (printer_id, cam) -> monotonic int frame sequence
-        self._cam_locks = {}         # (printer_id, cam) -> threading.Lock (single-client safety)
-        self._cam_locks_guard = threading.Lock()
-        self._cam_stream_cond = threading.Condition(self._cam_locks_guard)
-        self._active_tls_streams = {}  # (printer_id, cam) -> bool (True while leader stream holds :6000)
-        self._cam_workers = {}       # (printer_id, cam) -> _CameraStreamWorker (on-demand lingering RTSPS)
-        self._cam_workers_guard = threading.Lock()
+        self._camera_pool = CameraPool()
+        self._cam_cache = self._camera_pool._cam_cache
+        self._cam_frame_seq = self._camera_pool._cam_frame_seq
+        self._cam_locks = self._camera_pool._cam_locks
+        self._cam_locks_guard = self._camera_pool._cam_locks_guard
+        self._cam_stream_cond = self._camera_pool._cam_stream_cond
+        self._active_tls_streams = self._camera_pool._active_tls_streams
+        self._cam_workers = self._camera_pool._cam_workers
+        self._cam_workers_guard = self._camera_pool._cam_workers_guard
         self._lan_clients = {}       # printer_id -> (conn_key, BambuLanClient)
         self._lan_clients_guard = threading.Lock()
         self._cloud_hub = None
@@ -780,20 +641,9 @@ class PrinterManager:
         if serial:
             self._cloud_access_codes.pop(serial, None)
             self._cloud_online_hints.pop(serial, None)
-        with self._cam_workers_guard:
-            drop_keys = [k for k in self._cam_workers if k[0] == pid]
-            workers = [self._cam_workers.pop(k) for k in drop_keys]
-            if drop_workers is not None:
-                drop_workers.extend(workers)
-        with self._cam_locks_guard:
-            for k in [k for k in self._cam_locks if k[0] == pid]:
-                self._cam_locks.pop(k, None)
-            for k in [k for k in self._cam_cache if k[0] == pid]:
-                self._cam_cache.pop(k, None)
-            for k in [k for k in self._cam_frame_seq if k[0] == pid]:
-                self._cam_frame_seq.pop(k, None)
-            for k in [k for k in self._active_tls_streams if k[0] == pid]:
-                self._active_tls_streams.pop(k, None)
+        workers = self._camera_pool.evict_printer_collect(pid)
+        if drop_workers is not None:
+            drop_workers.extend(workers)
         with self._lan_clients_guard:
             old_lan = self._lan_clients.pop(pid, None)
             if old_lan is not None and drop_lan_clients is not None:
@@ -1024,14 +874,10 @@ class PrinterManager:
                 for stale_s in [k for k in self._cloud_online_hints if k not in kept_cloud_serials]:
                     self._cloud_online_hints.pop(stale_s, None)
 
-                if changed:
-                    self._save_printers_locked()
+            if changed:
+                self._persist_printers_config()
 
-            for w in drop_workers:
-                try:
-                    w.stop()
-                except Exception:
-                    pass
+            self._camera_pool.stop_workers(drop_workers)
             for lc in drop_lan_clients:
                 try:
                     lc.close()
@@ -1071,23 +917,26 @@ class PrinterManager:
         mqtt_port = int(printer.get("mqtt_port") or cloud_lan.DEFAULT_MQTT_PORT)
         ftps_port = int(printer.get("ftps_port") or cloud_lan.DEFAULT_FTPS_PORT)
         conn_key = (host, serial, code, model, mqtt_port, ftps_port)
+        old_client = None
         with self._lan_clients_guard:
             existing = self._lan_clients.get(pid)
             if existing is not None:
-                old_key, old_client = existing
+                old_key, existing_client = existing
                 if old_key == conn_key:
-                    return old_client
-                try:
-                    old_client.close()
-                except Exception:
-                    pass
+                    return existing_client
+                old_client = existing_client
             client = cloud_lan.BambuLanClient(
                 host=host, serial=serial, access_code=code, model=model,
                 mqtt_port=mqtt_port, ftps_port=ftps_port,
             )
             client.start()
             self._lan_clients[pid] = (conn_key, client)
-            return client
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                pass
+        return client
 
     def discover_lan_printers(self, timeout_s=3.5, scanner=None, cooldown_s=5.0):
         """Discover Bambu printers on the local network via SSDP and flag any already configured.
@@ -1158,14 +1007,7 @@ class PrinterManager:
         }
 
     def close(self):
-        with self._cam_workers_guard:
-            workers = list(self._cam_workers.values())
-            self._cam_workers.clear()
-        for w in workers:
-            try:
-                w.stop()
-            except Exception:
-                pass
+        self._camera_pool.close()
         with self._lan_clients_guard:
             items = list(self._lan_clients.values())
             self._lan_clients.clear()
@@ -1216,10 +1058,14 @@ class PrinterManager:
 
     public_printer = _public_printer
 
+    def list_printers_snapshot(self):
+        """Return a thread-safe shallow snapshot of configured printer dicts."""
+        with self._config_lock:
+            return list(self.printers)
+
     def list_public(self):
         """Return safe UI-facing printer descriptors (including video_mode capability flag)."""
-        with self._config_lock:
-            snap = list(self.printers)
+        snap = self.list_printers_snapshot()
         return [self._public_printer(p) for p in snap]
 
     def get_public(self, printer_id=None):
@@ -1236,17 +1082,19 @@ class PrinterManager:
                 return self.printers[0]
         return default_printer_config()
 
-    def _save_printers_locked(self):
-        """Atomically persist printers config with 0o600 permissions so LAN access codes stay private."""
-        cfg_path = os.path.abspath(os.path.expanduser(self.config_path))
-        parent = os.path.dirname(cfg_path) or "."
-        os.makedirs(parent, exist_ok=True)
-        tmp = "%s.tmp.%d.%d" % (cfg_path, os.getpid(), threading.get_ident())
+    def _snapshot_printers_payload_locked(self):
         clean_printers = [
             {k: v for k, v in p.items() if not str(k).startswith("_")}
             for p in self.printers
         ]
-        payload = json.dumps({"printers": clean_printers}, indent=2) + "\n"
+        return json.dumps({"printers": clean_printers}, indent=2) + "\n"
+
+    def _write_printers_payload(self, payload):
+        """Atomically persist serialized printers config with 0o600 permissions (outside _config_lock)."""
+        cfg_path = os.path.abspath(os.path.expanduser(self.config_path))
+        parent = os.path.dirname(cfg_path) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp = _unique_tmp(cfg_path)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1263,6 +1111,13 @@ class PrinterManager:
             except OSError:
                 pass
             raise
+
+    def _persist_printers_config(self):
+        """Serialize current printers snapshot under _config_lock and write atomically under isolated _config_io_lock."""
+        with self._config_io_lock:
+            with self._config_lock:
+                payload = self._snapshot_printers_payload_locked()
+            self._write_printers_payload(payload)
 
     def _derive_unique_id_locked(self, name, model_key):
         base = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
@@ -1363,8 +1218,9 @@ class PrinterManager:
             validate_printer_config(entry)
             self.printers.append(entry)
             self.by_id[pid] = entry
-            self._save_printers_locked()
-            return self._public_printer(entry)
+            pub = self._public_printer(entry)
+        self._persist_printers_config()
+        return pub
 
     def remove_printer(self, printer_id):
         """Remove a printer by ID and atomically persist (0o600)."""
@@ -1381,28 +1237,13 @@ class PrinterManager:
             self._last_status.pop(pid, None)
             self._plug_on_since.pop(pid, None)
             self._last_plug_state.pop(pid, None)
-            with self._cam_workers_guard:
-                drop_keys = [k for k in self._cam_workers if k[0] == pid]
-                drop_workers = [self._cam_workers.pop(k) for k in drop_keys]
-            with self._cam_locks_guard:
-                for k in [k for k in self._cam_locks if k[0] == pid]:
-                    self._cam_locks.pop(k, None)
-                for k in [k for k in self._cam_cache if k[0] == pid]:
-                    self._cam_cache.pop(k, None)
-                for k in [k for k in self._cam_frame_seq if k[0] == pid]:
-                    self._cam_frame_seq.pop(k, None)
-                for k in [k for k in self._active_tls_streams if k[0] == pid]:
-                    self._active_tls_streams.pop(k, None)
+            drop_workers = self._camera_pool.evict_printer_collect(pid)
             with self._lan_clients_guard:
                 old_lan = self._lan_clients.pop(pid, None)
-            self._save_printers_locked()
             pub = self._public_printer(removed)
-        # Close workers & LAN MQTT sockets outside _config_lock so config readers never stall
-        for w in drop_workers:
-            try:
-                w.stop()
-            except Exception:
-                pass
+        # Persist config and close workers/LAN sockets outside _config_lock so config readers never stall
+        self._persist_printers_config()
+        self._camera_pool.stop_workers(drop_workers)
         if old_lan is not None:
             try:
                 old_lan[1].close()
@@ -1410,7 +1251,7 @@ class PrinterManager:
                 pass
         return pub
 
-    def _load_ams_cache(self):
+    def _read_ams_cache_disk(self):
         try:
             with open(self.ams_cache_path, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -1418,15 +1259,42 @@ class PrinterManager:
         except (OSError, ValueError):
             return {}
 
+    def _load_ams_cache(self):
+        with self._ams_cache_lock:
+            if self._ams_cache_mem is not None:
+                return dict(self._ams_cache_mem)
+        disk = self._read_ams_cache_disk()
+        with self._ams_cache_lock:
+            if self._ams_cache_mem is None:
+                self._ams_cache_mem = dict(disk)
+            return dict(self._ams_cache_mem)
+
     def _save_ams_cache(self, printer_id, trays):
         with self._ams_cache_lock:
-            cache = self._load_ams_cache()
-            cache[str(printer_id)] = {"trays": trays, "updated_at": time.time()}
+            need_seed = self._ams_cache_mem is None
+        if need_seed:
+            disk = self._read_ams_cache_disk()
+            with self._ams_cache_lock:
+                if self._ams_cache_mem is None:
+                    self._ams_cache_mem = dict(disk)
+        with self._ams_cache_lock:
+            self._ams_cache_mem[str(printer_id)] = {"trays": trays, "updated_at": time.time()}
+        with self._ams_cache_io_lock:
+            with self._ams_cache_lock:
+                payload = json.dumps(self._ams_cache_mem, indent=2)
             os.makedirs(os.path.dirname(os.path.abspath(self.ams_cache_path)) or ".", exist_ok=True)
-            tmp = "%s.tmp.%d.%d" % (self.ams_cache_path, os.getpid(), threading.get_ident())
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(cache, fh, indent=2)
-            os.replace(tmp, self.ams_cache_path)
+            tmp = _unique_tmp(self.ams_cache_path)
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp, self.ams_cache_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                raise
 
     def _parse_trays(self, status_payload):
         trays = []
@@ -2329,13 +2197,7 @@ class PrinterManager:
         }
 
     def _camera_lock(self, printer_id, cam_id):
-        key = (str(printer_id or ""), str(cam_id or "liveview"))
-        with self._cam_locks_guard:
-            lk = self._cam_locks.get(key)
-            if lk is None:
-                lk = threading.Lock()
-                self._cam_locks[key] = lk
-            return lk
+        return self._camera_pool._camera_lock(printer_id, cam_id)
 
     def resolve_camera_source(self, printer, cam=None):
         """Resolve unified camera source descriptor (gateway, Bambu LAN :6000/:322, cloud-discovered LAN, external RTSP/HTTP)."""
@@ -2374,95 +2236,11 @@ class PrinterManager:
         if not src:
             return
         cache_key = (str((printer or {}).get("id") or ""), cid)
-        stype = src.get("type")
-        if stype == "bambu_rtsps":
-            w = self._get_or_start_cam_worker(cache_key, src)
-            last_seq = 0
-            while True:
-                seq, jpg, _ = w.wait_next_frame(last_seq=last_seq, timeout=timeout)
-                if not jpg:
-                    break
-                last_seq = seq
-                yield jpg
-            return
-        if stype == "bambu_tls_jpeg":
-            is_leader = False
-            with self._cam_stream_cond:
-                if not self._active_tls_streams.get(cache_key):
-                    self._active_tls_streams[cache_key] = True
-                    is_leader = True
-            if not is_leader:
-                last_seq = 0
-                wait_s = max(0.5, float(timeout))
-                while True:
-                    deadline = time.monotonic() + wait_s
-                    jpg = None
-                    with self._cam_stream_cond:
-                        while True:
-                            cur_seq = self._cam_frame_seq.get(cache_key, 0)
-                            cached = self._cam_cache.get(cache_key)
-                            if cached and cached[1] and cur_seq > last_seq:
-                                last_seq = cur_seq
-                                jpg = cached[1]
-                                break
-                            if not self._active_tls_streams.get(cache_key):
-                                break
-                            rem = deadline - time.monotonic()
-                            if rem <= 0:
-                                break
-                            self._cam_stream_cond.wait(timeout=min(rem, 0.25))
-                    if not jpg:
-                        break
-                    yield jpg
-                return
-            cam_lock = self._camera_lock(cache_key[0], cid)
-            if not cam_lock.acquire(timeout=max(0.5, float(timeout))):
-                with self._cam_stream_cond:
-                    self._active_tls_streams.pop(cache_key, None)
-                    self._cam_stream_cond.notify_all()
-                return
-            gen = None
-            try:
-                gen = cloud_camera.open_camera_frames(src, timeout=timeout)
-                for jpg in gen:
-                    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    with self._cam_stream_cond:
-                        self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-                        self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
-                        self._cam_stream_cond.notify_all()
-                    yield jpg
-            finally:
-                if gen is not None:
-                    try:
-                        gen.close()
-                    except Exception:
-                        pass
-                with self._cam_stream_cond:
-                    self._active_tls_streams.pop(cache_key, None)
-                    self._cam_stream_cond.notify_all()
-                cam_lock.release()
-            return
-        for jpg in cloud_camera.open_camera_frames(src, timeout=timeout):
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-            yield jpg
+        yield from self._camera_pool.iter_mjpeg_frames(cache_key, src, timeout=timeout)
 
     def _get_or_start_cam_worker(self, cache_key, src):
         """Return an on-demand lingering RTSPS frame worker (auto-exits after 15s idle)."""
-        src_sig = (src.get("type"), src.get("ip"), src.get("port"), src.get("cam"), src.get("url"))
-        with self._cam_workers_guard:
-            w = self._cam_workers.get(cache_key)
-            if w is not None and w.is_alive_for(src_sig):
-                return w
-            if w is not None:
-                try:
-                    w.stop()
-                except Exception:
-                    pass
-            w = _CameraStreamWorker(src, src_sig, cache=self._cam_cache, cache_key=cache_key)
-            self._cam_workers[cache_key] = w
-            w.start()
-            return w
+        return self._camera_pool.get_or_start_worker(cache_key, src)
 
     def fetch_camera_snapshot(self, printer, timeout=5.0, cam=None):
         """Return (jpeg_bytes, timestamp_str) across gateway, direct Bambu LAN, or external RTSP/HTTP cameras."""
@@ -2470,76 +2248,8 @@ class PrinterManager:
         src = self.resolve_camera_source(printer, cam=cid)
         if not src:
             return None, None
-        if src["type"] == "gateway":
-            try:
-                return cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
-            except Exception:
-                return None, None
         cache_key = (str((printer or {}).get("id") or ""), cid)
-        # On-demand lingering stream worker for Bambu RTSPS (:322) makes live frames & angle switches instant (<5 ms)
-        if src["type"] == "bambu_rtsps":
-            w = self._get_or_start_cam_worker(cache_key, src)
-            jpg, stamp = w.wait_frame(timeout=max(float(timeout), 10.0))
-            if jpg:
-                return jpg, stamp
-            return None, None
-        now = time.time()
-        cached = self._cam_cache.get(cache_key)
-        if cached and (now - cached[0]) < 1.5 and cached[1]:
-            return cached[1], cached[2]
-        # If an MJPEG stream is actively holding single-client :6000, wait on its fresh cached frames instead of blocking untimed on _camera_lock
-        if src["type"] == "bambu_tls_jpeg":
-            deadline = time.monotonic() + max(0.2, float(timeout))
-            cam_lock = self._camera_lock(cache_key[0], cid)
-            while True:
-                with self._cam_stream_cond:
-                    while self._active_tls_streams.get(cache_key):
-                        cached = self._cam_cache.get(cache_key)
-                        if cached and (time.time() - cached[0]) < 8.0 and cached[1]:
-                            return cached[1], cached[2]
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            return None, None
-                        self._cam_stream_cond.wait(timeout=min(rem, 0.25))
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return None, None
-                if cam_lock.acquire(timeout=min(rem, 0.25)):
-                    break
-            try:
-                cached = self._cam_cache.get(cache_key)
-                if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
-                    return cached[1], cached[2]
-                try:
-                    jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
-                    if jpg:
-                        with self._cam_stream_cond:
-                            self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-                            self._cam_frame_seq[cache_key] = self._cam_frame_seq.get(cache_key, 0) + 1
-                            self._cam_stream_cond.notify_all()
-                        return jpg, stamp
-                except Exception:
-                    pass
-            finally:
-                cam_lock.release()
-            return None, None
-        cam_lock = self._camera_lock(cache_key[0], cid)
-        if not cam_lock.acquire(timeout=max(0.2, float(timeout))):
-            return None, None
-        try:
-            cached = self._cam_cache.get(cache_key)
-            if cached and (time.time() - cached[0]) < 1.5 and cached[1]:
-                return cached[1], cached[2]
-            try:
-                jpg, stamp = cloud_camera.fetch_camera_snapshot(src, timeout=timeout)
-                if jpg:
-                    self._cam_cache[cache_key] = (time.time(), jpg, stamp)
-                    return jpg, stamp
-            except Exception:
-                pass
-        finally:
-            cam_lock.release()
-        return None, None
+        return self._camera_pool.fetch_snapshot(cache_key, src, timeout=timeout)
 
     def fetch_archive_source(self, printer, archive_id, cache_dir):
         """Download and cache a gateway archive's .gcode.3mf source file locally."""
@@ -2559,7 +2269,7 @@ class PrinterManager:
         if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
             return dest
         url = "%s/api/v1/archives/%s/source" % (printer["gateway_url"], urllib.parse.quote(aid, safe=""))
-        tmp = "%s.tmp.%d.%d" % (dest, os.getpid(), threading.get_ident())
+        tmp = _unique_tmp(dest)
         try:
             with urllib.request.urlopen(url, timeout=30.0) as resp:
                 if resp.getcode() != 200:
@@ -2657,7 +2367,7 @@ class PrinterManager:
             "printer_id": printer["id"],
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        tmp = "%s.tmp.%d.%d" % (vpath, os.getpid(), threading.get_ident())
+        tmp = _unique_tmp(vpath)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")

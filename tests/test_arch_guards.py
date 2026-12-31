@@ -2619,6 +2619,226 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(violations),
         )
 
+    # ==================== GUARD 30: LOCK-FREE LIFECYCLE, POPEN PIPE-DEADLOCK & PRINTER_MGR BOUNDARY ====================
+
+    def test_guard30_lock_free_lifecycle_popen_pipe_deadlock_and_printer_mgr_boundary(self):
+        """Guard 30:
+        1. Forbid .close()/.stop() inside `with self._lan_clients_guard:` / `with self._cam_workers_guard:`,
+           and forbid os.replace()/os.fsync() inside `with self._config_lock:` / `with self._ams_cache_lock:`
+           in workspace/printers.py and workspace/camera_pool.py.
+        2. Flag any subprocess.Popen(..., stdout=PIPE, stderr=PIPE) across cloud/ and workspace/ whose
+           enclosing function does not concurrently drain stderr (e.g., via Thread or communicate()).
+        3. Forbid private `printer_mgr._*` reaches (including `_config_lock`) in workspace/http_routes.py,
+           and ensure workspace/camera_pool.py remains a leaf (no imports of printers or server).
+        """
+
+        def _lock_attr_name(expr):
+            if (
+                isinstance(expr, ast.Attribute)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id == "self"
+            ):
+                return expr.attr
+            return None
+
+        def _find_lock_lifecycle_violations(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+
+            def _visit(node, func_name="<module>", active_locks=()):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_name = node.name
+                    active_locks = ()
+                if isinstance(node, ast.With):
+                    added = tuple(
+                        name for item in node.items
+                        for name in (_lock_attr_name(item.context_expr),)
+                        if name
+                    )
+                    if added:
+                        active_locks = active_locks + added
+                if isinstance(node, ast.Call) and active_locks:
+                    if isinstance(node.func, ast.Attribute):
+                        if node.func.attr in ("close", "stop") and any(
+                            lk in ("_lan_clients_guard", "_cam_workers_guard") for lk in active_locks
+                        ):
+                            hits.append(
+                                f"{rel_label}:{node.lineno} in {func_name} calls .{node.func.attr}() under {active_locks}"
+                            )
+                        if (
+                            isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "os"
+                            and node.func.attr in ("replace", "fsync")
+                            and any(lk in ("_config_lock", "_ams_cache_lock") for lk in active_locks)
+                        ):
+                            hits.append(
+                                f"{rel_label}:{node.lineno} in {func_name} calls os.{node.func.attr}() under {active_locks}"
+                            )
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, func_name, active_locks)
+
+            _visit(tree)
+            return hits
+
+        def _is_pipe_expr(expr):
+            if isinstance(expr, ast.Name) and expr.id == "PIPE":
+                return True
+            if isinstance(expr, ast.Attribute) and expr.attr == "PIPE":
+                return True
+            return False
+
+        def _is_popen_both_pipes(call_node):
+            func = call_node.func
+            is_popen = (
+                (isinstance(func, ast.Attribute) and func.attr == "Popen")
+                or (isinstance(func, ast.Name) and func.id == "Popen")
+            )
+            if not is_popen:
+                return False
+            kw = {k.arg: k.value for k in call_node.keywords if k.arg}
+            return _is_pipe_expr(kw.get("stdout")) and _is_pipe_expr(kw.get("stderr"))
+
+        def _func_drains_stderr_concurrently(func_node):
+            for sub in ast.walk(func_node):
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Attribute) and sub.func.attr == "communicate":
+                        return True
+                    if (
+                        (isinstance(sub.func, ast.Attribute) and sub.func.attr == "Thread")
+                        or (isinstance(sub.func, ast.Name) and sub.func.id == "Thread")
+                    ):
+                        return True
+            return False
+
+        def _find_popen_deadlock_violations(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+
+            def _visit(node, cur_func=None):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    cur_func = node
+                if isinstance(node, ast.Call) and _is_popen_both_pipes(node):
+                    if cur_func is None or not _func_drains_stderr_concurrently(cur_func):
+                        fname = cur_func.name if cur_func is not None else "<module>"
+                        hits.append(
+                            f"{rel_label}:{node.lineno} in {fname}: Popen(stdout=PIPE, stderr=PIPE) without concurrent stderr drain"
+                        )
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, cur_func)
+
+            _visit(tree)
+            return hits
+
+        def _find_printer_mgr_private_reaches(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            hits = []
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr.startswith("_")
+                    and not (node.attr.startswith("__") and node.attr.endswith("__"))
+                    and (
+                        (isinstance(node.value, ast.Attribute) and node.value.attr == "printer_mgr")
+                        or (isinstance(node.value, ast.Name) and node.value.id == "printer_mgr")
+                    )
+                ):
+                    hits.append(f"{rel_label}:{node.lineno}: printer_mgr.{node.attr}")
+            return hits
+
+        # Self-checks so Guard 30 can never silently go blind
+        self.assertTrue(_find_lock_lifecycle_violations(
+            "class X:\n    def f(self):\n        with self._lan_clients_guard:\n            old.close()\n",
+            "<self-test>",
+        ))
+        self.assertTrue(_find_lock_lifecycle_violations(
+            "class X:\n    def f(self):\n        with self._cam_workers_guard:\n            w.stop()\n",
+            "<self-test>",
+        ))
+        self.assertTrue(_find_lock_lifecycle_violations(
+            "class X:\n    def f(self):\n        with self._config_lock:\n            os.replace(a, b)\n",
+            "<self-test>",
+        ))
+        self.assertTrue(_find_lock_lifecycle_violations(
+            "class X:\n    def f(self):\n        with self._ams_cache_lock:\n            os.replace(a, b)\n",
+            "<self-test>",
+        ))
+        self.assertTrue(_find_popen_deadlock_violations(
+            "def bad(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    p.stdout.read()\n",
+            "<self-test>",
+        ))
+        self.assertEqual(_find_popen_deadlock_violations(
+            "def good(cmd):\n    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n    t = threading.Thread(target=p.stderr.read)\n",
+            "<self-test>",
+        ), [])
+        self.assertTrue(_find_printer_mgr_private_reaches(
+            "def f(hub):\n    with hub.printer_mgr._config_lock:\n        pass\n",
+            "<self-test>",
+        ))
+
+        # 30a. Lock-free lifecycle in workspace/printers.py and workspace/camera_pool.py
+        lock_hits = []
+        for rel in ("workspace/printers.py", "workspace/camera_pool.py"):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                lock_hits.extend(_find_lock_lifecycle_violations(fh.read(), rel))
+        self.assertEqual(
+            lock_hits,
+            [],
+            "Blocking close/stop/disk-replace calls found inside state/guard locks:\n" + "\n".join(lock_hits),
+        )
+
+        # 30b. Popen pipe-deadlock check across cloud/ and workspace/
+        popen_hits = []
+        for root_name in ("cloud", "workspace"):
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in ("__pycache__", "vendor"))
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        popen_hits.extend(_find_popen_deadlock_violations(fh.read(), rel))
+        self.assertEqual(
+            popen_hits,
+            [],
+            "subprocess.Popen(stdout=PIPE, stderr=PIPE) without concurrent stderr drain found:\n"
+            + "\n".join(popen_hits),
+        )
+
+        # 30c. No private printer_mgr._* reaches in workspace/http_routes.py
+        with open(os.path.join(REPO_ROOT, "workspace", "http_routes.py"), "r", encoding="utf-8") as fh:
+            pm_hits = _find_printer_mgr_private_reaches(fh.read(), "workspace/http_routes.py")
+        self.assertEqual(
+            pm_hits,
+            [],
+            "Cross-module private printer_mgr._* reach forbidden in workspace/http_routes.py:\n"
+            + "\n".join(pm_hits),
+        )
+
+        # 30d. workspace/camera_pool.py must remain a leaf (never imports printers or server)
+        cam_pool_path = os.path.join(REPO_ROOT, "workspace", "camera_pool.py")
+        with open(cam_pool_path, "r", encoding="utf-8") as fh:
+            cam_tree = ast.parse(fh.read(), filename="workspace/camera_pool.py")
+        bad_cam_imports = []
+        for node in ast.walk(cam_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in ("workspace.printers", "workspace.server", "printers", "server"):
+                        bad_cam_imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod in ("workspace.printers", "workspace.server", "printers", "server"):
+                    bad_cam_imports.append(mod)
+                for alias in node.names:
+                    if mod in ("", "workspace") and alias.name in ("printers", "server"):
+                        bad_cam_imports.append(f"{mod}.{alias.name}")
+        self.assertEqual(
+            bad_cam_imports,
+            [],
+            f"workspace/camera_pool.py must not import printers or server: {bad_cam_imports}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1099,8 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(hub, "cloud_sync_enabled", False) and qs.get("sync", ["1"])[0] != "0" and sec_site != "cross-site":
                 hub.sync_cloud_printers_async(force=False, min_interval_s=20.0)
             pr_list = []
-            with hub.printer_mgr._config_lock:
-                pr_snap = list(hub.printer_mgr.printers)
+            pr_snap = hub.printer_mgr.list_printers_snapshot()
             for pr in pr_snap:
                 st = hub.printer_mgr.get_status_cached(pr)
                 entry = hub.printer_mgr.public_printer(pr)

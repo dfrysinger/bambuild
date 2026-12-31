@@ -165,13 +165,38 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if on_proc is not None:
         on_proc(proc)
+    err_tail = bytearray()
+    max_err_bytes = 4096
+
+    def _drain_stderr(pipe):
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if len(chunk) >= max_err_bytes:
+                    err_tail[:] = chunk[-max_err_bytes:]
+                else:
+                    err_tail.extend(chunk)
+                    if len(err_tail) > max_err_bytes:
+                        del err_tail[:-max_err_bytes]
+        except (OSError, ValueError):
+            pass
+
+    drain_t = threading.Thread(
+        target=_drain_stderr, args=(proc.stderr,), name="ffmpeg-stderr-drain", daemon=True,
+    )
+    drain_t.start()
     yielded = 0
     try:
         for jpg in _iter_mjpeg_frames(proc.stdout):
             yielded += 1
             yield jpg
         rc = proc.wait(timeout=5)
-        err_raw = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
+        drain_t.join(timeout=2.0)
+        err_raw = bytes(err_tail).decode("utf-8", "replace").strip()
         err_safe = redact_credentials(err_raw, secret=secret)
         if rc != 0 or yielded == 0:
             if re.search(r"401|unauthorized|authentication|forbidden", err_safe, re.I):
@@ -193,6 +218,7 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
                     proc.wait(timeout=2)
         except OSError:
             pass
+        drain_t.join(timeout=1.0)
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 try:

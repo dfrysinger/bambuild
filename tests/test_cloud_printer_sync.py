@@ -7,8 +7,11 @@ import json
 import os
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -783,6 +786,204 @@ class TestCloudPrinterSync(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_rtsp_url_frames_drains_large_stderr_without_deadlock_and_redacts_tail(self):
+        """rtsp_url_frames drains >128 KB stderr concurrently without deadlocking and redacts error tail on failure."""
+        real_popen = subprocess.Popen
+        jpg1 = b"\xff\xd8FRAME_ONE_DATA\xff\xd9"
+        jpg2 = b"\xff\xd8FRAME_TWO_DATA\xff\xd9"
+
+        # 1. Success path: child dumps 256 KB to stderr (4x OS pipe buffer) while streaming 2 MJPEG frames on stdout
+        ok_script = (
+            "import sys\n"
+            "err = b'W' * 8192\n"
+            "for _ in range(16):\n"
+            "    sys.stderr.buffer.write(err)\n"
+            "sys.stderr.buffer.flush()\n"
+            f"sys.stdout.buffer.write({jpg1!r})\n"
+            "sys.stdout.buffer.flush()\n"
+            "for _ in range(16):\n"
+            "    sys.stderr.buffer.write(err)\n"
+            "sys.stderr.buffer.flush()\n"
+            f"sys.stdout.buffer.write({jpg2!r})\n"
+            "sys.stdout.buffer.flush()\n"
+        )
+
+        def _spawn_ok(_cmd, **kw):
+            return real_popen([sys.executable, "-c", ok_script], **kw)
+
+        t0 = time.monotonic()
+        with mock.patch.object(subprocess, "Popen", side_effect=_spawn_ok):
+            got = list(camera.rtsp_url_frames(
+                "rtsps://bblp:TopSecret99@10.20.30.40:322/streaming/live/1",
+                ffmpeg_bin="/fake/ffmpeg",
+                secret="TopSecret99",
+            ))
+        self.assertEqual(got, [jpg1, jpg2])
+        self.assertLess(time.monotonic() - t0, 5.0)
+
+        # 2. Failure path: child dumps >128 KB to stderr ending with credential-bearing error tail, exits 1
+        fail_script = (
+            "import sys\n"
+            "for _ in range(32):\n"
+            "    sys.stderr.buffer.write(b'X' * 4096)\n"
+            "sys.stderr.buffer.write(b'\\nFATAL rtsps://bblp:TopSecret99@10.20.30.40:322/streaming/live/1 tail_marker_42\\n')\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.exit(1)\n"
+        )
+
+        def _spawn_fail(_cmd, **kw):
+            return real_popen([sys.executable, "-c", fail_script], **kw)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=_spawn_fail):
+            with self.assertRaises(ConnectionError) as ctx:
+                list(camera.rtsp_url_frames(
+                    "rtsps://bblp:TopSecret99@10.20.30.40:322/streaming/live/1",
+                    ffmpeg_bin="/fake/ffmpeg",
+                    secret="TopSecret99",
+                ))
+        msg = str(ctx.exception)
+        self.assertIn("tail_marker_42", msg)
+        self.assertIn("<REDACTED>", msg)
+        self.assertNotIn("TopSecret99", msg)
+
+    def test_camera_stream_worker_idle_watchdog_stops_stalled_generator(self):
+        """_CameraStreamWorker idle watchdog stops a stalled generator (zero frames) once LINGER_S elapses."""
+        started = threading.Event()
+        unblock = threading.Event()
+
+        class _FakeStalledProc:
+            def __init__(self):
+                self.terminated = False
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self):
+                self.terminated = True
+                unblock.set()
+
+            def kill(self):
+                self.terminated = True
+                unblock.set()
+
+            def wait(self, timeout=None):
+                return 0
+
+        fake_proc = _FakeStalledProc()
+
+        def _stalled_gen(_src, timeout=12.0, on_proc=None):
+            if on_proc is not None:
+                on_proc(fake_proc)
+            started.set()
+            # Block forever yielding zero frames until watchdog terminates fake_proc
+            unblock.wait(timeout=10.0)
+            if on_proc is not None:
+                on_proc(None)
+            return
+            yield  # pragma: no cover
+
+        src = {"type": "bambu_rtsps", "ip": "10.20.30.40", "port": 322, "cam": "liveview", "code": "12345678"}
+        with mock.patch.object(camera, "open_camera_frames", side_effect=_stalled_gen):
+            w = printers._CameraStreamWorker(src, ("bambu_rtsps", "10.20.30.40", 322, "liveview", None, "hash1"))
+            w.LINGER_S = 0.12
+            t0 = time.monotonic()
+            w.start()
+            self.assertTrue(started.wait(timeout=2.0))
+            w._thread.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(w._thread.is_alive(), "stalled worker thread was not stopped by idle watchdog")
+            self.assertTrue(fake_proc.terminated, "idle watchdog did not terminate stalled ffmpeg proc")
+            self.assertLess(elapsed, 1.5)
+
+    def test_camera_worker_credential_rotation_lock_free_stop_and_no_post_evict_resurrection(self):
+        """Rotating src['code'] restarts the worker with a hashed src_sig, stops old worker outside
+        _cam_workers_guard, and evicted workers cannot resurrect frames in _cam_cache."""
+        unblock_events = []
+
+        def _quiet_gen(_src, timeout=12.0, on_proc=None):
+            ev = threading.Event()
+            unblock_events.append(ev)
+
+            class _Proc:
+                def __init__(self):
+                    self.dead = False
+
+                def poll(self):
+                    return 0 if self.dead else None
+
+                def terminate(self):
+                    self.dead = True
+                    ev.set()
+
+                def kill(self):
+                    self.dead = True
+                    ev.set()
+
+                def wait(self, timeout=None):
+                    return 0
+
+            proc = _Proc()
+            if on_proc is not None:
+                on_proc(proc)
+            ev.wait(timeout=5.0)
+            if on_proc is not None:
+                on_proc(None)
+            return
+            yield  # pragma: no cover
+
+        with tempfile.TemporaryDirectory() as td:
+            pm = printers.PrinterManager(
+                printers=[{"id": "p3c-rot", "name": "P3C", "model": "P3C", "gateway_url": ""}],
+                config_path=os.path.join(td, "p.json"),
+                ams_cache_path=os.path.join(td, "a.json"),
+            )
+            try:
+                ck = ("p3c-rot", "liveview")
+                src_v1 = {"type": "bambu_rtsps", "ip": "10.20.30.40", "port": 322, "cam": "liveview", "code": "OLD_SECRET_111"}
+                src_v2 = {"type": "bambu_rtsps", "ip": "10.20.30.40", "port": 322, "cam": "liveview", "code": "NEW_SECRET_222"}
+
+                with mock.patch.object(camera, "open_camera_frames", side_effect=_quiet_gen):
+                    w1 = pm._get_or_start_cam_worker(ck, src_v1)
+                    # Raw secret must NEVER appear in src_sig
+                    self.assertNotIn("OLD_SECRET_111", repr(w1._src_sig))
+
+                    # Verify old worker is stopped OUTSIDE _cam_workers_guard
+                    stop_calls = []
+                    orig_stop = w1.stop
+
+                    def _wrapped_stop():
+                        acquired = pm._cam_workers_guard.acquire(blocking=False)
+                        if acquired:
+                            pm._cam_workers_guard.release()
+                        stop_calls.append(acquired)
+                        return orig_stop()
+
+                    w1.stop = _wrapped_stop
+
+                    # Same credential reuses existing worker
+                    self.assertIs(pm._get_or_start_cam_worker(ck, src_v1), w1)
+                    self.assertEqual(stop_calls, [])
+
+                    # Rotated access code starts a fresh worker and stops w1 outside _cam_workers_guard
+                    w2 = pm._get_or_start_cam_worker(ck, src_v2)
+                    self.assertIsNot(w2, w1)
+                    self.assertNotEqual(w1._src_sig, w2._src_sig)
+                    self.assertNotIn("NEW_SECRET_222", repr(w2._src_sig))
+                    self.assertEqual(stop_calls, [True], "old_worker.stop() must be called outside _cam_workers_guard")
+
+                    # Eviction prevents stale worker callback from resurrecting _cam_cache entry
+                    pm._camera_pool._store_worker_frame(ck, w2, (123.0, b"\xff\xd8ok\xff\xd9", "t"))
+                    self.assertIn(ck, pm._cam_cache)
+                    popped = pm._camera_pool.evict_printer_collect("p3c-rot")
+                    self.assertNotIn(ck, pm._cam_cache)
+                    pm._camera_pool._store_worker_frame(ck, w2, (124.0, b"\xff\xd8ghost\xff\xd9", "t2"))
+                    self.assertNotIn(ck, pm._cam_cache, "stale worker must NOT resurrect cache after eviction")
+                    pm._camera_pool.stop_workers(popped)
+            finally:
+                for ev in unblock_events:
+                    ev.set()
+                pm.close()
 
 
 if __name__ == "__main__":
