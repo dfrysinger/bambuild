@@ -1,15 +1,23 @@
 """Unit tests for Bambu Cloud automatic printer sync, multi-device Cloud MQTT hub,
 remove protection for cloud printers, and automatic cloud LAN camera resolution.
 """
+import contextlib
+import io
 import json
 import os
 import socket
 import struct
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
+from unittest import mock
+import urllib.error
+import urllib.request
 
-from cloud import bambu_cloud, lan_printer
-from workspace import printers
+from bambu_core import printer_specs
+from cloud import bambu_cloud, camera, lan_printer
+from workspace import http_routes, printers, server as ws_server
 
 
 def _le_ipv4_int(ip_str):
@@ -371,6 +379,410 @@ class TestCloudPrinterSync(unittest.TestCase):
             with self.assertRaises(printers.AdapterError):
                 pm.set_light(p3c, False)
             pm.close()
+
+    def test_m1_fetch_bound_devices_resolves_model_code_when_product_name_unknown(self):
+        """Kills M1: unknown product suffix like 'Bambu Lab H2D Laser' falls back to dev_model_name ('O1D' -> 'H2D')."""
+        payload = json.dumps({
+            "devices": [
+                {
+                    "dev_id": "SYNTH_H2D_LASER",
+                    "name": "Workshop H2D",
+                    "dev_product_name": "Bambu Lab H2D Laser",
+                    "dev_model_name": "O1D",
+                    "online": True,
+                    "dev_access_code": "H2DCODE1",
+                },
+                {
+                    "dev_id": "SYNTH_P3C_CUSTOM",
+                    "name": "Lab Custom",
+                    "dev_product_name": "Custom Name",
+                    "dev_model_name": "N11",
+                    "online": True,
+                    "dev_access_code": "P3CCODE2",
+                },
+            ]
+        }).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return payload
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = os.path.join(td, "token.json")
+            with open(tok_path, "w", encoding="utf-8") as fh:
+                json.dump({"uid": "uid42", "access_token": "tok_secret_value"}, fh)
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                uid, devs = bambu_cloud.fetch_bound_devices(token_path=tok_path)
+            self.assertEqual(uid, "uid42")
+            self.assertEqual(len(devs), 2)
+            by_id = {d["dev_id"]: d for d in devs}
+            self.assertEqual(by_id["SYNTH_H2D_LASER"]["model"], "H2D")
+            self.assertEqual(by_id["SYNTH_P3C_CUSTOM"]["model"], "P3C")
+
+    def test_m2_strict_rfc1918_and_ssdp_anti_spoofing(self):
+        """Kills M2: reject IMDS 169.254.169.254, broadcast 255.255.255.255, loopback, public IPs, spoofed Location, bad USN."""
+        bad_ips = ("169.254.169.254", "255.255.255.255", "127.0.0.1", "0.0.0.0", "224.0.0.1", "8.8.8.8")
+        for bad_ip in bad_ips:
+            self.assertFalse(printer_specs.is_rfc1918_lan_ipv4(bad_ip), f"must reject {bad_ip}")
+            self.assertIsNone(
+                bambu_cloud.extract_lan_ip_from_print({"net": {"info": [{"ip": _le_ipv4_int(bad_ip)}]}}),
+                f"extract_lan_ip_from_print int must reject {bad_ip}",
+            )
+            self.assertIsNone(
+                bambu_cloud.extract_lan_ip_from_print({"ipcam": {"rtsp_url": f"rtsps://{bad_ip}/streaming/live/1"}}),
+                f"extract_lan_ip_from_print rtsp_url must reject {bad_ip}",
+            )
+            pkt = (
+                "NOTIFY * HTTP/1.1\r\n"
+                f"Location: {bad_ip}\r\n"
+                "NT: urn:bambulab-com:device:3dprinter:1\r\n"
+                "USN: SYNTH_BAD_IP_01\r\n"
+                "DevModel.bambu.com: C12\r\n\r\n"
+            ).encode("utf-8")
+            self.assertIsNone(lan_printer.parse_ssdp_packet(pkt, sender_ip=""), f"SSDP must reject Location={bad_ip}")
+            self.assertIsNone(lan_printer.parse_ssdp_packet(pkt, sender_ip=bad_ip), f"SSDP must reject sender={bad_ip}")
+
+        # Out-of-range integer (> 0xFFFFFFFF) must be rejected instead of masked
+        overflow_ip = (1 << 32) | _le_ipv4_int("10.20.30.40")
+        self.assertIsNone(bambu_cloud.extract_lan_ip_from_print({"net": {"info": [{"ip": overflow_ip}]}}))
+
+        # Spoofed Location != sender_ip must NEVER override validated sender_ip
+        spoof_pkt = (
+            "NOTIFY * HTTP/1.1\r\n"
+            "Location: 169.254.169.254\r\n"
+            "NT: urn:bambulab-com:device:3dprinter:1\r\n"
+            "USN: SYNTH_SPOOF_001\r\n"
+            "DevModel.bambu.com: N11\r\n\r\n"
+        ).encode("utf-8")
+        parsed = lan_printer.parse_ssdp_packet(spoof_pkt, sender_ip="10.20.30.88")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["ip"], "10.20.30.88")
+
+        # Spoofed private Location != sender_ip still uses sender_ip
+        spoof_lan_pkt = spoof_pkt.replace(b"169.254.169.254", b"192.168.1.250")
+        parsed2 = lan_printer.parse_ssdp_packet(spoof_lan_pkt, sender_ip="10.20.30.88")
+        self.assertIsNotNone(parsed2)
+        self.assertEqual(parsed2["ip"], "10.20.30.88")
+
+        # Oversized or malformed USN rejected
+        for bad_usn in ("SHORT", "A" * 65, "BAD/SERIAL_123"):
+            bad_usn_pkt = (
+                "NOTIFY * HTTP/1.1\r\n"
+                "Location: 10.20.30.88\r\n"
+                "NT: urn:bambulab-com:device:3dprinter:1\r\n"
+                f"USN: {bad_usn}\r\n"
+                "DevModel.bambu.com: C12\r\n\r\n"
+            ).encode("utf-8")
+            self.assertIsNone(lan_printer.parse_ssdp_packet(bad_usn_pkt, sender_ip="10.20.30.88"))
+
+    def test_m3_camera_stream_worker_redacts_embedded_rtsps_credentials(self):
+        """Kills M3: _CameraStreamWorker error logging never leaks embedded RTSPS credentials."""
+        secret = "SuperSecret#Code99"
+        enc = "SuperSecret%23Code99"
+        src = {"type": "bambu_rtsps", "ip": "10.20.30.40", "port": 322, "cam": "liveview", "code": secret}
+        worker = printers._CameraStreamWorker(src, ("bambu_rtsps", "10.20.30.40", 322, "liveview", None), cache_key=("p3c", "liveview"))
+
+        def _boom(*_a, **_kw):
+            raise ConnectionError(f"ffmpeg failed on rtsps://bblp:{enc}@10.20.30.40:322/streaming/live/1 raw={secret}")
+
+        buf = io.StringIO()
+        with mock.patch.object(camera, "open_camera_frames", side_effect=_boom), contextlib.redirect_stdout(buf):
+            worker._run()
+        out = buf.getvalue()
+        self.assertIn("<REDACTED>", out)
+        self.assertNotIn(secret, out)
+        self.assertNotIn(enc, out)
+
+    def test_m4_busy_unbind_protection_full_cleanup_and_slice_invalidation(self):
+        """Kills M4: WorkspaceHub.sync_cloud_printers refuses to delete busy cloud printer,
+        cleans all maps on unbind, and reselects + invalidates/cancels slices when selected model changes."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            initial = {
+                "printers": [
+                    {"id": "h2d-cloud", "name": "H2D", "model": "H2D", "source": "cloud", "serial": "SYNTH_H2D_1", "gateway_url": ""},
+                    {"id": "p1s-cloud", "name": "P1S", "model": "P1S", "source": "cloud", "serial": "SYNTH_P1S_1", "gateway_url": ""},
+                ]
+            }
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(initial, fh)
+
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG", "BAM_AMS_CACHE")}
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg_path
+            os.environ["BAM_AMS_CACHE"] = os.path.join(td, "ams.json")
+            try:
+                hub = ws_server.WorkspaceHub()
+                hub.printer_mgr._sync_cloud_hub_devices = lambda: None
+                hub.orchestrator.selected_printer_id = "h2d-cloud"
+
+                # Populate per-printer maps on h2d-cloud to verify full cleanup on unbind
+                fake_worker = mock.MagicMock()
+                fake_lan = mock.MagicMock()
+                hub.printer_mgr._cam_workers[("h2d-cloud", "liveview")] = fake_worker
+                hub.printer_mgr._cam_locks[("h2d-cloud", "liveview")] = threading.Lock()
+                hub.printer_mgr._cam_cache[("h2d-cloud", "liveview")] = (1.0, b"jpg", "t")
+                hub.printer_mgr._cam_frame_seq[("h2d-cloud", "liveview")] = 7
+                hub.printer_mgr._active_tls_streams[("h2d-cloud", "liveview")] = True
+                hub.printer_mgr._lan_clients["h2d-cloud"] = (("k",), fake_lan)
+                hub.printer_mgr._cloud_access_codes["SYNTH_H2D_1"] = "SECRET_H2D"
+                hub.printer_mgr._cloud_online_hints["SYNTH_H2D_1"] = True
+
+                # 1. While h2d-cloud has an active orchestrator print job, unbind MUST be deferred
+                hub.orchestrator.jobs["h2d-cloud"] = {"state": "printing", "printer_id": "h2d-cloud"}
+                only_p1s = [{
+                    "dev_id": "SYNTH_P1S_1", "name": "P1S", "model": "P1S",
+                    "dev_product_name": "P1S", "dev_model_name": "C12", "online": True, "dev_access_code": "P1SCODE",
+                }]
+                res_busy = hub.sync_cloud_printers(force=True, fetcher=lambda: ("u1", only_p1s))
+                self.assertEqual(res_busy["removed"], [])
+                self.assertEqual(res_busy["deferred_removed"], ["h2d-cloud"])
+                self.assertIn("h2d-cloud", hub.printer_mgr.by_id)
+
+                # 2. Once idle, unbind removes h2d-cloud, cleans ALL maps, reselects p1s-cloud,
+                #    and cancels/invalidates slices because model changed H2D -> P1S!
+                hub.orchestrator.jobs.pop("h2d-cloud", None)
+                hub.printer_mgr._last_status.pop("h2d-cloud", None)
+                with mock.patch.object(hub.orchestrator, "cancel_slice") as mock_cancel, \
+                     mock.patch.object(hub, "invalidate_slices_for_printer_change_locked") as mock_inv:
+                    res_idle = hub.sync_cloud_printers(force=True, fetcher=lambda: ("u1", only_p1s))
+
+                self.assertEqual(res_idle["removed"], ["h2d-cloud"])
+                self.assertEqual(res_idle["selected_printer_id"], "p1s-cloud")
+                mock_cancel.assert_called_once_with(cancel_all=True, preserve_print_jobs=True)
+                mock_inv.assert_called_once_with("P1S")
+
+                # Verify full map cleanup + worker/client shutdown
+                fake_worker.stop.assert_called_once()
+                fake_lan.close.assert_called_once()
+                self.assertNotIn(("h2d-cloud", "liveview"), hub.printer_mgr._cam_workers)
+                self.assertNotIn(("h2d-cloud", "liveview"), hub.printer_mgr._cam_locks)
+                self.assertNotIn(("h2d-cloud", "liveview"), hub.printer_mgr._cam_cache)
+                self.assertNotIn(("h2d-cloud", "liveview"), hub.printer_mgr._cam_frame_seq)
+                self.assertNotIn(("h2d-cloud", "liveview"), hub.printer_mgr._active_tls_streams)
+                self.assertNotIn("h2d-cloud", hub.printer_mgr._lan_clients)
+                self.assertNotIn("SYNTH_H2D_1", hub.printer_mgr._cloud_access_codes)
+                self.assertNotIn("SYNTH_H2D_1", hub.printer_mgr._cloud_online_hints)
+                hub.printer_mgr.close()
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_m5_legacy_entry_linked_to_cloud_strips_persisted_access_code(self):
+        """Kills M5: legacy entry carrying access_code linked to cloud strips access_code from printers.json."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [{
+                        "id": "p1s-default",
+                        "name": "P1S",
+                        "model": "P1S",
+                        "gateway_url": "http://127.0.0.1:8010",
+                        "access_code": "LEAKED_OLD_CODE",
+                    }]
+                }, fh)
+            pm = printers.PrinterManager(config_path=cfg_path, ams_cache_path=os.path.join(td, "ams.json"))
+            pm._sync_cloud_hub_devices = lambda: None
+            res = pm.sync_cloud_printers(
+                force=True,
+                fetcher=lambda: ("u1", [{
+                    "dev_id": "SYNTH_P1S_M5", "name": "P1S", "model": "P1S",
+                    "dev_product_name": "P1S", "dev_model_name": "C12",
+                    "online": True, "dev_access_code": "CLOUD_MEM_CODE",
+                }]),
+            )
+            self.assertTrue(res["ok"])
+            self.assertNotIn("access_code", pm.get("p1s-default"))
+            with open(cfg_path, encoding="utf-8") as fh:
+                disk = fh.read()
+            self.assertNotIn("LEAKED_OLD_CODE", disk)
+            self.assertNotIn("CLOUD_MEM_CODE", disk)
+            pm.close()
+
+    def test_fresh_cloud_replaces_synthesized_default_and_empty_list_never_resurrects(self):
+        """Fresh install without printers.json replaces synthesized p1s-default with clean Cloud MQTT printer;
+        explicit {'printers': []} never resurrects p1s-default; BAM_VIDEO_MODE_FILE does not bleed."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Explicit empty list must NOT resurrect p1s-default
+            empty_cfg = os.path.join(td, "empty.json")
+            with open(empty_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+            self.assertEqual(printers.load_printers(empty_cfg), [])
+
+            # 2. BAM_VIDEO_MODE_FILE must NOT bleed onto non-default printers
+            old_vm = os.environ.get("BAM_VIDEO_MODE_FILE")
+            os.environ["BAM_VIDEO_MODE_FILE"] = "/tmp/test_vm.json"
+            try:
+                multi_cfg = os.path.join(td, "multi.json")
+                with open(multi_cfg, "w", encoding="utf-8") as fh:
+                    json.dump({"printers": [
+                        {"id": "p1s-default", "name": "P1S", "model": "P1S"},
+                        {"id": "cloud-p3c", "name": "P3C", "model": "P3C", "source": "cloud", "serial": "SYNTH_P3C"},
+                    ]}, fh)
+                loaded = {p["id"]: p for p in printers.load_printers(multi_cfg)}
+                self.assertEqual(loaded["p1s-default"]["video_mode_file"], "/tmp/test_vm.json")
+                self.assertIsNone(loaded["cloud-p3c"]["video_mode_file"])
+            finally:
+                if old_vm is None:
+                    os.environ.pop("BAM_VIDEO_MODE_FILE", None)
+                else:
+                    os.environ["BAM_VIDEO_MODE_FILE"] = old_vm
+
+            # 3. Fresh install (no printers.json yet) + cloud P1S must NOT trap it on dead :8010
+            fresh_cfg = os.path.join(td, "nonexistent_printers.json")
+            pm = printers.PrinterManager(config_path=fresh_cfg, ams_cache_path=os.path.join(td, "ams.json"))
+            pm._sync_cloud_hub_devices = lambda: None
+            res = pm.sync_cloud_printers(
+                force=True,
+                fetcher=lambda: ("u1", [{
+                    "dev_id": "SYNTH_FRESH_P1S", "name": "Office P1S", "model": "P1S",
+                    "dev_product_name": "P1S", "dev_model_name": "C12",
+                    "online": True, "dev_access_code": "FRESH_CODE",
+                }]),
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(pm.printers), 1)
+            p = pm.printers[0]
+            self.assertEqual(p["serial"], "SYNTH_FRESH_P1S")
+            self.assertEqual(p["gateway_url"], "")
+            self.assertTrue(pm._is_cloud_mqtt(p))
+            with open(fresh_cfg, encoding="utf-8") as fh:
+                self.assertNotIn("_synthesized_default", fh.read())
+            pm.close()
+
+    def test_mqtt_commands_thermal_bounds_and_expect_cmd_timeout(self):
+        """BambuMqttCommandsMixin enforces thermal bounds directly and publish_command raises on expect_cmd timeout."""
+        hub = bambu_cloud.BambuCloudMqttHub()
+        client = hub.client_for("SYNTH_H2D_T", model="H2D")
+        for bad_noz in (-10, 999, float("nan"), True):
+            with self.assertRaises(ValueError):
+                client.set_nozzle_temp(bad_noz)
+        for bad_bed in (-5, 200, float("inf"), False):
+            with self.assertRaises(ValueError):
+                client.set_bed_temp(bad_bed)
+        for bad_chm in (-1, 100, float("nan")):
+            with self.assertRaises(ValueError):
+                client.set_chamber_temp(bad_chm)
+
+        # Explicit expect_cmd timeout raises CloudPrinterError
+        class _FakeSock:
+            def sendall(self, _data):
+                pass
+
+        hub2 = bambu_cloud.BambuCloudMqttHub()
+        hub2.start = lambda: None
+        with hub2._lock:
+            hub2._connected = True
+            hub2._sock = _FakeSock()
+            hub2._devices = {"SYNTH_T": {"model": "P1S", "online_hint": True}}
+            ev = threading.Event()
+            ev.set()
+            hub2._device_ready["SYNTH_T"] = ev
+        with self.assertRaises(bambu_cloud.CloudPrinterError):
+            hub2.publish_command(
+                "SYNTH_T",
+                {"print": {"command": "project_file"}},
+                wait_status_s=0.0,
+                expect_cmd="project_file",
+                wait_cmd_s=0.05,
+            )
+
+    def test_camera_id_explicit_mapping_h2d_liveview_and_birdseye(self):
+        """Explicit camera IDs [1, 3] on H2D map to ['liveview', 'birdseye'] (not ['liveview', 'nozzle'])."""
+        st = bambu_cloud.normalize_push_status(
+            {"gcode_state": "IDLE", "ipcam": {"support_liveview_cams": [1, 3]}},
+            model="H2D", serial="SYNTH_H2D_CAM", connected=True,
+        )
+        self.assertEqual(st["cameras"], ["liveview", "birdseye"])
+
+    def test_discover_lan_origin_check_post_endpoint_and_single_flight(self):
+        """GET/POST /api/printers/discover-lan enforce Origin and single-flight/cooldown caching."""
+        scan_calls = []
+
+        def _fake_scan(timeout_s=3.5):
+            scan_calls.append(timeout_s)
+            return {
+                "ok": True,
+                "printers": [{"serial": "SYNTH_LAN_01", "ip": "10.20.30.50", "model": "P1S", "name": "P1S"}],
+                "port_busy": False,
+                "note": None,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG", "BAM_AMS_CACHE")}
+            cfg_path = os.path.join(td, "printers.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p1s-default", "name": "P1S", "model": "P1S"}]}, fh)
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg_path
+            os.environ["BAM_AMS_CACHE"] = os.path.join(td, "ams.json")
+            try:
+                hub = ws_server.WorkspaceHub()
+                handler_cls = http_routes.make_handler(hub)
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    with mock.patch.object(lan_printer, "discover_lan_printers", side_effect=_fake_scan):
+                        # Cross-origin GET must be rejected with 403
+                        req_bad = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/printers/discover-lan",
+                            headers={"Origin": "https://evil.example"},
+                            method="GET",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                            urllib.request.urlopen(req_bad, timeout=5)
+                        self.assertEqual(ctx_bad.exception.code, 403)
+                        self.assertEqual(len(scan_calls), 0)
+
+                        # Same-origin POST succeeds and caps timeout <= 5.0
+                        req_post = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/printers/discover-lan",
+                            data=json.dumps({"timeout": 99.0}).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "Origin": f"http://127.0.0.1:{port}",
+                            },
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req_post, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            body = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(body["ok"])
+                        self.assertEqual(len(body["printers"]), 1)
+                        self.assertEqual(scan_calls, [5.0])
+
+                        # Immediate repeat GET hits cooldown cache (still only 1 underlying scan!)
+                        req_get = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/printers/discover-lan?timeout=2.0",
+                            headers={"Origin": f"http://127.0.0.1:{port}"},
+                            method="GET",
+                        )
+                        with urllib.request.urlopen(req_get, timeout=5) as resp2:
+                            self.assertEqual(resp2.status, 200)
+                        self.assertEqual(len(scan_calls), 1)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    hub.printer_mgr.close()
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

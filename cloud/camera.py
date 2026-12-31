@@ -59,7 +59,6 @@ RTSPS_CAMERA_PATHS = {
     "birdseye": "/streaming/live/3",
 }
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https", "rtsp", "rtsps"})
-_URL_CRED_RE = re.compile(r"((?:rtsps?|https?)://[^:@/\s]+:)([^@/\s]+)(@)", re.I)
 LINGER_S = 60          # keep the camera this long after the last request
 OFF_BACKOFF_S = 30     # printer off / unreachable
 AUTH_BACKOFF_S = 300   # dropped right after auth: LAN live view off, or the code changed
@@ -68,13 +67,17 @@ _code = None
 _codes_by_dev = {}
 
 
-def camera_protocol_for_model(model):
-    """Return LAN camera streaming protocol for a Bambu printer model: 'tls_jpeg' (:6000) or 'rtsps' (:322)."""
+def _load_printer_specs():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     from bambu_core import printer_specs as _printer_specs
-    return _printer_specs.camera_protocol_for_model(model)
+    return _printer_specs
+
+
+def camera_protocol_for_model(model):
+    """Return LAN camera streaming protocol for a Bambu printer model: 'tls_jpeg' (:6000) or 'rtsps' (:322)."""
+    return _load_printer_specs().camera_protocol_for_model(model)
 
 
 def validate_camera_url(url):
@@ -102,16 +105,7 @@ def build_rtsps_url(ip, code, port=RTSPS_PORT, cam="liveview", user="bblp"):
 
 def redact_credentials(text, secret=None):
     """Redact any embedded RTSP(S)/HTTP(S) password and any raw/URL-encoded access code from strings."""
-    s = str(text or "")
-    s = _URL_CRED_RE.sub(r"\1<REDACTED>\3", s)
-    if secret:
-        raw = str(secret)
-        enc = urllib.parse.quote(raw, safe="")
-        if raw:
-            s = s.replace(raw, "<REDACTED>")
-        if enc and enc != raw:
-            s = s.replace(enc, "<REDACTED>")
-    return s
+    return _load_printer_specs().redact_credentials(text, secret=secret)
 
 
 def _iter_mjpeg_frames(stream, chunk_size=65536, max_frame_bytes=5_000_000):

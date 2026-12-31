@@ -50,13 +50,8 @@ class LanAuthError(LanPrinterError):
     """Raised when the printer rejects the LAN access code."""
 
 
-def _redact(text, secret=None):
-    s = str(text or "")
-    if secret:
-        raw = str(secret)
-        if raw:
-            s = s.replace(raw, "<REDACTED>")
-    return s
+_SAFE_SSDP_SERIAL_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_redact = printer_specs.redact_credentials
 
 
 def _make_lan_ssl_context():
@@ -141,28 +136,28 @@ def parse_ssdp_packet(raw_bytes, sender_ip=""):
     if not is_bambu:
         return None
     serial = str(headers.get("usn") or "").strip()
-    if not serial:
+    if not serial or not _SAFE_SSDP_SERIAL_RE.fullmatch(serial):
         return None
     loc = str(headers.get("location") or "").strip()
-    host = ""
+    loc_host = ""
     if loc:
         if "://" in loc:
-            host = (urllib.parse.urlsplit(loc).hostname or "").strip()
+            loc_host = (urllib.parse.urlsplit(loc).hostname or "").strip()
         else:
-            host = loc.split(":", 1)[0].strip()
-    if not host and sender_ip:
-        host = str(sender_ip).strip()
-    if host:
-        try:
-            addr = ipaddress.IPv4Address(host)
-            if not (addr.is_private and not addr.is_loopback and not addr.is_unspecified):
-                host = ""
-        except ValueError:
-            host = ""
+            loc_host = loc.split(":", 1)[0].strip()
+    sender = str(sender_ip or "").strip()
+    host = ""
+    if sender:
+        # Never trust an attacker-controlled Location IP that differs from sender_ip
+        if not printer_specs.is_rfc1918_lan_ipv4(sender):
+            return None
+        host = str(ipaddress.IPv4Address(sender))
+    else:
+        if not loc_host or not printer_specs.is_rfc1918_lan_ipv4(loc_host):
+            return None
+        host = str(ipaddress.IPv4Address(loc_host))
     raw_model = str(headers.get("devmodel.bambu.com") or "").strip()
-    norm_model = printer_specs.normalize_printer_model(raw_model) or "P1S"
-    if norm_model not in printer_specs.PRINTER_SPECS:
-        norm_model = "P1S"
+    norm_model = printer_specs.resolve_printer_model(raw_model)
     name = str(headers.get("devname.bambu.com") or norm_model).strip()[:80] or norm_model
     bind_state = str(headers.get("devbind.bambu.com") or "").strip().lower()
     version = str(headers.get("devversion.bambu.com") or "").strip()
@@ -643,7 +638,6 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
             pre_state = str(pre_raw.get("gcode_state") or "").upper()
             pre_subtask = str(pre_raw.get("subtask_name") or "").strip()
             pre_file = os.path.basename(str(pre_raw.get("gcode_file") or pre_raw.get("file") or "").strip())
-            pre_mc_pct = pre_raw.get("mc_percent")
         ack = self._publish(
             cmd_payload,
             expect_cmd="project_file",
@@ -676,7 +670,6 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
                     ):
                         confirmed_state = gstate
                         confirmed_layers = _opt_int(raw_p.get("total_layer_num"))
-                        _ = pre_mc_pct
             if confirmed_state is None:
                 raise LanPrinterError("No print acknowledgement from printer")
             return {

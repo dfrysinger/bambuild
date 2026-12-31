@@ -3,11 +3,61 @@
 Zero-dependency stdlib leaf module (SSOT) shared across `workspace/`, `gui/`,
 `cloud/`, and `gcode_inspect/`.
 """
+import ipaddress
 import re
+import urllib.parse
 
 DEFAULT_BED_MM = (256.0, 256.0)
 DEFAULT_EXCLUDE_MM = (0.0, 0.0, 18.0, 28.0)  # (x0, y0, x1, y1) front-left cutter zone
 BUSY_STATES = frozenset({"RUNNING", "PREPARE", "PAUSE", "PAUSED", "SLICING"})
+
+_RFC1918_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_URL_CRED_RE = re.compile(r"((?:rtsps?|https?)://[^:@/\s]+:)([^@/\s]+)(@)", re.I)
+_BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.I)
+
+
+def is_rfc1918_lan_ipv4(host):
+    """Return True ONLY for strict RFC1918 private LAN IPv4 addresses (10/8, 172.16/12, 192.168/16).
+
+    Rejects link-local/IMDS (169.254.0.0/16), broadcast (255.255.255.255), loopback (127/8),
+    unspecified (0.0.0.0), multicast (224/4), reserved, CGNAT, and public IPs.
+    """
+    if not host or isinstance(host, bool):
+        return False
+    try:
+        addr = ipaddress.IPv4Address(str(host).strip())
+    except ValueError:
+        return False
+    if (
+        not addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or addr == ipaddress.IPv4Address("255.255.255.255")
+    ):
+        return False
+    return any(addr in net for net in _RFC1918_NETS)
+
+
+def redact_credentials(text, secret=None):
+    """Redact embedded RTSP(S)/HTTP(S) URL credentials, Bearer tokens, and raw/URL-encoded secrets."""
+    s = str(text or "")
+    s = _URL_CRED_RE.sub(r"\1<REDACTED>\3", s)
+    s = _BEARER_TOKEN_RE.sub(r"\1<REDACTED>", s)
+    if secret:
+        raw = str(secret)
+        enc = urllib.parse.quote(raw, safe="")
+        if raw:
+            s = s.replace(raw, "<REDACTED>")
+        if enc and enc != raw:
+            s = s.replace(enc, "<REDACTED>")
+    return s
 
 
 def resolve_exclude_mm(val, default=DEFAULT_EXCLUDE_MM):
@@ -297,6 +347,15 @@ def normalize_printer_model(model):
     if not s:
         return ""
     return _MODEL_ID_ALIASES.get(s) or _MODEL_ID_ALIASES.get(s.replace("_", "")) or s
+
+
+def resolve_printer_model(*raw_names, default="P1S"):
+    """Return the first candidate model/code that normalizes to a canonical PRINTER_SPECS key."""
+    for raw in raw_names:
+        norm = normalize_printer_model(raw)
+        if norm and norm in PRINTER_SPECS:
+            return norm
+    return default
 
 
 def slicer_machine_name_for_model(model):

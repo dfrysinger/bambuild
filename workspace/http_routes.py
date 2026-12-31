@@ -977,8 +977,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "models": printers.list_supported_models()})
             return
         if p == "/api/printers/discover-lan":
+            if not self._check_origin():
+                return
             try:
-                t_s = float(qs.get("timeout", ["3.0"])[0])
+                t_s = max(0.5, min(5.0, float(qs.get("timeout", ["3.0"])[0])))
             except ValueError:
                 t_s = 3.0
             self._send_json(200, hub.printer_mgr.discover_lan_printers(timeout_s=t_s))
@@ -1091,7 +1093,10 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if p == "/api/printers/overview":
-            if getattr(hub, "cloud_sync_enabled", False) and qs.get("sync", ["1"])[0] != "0":
+            if not self._check_origin():
+                return
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if getattr(hub, "cloud_sync_enabled", False) and qs.get("sync", ["1"])[0] != "0" and sec_site != "cross-site":
                 hub.sync_cloud_printers_async(force=False, min_interval_s=20.0)
             pr_list = []
             with hub.printer_mgr._config_lock:
@@ -1445,6 +1450,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._read_json()
                 res = hub.sync_cloud_printers(force=True)
                 self._send_json(200 if res.get("ok") else 503, res)
+                return
+            if p == "/api/printers/discover-lan":
+                body = self._read_json()
+                try:
+                    t_s = max(0.5, min(5.0, float((body or {}).get("timeout", 3.0))))
+                except (TypeError, ValueError):
+                    t_s = 3.0
+                self._send_json(200, hub.printer_mgr.discover_lan_printers(timeout_s=t_s))
                 return
             if p.startswith("/api/printers/") and p.endswith("/wake"):
                 self._read_json()

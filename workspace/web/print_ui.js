@@ -614,7 +614,7 @@ export function createPrintUI(ctx) {
       const data = await apiGet('/api/printers/overview');
       if (Array.isArray(data?.printers)) {
         printersOverview = data.printers;
-        if (drawerOpen && subView === 'printers' && !selectingPrinterId) renderDrawer();
+        if (drawerOpen && subView === 'printers' && !selectingPrinterId && !addPrinterOpen) renderDrawer();
         const anyPending = printersOverview.some((p) => p && p.status_pending);
         if (drawerOpen && subView === 'printers' && anyPending && overviewRetryCount < 15) {
           if (overviewRetryTimer) clearTimeout(overviewRetryTimer);
@@ -669,6 +669,8 @@ export function createPrintUI(ctx) {
     drawerOpen = false;
     subView = 'main';
     addPrinterOpen = false;
+    discoveredLanPrinters = null;
+    discoveredLanNote = '';
     confirmRemovePrinterId = null;
     selectingPrinterId = null;
     skipNextActivePrinterRefreshFor = null;
@@ -2210,6 +2212,8 @@ export function createPrintUI(ctx) {
     if (!commitDrawerHtml(el, viewKey, html)) return;
     el.querySelector('#pr-back')?.addEventListener('click', () => {
       addPrinterOpen = false;
+      discoveredLanPrinters = null;
+      discoveredLanNote = '';
       confirmRemovePrinterId = null;
       subView = 'main';
       renderDrawer();
@@ -2237,18 +2241,23 @@ export function createPrintUI(ctx) {
           ? `Cloud sync: ${parts.join(', ')}`
           : `Cloud printers up to date (${res?.cloud_count ?? 0})`;
         toast(msg, 2400);
-        if (drawerOpen) renderDrawer();
+        if (drawerOpen && !addPrinterOpen) renderDrawer();
       } catch (err) {
         syncingCloudPrinters = false;
         toast(`Cloud sync failed: ${err.message}`, 3200);
-        if (drawerOpen) renderDrawer();
+        if (drawerOpen && !addPrinterOpen) renderDrawer();
       }
     });
 
     const openAddFormHandler = () => {
       addPrinterOpen = !addPrinterOpen;
       confirmRemovePrinterId = null;
-      if (addPrinterOpen) ensurePrinterModels();
+      if (addPrinterOpen) {
+        ensurePrinterModels();
+      } else {
+        discoveredLanPrinters = null;
+        discoveredLanNote = '';
+      }
       renderDrawer();
       if (addPrinterOpen && window.matchMedia?.('(pointer: fine)')?.matches) {
         el.querySelector('#pr-add-name')?.focus();
@@ -2281,7 +2290,7 @@ export function createPrintUI(ctx) {
         discoveredLanNote = '';
         renderDrawer();
         try {
-          const res = await apiGet('/api/printers/discover-lan?timeout=3.0');
+          const res = await apiPost('/api/printers/discover-lan', { timeout: 3.0 });
           scanningLanPrinters = false;
           discoveredLanPrinters = Array.isArray(res?.printers) ? res.printers : [];
           discoveredLanNote = res?.note || '';
@@ -2320,6 +2329,8 @@ export function createPrintUI(ctx) {
       });
       addForm.querySelector('#pr-add-cancel')?.addEventListener('click', () => {
         addPrinterOpen = false;
+        discoveredLanPrinters = null;
+        discoveredLanNote = '';
         renderDrawer();
       });
       addForm.addEventListener('submit', async (e) => {
@@ -2344,6 +2355,8 @@ export function createPrintUI(ctx) {
         try {
           const res = await apiPost('/api/printers', payload);
           addPrinterDraft = { name: '', model, ip: '', serial: '' };
+          discoveredLanPrinters = null;
+          discoveredLanNote = '';
           addPrinterOpen = false;
           addPrinterSaving = false;
           await refreshPrintersOverview();
@@ -2571,7 +2584,7 @@ export function createPrintUI(ctx) {
     setPrintersOverview(list) {
       if (Array.isArray(list)) {
         printersOverview = list;
-        if (drawerOpen && subView === 'printers') renderDrawer();
+        if (drawerOpen && subView === 'printers' && !selectingPrinterId && !addPrinterOpen) renderDrawer();
       }
     },
     closeDrawer,

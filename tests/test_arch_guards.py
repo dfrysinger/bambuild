@@ -1567,8 +1567,10 @@ class ArchGuardsTest(unittest.TestCase):
         violations = []
         for rel in (
             "bambu_core/drying_gcode.py",
+            "cloud/bambu_cloud.py",
             "cloud/lan_printer.py",
             "workspace/print_pipeline.py",
+            "workspace/printers.py",
         ):
             full = os.path.join(REPO_ROOT, rel)
             with open(full, "r", encoding="utf-8") as fh:
@@ -2542,6 +2544,79 @@ class ArchGuardsTest(unittest.TestCase):
             bad_sh_tmps,
             [],
             "Non-unique or PID-only .tmp path found in scripts/*.sh:\n" + "\n".join(bad_sh_tmps),
+        )
+
+    # ==================== GUARD 28: RFC1918 IP SSOT, REDACTION SSOT & MQTT THERMAL BOUNDS ====================
+
+    def test_guard28_rfc1918_ip_redaction_and_mqtt_thermal_bounds(self):
+        """Guard 28: Strict RFC1918 IP validation SSOT is used by both bambu_cloud.py and lan_printer.py,
+        credential redaction delegates to bambu_core.printer_specs.redact_credentials, and
+        BambuMqttCommandsMixin enforces thermal bounds directly."""
+        from bambu_core import printer_specs
+        from cloud import bambu_cloud, camera
+
+        # 28a. RFC1918 IPv4 helper rejects IMDS, broadcast, loopback, unspecified, multicast, public
+        for bad_ip in ("169.254.169.254", "255.255.255.255", "127.0.0.1", "0.0.0.0", "224.0.0.1", "8.8.8.8"):
+            self.assertFalse(printer_specs.is_rfc1918_lan_ipv4(bad_ip), f"is_rfc1918_lan_ipv4 must reject {bad_ip}")
+        for good_ip in ("10.0.0.5", "172.16.4.10", "192.168.1.42"):
+            self.assertTrue(printer_specs.is_rfc1918_lan_ipv4(good_ip), f"is_rfc1918_lan_ipv4 must accept {good_ip}")
+
+        # 28b. Both cloud/bambu_cloud.py and cloud/lan_printer.py must use is_rfc1918_lan_ipv4
+        for rel in ("cloud/bambu_cloud.py", "cloud/lan_printer.py"):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("is_rfc1918_lan_ipv4", src, f"{rel} must use printer_specs.is_rfc1918_lan_ipv4")
+            self.assertIn("redact_credentials", src, f"{rel} must use printer_specs.redact_credentials")
+
+        # 28c. Redaction strips embedded RTSPS passwords + raw/URL-encoded secrets
+        red = camera.redact_credentials("rtsps://bblp:my%23sec@10.0.0.1:322/streaming/live/1 raw=my#sec", secret="my#sec")
+        self.assertNotIn("my#sec", red)
+        self.assertNotIn("my%23sec", red)
+        self.assertIn("<REDACTED>", red)
+
+        # 28d. BambuMqttCommandsMixin enforces thermal bounds directly (never emits negative or runaway temps)
+        hub = bambu_cloud.BambuCloudMqttHub()
+        cli = hub.client_for("SYNTH_GUARD28", model="P1S")
+        with self.assertRaises(ValueError):
+            cli.set_nozzle_temp(-1)
+        with self.assertRaises(ValueError):
+            cli.set_nozzle_temp(999)
+        with self.assertRaises(ValueError):
+            cli.set_bed_temp(-1)
+        with self.assertRaises(ValueError):
+            cli.set_bed_temp(250)
+        with self.assertRaises(ValueError):
+            cli.set_chamber_temp(-1)
+        with self.assertRaises(ValueError):
+            cli.set_chamber_temp(120)
+
+    # ==================== GUARD 29: MODEL FALLBACK SSOT ====================
+
+    def test_guard29_model_fallback_ssot(self):
+        """Guard 29: resolve_printer_model checks PRINTER_SPECS membership before fallback,
+        and no dead `_normalize_model_name(a) or _normalize_model_name(b)` chain remains."""
+        from bambu_core import printer_specs
+
+        self.assertEqual(printer_specs.resolve_printer_model("Bambu Lab H2D Laser", "O1D"), "H2D")
+        self.assertEqual(printer_specs.resolve_printer_model("Custom Name", "N11"), "P3C")
+        self.assertEqual(printer_specs.resolve_printer_model("Unknown", ""), "P1S")
+
+        dead_chain_re = re.compile(
+            r"(?:_normalize_model_name|normalize_printer_model)\([^)]*\)\s+or\s+(?:_normalize_model_name|normalize_printer_model)\("
+        )
+        violations = []
+        for rel in ("cloud/bambu_cloud.py", "cloud/lan_printer.py", "workspace/printers.py"):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("resolve_printer_model", src, f"{rel} must use printer_specs.resolve_printer_model")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                if dead_chain_re.search(line):
+                    violations.append(f"{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Dead model-normalizer `or` fallback chain found (use resolve_printer_model):\n"
+            + "\n".join(violations),
         )
 
 

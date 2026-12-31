@@ -1,17 +1,16 @@
 #!/usr/bin/python3
-"""Live printer status from Bambu's cloud, read-only, with the owner's own account.
+"""Bambu Cloud client: CLI watcher, multi-device Cloud MQTT hub, and shared MQTT command builders.
 
   bambu_cloud.py login     interactive, run by the owner: email, password, emailed code -> token file (0600)
   bambu_cloud.py watch     service: subscribe to the printer's report on Bambu's cloud MQTT, merge the deltas,
                            write STATUS_FILE; asks for a full report ("pushall") on connect and every 5 min
   bambu_cloud.py check     prints whether a token exists, its expiry, and the status file's age (no secrets)
 
-Only standard library: a minimal MQTT 3.1.1 client (QoS 0) over TLS. Nothing here sends the printer a command;
-the one message published is the documented full-status request. Actions stay on the official app (bsgui).
-
-Never prints the token, the user id or the printer serial.
+Zero-dependency stdlib MQTT 3.1.1 client (QoS 0) over TLS. Also provides `BambuCloudMqttHub`
+and `BambuMqttCommandsMixin` (shared by LAN and Cloud clients) with thermal bounds enforcement
+and credential redaction. Never logs tokens, access codes, user IDs, or printer serials.
 """
-import copy, getpass, ipaddress, json, os, socket, ssl, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import copy, getpass, ipaddress, json, math, os, socket, ssl, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 
 try:
     from . import status_store
@@ -20,6 +19,14 @@ except ImportError:
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
     import status_store  # noqa: E402
+
+
+def _printer_specs():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from bambu_core import printer_specs
+    return printer_specs
 
 HOME = os.path.expanduser("~")
 _DEFAULT_TOKEN_FILE = status_store.token_file()
@@ -42,9 +49,32 @@ def _pushall_path():
     if PUSHALL_TRIGGER != _DEFAULT_PUSHALL_TRIGGER:
         return PUSHALL_TRIGGER
     return status_store.pushall_trigger_file(_status_path())
-API = "https://api.bambulab.com"
-MQTT_HOST, MQTT_PORT = "us.mqtt.bambulab.com", 8883
+_DEFAULT_API = "https://api.bambulab.com"
+_DEFAULT_MQTT_HOST = "us.mqtt.bambulab.com"
+_DEFAULT_MQTT_PORT = 8883
+API = (os.environ.get("BAM_CLOUD_API_URL") or _DEFAULT_API).rstrip("/")
+MQTT_HOST = (os.environ.get("BAM_CLOUD_MQTT_HOST") or _DEFAULT_MQTT_HOST).strip()
+MQTT_PORT = int(os.environ.get("BAM_CLOUD_MQTT_PORT") or _DEFAULT_MQTT_PORT)
 UA = "bambu-printer-status/1.0 (read-only monitor)"
+
+
+def _api_base():
+    if API != _DEFAULT_API:
+        return API.rstrip("/")
+    return (os.environ.get("BAM_CLOUD_API_URL") or API).rstrip("/")
+
+
+def _mqtt_host():
+    if MQTT_HOST != _DEFAULT_MQTT_HOST:
+        return MQTT_HOST.strip()
+    return (os.environ.get("BAM_CLOUD_MQTT_HOST") or MQTT_HOST).strip()
+
+
+def _mqtt_port():
+    if MQTT_PORT != _DEFAULT_MQTT_PORT:
+        return int(MQTT_PORT)
+    raw = os.environ.get("BAM_CLOUD_MQTT_PORT")
+    return int(raw) if raw else int(MQTT_PORT)
 PUSHALL_EVERY_S = 300
 PUSHALL_MIN_GAP_S = 2
 KEEPALIVE_S = 60
@@ -56,11 +86,12 @@ def log(*a):
 
 
 # ------------------------------------------------------------------ HTTP (login)
-def api(method, path, body=None, token=None, base=API):
+def api(method, path, body=None, token=None, base=None):
+    base_url = (base or _api_base()).rstrip("/")
     h = {"Content-Type": "application/json", "User-Agent": UA}
     if token:
         h["Authorization"] = "Bearer " + token
-    r = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+    r = urllib.request.Request(base_url + path, data=json.dumps(body).encode() if body is not None else None,
                                headers=h, method=method)
     try:
         with urllib.request.urlopen(r, timeout=30) as f:
@@ -99,14 +130,6 @@ def load_token(token_path=None):
     return status_store.load_token(token_path or _token_path())
 
 
-def _normalize_model_name(raw_model):
-    try:
-        from bambu_core import printer_specs
-        return printer_specs.normalize_printer_model(raw_model) or ""
-    except Exception:
-        return str(raw_model or "").strip().upper()
-
-
 def fetch_bound_devices(token_path=None, timeout=15.0):
     """Fetch bound printers from Bambu Cloud `/v1/iot-service/api/user/bind`.
 
@@ -122,7 +145,7 @@ def fetch_bound_devices(token_path=None, timeout=15.0):
         return None, None
     uid = str((tok_data or {}).get("uid") or "").strip() or None
     req = urllib.request.Request(
-        API + "/v1/iot-service/api/user/bind",
+        _api_base() + "/v1/iot-service/api/user/bind",
         headers={"Content-Type": "application/json", "User-Agent": UA, "Authorization": "Bearer " + token},
         method="GET",
     )
@@ -136,6 +159,7 @@ def fetch_bound_devices(token_path=None, timeout=15.0):
     raw_devs = payload.get("devices") if isinstance(payload, dict) else None
     if not isinstance(raw_devs, list):
         return None, None
+    pspecs = _printer_specs()
     out = []
     for d in raw_devs:
         if not isinstance(d, dict):
@@ -145,7 +169,7 @@ def fetch_bound_devices(token_path=None, timeout=15.0):
             continue
         prod = str(d.get("dev_product_name") or "").strip()
         mcode = str(d.get("dev_model_name") or "").strip()
-        norm_model = _normalize_model_name(prod) or _normalize_model_name(mcode) or "P1S"
+        norm_model = pspecs.resolve_printer_model(prod, mcode)
         name = str(d.get("name") or prod or norm_model).strip()
         out.append({
             "dev_id": dev_id,
@@ -162,9 +186,10 @@ def fetch_bound_devices(token_path=None, timeout=15.0):
 
 
 def extract_lan_ip_from_print(raw_print):
-    """Extract a printer's private LAN IPv4 address from a Bambu MQTT `print` payload, or None."""
+    """Extract a printer's strict RFC1918 LAN IPv4 address from a Bambu MQTT `print` payload, or None."""
     if not isinstance(raw_print, dict):
         return None
+    pspecs = _printer_specs()
     net = raw_print.get("net")
     if isinstance(net, dict):
         infos = net.get("info")
@@ -176,36 +201,33 @@ def extract_lan_ip_from_print(raw_print):
                 if raw_ip is None or isinstance(raw_ip, bool):
                     continue
                 cand = None
-                if isinstance(raw_ip, int) and raw_ip > 0:
-                    try:
-                        cand = socket.inet_ntoa(struct.pack("<I", raw_ip & 0xFFFFFFFF))
-                    except (OSError, struct.error):
-                        cand = None
-                elif isinstance(raw_ip, str) and raw_ip.strip():
-                    s = raw_ip.strip()
-                    if s.isdigit() and int(s) > 0:
+                if isinstance(raw_ip, int):
+                    if 0 < raw_ip <= 0xFFFFFFFF:
                         try:
-                            cand = socket.inet_ntoa(struct.pack("<I", int(s) & 0xFFFFFFFF))
+                            cand = socket.inet_ntoa(struct.pack("<I", raw_ip))
                         except (OSError, struct.error):
                             cand = None
+                elif isinstance(raw_ip, str) and raw_ip.strip():
+                    s = raw_ip.strip()
+                    if s.isdigit():
+                        val = int(s)
+                        if 0 < val <= 0xFFFFFFFF:
+                            try:
+                                cand = socket.inet_ntoa(struct.pack("<I", val))
+                            except (OSError, struct.error):
+                                cand = None
                     else:
                         cand = s
-                if cand:
-                    try:
-                        addr = ipaddress.IPv4Address(cand)
-                        if addr.is_private and not addr.is_loopback and not addr.is_unspecified:
-                            return str(addr)
-                    except ValueError:
-                        continue
+                if cand and pspecs.is_rfc1918_lan_ipv4(cand):
+                    return str(ipaddress.IPv4Address(cand.strip()))
     ipcam = raw_print.get("ipcam")
     if isinstance(ipcam, dict):
         rtsp_url = str(ipcam.get("rtsp_url") or "").strip()
         if rtsp_url:
             try:
                 host = urllib.parse.urlsplit(rtsp_url).hostname or ""
-                addr = ipaddress.IPv4Address(host)
-                if addr.is_private and not addr.is_loopback and not addr.is_unspecified:
-                    return str(addr)
+                if host and pspecs.is_rfc1918_lan_ipv4(host):
+                    return str(ipaddress.IPv4Address(host.strip()))
             except ValueError:
                 pass
     return None
@@ -269,6 +291,11 @@ def pkt_connect(client_id, user, pw, keepalive=KEEPALIVE_S):
 def pkt_subscribe(pid, topic):
     body = struct.pack("!H", pid) + _str(topic) + bytes([0])
     return bytes([0x82]) + _len(len(body)) + body
+
+
+def pkt_unsubscribe(pid, topic):
+    body = struct.pack("!H", pid) + _str(topic)
+    return bytes([0xA2]) + _len(len(body)) + body
 
 
 def pkt_publish(topic, payload):
@@ -443,9 +470,10 @@ def watch():
         }
         sock = None
         try:
-            raw = socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=30)
+            mhost, mport = _mqtt_host(), _mqtt_port()
+            raw = socket.create_connection((mhost, mport), timeout=30)
             try:
-                sock = ssl.create_default_context().wrap_socket(raw, server_hostname=MQTT_HOST)
+                sock = ssl.create_default_context().wrap_socket(raw, server_hostname=mhost)
             except Exception:
                 try:
                     raw.close()
@@ -515,8 +543,9 @@ def watch():
                         last_write = now_write
                         dirty = False
         except (OSError, ConnectionError, ssl.SSLError) as e:
-            write_status({"connected": False, "device_id": dev, "error": str(e)[:200], "at": time.time()})
-            log("connection lost:", e, "; retrying in %ds" % backoff)
+            safe_err = _printer_specs().redact_credentials(str(e), secret=t.get("access_token"))[:200]
+            write_status({"connected": False, "device_id": dev, "error": safe_err, "at": time.time()})
+            log("connection lost:", safe_err, "; retrying in %ds" % backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 300)
         finally:
@@ -659,7 +688,15 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
             iv = _opt_int(cid)
             if iv is not None and iv not in uniq_ids:
                 uniq_ids.append(iv)
-        if len(uniq_ids) == 1:
+        _explicit_cam_map = {1: "liveview", 2: "nozzle", 3: "birdseye"}
+        if uniq_ids and all(iv in _explicit_cam_map for iv in uniq_ids):
+            mapped = []
+            for iv in uniq_ids:
+                cname = _explicit_cam_map[iv]
+                if cname in cameras and cname not in mapped:
+                    mapped.append(cname)
+            cameras = mapped or ["liveview"]
+        elif len(uniq_ids) == 1:
             cameras = ["liveview"]
         elif len(uniq_ids) > 1 and len(cameras) > len(uniq_ids):
             cameras = cameras[:len(uniq_ids)]
@@ -744,8 +781,36 @@ class BambuMqttCommandsMixin:
         })
         return {"ok": True, "on": bool(on)}
 
+    def _validate_mqtt_temp(self, target_c, kind, default_max):
+        if isinstance(target_c, bool) or target_c is None:
+            raise ValueError("%s target temperature must be numeric" % kind)
+        try:
+            val = float(target_c)
+        except (TypeError, ValueError):
+            raise ValueError("invalid %s target temperature: %r" % (kind, target_c))
+        if not math.isfinite(val):
+            raise ValueError("%s target temperature must be finite" % kind)
+        max_c = int(default_max)
+        model = getattr(self, "model", None)
+        if model:
+            caps = _printer_specs().printer_capabilities_for_model(model)
+            if kind == "nozzle":
+                max_c = int(caps.get("max_nozzle_temp_c") or default_max)
+            elif kind == "bed":
+                max_c = int(caps.get("max_bed_temp_c") or default_max)
+            elif kind == "chamber":
+                ch_max = int(caps.get("chamber_temp_max_c") or 0)
+                if ch_max > 0:
+                    max_c = ch_max
+        t = int(round(val))
+        if val < 0 or t < 0 or t > max_c:
+            raise ValueError(
+                "%s target temperature %r out of safe range 0..%dC" % (kind, target_c, max_c)
+            )
+        return t
+
     def set_nozzle_temp(self, target_c, nozzle=None):
-        t = int(target_c)
+        t = self._validate_mqtt_temp(target_c, "nozzle", 350)
         if nozzle == "right":
             prefix = "M104 T1 S%d\n" % t
         elif nozzle == "left":
@@ -757,13 +822,13 @@ class BambuMqttCommandsMixin:
         return {"ok": True, "target": t}
 
     def set_bed_temp(self, target_c):
-        t = int(target_c)
+        t = self._validate_mqtt_temp(target_c, "bed", 120)
         seq = self._next_seq()
         self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": "M140 S%d\n" % t}})
         return {"ok": True, "target": t}
 
     def set_chamber_temp(self, target_c):
-        t = int(target_c)
+        t = self._validate_mqtt_temp(target_c, "chamber", 65)
         seq = self._next_seq()
         self._publish({"print": {"sequence_id": seq, "command": "gcode_line", "param": "M141 S%d\n" % t}})
         return {"ok": True, "target": t}
@@ -975,7 +1040,7 @@ class BambuCloudMqttHub:
 
     Subscribes to `device/<serial>/report` for every configured serial, deep-merges
     telemetry deltas per device, extracts each printer's local LAN IP from `net.info`,
-    and normalizes status through `cloud.lan_printer.normalize_push_status` (SSOT).
+    and normalizes status through `normalize_push_status` (SSOT).
     """
 
     def __init__(self, token_path=None):
@@ -984,6 +1049,8 @@ class BambuCloudMqttHub:
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._wake_cv = threading.Condition(self._lock)
+        self._wake_gen = 0
         self._devices = {}         # serial -> {"model": str, "online_hint": bool}
         self._subscribed = set()   # serials subscribed on active socket
         self._raw_prints = {}      # serial -> merged print dict
@@ -992,7 +1059,7 @@ class BambuCloudMqttHub:
         self._status_cv = threading.Condition(self._lock)
         self._lan_ips = {}         # serial -> private IPv4 str
         self._device_ready = {}    # serial -> threading.Event
-        self._waiters = {}         # (serial, cmd, seq) -> [Event, ack_dict]
+        self._waiters = {}         # (serial, cmd, seq) -> list of [Event, ack_dict]
         self._cmd_seq = 1
         self._sock = None
         self._connected = False
@@ -1008,9 +1075,38 @@ class BambuCloudMqttHub:
     def client_for(self, serial, model="P1S"):
         return BambuCloudPrinterClient(self, serial, model=model)
 
+    def wake(self):
+        """Wake the MQTT worker thread immediately (e.g., after login, sync, or device change)."""
+        self._wake.set()
+        with self._lock:
+            self._wake_gen += 1
+            self._wake_cv.notify_all()
+
+    def _wait_stop_or_wake(self, timeout_s):
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._lock:
+            start_gen = self._wake_gen
+            while not self._stop.is_set() and self._wake_gen == start_gen:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._wake_cv.wait(timeout=rem)
+            self._wake.clear()
+
+    def _fail_fast_waiters_locked(self):
+        for ev in self._device_ready.values():
+            ev.set()
+        for wlist in list(self._waiters.values()):
+            for waiter in wlist:
+                waiter[0].set()
+        self._status_cv.notify_all()
+
     def set_devices(self, devices):
-        """Update tracked cloud devices (`{serial: model}` or `{serial: {model, online}}`)."""
-        new_serials = []
+        """Update tracked cloud devices (`{serial: model}` or `{serial: {model, online}}`).
+
+        Never performs blocking network I/O on the caller's thread; signals the MQTT
+        worker thread to subscribe new serials and unsubscribe removed ones.
+        """
         with self._lock:
             norm = {}
             for serial, meta in (devices or {}).items():
@@ -1026,23 +1122,21 @@ class BambuCloudMqttHub:
                 norm[s] = {"model": model, "online_hint": online_hint}
                 if s not in self._device_ready:
                     self._device_ready[s] = threading.Event()
-                if s not in self._devices:
-                    new_serials.append(s)
             removed = [s for s in self._devices if s not in norm]
             for s in removed:
                 self._raw_prints.pop(s, None)
                 self._updated_at.pop(s, None)
+                self._status_seq.pop(s, None)
                 self._lan_ips.pop(s, None)
-                self._device_ready.pop(s, None)
-                self._subscribed.discard(s)
+                ev = self._device_ready.pop(s, None)
+                if ev is not None:
+                    ev.set()
             self._devices = norm
-            sock = self._sock if self._connected else None
             has_devices = bool(self._devices)
+            self._status_cv.notify_all()
         if has_devices:
             self.start()
-        if sock is not None and new_serials:
-            self._subscribe_and_pushall(sock, new_serials)
-        self._wake.set()
+        self.wake()
 
     def start(self):
         with self._lock:
@@ -1056,17 +1150,13 @@ class BambuCloudMqttHub:
 
     def close(self):
         self._stop.set()
-        self._wake.set()
+        self.wake()
         with self._lock:
             sock = self._sock
             self._sock = None
             self._connected = False
             self._subscribed.clear()
-            for ev in self._device_ready.values():
-                ev.set()
-            for waiter in list(self._waiters.values()):
-                waiter[0].set()
-            self._status_cv.notify_all()
+            self._fail_fast_waiters_locked()
         if sock is not None:
             try:
                 sock.close()
@@ -1085,15 +1175,19 @@ class BambuCloudMqttHub:
         pushall = json.dumps({
             "pushing": {"sequence_id": "0", "command": "pushall", "version": 1, "push_target": 1}
         }).encode("utf-8")
-        try:
-            with self._send_lock:
-                for serial in serials:
-                    sock.sendall(pkt_subscribe(self._next_pid(), "device/%s/report" % serial))
-                    sock.sendall(pkt_publish("device/%s/request" % serial, pushall))
-                    with self._lock:
-                        self._subscribed.add(serial)
-        except OSError:
-            pass
+        with self._send_lock:
+            for serial in serials:
+                sock.sendall(pkt_subscribe(self._next_pid(), "device/%s/report" % serial))
+                sock.sendall(pkt_publish("device/%s/request" % serial, pushall))
+                with self._lock:
+                    self._subscribed.add(serial)
+
+    def _unsubscribe(self, sock, serials):
+        with self._send_lock:
+            for serial in serials:
+                sock.sendall(pkt_unsubscribe(self._next_pid(), "device/%s/report" % serial))
+                with self._lock:
+                    self._subscribed.discard(serial)
 
     def _handle_publish(self, topic, payload):
         parts = str(topic or "").split("/")
@@ -1119,10 +1213,18 @@ class BambuCloudMqttHub:
                 cmd = str(sec.get("command") or "")
                 seq = str(sec.get("sequence_id") or "")
                 if cmd and cmd != "push_status":
-                    for wkey in ((serial, cmd, seq), (serial, cmd, "*")):
-                        if wkey in self._waiters:
-                            self._waiters[wkey][1] = copy.deepcopy(sec)
-                            self._waiters[wkey][0].set()
+                    exact_key = (serial, cmd, seq)
+                    wild_key = (serial, cmd, "*")
+                    delivered = False
+                    if exact_key in self._waiters:
+                        for w in list(self._waiters[exact_key]):
+                            w[1] = copy.deepcopy(sec)
+                            w[0].set()
+                            delivered = True
+                    if not delivered and wild_key in self._waiters and self._waiters[wild_key]:
+                        w = self._waiters[wild_key][0]
+                        w[1] = copy.deepcopy(sec)
+                        w[0].set()
             p = msg.get("print")
             if isinstance(p, dict):
                 cmd = str(p.get("command") or "")
@@ -1140,21 +1242,43 @@ class BambuCloudMqttHub:
                             ev.set()
                         self._status_cv.notify_all()
 
+    def _remove_waiter_locked(self, waiter_key, waiter):
+        wlist = self._waiters.get(waiter_key)
+        if not wlist:
+            return
+        try:
+            wlist.remove(waiter)
+        except ValueError:
+            pass
+        if not wlist:
+            self._waiters.pop(waiter_key, None)
+
     def publish_command(self, serial, payload, wait_status_s=1.5, expect_cmd=None, expect_seq=None, wait_cmd_s=5.0):
         """Publish a Bambu MQTT request to `device/<serial>/request` over the shared Cloud MQTT connection."""
         s = str(serial or "").strip()
         if not s:
             raise CloudPrinterError("missing printer serial for Cloud MQTT command")
         self.start()
-        # Infer command & sequence_id so we catch explicit firmware FAILED acks automatically
+        # Infer command & sequence_id so we catch explicit firmware FAILED acks automatically,
+        # injecting a unique sequence_id if omitted so concurrent commands never collide.
+        send_payload = payload
         inferred_cmd = expect_cmd
         inferred_seq = expect_seq
-        if not inferred_cmd and isinstance(payload, dict):
+        if isinstance(payload, dict):
             for sec_key in ("print", "system", "info"):
                 sec = payload.get(sec_key)
                 if isinstance(sec, dict) and sec.get("command"):
-                    inferred_cmd = str(sec.get("command"))
-                    inferred_seq = str(sec.get("sequence_id") or "*")
+                    if not sec.get("sequence_id"):
+                        new_seq = str(expect_seq) if expect_seq else self.next_seq()
+                        send_payload = dict(payload)
+                        sec_copy = dict(sec)
+                        sec_copy["sequence_id"] = new_seq
+                        send_payload[sec_key] = sec_copy
+                        sec = sec_copy
+                    if not inferred_cmd:
+                        inferred_cmd = str(sec.get("command"))
+                    if not inferred_seq:
+                        inferred_seq = str(sec.get("sequence_id") or "*")
                     break
 
         with self._lock:
@@ -1174,28 +1298,31 @@ class BambuCloudMqttHub:
             if inferred_cmd:
                 waiter_key = (s, str(inferred_cmd), str(inferred_seq or "*"))
                 waiter = [threading.Event(), None]
-                self._waiters[waiter_key] = waiter
+                self._waiters.setdefault(waiter_key, []).append(waiter)
 
         topic = "device/%s/request" % s
-        raw = json.dumps(payload).encode("utf-8")
+        raw = json.dumps(send_payload).encode("utf-8")
         try:
             with self._send_lock:
                 sock.sendall(pkt_publish(topic, raw))
         except OSError as e:
-            if waiter_key is not None:
+            if waiter_key is not None and waiter is not None:
                 with self._lock:
-                    self._waiters.pop(waiter_key, None)
-            raise CloudPrinterError("Bambu Cloud MQTT publish failed: %s" % str(e)[:160])
+                    self._remove_waiter_locked(waiter_key, waiter)
+            safe_err = _printer_specs().redact_credentials(str(e))[:160]
+            raise CloudPrinterError("Bambu Cloud MQTT publish failed: %s" % safe_err)
 
         ack = None
         if waiter is not None:
             waiter[0].wait(timeout=wait_cmd_s if expect_cmd else min(wait_status_s, 1.5))
             with self._lock:
-                self._waiters.pop(waiter_key, None)
+                self._remove_waiter_locked(waiter_key, waiter)
             ack = waiter[1]
             if isinstance(ack, dict) and str(ack.get("result") or "").upper() == "FAILED":
                 reason = ack.get("reason") or ("err_code=%s" % ack.get("err_code"))
                 raise CloudPrinterError("Printer rejected command %r: %s" % (inferred_cmd, reason))
+            if expect_cmd and ack is None:
+                raise CloudPrinterError("Timed out waiting for ack for %r" % expect_cmd)
 
         if wait_status_s > 0 and ack is None:
             deadline = time.monotonic() + wait_status_s
@@ -1216,8 +1343,7 @@ class BambuCloudMqttHub:
             with self._lock:
                 serials = list(self._devices.keys())
             if not serials:
-                self._wake.wait(timeout=2.0)
-                self._wake.clear()
+                self._wait_stop_or_wake(2.0)
                 continue
             try:
                 tok = load_token(self.token_path)
@@ -1225,7 +1351,8 @@ class BambuCloudMqttHub:
                 with self._lock:
                     self._connected = False
                     self._last_error = "no Bambu Cloud token"
-                self._stop.wait(15.0)
+                    self._fail_fast_waiters_locked()
+                self._wait_stop_or_wake(15.0)
                 continue
             uid = str((tok or {}).get("uid") or "").strip()
             access_token = str((tok or {}).get("access_token") or "").strip()
@@ -1233,14 +1360,16 @@ class BambuCloudMqttHub:
                 with self._lock:
                     self._connected = False
                     self._last_error = "incomplete Bambu Cloud token"
-                self._stop.wait(15.0)
+                    self._fail_fast_waiters_locked()
+                self._wait_stop_or_wake(15.0)
                 continue
 
             sock = None
             try:
-                raw = socket.create_connection((MQTT_HOST, MQTT_PORT), timeout=15.0)
+                mhost, mport = _mqtt_host(), _mqtt_port()
+                raw = socket.create_connection((mhost, mport), timeout=15.0)
                 try:
-                    sock = ssl.create_default_context().wrap_socket(raw, server_hostname=MQTT_HOST)
+                    sock = ssl.create_default_context().wrap_socket(raw, server_hostname=mhost)
                 except Exception:
                     try:
                         raw.close()
@@ -1258,11 +1387,12 @@ class BambuCloudMqttHub:
                     with self._lock:
                         self._connected = False
                         self._last_error = "cloud MQTT refused: %s" % why
+                        self._fail_fast_waiters_locked()
                     try:
                         sock.close()
                     except OSError:
                         pass
-                    self._stop.wait(60.0 if rc in (4, 5) else backoff)
+                    self._wait_stop_or_wake(60.0 if rc in (4, 5) else backoff)
                     backoff = min(backoff * 2.0, 60.0)
                     continue
 
@@ -1271,15 +1401,39 @@ class BambuCloudMqttHub:
                     self._connected = True
                     self._last_error = None
                     self._subscribed.clear()
+                    self._raw_prints.clear()
+                    self._updated_at.clear()
+                    self._status_seq.clear()
                     init_serials = list(self._devices.keys())
 
                 self._subscribe_and_pushall(sock, init_serials)
                 backoff = 2.0
                 last_push = last_ping = time.monotonic()
                 ping_sent_at = None
-                sock.settimeout(1.0)
+                sock.settimeout(0.5)
 
                 while not self._stop.is_set():
+                    with self._lock:
+                        cur_devices = set(self._devices.keys())
+                        to_sub = [s for s in self._devices if s not in self._subscribed]
+                        to_unsub = [s for s in self._subscribed if s not in cur_devices]
+                    if not cur_devices:
+                        with self._lock:
+                            self._connected = False
+                            self._sock = None
+                            self._subscribed.clear()
+                            self._fail_fast_waiters_locked()
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                        sock = None
+                        break
+                    if to_unsub:
+                        self._unsubscribe(sock, to_unsub)
+                    if to_sub:
+                        self._subscribe_and_pushall(sock, to_sub)
+
                     now_m = time.monotonic()
                     if ping_sent_at is not None and (now_m - ping_sent_at) >= PING_TIMEOUT_S:
                         raise ConnectionError("cloud MQTT PINGRESP timeout")
@@ -1307,18 +1461,20 @@ class BambuCloudMqttHub:
                     topic, payload = parse_publish(flags, body)
                     self._handle_publish(topic, payload)
             except Exception as e:
+                safe_err = _printer_specs().redact_credentials(str(e), secret=access_token)[:200]
                 with self._lock:
                     self._connected = False
                     self._sock = None
                     self._subscribed.clear()
-                    self._last_error = str(e)[:200]
+                    self._last_error = safe_err
+                    self._fail_fast_waiters_locked()
                 if sock is not None:
                     try:
                         sock.close()
                     except OSError:
                         pass
                 if not self._stop.is_set():
-                    self._stop.wait(backoff)
+                    self._wait_stop_or_wake(backoff)
                     backoff = min(backoff * 2.0, 60.0)
 
     def get_lan_ip(self, serial):

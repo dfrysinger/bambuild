@@ -947,25 +947,55 @@ class WorkspaceHub:
         }
 
     def sync_cloud_printers(self, force=False, min_interval_s=20.0, fetcher=None):
-        """Sync cloud-bound printers from Bambu Cloud (SSOT) and broadcast state if list changed."""
+        """Sync cloud-bound printers from Bambu Cloud (SSOT), preserving busy printers and invalidating slices on model change."""
+        busy_job_states = print_pipeline.NON_TERMINAL_STATES | {"printing"}
+        with self.orchestrator.lock:
+            prev_sel_id = self.orchestrator.selected_printer_id
+            active_pids = {
+                pid for pid, j in (self.orchestrator.jobs or {}).items()
+                if isinstance(j, dict) and j.get("state") in busy_job_states
+            }
+        prev_model = ""
+        if prev_sel_id:
+            try:
+                prev_pr = self.printer_mgr.get(prev_sel_id)
+                prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
+            except KeyError:
+                prev_model = ""
+
         res = self.printer_mgr.sync_cloud_printers(
-            force=force, min_interval_s=min_interval_s, fetcher=fetcher,
+            force=force,
+            min_interval_s=min_interval_s,
+            fetcher=fetcher,
+            active_printer_ids=active_pids,
         )
         if res.get("changed"):
+            pub_list = self.printer_mgr.list_public()
+            pub_by_id = {p["id"]: p for p in pub_list}
             orch_changed = False
             with self.orchestrator.lock:
                 cur_sel = self.orchestrator.selected_printer_id
-                if not cur_sel or cur_sel not in self.printer_mgr.by_id:
+                if not cur_sel or cur_sel not in pub_by_id:
                     self.orchestrator.selected_printer_id = (
-                        self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
+                        pub_list[0]["id"] if pub_list else None
                     )
                     orch_changed = True
                 for rm_id in res.get("removed") or ():
                     self.orchestrator.owned_wake_printers.discard(rm_id)
                     self.orchestrator.wake_started_at.pop(rm_id, None)
+                    existing_job = self.orchestrator.jobs.get(rm_id)
+                    if existing_job and existing_job.get("state") not in busy_job_states:
+                        self.orchestrator.jobs.pop(rm_id, None)
+                new_sel_id = self.orchestrator.selected_printer_id
             if orch_changed:
                 self.orchestrator._persist()
+            new_model = str((pub_by_id.get(new_sel_id) or {}).get("model") or "").strip().upper()
+            model_changed = bool(new_model and prev_model and new_model != prev_model)
+            if model_changed:
+                self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
             with self.lock:
+                if model_changed:
+                    self.invalidate_slices_for_printer_change_locked(new_model)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
             snap = self.snapshot_state()
