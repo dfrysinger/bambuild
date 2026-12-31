@@ -1146,7 +1146,16 @@ class PrintOrchestrator:
 
         reg_guard = self.pm.registration_guard() if hasattr(self.pm, "registration_guard") else contextlib.nullcontext()
         with reg_guard:
-            if not self._pm_has_printer(pr["id"], locked=True):
+            by_id = getattr(self.pm, "by_id", None)
+            if isinstance(by_id, dict):
+                cur_pr = by_id.get(str(pr["id"]))
+                if cur_pr is None or (cur_pr is not pr and (
+                    cur_pr.get("serial") != pr.get("serial")
+                    or cur_pr.get("model") != pr.get("model")
+                    or cur_pr.get("source") != pr.get("source")
+                )):
+                    raise ValueError("printer %s is no longer configured" % pr["name"])
+            elif not self._pm_has_printer(pr["id"], locked=True):
                 raise ValueError("printer %s is no longer configured" % pr["name"])
             with self.lock:
                 if pr["id"] in self._powering_off:

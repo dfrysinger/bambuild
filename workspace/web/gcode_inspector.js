@@ -1091,9 +1091,9 @@ export function createGcodeInspector(ctx) {
     if (nextIdx >= steps.length) {
       if (activeLayerIdx + 1 < layers.length) {
         await setActiveLayerIndex(activeLayerIdx + 1, { prog: 0 });
-        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+        if (stepNavGen !== startNavGen || !isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         await loadForActiveLayer();
-        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+        if (stepNavGen !== startNavGen || !isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         const nextSteps = getSteppableGcodeItems();
         if (nextSteps.length) {
           const first = nextSteps[0];
@@ -1117,9 +1117,9 @@ export function createGcodeInspector(ctx) {
     if (nextIdx < 0) {
       if (activeLayerIdx > 0) {
         await setActiveLayerIndex(activeLayerIdx - 1);
-        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+        if (stepNavGen !== startNavGen || !isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         await loadForActiveLayer();
-        if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+        if (stepNavGen !== startNavGen || !isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
         const prevSteps = getSteppableGcodeItems();
         if (prevSteps.length) {
           const last = prevSteps[prevSteps.length - 1];
