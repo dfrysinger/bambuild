@@ -273,7 +273,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (ps === 'FAILED') return { label: 'Failed', cls: 'error' };
     if (ps === 'FINISH') return { label: 'Finished', cls: 'done' };
     if (st.drying) return { label: 'AMS Drying', cls: 'drying' };
-    if (Number(st.ams_status_main || 0) !== 0) return { label: 'Checking AMS…', cls: 'paused' };
+    if (st.ams_scanning) return { label: 'Checking AMS…', cls: 'paused' };
     return { label: 'Ready', cls: 'idle' };
   }
 
@@ -1864,11 +1864,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
             <!-- Tier 1: AMS Units, Drying & Select Load/Unload -->
             <section class="db-card">
-              ${st?.ams_scanning ? `
+              ${!active && st?.ams_scanning ? `
                 <div class="db-ams-busy-banner">
                   <span class="pd-mini-spin white"></span>
-                  <span>${esc(st.stage_label || 'Filament change in progress…')}</span>
-                  <button type="button" class="db-pill-btn danger" data-ams-ctrl="reset" ${busyAction ? 'disabled' : ''}>Stop</button>
+                  <span>${esc(/filament|ams/i.test(String(st.stage_label || '')) ? st.stage_label : 'Filament change in progress…')}</span>
+                  ${st?.ams_dry_transport && st.ams_dry_transport !== 'unsupported'
+                    ? `<button type="button" class="db-pill-btn danger" data-ams-ctrl="reset" ${busyAction ? 'disabled' : ''}>Stop</button>`
+                    : ''}
                 </div>
               ` : ''}
               ${manualPullSlots && manualPullSlots.length && !st?.ams_scanning ? `
@@ -1881,7 +1883,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                 </div>
               ` : ''}
               ${amsUnitsHtml}
-              ${st?.connected && !active && st?.can_bed_dry && (st?.ams_dry_transport !== 'lan_mqtt' || !amsUnitsList.some((u) => u.can_dry)) ? `
+              ${st?.connected && !active && st?.can_bed_dry && (st?.ams_dry_transport === 'unsupported' || !amsUnitsList.some((u) => u.can_dry)) ? `
                 <div class="db-ams-unit db-divider-top">
                   <div class="db-ams-unit-hdr-row">
                     <div class="db-ams-unit-hdr-left">

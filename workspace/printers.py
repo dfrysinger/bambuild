@@ -342,7 +342,11 @@ def reconcile_power_and_cloud_status(status, plug_state, plug_on_since=None, now
         state = str(src.get("state") or "IDLE").upper()
         busy = state in BUSY_STATES
         try:
-            ams_scanning = int(src.get("ams_status_main") or 0) != 0
+            raw_ams_main = int(src.get("ams_status_main") or 0)
+            # Bambu ams_status main codes (high byte when raw >= 256):
+            # 0 = Idle, 1 = Filament Change, 2 = RFID Scan, 3 = Assist (normal print feed), 4 = Calibration.
+            ams_main_code = ((raw_ams_main >> 8) & 0xFF) if raw_ams_main >= 256 else raw_ams_main
+            ams_scanning = ams_main_code not in (0, 3)
         except (TypeError, ValueError):
             ams_scanning = False
     else:

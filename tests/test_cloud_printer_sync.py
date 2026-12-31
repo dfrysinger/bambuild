@@ -383,6 +383,22 @@ class TestCloudPrinterSync(unittest.TestCase):
                 pm.set_light(p3c, False)
             pm.close()
 
+    def test_reconcile_ams_assist_768_and_3_not_flagged_as_scanning(self):
+        # 768 (0x0300) and 3 are Bambu AMS Assist during active printing — NOT scanning/changing
+        for raw_val in (0, 3, 768):
+            r = printers.reconcile_power_and_cloud_status(
+                {"connected": True, "state": "RUNNING", "ams_status_main": raw_val},
+                plug_state="ON",
+            )
+            self.assertFalse(r["ams_scanning"], f"raw_val={raw_val} should not flag ams_scanning")
+        # 1/256 (filament change) and 2/512 (RFID scan) still flag ams_scanning
+        for raw_val in (1, 2, 256, 512):
+            r = printers.reconcile_power_and_cloud_status(
+                {"connected": True, "state": "IDLE", "ams_status_main": raw_val},
+                plug_state="ON",
+            )
+            self.assertTrue(r["ams_scanning"], f"raw_val={raw_val} should flag ams_scanning")
+
     def test_m1_fetch_bound_devices_resolves_model_code_when_product_name_unknown(self):
         """Kills M1: unknown product suffix like 'Bambu Lab H2D Laser' falls back to dev_model_name ('O1D' -> 'H2D')."""
         payload = json.dumps({
