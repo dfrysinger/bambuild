@@ -1394,7 +1394,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         setText('temp-opt-nozzle_right', formatTempTileSummary(temps.nozzle_right, temps.nozzle_right_target));
       }
       setText('temp-opt-bed', formatTempTileSummary(temps.bed, temps.bed_target));
-      setText('temp-opt-chamber', formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }));
+      setText('temp-opt-chamber', formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : null }));
       const liveNozNum = temps.nozzle != null ? Number(temps.nozzle) : 0;
       const liveColdLocked = liveNozNum < 170;
       setText('cold-note-txt', `Nozzle ${Math.round(liveNozNum)}°C — heat to ≥170°C to extrude or retract`);
@@ -1763,7 +1763,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       ...(chamberControllable || temps.chamber != null ? [{
         key: 'chamber',
         title: 'Chamber',
-        summary: formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : 'Ambient' }),
+        summary: formatTempTileSummary(temps.chamber, temps.chamber_target, { offLabel: chamberControllable ? 'Off' : null }),
         liveKey: 'temp-opt-chamber',
         accentClass: Number(temps.chamber_target || 0) > 0 ? 'temp-hot' : '',
         static: !chamberControllable,

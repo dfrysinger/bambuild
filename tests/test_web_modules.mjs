@@ -1788,6 +1788,8 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
 
   assert.equal(formatTempTileSummary(24.4, 0), '24° · Off');
   assert.equal(formatTempTileSummary(215.2, 220), '215° → 220°C');
+  assert.equal(formatTempTileSummary(38.6, 0, { offLabel: null }), '39°C');
+  assert.equal(formatTempTileSummary(null, 0, { offLabel: null }), '—');
   const rib = formatTempRibbonParts(
     { nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0, chamber_source: 'sidecar' },
     [

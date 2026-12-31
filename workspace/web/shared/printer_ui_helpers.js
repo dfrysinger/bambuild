@@ -247,9 +247,11 @@ export function partitionSelectedBatchSlots(trays, selectedSet, { activeSlot = n
 }
 
 export function formatTempTileSummary(nowC, targetC, { offLabel = 'Off' } = {}) {
-  const nowStr = nowC != null && Number.isFinite(Number(nowC)) ? `${Math.round(Number(nowC))}°` : '—';
+  const hasNow = nowC != null && Number.isFinite(Number(nowC));
+  const nowStr = hasNow ? `${Math.round(Number(nowC))}°` : '—';
   const tgt = Number(targetC || 0);
   if (tgt > 0) return `${nowStr} → ${Math.round(tgt)}°C`;
+  if (!offLabel) return hasNow ? `${Math.round(Number(nowC))}°C` : '—';
   return `${nowStr} · ${offLabel}`;
 }
 
