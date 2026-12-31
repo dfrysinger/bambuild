@@ -452,6 +452,21 @@ import {
     assert.equal(fOut[1], _MITER_OPEN_FLAT_I8, 'Scarf segment open end must get flat sentinel (126)');
     assert.equal(fOut[2], _MITER_OPEN_I8, 'Normal segment open start must get rounded cap sentinel (127)');
     assert.equal(fOut[3], _MITER_OPEN_I8, 'Normal segment open end must get rounded cap sentinel (127)');
+
+    // 3c-5. Miter partner indices (for O(1) progressive move-scrubbing cap promotion on topMesh)
+    const pX0 = new Float32Array([0, 10, 10, 0]);
+    const pZ0 = new Float32Array([0, 0, 10, 10]);
+    const pX1 = new Float32Array([10, 10, 0, 0]);
+    const pZ1 = new Float32Array([0, 10, 10, 0]);
+    const pOut = new Int8Array(8);
+    const pPartner = new Float32Array(8);
+    const pFlat = new Uint8Array([0, 1, 0, 0]); // seg 1 is scarf-flat when partner missing
+    computeLayerMitersFromCoords(pX0, pZ0, pX1, pZ1, null, 4, pOut, null, null, null, pFlat, pPartner);
+    assert.equal(pPartner[0], 3, 'Closed-loop start of seg 0 depends on closing seg 3');
+    assert.equal(pPartner[1], 1, 'End of seg 0 depends on seg 1');
+    assert.equal(pPartner[2], -2, 'Scarf seg 1 start encodes partner 0 as -(0+2)=-2');
+    assert.equal(pPartner[3], -4, 'Scarf seg 1 end encodes partner 2 as -(2+2)=-4');
+    assert.equal(pPartner[7], 0, 'Closing end of seg 3 depends on seg 0');
   }
 
   // 3d. Pure math helpers sanity
@@ -3103,11 +3118,14 @@ import {
   assert.equal(miterCalls.length, 3, 'Expected 3 computeLayerMitersFromCoords call sites in slice_engine.js');
   for (const call of miterCalls) {
     assert.ok(
-      /,\s*(lFeat,\s*lFlat|tFeat,\s*tFlat|pFeat\.subarray\(pStart,\s*pEnd\),\s*pFlat\.subarray\(pStart,\s*pEnd\))\s*\);/.test(call),
-      `Every computeLayerMitersFromCoords call in slice_engine.js must pass both featArr and flatOpenArr: ${call}`
+      /,\s*(lFeat,\s*lFlat|tFeat,\s*tFlat,\s*topMiterPartners|pFeat\.subarray\(pStart,\s*pEnd\),\s*pFlat\.subarray\(pStart,\s*pEnd\))\s*\);/.test(call),
+      `Every computeLayerMitersFromCoords call in slice_engine.js must pass both featArr and flatOpenArr (plus topMiterPartners on topMesh): ${call}`
     );
   }
   assert.ok(seSrc.includes('MITER_ROUND_CAP_THRESHOLD') && seSrc.includes('_roundCap0') && seSrc.includes('_tRoundCap0'), 'Both lower-layer and top-layer bead shaders must wire unified rounded open nozzle caps');
+  assert.ok(seSrc.includes('attribute vec2 aMiterPartner;') && seSrc.includes('uniform float uSegLimit;'), 'topMat must gate miters against uSegLimit via aMiterPartner so partially printed beads stay solid-capped');
+  const stylesSrc = fs.readFileSync(path.join(webDir, 'styles.css'), 'utf8');
+  assert.ok(stylesSrc.includes('.pd-issue-txt > span {') && !stylesSrc.includes('.pd-issue-txt span {'), 'styles.css must scope .pd-issue-txt > span to direct children so inline .pd-cluster-cnt badges do not stretch full-width');
   assert.ok(seSrc.includes("bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY'])"), 'topMat must bind uProjScaleY for Nyquist anti-moiré mipmapping');
   assert.ok(seSrc.includes('float _tBeadFade = 1.0;') && seSrc.includes('_tBeadFade = smoothstep('), 'topMat must attenuate sub-pixel bead AO/normal modulation via _tBeadFade');
   assert.ok(seSrc.includes('vColor.rgb = _tAo * instanceColor.rgb;'), 'topMat anti-moiré AO blend must preserve instanceColor.rgb');

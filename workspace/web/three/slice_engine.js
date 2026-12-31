@@ -811,18 +811,22 @@ export const sliceEngineMethods = {
     const interiorChunks = buildChunks(intCells, interiorMat);
 
     // Dedicated full-detail opaque InstancedMesh for ONLY the active top layer (mitered watertight curves!)
+    const topSegLimitUniform = { value: 1e9 };
     const topMat = new THREE.MeshPhysicalMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.34, metalness: 0.04,
       clearcoat: 0.38, clearcoatRoughness: 0.22,
     });
     topMat.onBeforeCompile = (shader) => {
       bindSliceCutUniforms(shader.uniforms, sliceCutUniforms, ['uCutNear', 'uProjScaleY']);
+      shader.uniforms.uSegLimit = topSegLimitUniform;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
           attribute vec2 aMiter;
+          attribute vec2 aMiterPartner;
           uniform float uProjScaleY;
+          uniform float uSegLimit;
           ${GLSL_SLICE_CUTAWAY_HELPERS}`
         )
         .replace(
@@ -845,10 +849,18 @@ export const sliceEngineMethods = {
             vec3 _tp1 = _tc + _thx;
             float _td0 = _bamViewDepth(_tp0);
             float _td1 = _bamViewDepth(_tp1);
-            bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
-            bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD});
-            bool _tRoundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
-            bool _tRoundCap1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD});
+            // Only miter a joint when its partner segment is already printed (< uSegLimit);
+            // in-progress beads & unclosed loop starts stay solid-capped right under the nozzle!
+            bool _tFlatP0 = (aMiterPartner.x < -1.5);
+            bool _tFlatP1 = (aMiterPartner.y < -1.5);
+            float _tPartner0 = _tFlatP0 ? (-aMiterPartner.x - 2.0) : aMiterPartner.x;
+            float _tPartner1 = _tFlatP1 ? (-aMiterPartner.y - 2.0) : aMiterPartner.y;
+            bool _tMissing0 = (_tPartner0 >= uSegLimit);
+            bool _tMissing1 = (_tPartner1 >= uSegLimit);
+            bool _tOpen0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing0;
+            bool _tOpen1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_OPEN_THRESHOLD}) || _tMissing1;
+            bool _tRoundCap0 = (aMiter.x > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD}) || (_tMissing0 && !_tFlatP0);
+            bool _tRoundCap1 = (aMiter.y > ${SLICE_CUTAWAY_CONSTS.MITER_ROUND_CAP_THRESHOLD}) || (_tMissing1 && !_tFlatP1);
             float _tm0 = _tOpen0 ? 0.0 : (aMiter.x * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _tm1 = _tOpen1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _tu0 = 0.0;
@@ -917,9 +929,11 @@ export const sliceEngineMethods = {
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v9';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v10';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
+    const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
     beadGeo.setAttribute('aMiter', topMiterAttr);
+    beadGeo.setAttribute('aMiterPartner', topMiterPartnerAttr);
     const topMesh = new THREE.InstancedMesh(beadGeo, topMat, maxLaySegs);
     topMesh.frustumCulled = false;
     topMesh.castShadow = false;
@@ -1109,7 +1123,7 @@ export const sliceEngineMethods = {
       interiorChunks, interiorCount,
       hiResPatch: null, // Optional zoom-adaptive high-res surface-hugging patch
       sliceCutUniforms,
-      topMesh, topMiterAttr, topJointMesh, topJointAdjAttr, topSegJointCount, maxTopJoints,
+      topMesh, topMiterAttr, topMiterPartnerAttr, topSegLimitUniform, topJointMesh, topJointAdjAttr, topSegJointCount, maxTopJoints,
       seamMesh, topSeamMesh, seamSegs, seamScaleUniform, bboxBox,
       rawActiveLayer: null, // Optional 100% raw unsimplified active layer override when hdr.simplified is true
       colorMode: 'feature',
@@ -1214,6 +1228,7 @@ export const sliceEngineMethods = {
     s.segInLayer = nextSeg;
     this._refreshBelowLayerVisibility();
     s.topMesh.count = nextSeg;
+    if (s.topSegLimitUniform) s.topSegLimitUniform.value = nextSeg;
     if (s.topJointMesh && s.topSegJointCount) {
       s.topJointMesh.count = nextSeg > 0 ? (s.topSegJointCount[Math.min(cnt - 1, nextSeg - 1)] || 0) : 0;
     }
@@ -1368,7 +1383,8 @@ export const sliceEngineMethods = {
           tFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
-        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat);
+        const topMiterPartners = s.topMiterPartnerAttr ? s.topMiterPartnerAttr.array : null;
+        computeLayerMitersFromCoords(tx0, tz0, tx1, tz1, tyM, cnt, topMiters, tMatchedS, tMatchedE, tFeat, tFlat, topMiterPartners);
 
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
@@ -1436,6 +1452,7 @@ export const sliceEngineMethods = {
         s.topMesh.instanceMatrix.needsUpdate = true;
         s.topMesh.instanceColor.needsUpdate = true;
         if (s.topMiterAttr) s.topMiterAttr.needsUpdate = true;
+        if (s.topMiterPartnerAttr) s.topMiterPartnerAttr.needsUpdate = true;
         s.topJointMesh.instanceMatrix.needsUpdate = true;
         s.topJointMesh.instanceColor.needsUpdate = true;
         if (s.topJointAdjAttr) s.topJointAdjAttr.needsUpdate = true;
@@ -1995,6 +2012,7 @@ export const sliceEngineMethods = {
     this._refreshBelowLayerVisibility();
     this._refreshSeamVisibility();
     s.topMesh.count = segN;
+    if (s.topSegLimitUniform) s.topSegLimitUniform.value = segN;
     if (s.topJointMesh && s.topSegJointCount) {
       const topJCount = (segN > 0 && totalCnt > 0) ? (s.topSegJointCount[Math.min(totalCnt - 1, segN - 1)] || 0) : 0;
       s.topJointMesh.count = topJCount;

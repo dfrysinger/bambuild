@@ -281,6 +281,48 @@ def test_config_and_path_lint_rules(tmp_path):
         assert want in cats, "missing %s (got %s)" % (want, cats)
 
 
+def test_scarf_noop_scoped_to_active_plate(tmp_path):
+    """Per-object seam_slope_type on another plate must NOT trigger SCARF_NOOP on a non-scarf plate."""
+    gcode = "\n".join([
+        "; HEADER_BLOCK_START", "; total layer number: 1", "; max_z_height: 0.20", "; HEADER_BLOCK_END",
+        "M83",
+        "; CHANGE_LAYER", "; Z_HEIGHT: 0.20", "; LAYER_HEIGHT: 0.20",
+        "; start printing object, unique label id: 31",
+        "; FEATURE:Outer wall", "; LINE_WIDTH:0.42",
+        "G1 X50 Y50 F12000", "G1 X60 Y50 E0.5 F3600", "G1 X60 Y60 E0.5", "G1 X50 Y60 E0.5", "G1 X50 Y50 E0.5",
+        "; stop printing object, unique label id: 31",
+    ])
+    ms = (
+        '<config>'
+        '<object id="5"><metadata key="name" value="Base"/><metadata key="seam_slope_type" value="all"/></object>'
+        '<object id="31"><metadata key="name" value="Clamp"/></object>'
+        '<plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="5"/></model_instance></plate>'
+        '<plate><metadata key="plater_id" value="3"/><model_instance><metadata key="object_id" value="31"/></model_instance></plate>'
+        '</config>'
+    )
+    fp = tmp_path / "multiplate.gcode.3mf"
+    import zipfile as _zf
+    with _zf.ZipFile(fp, "w") as z:
+        z.writestr("Metadata/plate_3.gcode", gcode)
+        z.writestr("Metadata/project_settings.config", json.dumps({"seam_slope_type": "none"}))
+        z.writestr("Metadata/model_settings.config", ms)
+    p3 = parser.parse(fp, plate=3)
+    rep3 = lint.lint(p3)
+    assert "SCARF_NOOP" not in rep3["summary"]["by_category"], "Other plate's object override must not trigger SCARF_NOOP"
+
+    # Conversely, if object 31 on plate 3 DOES request scarf seams and emits 0 Z-ramped moves, SCARF_NOOP MUST fire
+    ms_on_p3 = ms.replace('<object id="31"><metadata key="name" value="Clamp"/></object>',
+                          '<object id="31"><metadata key="name" value="Clamp"/><metadata key="seam_slope_type" value="contour"/></object>')
+    fp2 = tmp_path / "multiplate_p3_scarf.gcode.3mf"
+    with _zf.ZipFile(fp2, "w") as z:
+        z.writestr("Metadata/plate_3.gcode", gcode)
+        z.writestr("Metadata/project_settings.config", json.dumps({"seam_slope_type": "none"}))
+        z.writestr("Metadata/model_settings.config", ms_on_p3)
+    p3_bad = parser.parse(fp2, plate=3)
+    rep3_bad = lint.lint(p3_bad)
+    assert "SCARF_NOOP" in rep3_bad["summary"]["by_category"], "Active plate object requesting scarf with 0 Z-ramps must trigger SCARF_NOOP"
+
+
 def test_arc_linearization_diff_and_views(tmp_path):
     g1 = "\n".join([
         "; HEADER_BLOCK_START", "; total layer number: 2", "; max_z_height: 0.40", "; HEADER_BLOCK_END",

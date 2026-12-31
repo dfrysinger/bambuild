@@ -2912,8 +2912,8 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 }
 .pd-cluster-more:hover { background: rgba(255, 255, 255, 0.08); }
 .pd-issue-txt { min-width: 0; }
-.pd-issue-txt strong { display: block; font-size: var(--dlg-text); color: var(--text); }
-.pd-issue-txt span { display: block; font-size: var(--dlg-sub); color: var(--muted); }
+.pd-issue-txt > strong { display: block; font-size: var(--dlg-text); color: var(--text); }
+.pd-issue-txt > span { display: block; font-size: var(--dlg-sub); color: var(--muted); }
 .pd-issue-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .pd-strip-btn { min-height: 32px; padding: 5px 11px; border-radius: 8px; font-size: var(--dlg-sub); font-weight: 600; }
 .pd-strip-btn.primary { background: #1e4268; border-color: var(--accent); color: #fff; }

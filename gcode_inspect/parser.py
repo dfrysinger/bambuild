@@ -402,8 +402,8 @@ def _parse_slice_info(si_xml, plate_id):
 
 
 def _parse_model_settings(ms_xml):
-    """Extract object names, per-object overrides, and per-plate filament sequence from model_settings.config."""
-    out = {"object_names": {}, "object_overrides": {}, "plate_sequences": {}}
+    """Extract object names, per-object overrides, per-plate object membership, and filament sequence from model_settings.config."""
+    out = {"object_names": {}, "object_overrides": {}, "plate_sequences": {}, "plate_object_ids": {}}
     if not ms_xml:
         return out
     try:
@@ -423,9 +423,17 @@ def _parse_model_settings(ms_xml):
         md = {m.get("key"): m.get("value") for m in pl.findall("metadata")}
         pid = md.get("plater_id")
         if pid:
+            pid_int = int(pid)
             seq = {k: v for k, v in md.items() if "print_sequence" in k}
             if seq:
-                out["plate_sequences"][int(pid)] = seq
+                out["plate_sequences"][pid_int] = seq
+            p_oids = set()
+            for mi in pl.findall("model_instance"):
+                for m in mi.findall("metadata"):
+                    if m.get("key") == "object_id" and m.get("value"):
+                        p_oids.add(m.get("value"))
+            if p_oids:
+                out["plate_object_ids"][pid_int] = p_oids
     return out
 
 

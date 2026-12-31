@@ -407,7 +407,7 @@ function _miterHalfAngleFromDirs(u0x, u0z, u1x, u1z) {
   const a = 0.5 * Math.atan2(sin, cos);
   return a < -_MITER_MAX ? -_MITER_MAX : (a > _MITER_MAX ? _MITER_MAX : a);
 }
-export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null, featArr = null, flatOpenArr = null) {
+export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, cnt, outI8, outMatchedStart = null, outMatchedEnd = null, featArr = null, flatOpenArr = null, outPartner = null) {
   if (flatOpenArr) {
     for (let i = 0; i < cnt; i++) {
       const sentinel = flatOpenArr[i] ? _MITER_OPEN_FLAT_I8 : _MITER_OPEN_I8;
@@ -417,9 +417,13 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
   } else {
     outI8.fill(_MITER_OPEN_I8, 0, cnt * 2);
   }
+  if (outPartner) outPartner.fill(-1, 0, cnt * 2);
   if (outMatchedStart) outMatchedStart.fill(0, 0, cnt);
   if (outMatchedEnd) outMatchedEnd.fill(0, 0, cnt);
   if (cnt <= 1) return;
+  const encodePartner = (ownerIdx, partnerIdx) => (
+    (flatOpenArr && flatOpenArr[ownerIdx]) ? -(partnerIdx + 2) : partnerIdx
+  );
   const ux = new Float32Array(cnt);
   const uz = new Float32Array(cnt);
   const valid = new Uint8Array(cnt);
@@ -451,6 +455,10 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
       if (t !== null) {
         outI8[(i - 1) * 2 + 1] = _packMiterI8(-t);
         outI8[i * 2] = _packMiterI8(t);
+        if (outPartner) {
+          outPartner[(i - 1) * 2 + 1] = encodePartner(i - 1, i);
+          outPartner[i * 2] = encodePartner(i, i - 1);
+        }
       }
       matchedEnd[i - 1] = 1;
       matchedStart[i] = 1;
@@ -517,6 +525,10 @@ export function computeLayerMitersFromCoords(x0Arr, z0Arr, x1Arr, z1Arr, yArr, c
       if (t !== null) {
         outI8[i * 2 + 1] = _packMiterI8(-t);
         outI8[bestJ * 2] = _packMiterI8(t);
+        if (outPartner) {
+          outPartner[i * 2 + 1] = encodePartner(i, bestJ);
+          outPartner[bestJ * 2] = encodePartner(bestJ, i);
+        }
       }
       matchedEnd[i] = 1;
       matchedStart[bestJ] = 1;
