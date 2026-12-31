@@ -19,7 +19,7 @@ import threading
 import time
 
 from bambu_core.printer_specs import BUSY_STATES
-from workspace.printers import DirectPlugAdapter, _http_json, is_printer_thermally_safe  # noqa: F401 (re-exported for backwards compat)
+from workspace.printers import DirectPlugAdapter, _http_json, is_ams_scanning_status, is_printer_thermally_safe  # noqa: F401 (re-exported for backwards compat)
 
 OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
 TERMINAL_QUEUE = frozenset({"completed", "cancelled", "failed", "skipped"})
@@ -145,8 +145,11 @@ class PrinterPowerWatcher:
     @staticmethod
     def _busy(s):
         st = str(s.get("state") or "").upper()
-        ams_main = s.get("ams_status_main")
-        return st in BUSY_STATES or (ams_main not in (0, None))
+        if st in BUSY_STATES:
+            return True
+        if "ams_scanning" in s:
+            return bool(s.get("ams_scanning"))
+        return is_ams_scanning_status(s.get("ams_status_main"))
 
     @staticmethod
     def _has_open_queue(queue):

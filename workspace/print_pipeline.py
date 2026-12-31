@@ -49,10 +49,7 @@ def _is_ams_busy(status):
         return False
     if "ams_scanning" in status:
         return bool(status.get("ams_scanning"))
-    try:
-        return int(status.get("ams_status_main") or 0) != 0
-    except (TypeError, ValueError):
-        return False
+    return printers.is_ams_scanning_status(status.get("ams_status_main"))
 
 
 def _is_transient_send_error(exc):
@@ -1031,7 +1028,7 @@ class PrintOrchestrator:
             return pid in by_id
         return any(str(p.get("id") or "") == pid for p in (getattr(self.pm, "printers", None) or ()))
 
-    def start_print(self, req):
+    def start_print(self, req, can_record_video=None):
         """Validate synchronously, pin exact slice_key, register active job, and launch worker."""
         printer_id = req.get("printer_id") or self.selected_printer_id
         if not self._pm_has_printer(printer_id):
@@ -1051,7 +1048,10 @@ class PrintOrchestrator:
         if not mapping:
             raise ValueError("filament mapping is required")
 
-        video_mode, timelapse = compute_video_mode(opts.get("video"), bool(pr.get("video_mode_file")))
+        host_video_enabled = bool(pr.get("video_mode_file")) or bool(
+            can_record_video if can_record_video is not None else req.get("can_record_video")
+        )
+        video_mode, timelapse = compute_video_mode(opts.get("video"), host_video_enabled)
         preheat = opts.get("preheat") or {}
         preheat_enabled = bool(preheat.get("enabled", False))
         max_bed_c = int(

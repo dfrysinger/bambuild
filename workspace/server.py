@@ -3969,7 +3969,7 @@ class WorkspaceHub:
         merged_vid["fail_only"] = eff_vm == "hifps_fail"
         opts["video"] = merged_vid
         req["options"] = opts
-        return self.orchestrator.start_print(req)
+        return self.orchestrator.start_print(req, can_record_video=can_record_video)
 
     # Public service facade aliases (avoid cross-module hub._* private reaches)
     is_stable_plate_id = _is_stable_plate_id

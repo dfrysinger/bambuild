@@ -1326,6 +1326,9 @@ class Device:
                 raise bsapp.GuiError("colour must be RRGGBB", exit_code=64)
         if bool(vendor) != bool(preset):
             raise bsapp.GuiError("give both --vendor and --preset", exit_code=64)
+        c = cloud.read()
+        if c is not None and str(c.get("state") or "").upper() in cloud.BUSY_STATES:
+            raise bsapp.GuiError("cannot edit AMS slot during a print (%s)" % c.get("state"), exit_code=4)
         w, slot_idx, slot_label = self._open_slot_dialog(slot)
         before = self._read_slot_dialog(w)
         dlg_open = bsapp.capture(w["id"])

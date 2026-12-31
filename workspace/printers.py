@@ -305,6 +305,18 @@ def load_printers(config_path=None):
     return out
 
 
+def is_ams_scanning_status(raw_ams_main):
+    """Return True when Bambu raw ams_status main code indicates active scan/load/cal (not Idle=0 or Assist=3)."""
+    try:
+        raw = int(raw_ams_main or 0)
+    except (TypeError, ValueError):
+        return False
+    # Bambu ams_status main codes (high byte when raw >= 256):
+    # 0 = Idle, 1 = Filament Change, 2 = RFID Scan, 3 = Assist (normal print feed), 4 = Calibration.
+    code = ((raw >> 8) & 0xFF) if raw >= 256 else raw
+    return code not in (0, 3)
+
+
 def reconcile_power_and_cloud_status(status, plug_state, plug_on_since=None, now=None):
     """Single-source-of-truth hardware reconciliation: physical smart plug beats stale Cloud MQTT.
 
@@ -342,14 +354,7 @@ def reconcile_power_and_cloud_status(status, plug_state, plug_on_since=None, now
         # Row 3 (plug ON + fresh cloud) & Row 4 (plug unknown/unavailable + live cloud)
         state = str(src.get("state") or "IDLE").upper()
         busy = state in BUSY_STATES
-        try:
-            raw_ams_main = int(src.get("ams_status_main") or 0)
-            # Bambu ams_status main codes (high byte when raw >= 256):
-            # 0 = Idle, 1 = Filament Change, 2 = RFID Scan, 3 = Assist (normal print feed), 4 = Calibration.
-            ams_main_code = ((raw_ams_main >> 8) & 0xFF) if raw_ams_main >= 256 else raw_ams_main
-            ams_scanning = ams_main_code not in (0, 3)
-        except (TypeError, ValueError):
-            ams_scanning = False
+        ams_scanning = is_ams_scanning_status(src.get("ams_status_main"))
     else:
         state = "OFFLINE"
         busy = False

@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from workspace import assembly, filaments, printers, slicer_catalog, threemf
+from workspace import assembly, filaments, print_pipeline, printers, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 
@@ -1495,11 +1495,19 @@ class Handler(BaseHTTPRequestHandler):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/ams/override")])
                 body = self._read_json()
                 pr = hub.printer_mgr.get(pr_id)
-                st = hub.printer_mgr.get_status_cached(pr)
+                pid = pr["id"]
+                busy_job_states = print_pipeline.NON_TERMINAL_STATES | {"printing"}
+                job = hub.orchestrator.get_job(pid)
+                if job and job.get("state") in busy_job_states:
+                    raise printers.PrinterBusyError("AMS slots cannot be edited while a print job is active")
+                try:
+                    st = hub.printer_mgr.get_status(pr, include_plug=False)
+                except Exception as e:
+                    raise printers.PrinterBusyError("AMS slots cannot be edited while printer status is unavailable: %s" % e)
                 if st.get("busy") or str(st.get("state") or "").upper() in printers.BUSY_STATES:
                     raise printers.PrinterBusyError("AMS slots cannot be edited while printing")
                 slot = body["slot"]
-                ov = filaments.save_ams_override(pr_id, slot, {
+                ov = filaments.save_ams_override(pid, slot, {
                     "profile_id": body.get("profile_id"),
                     "profile_name": body.get("profile_name"),
                     "material": body.get("material"),

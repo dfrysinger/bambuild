@@ -530,6 +530,343 @@ def test_video_mode_defaults_to_hifps_and_honors_mode_field():
     print("PASS test_video_mode_defaults_to_hifps_and_honors_mode_field")
 
 
+def test_video_recorder_is_failure_clip_ready_dynamic_printer_and_load_modes_persistence():
+    class FakePM:
+        def __init__(self, plist):
+            self.printers = list(plist)
+
+        def get(self, pid):
+            for p in self.printers:
+                if p["id"] == pid:
+                    return p
+            raise KeyError(pid)
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = os.path.join(td, "automation.json")
+        vdir = os.path.join(td, "vids")
+
+        # 1. Dynamic printer (not in _modes at init) must NOT fall back to "off" in is_failure_clip_ready()
+        pm = FakePM([{"id": "p1", "name": "P1S"}])
+        vr = video_recorder.VideoRecorderManager(pm, videos_dir=vdir, config_path=cfg)
+        vr.ffmpeg = "/usr/bin/ffmpeg"
+        pm.printers.append({"id": "cloud-p3c", "name": "P3C"})
+        assert "cloud-p3c" not in vr._modes
+        assert vr.get_mode("cloud-p3c") == "hifps"
+        # Recording (no clip yet) -> NOT ready
+        vr._state["cloud-p3c"] = dict(vr._new_printer_state(), recording=True, rendering=False)
+        assert vr.is_failure_clip_ready("cloud-p3c") is False
+        # Rendering -> NOT ready
+        vr._state["cloud-p3c"] = dict(vr._new_printer_state(), recording=False, rendering=True)
+        assert vr.is_failure_clip_ready("cloud-p3c") is False
+        # Render finished -> ready
+        vr._state["cloud-p3c"] = dict(
+            vr._new_printer_state(), recording=False, rendering=False, last_failure_clip_id="failure_20260101_000000"
+        )
+        assert vr.is_failure_clip_ready("cloud-p3c") is True
+
+        # 2. _load_modes() preserves persisted "off" for printers not present at boot,
+        #    and set_mode() on another printer must NOT wipe it from automation.json
+        auto_power.update_automation_store("video_mode", {"p1": "hifps", "cloud-p3c": "off"}, path=cfg)
+        pm_boot = FakePM([{"id": "p1", "name": "P1S"}])
+        vr_boot = video_recorder.VideoRecorderManager(pm_boot, videos_dir=vdir, config_path=cfg)
+        vr_boot.ffmpeg = "/usr/bin/ffmpeg"
+        assert vr_boot.get_mode("cloud-p3c") == "off"
+        vr_boot.set_mode("p1", "hifps_fail")
+        persisted = auto_power._load_automation_store(cfg).get("video_mode") or {}
+        assert persisted.get("cloud-p3c") == "off", f"expected cloud-p3c='off' preserved, got {persisted}"
+        assert persisted.get("p1") == "hifps_fail"
+
+        # Dynamic printer joining after boot sees its persisted "off" mode (and clip ready is True)
+        pm_boot.printers.append({"id": "cloud-p3c", "name": "P3C"})
+        assert vr_boot.get_mode("cloud-p3c") == "off"
+        assert vr_boot.is_failure_clip_ready("cloud-p3c") is True
+
+        # 3. set_mode() fails closed on None / empty / invalid strings instead of coercing to "off"
+        for bad_mode in (None, "", "   ", "invalid_mode", 123):
+            try:
+                vr_boot.set_mode("p1", bad_mode)
+                raise AssertionError(f"expected ValueError for mode={bad_mode!r}")
+            except ValueError:
+                pass
+        assert vr_boot.get_mode("p1") == "hifps_fail"
+    print("PASS test_video_recorder_is_failure_clip_ready_dynamic_printer_and_load_modes_persistence")
+
+
+def test_auto_power_and_pipeline_ams_assist_alignment():
+    from workspace import print_pipeline
+
+    t = [0.0]
+    w = auto_power.PrinterPowerWatcher("p1", policy={"enabled": True, "delay_min": 60}, clock=lambda: t[0])
+    fired = []
+
+    st = [_mk_status("RUNNING", noz=210.0)]
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+
+    # RUNNING -> FINISH arms countdown
+    t[0] = 10.0
+    st[0] = _mk_status("FINISH", noz=45.0)
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+    assert w.armed and w.armed["kind"] == "finish"
+
+    # AMS Assist (raw 3 or 768 = 3<<8, with or without ams_scanning=False) must NOT disarm
+    for assist_status in (
+        dict(_mk_status("FINISH", noz=45.0), ams_status_main=3),
+        dict(_mk_status("FINISH", noz=45.0), ams_status_main=768),
+        dict(_mk_status("FINISH", noz=45.0), ams_status_main=768, ams_scanning=False),
+    ):
+        t[0] += 5.0
+        st[0] = assist_status
+        w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+        assert w.armed is not None, f"AMS Assist status {assist_status} must NOT disarm auto_power"
+
+    # Explicit ams_scanning=True MUST disarm
+    t[0] += 5.0
+    st[0] = dict(_mk_status("FINISH", noz=45.0), ams_status_main=512, ams_scanning=True)
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+    assert w.armed is None, "ams_scanning=True must disarm auto_power"
+
+    # Re-arm and confirm raw RFID scan (512 without ams_scanning key) also disarms
+    t[0] += 10.0
+    st[0] = _mk_status("RUNNING", noz=210.0)
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+    t[0] += 10.0
+    st[0] = _mk_status("FINISH", noz=45.0)
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+    assert w.armed is not None
+    t[0] += 5.0
+    st[0] = dict(_mk_status("FINISH", noz=45.0), ams_status_main=512)
+    w.step(lambda: st[0], lambda: {"state": "ON"}, lambda: [], lambda: fired.append(1))
+    assert w.armed is None, "raw ams_status_main=512 (RFID scan) must disarm auto_power"
+
+    # print_pipeline._is_ams_busy agrees on raw Assist vs RFID scan
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 0}) is False
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 3}) is False
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 768}) is False
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 256}) is True
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 512}) is True
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 768, "ams_scanning": False}) is False
+    assert print_pipeline._is_ams_busy({"connected": True, "ams_status_main": 0, "ams_scanning": True}) is True
+    print("PASS test_auto_power_and_pipeline_ams_assist_alignment")
+
+
+def test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache():
+    """Kill M5: POST /api/printers/<id>/ams/override refuses busy states, active orchestrator jobs,
+    cold/stale caches, and live status exceptions with HTTP 409 and zero writes/syncs."""
+    import json
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from workspace import filaments, http_routes, print_pipeline, printers
+
+    with tempfile.TemporaryDirectory() as td:
+        ov_path = os.path.join(td, "ams_overrides.json")
+        prev_env = os.environ.get("BAM_AMS_OVERRIDES")
+        os.environ["BAM_AMS_OVERRIDES"] = ov_path
+        try:
+            sync_calls = []
+            live_calls = []
+            live_status = [{"connected": True, "state": "IDLE", "busy": False}]
+            raise_on_status = [False]
+            active_job = [None]
+
+            pm = printers.PrinterManager(
+                printers=[{"id": "p1", "name": "P1S", "model": "P1S"}],
+                ams_cache_path=os.path.join(td, "ams_cache.json"),
+            )
+
+            def _fake_get_status(pr, include_plug=True, overrides=None):
+                live_calls.append((pr["id"], include_plug))
+                if raise_on_status[0]:
+                    raise RuntimeError("transient mqtt error")
+                return dict(live_status[0])
+
+            def _fake_ams_set(pr, slot, color_hex=None, vendor=None, preset=None):
+                sync_calls.append((pr["id"], slot, color_hex, preset))
+                return {"ok": True}
+
+            pm.get_status = _fake_get_status
+            pm.ams_set_best_effort = _fake_ams_set
+
+            class _FakeOrch:
+                def get_job(self, pid):
+                    return dict(active_job[0]) if active_job[0] else None
+
+            class _FakeHub:
+                printer_mgr = pm
+                orchestrator = _FakeOrch()
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(_FakeHub()))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+
+            def _post_override(payload):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/printers/p1/ams/override",
+                    data=json.dumps(payload).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+            body = {
+                "slot": "A1",
+                "material": "PLA",
+                "color_hex": "#FF0000",
+                "profile_name": "Bambu PLA Basic",
+                "sync_printer": True,
+                "is_rfid": False,
+            }
+            try:
+                # 1. Cold cache (empty _last_status -> get_status_cached would return CHECKING/busy=False)
+                #    MUST still query live get_status and block all BUSY_STATES with HTTP 409!
+                for bstate in ("RUNNING", "PAUSE", "PREPARE", "SLICING"):
+                    pm._last_status.clear()
+                    live_calls.clear()
+                    live_status[0] = {"connected": True, "state": bstate, "busy": True}
+                    code, data = _post_override(body)
+                    assert code == 409, f"expected 409 for cold-cache {bstate}, got {code}: {data}"
+                    assert len(live_calls) == 1 and live_calls[0] == ("p1", False)
+                    assert not os.path.exists(ov_path), f"ams_overrides.json must not be written during {bstate}"
+                    assert not sync_calls, f"ams_set_best_effort must not be called during {bstate}"
+
+                # 2. Stale IDLE cache while live printer is RUNNING -> MUST query live get_status and return 409
+                pm._last_status["p1"] = (time.time() - 60.0, {"connected": True, "state": "IDLE", "busy": False})
+                live_calls.clear()
+                live_status[0] = {"connected": True, "state": "RUNNING", "busy": True}
+                code, data = _post_override(body)
+                assert code == 409, f"expected 409 for stale IDLE cache, got {code}: {data}"
+                assert len(live_calls) == 1
+                assert not os.path.exists(ov_path)
+                assert not sync_calls
+
+                # 3. Active orchestrator jobs (booting/slicing/verifying_ams/preheating/sending/printing)
+                #    block with 409 even when printer live status is IDLE
+                live_status[0] = {"connected": True, "state": "IDLE", "busy": False}
+                for jstate in sorted(print_pipeline.NON_TERMINAL_STATES | {"printing"}):
+                    active_job[0] = {"job_id": "j1", "printer_id": "p1", "state": jstate}
+                    live_calls.clear()
+                    code, data = _post_override(body)
+                    assert code == 409, f"expected 409 for orchestrator state {jstate}, got {code}: {data}"
+                    assert not live_calls, "orchestrator busy check should fail fast before polling printer"
+                    assert not os.path.exists(ov_path)
+                    assert not sync_calls
+                active_job[0] = None
+
+                # 4. Live get_status raising fails closed with 409
+                raise_on_status[0] = True
+                code, data = _post_override(body)
+                assert code == 409, f"expected 409 on get_status exception, got {code}: {data}"
+                assert not os.path.exists(ov_path)
+                assert not sync_calls
+                raise_on_status[0] = False
+
+                # 5. Offline printer (clean OFFLINE dict, no active job) succeeds with 200
+                live_status[0] = {"connected": False, "state": "OFFLINE", "busy": False}
+                code, data = _post_override(body)
+                assert code == 200 and data.get("ok") is True, f"expected 200 when OFFLINE, got {code}: {data}"
+                assert os.path.isfile(ov_path)
+                assert filaments.load_ams_overrides(ov_path)["p1"]["A1"]["color_hex"] == "#FF0000"
+                assert len(sync_calls) == 1
+
+                # 6. gui/device.py ams_set also refuses when cloud.read() reports a busy print state
+                from gui import bsapp, cloud as gui_cloud, device as gui_device
+                d = gui_device.Device.__new__(gui_device.Device)
+                opened_dialog = []
+                d._open_slot_dialog = lambda slot: opened_dialog.append(slot)
+                orig_cloud_read = gui_cloud.read
+                try:
+                    gui_cloud.read = lambda: {"state": "RUNNING"}
+                    try:
+                        d.ams_set("A1", colour="FF0000", dry_run=True)
+                        raise AssertionError("expected GuiError during RUNNING print")
+                    except bsapp.GuiError as e:
+                        assert e.exit_code == 4
+                    assert not opened_dialog, "ams_set must fail before opening slot dialog"
+                finally:
+                    gui_cloud.read = orig_cloud_read
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            if prev_env is None:
+                os.environ.pop("BAM_AMS_OVERRIDES", None)
+            else:
+                os.environ["BAM_AMS_OVERRIDES"] = prev_env
+    print("PASS test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache")
+
+
+def test_hub_start_print_preserves_video_mode_and_records_job_mode():
+    """Kill M6 + P2 video_mode: start_print_job with options.video={'timelapse': False} (no mode key)
+    preserves 'hifps' in video_mgr AND sets job['video_mode'] == 'hifps' on printers without video_mode_file."""
+    import zipfile
+    from workspace import print_pipeline, printers, server as ws_server
+
+    with tempfile.TemporaryDirectory() as td:
+        f3mf = os.path.join(td, "sample.3mf")
+        root_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            '<resources><object id="1" type="model"><mesh>'
+            '<vertices>'
+            '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="10" y="10" z="0"/>'
+            '<vertex x="0" y="0" z="10"/>'
+            '</vertices>'
+            '<triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="1" v3="3"/></triangles>'
+            '</mesh></object></resources>'
+            '<build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 50 50 0"/></build></model>'
+        )
+        with zipfile.ZipFile(f3mf, "w") as z:
+            z.writestr("3D/3dmodel.model", root_xml)
+
+        pm = printers.PrinterManager(
+            printers=[{
+                "id": "cloud-p3c",
+                "name": "P3C",
+                "model": "P3C",
+                "video_mode_file": None,
+                "capabilities": {"ams": True, "flow_calibration": False, "preheat_soak": True, "max_bed_temp_c": 110},
+            }],
+            ams_cache_path=os.path.join(td, "ams_cache.json"),
+        )
+        vr = video_recorder.VideoRecorderManager(
+            pm, videos_dir=os.path.join(td, "vids"), config_path=os.path.join(td, "auto.json")
+        )
+        vr.ffmpeg = "/usr/bin/ffmpeg"
+        vr.set_mode("cloud-p3c", "hifps")
+
+        orch = print_pipeline.PrintOrchestrator(
+            pm,
+            slice_runner=lambda req, cb: {"file": f3mf, "summary": {"blocking_errors": [], "warnings": []}},
+        )
+        # Prevent background worker thread from running network I/O during this synchronous start_print test
+        orch._run_job = lambda *a, **kw: None
+
+        hub = ws_server.WorkspaceHub()
+        hub.printer_mgr = pm
+        hub.video_mgr = vr
+        hub.orchestrator = orch
+        hub.open_file(f3mf)
+
+        res = hub.start_print_job({
+            "printer_id": "cloud-p3c",
+            "mapping": [{"model_idx": 0, "slot": "A1", "expected_material": "PLA"}],
+            "options": {"video": {"timelapse": False}},
+            "dry_run": True,
+        })
+        job = res["job"]
+        assert vr.get_mode("cloud-p3c") == "hifps", f"expected video_mgr mode preserved as 'hifps', got {vr.get_mode('cloud-p3c')!r}"
+        assert job["video_mode"] == "hifps", f"expected job['video_mode']=='hifps' without video_mode_file, got {job['video_mode']!r}"
+        assert job["timelapse"] is False
+    print("PASS test_hub_start_print_preserves_video_mode_and_records_job_mode")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -540,3 +877,7 @@ if __name__ == "__main__":
     test_typed_mqtt_telemetry_coercion_and_error_logging()
     test_auto_power_tick_printer_non_blocking_get_state_and_cancel()
     test_video_mode_defaults_to_hifps_and_honors_mode_field()
+    test_video_recorder_is_failure_clip_ready_dynamic_printer_and_load_modes_persistence()
+    test_auto_power_and_pipeline_ams_assist_alignment()
+    test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache()
+    test_hub_start_print_preserves_video_mode_and_records_job_mode()

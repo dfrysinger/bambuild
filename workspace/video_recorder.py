@@ -105,14 +105,17 @@ class VideoRecorderManager:
     def _load_modes(self):
         store = _load_automation_store(self.config_path)
         vm_map = store.get("video_mode") if isinstance(store.get("video_mode"), dict) else {}
+        for pid, raw_mode in vm_map.items():
+            if not pid or raw_mode is None:
+                continue
+            cand = str(raw_mode).strip().lower()
+            if cand in VALID_MODES:
+                self._modes[str(pid)] = cand
         for pr in self.printer_mgr.printers:
             pid = pr["id"]
-            default_mode = self._default_mode_for_printer(pr)
-            mode = str(vm_map.get(pid) or default_mode).strip().lower()
-            if mode not in VALID_MODES:
-                mode = default_mode
-            self._modes[pid] = mode
-            self._state[pid] = self._new_printer_state()
+            if pid not in self._modes:
+                self._modes[pid] = self._default_mode_for_printer(pr)
+            self._state.setdefault(pid, self._new_printer_state())
 
     @staticmethod
     def _new_printer_state():
@@ -154,7 +157,7 @@ class VideoRecorderManager:
         return self._default_mode_for_printer(pr)
 
     def set_mode(self, printer_id, mode):
-        m = str(mode or "off").strip().lower()
+        m = mode.strip().lower() if isinstance(mode, str) else ""
         if m not in VALID_MODES:
             raise ValueError("invalid video mode %r (expected hifps, hifps_fail, or off)" % mode)
         with self._lock:
@@ -188,11 +191,11 @@ class VideoRecorderManager:
 
     def is_failure_clip_ready(self, printer_id):
         """Used by AutoPowerManager before powering off after a failure."""
+        mode = self.get_mode(printer_id)
+        if mode == "off" or not self.ffmpeg:
+            return True
         with self._lock:
-            mode = self._modes.get(printer_id, "off")
             st = self._state.get(printer_id) or {}
-            if mode == "off" or not self.ffmpeg:
-                return True
             if st.get("rendering"):
                 return False
             return bool(st.get("last_failure_clip_id"))
