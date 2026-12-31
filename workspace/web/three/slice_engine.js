@@ -23,6 +23,7 @@ import {
   _MITER_COS_LIMIT,
   buildFeatHyBiasLut,
   computeIroningPassWidth,
+  packIroningYMidHy,
   buildActiveLayerNozzlePaths,
   computeLayerMitersFromCoords,
   computeScarfProgressU8,
@@ -746,6 +747,9 @@ export const sliceEngineMethods = {
     const intCells = allocCells(intCellCounts);
 
     const clampI16 = (v) => (v < -32767 ? -32767 : (v > 32767 ? 32767 : (v | 0)));
+    const layerIronRefH = new Float32Array(nLayers);
+    const layerIronFloorQTop = new Float32Array(nLayers).fill(-Infinity);
+    const ironBiasVal = ironingFeatIdx >= 0 ? (featHyBiasLut[ironingFeatIdx] ?? -0.005) : -0.005;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
     let tmpCap = Math.max(64, maxLaySegs);
     let lx0 = new Float32Array(tmpCap), lz0 = new Float32Array(tmpCap);
@@ -763,6 +767,9 @@ export const sliceEngineMethods = {
         lx1 = new Float32Array(tmpCap); lz1 = new Float32Array(tmpCap);
         lyM = new Float32Array(tmpCap); lMit = new Int8Array(tmpCap * 2); lFeat = new Uint8Array(tmpCap); lFlat = new Uint8Array(tmpCap);
       }
+      let topRefH = layH;
+      let floorQTop = -Infinity;
+      let hasLayerIron = false;
       for (let si = 0; si < cnt; si++) {
         const i = start + si;
         const c4 = i * 4;
@@ -782,10 +789,32 @@ export const sliceEngineMethods = {
         const zOff = ((hRaw >> 8) & 0xff) / 200.0;
         const segZTop = lay.z - zOff;
         const fiL = attrs[c4];
-        const effH = (ironingFeatIdx >= 0 && fiL === ironingFeatIdx) ? layH : physH;
-        lyM[si] = isScarfFloor ? ((segZTop - layH) + effH * 0.5) - cz : (segZTop - effH * 0.5) - cz;
+        const ymL = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
+        lyM[si] = ymL;
         lFeat[si] = fiL;
         lFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
+        if (ironingFeatIdx >= 0) {
+          if (fiL === ironingFeatIdx) {
+            hasLayerIron = true;
+          } else if (!isScarfFloor && !isScarfTop && (featHyBiasLut[fiL] ?? -0.015) < ironBiasVal) {
+            if (physH > topRefH) topRefH = physH;
+            const hyUnder = Math.max(0.01, physH * 1.02 + (featHyBiasLut[fiL] ?? -0.015));
+            const qTopUnder = Math.round(ymL * 100) * 0.01 + 0.48 * (Math.round(hyUnder * 200) * 0.005);
+            if (qTopUnder > floorQTop) floorQTop = qTopUnder;
+          }
+        }
+      }
+      layerIronRefH[li] = topRefH;
+      layerIronFloorQTop[li] = floorQTop;
+      if (hasLayerIron) {
+        for (let si = 0; si < cnt; si++) {
+          if (lFeat[si] !== ironingFeatIdx) continue;
+          const d2 = (start + si) * 2;
+          const hRaw = dims[d2 + 1] || 40;
+          const zOff = ((hRaw >> 8) & 0xff) / 200.0;
+          const segZTop = lay.z - zOff;
+          lyM[si] = (segZTop - topRefH * 0.5) - cz;
+        }
       }
       computeLayerMitersFromCoords(lx0, lz0, lx1, lz1, lyM, cnt, lMit, null, null, lFeat, lFlat);
       const ironPassW = computeIroningPassWidth(lx0, lz0, lx1, lz1, lFeat, cnt, ironingFeatIdx, 0.42);
@@ -793,7 +822,7 @@ export const sliceEngineMethods = {
         const i = start + si;
         const c4 = i * 4;
         const x0 = lx0[si], z0 = lz0[si], x1 = lx1[si], z1 = lz1[si];
-        const yMid = lyM[si];
+        let yMid = lyM[si];
         const d2 = i * 2;
         const isScarfFloor = (dims[d2] & 0x8000) !== 0;
         const isScarfTop = (dims[d2] & 0x4000) !== 0;
@@ -806,8 +835,16 @@ export const sliceEngineMethods = {
           : Math.max(0.15, rawW);
         const hRaw = dims[d2 + 1] || 40;
         const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
-        const effH = isIron ? layH : physH;
-        const hy = Math.max(0.01, (isScarfAny ? (effH * 0.96) : (effH * 1.02)) + (featHyBiasLut[fi] ?? -0.015));
+        let hy;
+        if (isIron) {
+          const zOff = ((hRaw >> 8) & 0xff) / 200.0;
+          const segZTop = lay.z - zOff;
+          const packed = packIroningYMidHy(segZTop, cz, topRefH, ironBiasVal, zOff < 1e-4 ? floorQTop : -Infinity);
+          yMid = packed.yMid;
+          hy = packed.hy;
+        } else {
+          hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (featHyBiasLut[fi] ?? -0.015));
+        }
         const mx = (x0 + x1) * 0.5;
         const mz = (z0 + z1) * 0.5;
         if (mx < minX) minX = mx; if (mx > maxX) maxX = mx;
@@ -1277,6 +1314,7 @@ export const sliceEngineMethods = {
     this.slice3d = {
       hdr, coords, coordScale, coordOx, coordOy, attrs, dims, env, seams, scarfU8,
       featHyBiasLut, outerWallFeatIdx, ironingFeatIdx,
+      layerIronRefH, layerIronFloorQTop,
       belowGeo: fastBeadGeo,
       baseBelowGeo,
       makeCompactBeadMat,
@@ -1559,6 +1597,8 @@ export const sliceEngineMethods = {
         const tyM = new Float32Array(cnt), tyTop = new Float32Array(cnt);
         const tFeat = src.attrs ? new Uint8Array(cnt) : null, tFlat = new Uint8Array(cnt);
         const tMatchedS = new Uint8Array(cnt), tMatchedE = new Uint8Array(cnt);
+        const topIronBias = s.ironingFeatIdx >= 0 ? (s.featHyBiasLut?.[s.ironingFeatIdx] ?? -0.005) : -0.005;
+        let topIronRefH = Math.max(layH, s.layerIronRefH?.[s.layerIdx] || layH);
         for (let si = 0; si < cnt; si++) {
           const i = start + si;
           const c4 = i * 4;
@@ -1578,8 +1618,14 @@ export const sliceEngineMethods = {
           const zOff = ((hRaw >> 8) & 0xff) / 200.0;
           const segZTop = lay.z - zOff;
           tyM[si] = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
-          tyTop[si] = isScarfFloor ? (tyM[si] + physH * 0.5) : ((segZTop + 0.0508 * layH) - cz);
-          if (tFeat) tFeat[si] = src.attrs[c4];
+          tyTop[si] = isScarfFloor ? (tyM[si] + physH * 0.5) : ((segZTop + 0.0508 * Math.max(layH, physH)) - cz);
+          if (tFeat) {
+            const fiT = src.attrs[c4];
+            tFeat[si] = fiT;
+            if (s.ironingFeatIdx >= 0 && fiT !== s.ironingFeatIdx && !isScarfFloor && !isScarfTop && (s.featHyBiasLut?.[fiT] ?? -0.015) < topIronBias && physH > topIronRefH) {
+              topIronRefH = physH;
+            }
+          }
           tFlat[si] = (isScarfFloor || isScarfTop) ? 1 : 0;
         }
         const topMiters = s.topMiterAttr ? s.topMiterAttr.array : new Int8Array(cnt * 2);
@@ -1636,11 +1682,11 @@ export const sliceEngineMethods = {
           const hRaw = dims[d2 + 1] || 40;
           const physH = Math.max(0.015, (hRaw & 0xff) / 200.0);
           const hy = Math.max(0.01, (isScarfAny ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiTop] ?? -0.015));
-          // topMesh uses makeBeadGeometry whose rounded crown peaks at y=+0.54 (+0.0508*layH for Outer wall,
-          // +0.0508*layH - 0.0054 for Top surface), while flattened ironing ribbons peak at y=+0.50. Place the
+          // topMesh uses makeBeadGeometry whose rounded crown peaks at y=+0.54 (+0.0508*topIronRefH for Outer wall,
+          // +0.0508*topIronRefH - 0.0054 for Top surface), while flattened ironing ribbons peak at y=+0.50. Place the
           // flat ironing top at the midpoint between Top surface and Outer wall crests (+0.000mm added height).
           const yMid = isIron
-            ? ((tyM[si] + physH * 0.5) + (0.0508 * layH - 0.0027) - hy * 0.5)
+            ? ((tyM[si] + physH * 0.5) + (0.0508 * topIronRefH - 0.0027) - hy * 0.5)
             : tyM[si];
           const puff = isHi ? 1.32 : 1.0;
           const mx = (x0 + x1) * 0.5;
@@ -1877,9 +1923,19 @@ export const sliceEngineMethods = {
       const layH = lay.height || 0.2;
       const fiP = attrs[c4];
       const isIronP = s.ironingFeatIdx >= 0 && fiP === s.ironingFeatIdx;
-      const effH = isIronP ? layH : physH;
-      const yMid = isScarfFloor ? ((segZTop - layH) + effH * 0.5) - cz : (segZTop - effH * 0.5) - cz;
-      const hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (effH * 0.96) : (effH * 1.02)) + (s.featHyBiasLut?.[fiP] ?? -0.015));
+      let yMid;
+      let hy;
+      if (isIronP) {
+        const refH = s.layerIronRefH?.[li] || layH;
+        const ironBiasP = s.featHyBiasLut?.[fiP] ?? -0.005;
+        const floorQ = zOff < 1e-4 ? (s.layerIronFloorQTop?.[li] ?? -Infinity) : -Infinity;
+        const packed = packIroningYMidHy(segZTop, cz, refH, ironBiasP, floorQ);
+        yMid = packed.yMid;
+        hy = packed.hy;
+      } else {
+        yMid = isScarfFloor ? ((segZTop - layH) + physH * 0.5) - cz : (segZTop - physH * 0.5) - cz;
+        hy = Math.max(0.01, ((isScarfFloor || isScarfTop) ? (physH * 0.96) : (physH * 1.02)) + (s.featHyBiasLut?.[fiP] ?? -0.015));
+      }
       px0[k] = x0; pz0[k] = z0; px1[k] = x1; pz1[k] = z1; pyM[k] = yMid;
       pFeat[k] = fiP;
       pFlat[k] = (isScarfFloor || isScarfTop) ? 1 : 0;

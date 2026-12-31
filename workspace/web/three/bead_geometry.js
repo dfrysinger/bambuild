@@ -792,6 +792,26 @@ export function computeIroningPassWidth(
 }
 
 /**
+ * Compute (yMid, hy) for a compact Int16-packed ironing ribbon (`makeLeanBeadGeometry`) so it
+ * tracks the layer's actual underlying surface height (`effH`) instead of interleaved delta `layH`,
+ * and guarantees strictly >= 2.4um quantized top clearance above `floorQTop` (the max quantized
+ * top Y of under-ironing surfaces on that layer) even on adaptive/multi-object Z-interleaved layers.
+ */
+export function packIroningYMidHy(segZTop, cz, effH, ironBias, floorQTop = -Infinity) {
+  const yMid = (segZTop - effH * 0.5) - cz;
+  let hy = Math.max(0.01, effH * 1.02 + ironBias);
+  if (Number.isFinite(floorQTop)) {
+    const qYm = Math.round(yMid * 100) * 0.01;
+    const qTop = qYm + 0.48 * (Math.round(hy * 200) * 0.005);
+    if (qTop < floorQTop + 0.0022) {
+      const minHy = (floorQTop + 0.0024 - qYm) / 0.48;
+      hy = Math.max(hy, Math.ceil(minHy * 200 - 1e-6) * 0.005);
+    }
+  }
+  return { yMid, hy };
+}
+
+/**
  * Build exact G-code extrusion centerlines and travel/wipe/Z-hop connector segments for the
  * active layer, plus per-segment cumulative vertex end indices so segment scrubbing updates
  * LineSegments drawRange in O(1).

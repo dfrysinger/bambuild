@@ -52,6 +52,7 @@ import {
   evalTopCapFlags,
   buildFeatHyBiasLut,
   computeIroningPassWidth,
+  packIroningYMidHy,
   buildActiveLayerNozzlePaths,
   makeBeadGeometry,
   makeLeanBeadGeometry,
@@ -3423,6 +3424,17 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     const spacing = computeIroningPassWidth(ix0, iz0, ix1, iz1, iFeat, ix0.length, 5, 0.40);
     assert.ok(spacing != null && Math.abs(spacing - 0.15) < 0.002, `expected ~0.15mm ironing spacing, got ${spacing}`);
     assert.equal(computeIroningPassWidth(ix0, iz0, ix1, iz1, new Uint8Array([0, 5, 0, 0, 0, 0, 0, 0]), 8, 5, 0.40), null);
+
+    // Adaptive/multi-object Z-interleaved ironing packing must stay strictly above quantized Top surface
+    // even when layH=0.04mm while Top surface physH=0.165mm (or mixed 0.165mm + 0.200mm on same Z!)
+    const qTop165 = Math.round((0.52 - 0.165 * 0.5) * 100) * 0.01 + 0.48 * (Math.round((0.165 * 1.02 - 0.010) * 200) * 0.005);
+    const ir11 = packIroningYMidHy(0.52, 0, 0.165, -0.005, qTop165);
+    const ir11QTop = Math.round(ir11.yMid * 100) * 0.01 + 0.48 * (Math.round(ir11.hy * 200) * 0.005);
+    assert.ok(ir11QTop >= qTop165 + 0.0023, `L11 ironing qTop (${ir11QTop}) must clear Top surface (${qTop165}) by >= 2.3um`);
+    const qTopMix = Math.round((3.88 - 0.165 * 0.5) * 100) * 0.01 + 0.48 * (Math.round((0.165 * 1.02 - 0.010) * 200) * 0.005);
+    const ir73 = packIroningYMidHy(3.88, 0, 0.200, -0.005, qTopMix);
+    const ir73QTop = Math.round(ir73.yMid * 100) * 0.01 + 0.48 * (Math.round(ir73.hy * 200) * 0.005);
+    assert.ok(ir73QTop >= qTopMix + 0.0023, `L73 mixed-height ironing qTop (${ir73QTop}) must clear 0.165mm Top surface (${qTopMix})`);
 
     // Active-layer nozzle path overlay builds exact extrusion centerlines + travel gaps + cumulative draw ranges
     const px0 = new Float32Array([0, 10, 20]);
