@@ -527,7 +527,9 @@ class Device:
         px = [self.im.getpixel((x, yy))[:3] for x in range(box[0], box[2]) for yy in range(box[1], box[3])]
         g = sum(1 for p in px if ocr_ui.is_green_accent(p))
         o = sum(1 for p in px if p[0] > 180 and p[0] > p[1] + 50 and p[2] < 120)
-        return {"green": g >= 8, "orange": o >= 5, "box": box, "green_px": g, "orange_px": o}
+        # 1-bar weak Wi-Fi lights only the tiny base dot of the icon (~2-4 green px at 1x, 0 orange px)
+        # while the upper arcs stay gray; offline icons are either orange/red or all-gray (0 green px).
+        return {"green": g >= 2 and o == 0, "orange": o >= 5, "box": box, "green_px": g, "orange_px": o}
 
     def read(self):
         """Full readable state of the Device tab."""

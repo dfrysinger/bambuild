@@ -867,6 +867,26 @@ class TestOcrUiRobustness(unittest.TestCase):
                 self.assertTrue(icon_on["green"])
                 self.assertFalse(d.printer_offline())
 
+                # 1-bar weak Wi-Fi (only 3 green dot pixels, 0 orange) MUST still count as online
+                im_weak = Image.new("RGB", (320, 220), (32, 34, 38))
+                for dx in range(3):
+                    im_weak.putpixel((152 + dx, 101), (69, 177, 70))
+                d.im = im_weak
+                icon_weak = d.connection_icon()
+                self.assertIsNotNone(icon_weak)
+                self.assertEqual(icon_weak["green_px"], 3)
+                self.assertTrue(icon_weak["green"])
+                self.assertFalse(d.printer_offline())
+
+                # All-gray disconnected icon (0 green, 0 orange) MUST fail closed as offline
+                im_gray = Image.new("RGB", (320, 220), (32, 34, 38))
+                ImageDraw.Draw(im_gray).rectangle((146, 94, 166, 108), fill=(110, 114, 120))
+                d.im = im_gray
+                icon_gray = d.connection_icon()
+                self.assertIsNotNone(icon_gray)
+                self.assertFalse(icon_gray["green"])
+                self.assertTrue(d.printer_offline())
+
                 # Offline orange icon right of custom name MUST trigger printer_offline() == True
                 im_off = Image.new("RGB", (320, 220), (32, 34, 38))
                 ImageDraw.Draw(im_off).rectangle((146, 94, 166, 108), fill=(235, 110, 30))
