@@ -496,6 +496,14 @@ def _build_promoted_project_settings(sys_dir, orig_cfg, mach_name, proc_name, fi
             and len(cfg[ok_k]) > 1
         ):
             cfg[ok_k] = ok_v * len(cfg[ok_k])
+        elif (
+            k_var > 1
+            and isinstance(ok_v, list)
+            and len(ok_v) == n_slots
+            and isinstance(cfg.get(ok_k), list)
+            and len(cfg[ok_k]) == total_var
+        ):
+            cfg[ok_k] = [x for x in ok_v for _ in range(k_var)]
         else:
             cfg[ok_k] = ok_v
     if orig_cfg.get("curr_bed_type"):

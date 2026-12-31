@@ -1935,6 +1935,81 @@ console.log('SLICE4_JS_OK');
         self.assertEqual(proc.returncode, 0, f"node helper tests failed:\n{proc.stderr}\n{proc.stdout}")
         self.assertIn("SLICE4_JS_OK", proc.stdout)
 
+    def test_shared_gateway_url_normalization_multi_entry_id_omission_and_camera_cli(self):
+        from cloud import camera
+
+        # (a) Case-differing & default-port shared gateway URLs MUST be recognized as the same gateway and fail closed
+        p_lower = {"id": "gw-a", "name": "A", "model": "P1S", "gateway_url": "http://localhost:8010"}
+        p_upper = {"id": "gw-b", "name": "B", "model": "X1C", "gateway_url": "http://LOCALHOST:8010/"}
+        with self.assertRaises(printers.AdapterError):
+            printers.resolve_gateway_printer_num(p_lower, all_printers=[p_lower, p_upper])
+        with self.assertRaises(printers.AdapterError):
+            printers.resolve_gateway_printer_num(p_upper, all_printers=[p_lower, p_upper])
+
+        p_def80_a = {"id": "gw-80a", "name": "A", "model": "P1S", "gateway_url": "http://gw.local"}
+        p_def80_b = {"id": "gw-80b", "name": "B", "model": "X1C", "gateway_url": "HTTP://GW.LOCAL:80/"}
+        with self.assertRaises(printers.AdapterError):
+            printers.resolve_gateway_printer_num(p_def80_a, all_printers=[p_def80_a, p_def80_b])
+
+        # (b) Multi-entry config where a 2nd entry omits BOTH id and printer_num MUST fail closed (never inherit 1!)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_multi = os.path.join(td, "printers_multi.json")
+            with open(cfg_multi, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "p1s-default", "name": "P1S", "model": "P1S", "gateway_url": "http://localhost:8010"},
+                        {"name": "Second", "model": "X1C", "gateway_url": "http://LOCALHOST:8010"},
+                    ],
+                }, fh)
+            loaded = printers.load_printers(config_path=cfg_multi)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["printer_num"], 1)
+            self.assertEqual(loaded[1]["id"], "printer-2")
+            self.assertIsNone(loaded[1]["printer_num"])
+            with self.assertRaises(printers.AdapterError):
+                printers.resolve_gateway_printer_num(loaded[1], all_printers=loaded)
+
+            # Single-entry config omitting id still keeps backwards-compatible default printer_num=1
+            cfg_single = os.path.join(td, "printers_single.json")
+            with open(cfg_single, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [{"name": "Legacy", "model": "P1S", "gateway_url": "http://localhost:8010"}],
+                }, fh)
+            loaded_single = printers.load_printers(config_path=cfg_single)
+            self.assertEqual(loaded_single[0]["printer_num"], 1)
+
+            # (c) cloud.camera --printer-id config resolution:
+            #     - Sole non-default gateway printer omitting printer_num -> resolves to printer_num=1
+            #     - Shared gateway with >1 printer (case-differing URL) omitting printer_num -> fails closed (None)
+            cfg_cam_sole = os.path.join(td, "cam_sole.json")
+            with open(cfg_cam_sole, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "workshop-p1s", "name": "Workshop", "model": "P1S", "gateway_url": "http://localhost:8010"},
+                        {"id": "other-gw", "name": "Other", "model": "X1C", "gateway_url": "http://localhost:8020"},
+                    ],
+                }, fh)
+            src_sole = camera._resolve_camera_source_for_config_printer(
+                "workshop-p1s", cam="liveview", config_path=cfg_cam_sole,
+            )
+            self.assertIsNotNone(src_sole)
+            self.assertEqual(src_sole["type"], "gateway")
+            self.assertEqual(src_sole["snapshot_url"], "http://localhost:8010/api/v1/printers/1/camera/snapshot")
+
+            cfg_cam_shared = os.path.join(td, "cam_shared.json")
+            with open(cfg_cam_shared, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "workshop-p1s", "name": "Workshop", "model": "P1S", "gateway_url": "http://localhost:8010"},
+                        {"id": "workshop-x1c", "name": "Workshop 2", "model": "X1C", "gateway_url": "http://LOCALHOST:8010/"},
+                    ],
+                }, fh)
+            src_shared = camera._resolve_camera_source_for_config_printer(
+                "workshop-p1s", cam="liveview", config_path=cfg_cam_shared,
+            )
+            self.assertIsNone(src_shared)
+
+
 
 
 

@@ -226,8 +226,10 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
     base_env["PYTHONPATH"] = REPO + (os.pathsep + base_env["PYTHONPATH"] if base_env.get("PYTHONPATH") else "")
     offline_env = dict(base_env)
     offline_env["BAM_SKIP_LIVE_CLI"] = "1"
+    offline_env.pop("BAM_REQUIRE_LIVE_CLI", None)
     live_cli_env = dict(base_env)
     live_cli_env.pop("BAM_SKIP_LIVE_CLI", None)
+    live_cli_env["BAM_REQUIRE_LIVE_CLI"] = "1"
 
     r_tests = run_cmd([py, os.path.join(REPO, "bin/run-tests")], timeout=300, env=offline_env)
     record("offline_tests", r_tests["ok"],

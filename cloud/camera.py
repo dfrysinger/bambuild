@@ -682,15 +682,72 @@ def watch(source=None, camera_dir=None):
             time.sleep(OFF_BACKOFF_S)
 
 
-def _load_printer_from_config(printer_id, config_path=None):
+def _normalize_gateway_url(url):
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("/").lower()
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return raw.rstrip("/").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return raw.rstrip("/").lower()
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    host_fmt = "[%s]" % host if ":" in host else host
+    netloc = "%s:%d" % (host_fmt, port) if port is not None else host_fmt
+    path = (parts.path or "").rstrip("/")
+    return "%s://%s%s" % (scheme, netloc, path)
+
+
+def _load_printers_from_config(config_path=None):
     path = os.path.expanduser(config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_PRINTERS_CONFIG)
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     items = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    return [p for p in items if isinstance(p, dict)], path
+
+
+def _load_printer_from_config(printer_id, config_path=None):
+    items, path = _load_printers_from_config(config_path=config_path)
     for p in items:
-        if isinstance(p, dict) and str(p.get("id") or "") == str(printer_id):
+        if str(p.get("id") or "") == str(printer_id):
             return p
     raise KeyError("printer_id %r not found in %s" % (printer_id, path))
+
+
+def _resolve_camera_source_for_config_printer(printer_id, cam="liveview", config_path=None):
+    items, path = _load_printers_from_config(config_path=config_path)
+    pr = None
+    for p in items:
+        if str(p.get("id") or "") == str(printer_id):
+            pr = p
+            break
+    if pr is None:
+        raise KeyError("printer_id %r not found in %s" % (printer_id, path))
+    pnum = None
+    if pr.get("printer_num") is None:
+        gw = _normalize_gateway_url(pr.get("gateway_url"))
+        if gw:
+            pid = str(pr.get("id") or "").strip()
+            other_peers = [
+                p for p in items
+                if p is not pr
+                and _normalize_gateway_url(p.get("gateway_url")) == gw
+                and (not pid or str(p.get("id") or "").strip() != pid)
+            ]
+            if not other_peers:
+                pnum = 1
+    return resolve_camera_source(pr, cam=cam, printer_num=pnum)
 
 
 def main():
@@ -713,8 +770,7 @@ def main():
         resolved = _source_from_url(a.url, cam=a.cam)
         src = lambda refresh_code=False: open_camera_frames(resolved, refresh_code=refresh_code)
     elif a.printer_id:
-        pr = _load_printer_from_config(a.printer_id)
-        resolved = resolve_camera_source(pr, cam=a.cam)
+        resolved = _resolve_camera_source_for_config_printer(a.printer_id, cam=a.cam)
         if not resolved:
             raise SystemExit("No camera source configured for printer %r cam %r" % (a.printer_id, a.cam))
         src = lambda refresh_code=False: open_camera_frames(resolved, refresh_code=refresh_code)

@@ -91,10 +91,12 @@ def test_run_all_wires_cloud_e2e_and_live_cli_slice_matrix(tmp_path, monkeypatch
     by_script = {os.path.basename(argv[1]): (argv, env) for argv, _, env in invocations}
     assert "run-tests" in by_script
     assert by_script["run-tests"][1].get("BAM_SKIP_LIVE_CLI") == "1"
+    assert "BAM_REQUIRE_LIVE_CLI" not in by_script["run-tests"][1]
     assert "test_cloud_multi_model_e2e.py" in by_script
     assert ds.REPO in by_script["test_cloud_multi_model_e2e.py"][1].get("PYTHONPATH", "")
     assert "test_filament_profiles.py" in by_script
     assert "BAM_SKIP_LIVE_CLI" not in by_script["test_filament_profiles.py"][1]
+    assert by_script["test_filament_profiles.py"][1].get("BAM_REQUIRE_LIVE_CLI") == "1"
     assert ds.REPO in by_script["test_filament_profiles.py"][1].get("PYTHONPATH", "")
 
 

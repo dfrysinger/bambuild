@@ -133,12 +133,63 @@ class TestFilamentProfiles(unittest.TestCase):
         manual_bad_mat = filaments.auto_match_filaments(model_fils, merged, manual_picks={1: "A2"})
         self.assertTrue(manual_bad_mat[1]["material_mismatch_warn"])
 
+    def _skip_or_fail_live_cli(self, msg):
+        if os.environ.get("BAM_REQUIRE_LIVE_CLI") == "1":
+            self.fail("BAM_REQUIRE_LIVE_CLI=1: %s" % msg)
+        self.skipTest(msg)
+
+    def test_promoted_project_settings_expands_per_slot_overrides_for_multi_variant(self):
+        """Multi-slot per-slot overrides (len == n_slots) expand across k_var > 1 variants."""
+        sys_root = os.path.join(self.td.name, "bbl_sys")
+        for sub in ("machine", "process", "filament"):
+            os.makedirs(os.path.join(sys_root, sub))
+        with open(os.path.join(sys_root, "machine", "Test H2D 0.4 nozzle.json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "type": "machine",
+                "name": "Test H2D 0.4 nozzle",
+                "instantiation": "true",
+                "nozzle_diameter": ["0.4", "0.4"],
+            }, fh)
+        with open(os.path.join(sys_root, "process", "0.20mm Standard @Test.json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "type": "process",
+                "name": "0.20mm Standard @Test",
+                "instantiation": "true",
+                "layer_height": "0.2",
+            }, fh)
+        with open(os.path.join(sys_root, "filament", "Test PLA @H2D.json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "type": "filament",
+                "name": "Test PLA @H2D",
+                "instantiation": "true",
+                "filament_extruder_variant": ["Direct Drive Standard", "Direct Drive High Flow"],
+                "nozzle_temperature": ["210", "215"],
+                "textured_plate_temp": ["55", "55"],
+            }, fh)
+
+        orig_cfg = {
+            "filament_colour": ["#FF0000", "#00FF00"],
+            "filament_type": ["PLA", "PETG"],
+            "nozzle_temperature": ["220", "240"],
+            "textured_plate_temp": ["65"],
+        }
+        cfg, n_slots = slicer._build_promoted_project_settings(
+            sys_root,
+            orig_cfg,
+            "Test H2D 0.4 nozzle",
+            "0.20mm Standard @Test",
+            "Test PLA @H2D",
+        )
+        self.assertEqual(n_slots, 2)
+        self.assertEqual(cfg["nozzle_temperature"], ["220", "220", "240", "240"])
+        self.assertEqual(cfg["textured_plate_temp"], ["65", "65", "65", "65"])
+
     def test_cli_load_filaments_override_smoke(self):
         """CHK-05 CLI smoke check: verify BambuStudio --load-filaments overrides nozzle temp in sliced G-code."""
         if os.environ.get("BAM_SKIP_LIVE_CLI") == "1":
             self.skipTest("BAM_SKIP_LIVE_CLI=1 set; skipping host BambuStudio CLI smoke check")
         if not os.path.isfile(slicer.BINARY):
-            self.skipTest("BambuStudio CLI binary not installed on this host")
+            self._skip_or_fail_live_cli("BambuStudio CLI binary not installed on this host")
         from workspace import plate_ops
 
         # Build a tiny 20x20x4 mm box .3mf with a valid plate entry via PlateWorkingSession
@@ -157,7 +208,7 @@ class TestFilamentProfiles(unittest.TestCase):
         )
         bbl_dir = os.path.join(base_data, "system", "BBL")
         if not os.path.isdir(bbl_dir):
-            self.skipTest("BambuStudio system profile directory not found")
+            self._skip_or_fail_live_cli("BambuStudio system profile directory not found")
 
         def _flatten(kind, name):
             folder = os.path.join(bbl_dir, kind)
@@ -185,7 +236,7 @@ class TestFilamentProfiles(unittest.TestCase):
         p_cfg = _flatten("process", "0.20mm Standard @BBL X1C")
         real_profiles = filaments.load_bambu_profiles(material="PLA")
         if not m_cfg or not p_cfg or not real_profiles:
-            self.skipTest("Required BambuStudio P1S machine/process/PLA profiles not found")
+            self._skip_or_fail_live_cli("Required BambuStudio P1S machine/process/PLA profiles not found")
 
         mj = os.path.join(self.td.name, "machine.json")
         pj = os.path.join(self.td.name, "process.json")
@@ -216,9 +267,9 @@ class TestFilamentProfiles(unittest.TestCase):
         if os.environ.get("BAM_SKIP_LIVE_CLI") == "1":
             self.skipTest("BAM_SKIP_LIVE_CLI=1 set; skipping host BambuStudio CLI multi-model matrix")
         if not os.path.isfile(slicer.BINARY):
-            self.skipTest("BambuStudio CLI binary not installed on this host")
+            self._skip_or_fail_live_cli("BambuStudio CLI binary not installed on this host")
         if not slicer._bambu_system_profile_dir():
-            self.skipTest("BambuStudio system profile directory not found")
+            self._skip_or_fail_live_cli("BambuStudio system profile directory not found")
         from workspace import plate_ops
 
         # Place 20x20x4 mm box centered at (90, 90): safely inside A1_MINI (180x180) and clear of all keep-out zones

@@ -246,6 +246,34 @@ def default_printer_config():
     }
 
 
+def normalize_gateway_url(url):
+    """Canonicalize a gateway base URL for shared-gateway peer comparison."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw.rstrip("/").lower()
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return raw.rstrip("/").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return raw.rstrip("/").lower()
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    host_fmt = "[%s]" % host if ":" in host else host
+    netloc = "%s:%d" % (host_fmt, port) if port is not None else host_fmt
+    path = (parts.path or "").rstrip("/")
+    return "%s://%s%s" % (scheme, netloc, path)
+
+
 def resolve_gateway_printer_num(printer, all_printers=None):
     """Resolve gateway printer_num, failing closed when a non-default printer omits it on a shared gateway.
 
@@ -272,12 +300,12 @@ def resolve_gateway_printer_num(printer, all_printers=None):
     if pid == "p1s-default":
         return 1
 
-    gw = str(printer.get("gateway_url") or "").strip().rstrip("/")
+    gw = normalize_gateway_url(printer.get("gateway_url"))
     if gw and all_printers is not None:
         other_peers = [
             p for p in all_printers
             if isinstance(p, dict)
-            and str(p.get("gateway_url") or "").strip().rstrip("/") == gw
+            and normalize_gateway_url(p.get("gateway_url")) == gw
             and p is not printer
             and (not pid or str(p.get("id") or "").strip() != pid)
         ]
@@ -327,7 +355,12 @@ def load_printers(config_path=None):
     for idx, item in enumerate(raw_list, 1):
         item_dict = item or {}
         base = default_printer_config()
-        is_default_entry = item_dict.get("id") in (None, "p1s-default")
+        is_default_entry = (
+            item_dict.get("id") == "p1s-default"
+            or (item_dict.get("id") is None and len(raw_list) == 1)
+        )
+        if not is_default_entry and not item_dict.get("id"):
+            base["id"] = "printer-%d" % idx
         is_direct_lan = bool(item_dict.get("ip") or item_dict.get("lan_ip"))
         is_cloud_entry = str(item_dict.get("source") or "").strip().lower() == "cloud"
         has_legacy_gateway_hint = bool(item_dict.get("gateway_url") or item_dict.get("printer_num") is not None)

@@ -700,38 +700,48 @@ def normalize_push_status(raw_print, model="P1S", serial="", connected=False, up
     dev_ctc = dev_block.get("ctc") if isinstance(dev_block, dict) and isinstance(dev_block.get("ctc"), dict) else None
     dev_ctc_info = (dev_ctc.get("info") or {}) if isinstance(dev_ctc, dict) else {}
     top_ctc_info = (top_ctc.get("info") or {}) if isinstance(top_ctc, dict) else {}
-    if isinstance(dev_ctc_info, dict) and _packed_ctc_int(dev_ctc_info.get("temp")) is not None:
-        ctc_info = dev_ctc_info
-    elif isinstance(top_ctc_info, dict) and top_ctc_info:
-        ctc_info = top_ctc_info
-    elif isinstance(dev_ctc_info, dict):
-        ctc_info = dev_ctc_info
+    dev_ctc_raw_temp = dev_ctc_info.get("temp") if isinstance(dev_ctc_info, dict) else None
+    dev_ctc_packed_iv = (
+        dev_ctc_raw_temp
+        if (isinstance(dev_ctc_raw_temp, int) and not isinstance(dev_ctc_raw_temp, bool) and dev_ctc_raw_temp >= 0)
+        else _packed_ctc_int(dev_ctc_raw_temp)
+    )
+    if dev_ctc_packed_iv is not None and (has_chamber_heater or has_chamber_sensor):
+        if has_chamber_sensor:
+            chamber_temp = float(dev_ctc_packed_iv & 0xFFFF)
+        if has_chamber_heater:
+            chamber_target = float((dev_ctc_packed_iv >> 16) & 0xFFFF)
     else:
-        ctc_info = {}
-    if isinstance(ctc_info, dict) and (has_chamber_heater or has_chamber_sensor):
-        raw_ctc_temp = ctc_info.get("temp")
-        raw_ctc_tgt = ctc_info.get("target")
-        packed_ctc_iv = _packed_ctc_int(raw_ctc_temp)
-        if packed_ctc_iv is not None:
-            if has_chamber_sensor:
-                chamber_temp = float(packed_ctc_iv & 0xFFFF)
-            if has_chamber_heater:
-                chamber_target = float((packed_ctc_iv >> 16) & 0xFFFF)
-        elif raw_ctc_tgt is not None:
-            if has_chamber_heater:
-                chamber_target = _opt_float(raw_ctc_tgt)
-            if has_chamber_sensor and chamber_temp is None and raw_ctc_temp is not None:
-                chamber_temp = _opt_float(raw_ctc_temp)
-        elif raw_ctc_temp is not None:
-            if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool):
-                if has_chamber_sensor and chamber_temp is None:
-                    chamber_temp = float(raw_ctc_temp & 0xFFFF)
+        if isinstance(top_ctc_info, dict) and top_ctc_info:
+            ctc_info = top_ctc_info
+        elif isinstance(dev_ctc_info, dict):
+            ctc_info = dev_ctc_info
+        else:
+            ctc_info = {}
+        if isinstance(ctc_info, dict) and (has_chamber_heater or has_chamber_sensor):
+            raw_ctc_temp = ctc_info.get("temp")
+            raw_ctc_tgt = ctc_info.get("target")
+            packed_ctc_iv = _packed_ctc_int(raw_ctc_temp)
+            if packed_ctc_iv is not None:
+                if has_chamber_sensor:
+                    chamber_temp = float(packed_ctc_iv & 0xFFFF)
                 if has_chamber_heater:
-                    chamber_target = float((raw_ctc_temp >> 16) & 0xFFFF)
-            else:
-                fv = _opt_float(raw_ctc_temp)
-                if has_chamber_sensor and chamber_temp is None:
-                    chamber_temp = fv
+                    chamber_target = float((packed_ctc_iv >> 16) & 0xFFFF)
+            elif raw_ctc_tgt is not None:
+                if has_chamber_heater:
+                    chamber_target = _opt_float(raw_ctc_tgt)
+                if has_chamber_sensor and chamber_temp is None and raw_ctc_temp is not None:
+                    chamber_temp = _opt_float(raw_ctc_temp)
+            elif raw_ctc_temp is not None:
+                if isinstance(raw_ctc_temp, int) and not isinstance(raw_ctc_temp, bool):
+                    if has_chamber_sensor and chamber_temp is None:
+                        chamber_temp = float(raw_ctc_temp & 0xFFFF)
+                    if has_chamber_heater:
+                        chamber_target = float((raw_ctc_temp >> 16) & 0xFFFF)
+                else:
+                    fv = _opt_float(raw_ctc_temp)
+                    if has_chamber_sensor and chamber_temp is None:
+                        chamber_temp = fv
 
     ams_status_raw = _opt_int(p.get("ams_status"))
     ams_status_main = ((ams_status_raw >> 8) & 0xFF) if ams_status_raw is not None else 0
@@ -1522,11 +1532,14 @@ class BambuCloudMqttHub:
                         sock.close()
                     except OSError:
                         pass
+                    sock = None
                     self._wait_stop_or_wake(60.0 if rc in (4, 5) else backoff)
                     backoff = min(backoff * 2.0, 60.0)
                     continue
 
                 with self._lock:
+                    if self._stop.is_set():
+                        break
                     self._sock = sock
                     self._connected = True
                     self._last_error = None
@@ -1612,9 +1625,24 @@ class BambuCloudMqttHub:
                         sock.close()
                     except OSError:
                         pass
+                    sock = None
                 if not self._stop.is_set():
                     self._wait_stop_or_wake(backoff)
                     backoff = min(backoff * 2.0, 60.0)
+            finally:
+                with self._lock:
+                    if self._sock is sock:
+                        self._sock = None
+                    if self._stop.is_set():
+                        self._connected = False
+                        self._subscribed.clear()
+                        self._fail_fast_waiters_locked()
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
 
     def get_lan_ip(self, serial):
         with self._lock:

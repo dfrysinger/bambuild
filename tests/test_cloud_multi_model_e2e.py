@@ -570,6 +570,30 @@ class TestLayer2FirmwareGoldenCorpus(unittest.TestCase):
             self.assertEqual(temps["chamber"], 48.0, f"{model} device.ctc chamber actual")
             self.assertEqual(temps["chamber_target"], 55.0, f"{model} device.ctc chamber target")
 
+    def test_device_ctc_zero_target_overrides_stale_top_level_chamber_and_target(self):
+        """Zero-target device.ctc.info.temp (<=0xFFFF) overrides stale chamber_temper & ctc.info.target to target=0.0."""
+        raw = {
+            "command": "push_status",
+            "gcode_state": "IDLE",
+            "chamber_temper": 50.0,
+            "ctc": {
+                "info": {
+                    "target": 55,
+                },
+            },
+            "device": {
+                "ctc": {
+                    "info": {
+                        "temp": 48,
+                    },
+                },
+            },
+        }
+        st = bambu_cloud.normalize_push_status(raw, model="H2D", serial="SN_H2D_ZERO", connected=True)
+        temps = st["temperatures"]
+        self.assertEqual(temps["chamber"], 48.0)
+        self.assertEqual(temps["chamber_target"], 0.0)
+
     def test_chamber_sensor_stripping_across_all_16_models(self):
         """P1/A1/A2L strip hardcoded 5C placeholder; all sensor-equipped models preserve real chamber_temper."""
         no_sensor = {"P1S", "P1P", "A1", "A1_MINI", "A2L"}

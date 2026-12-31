@@ -631,8 +631,8 @@ class TestSidecarSensors(unittest.TestCase):
                 json.dump({
                     "default_printer": "x1c-test",
                     "printers": [
-                        {"id": "x1c-test", "name": "X1C", "model": "X1C", "gateway_url": "http://127.0.0.1:19999", "plug_backend": "none"},
-                        {"id": "p1s-bare", "name": "P1S", "model": "P1S", "gateway_url": "http://127.0.0.1:19999", "plug_backend": "none"},
+                        {"id": "x1c-test", "name": "X1C", "model": "X1C", "gateway_url": "http://127.0.0.1:19999", "printer_num": 1, "plug_backend": "none"},
+                        {"id": "p1s-bare", "name": "P1S", "model": "P1S", "gateway_url": "http://127.0.0.1:19999", "printer_num": 2, "plug_backend": "none"},
                     ],
                 }, fh)
             live_payload = {"data": {}}
