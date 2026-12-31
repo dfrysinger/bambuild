@@ -1667,11 +1667,14 @@ class PrinterManager:
         has_chamber_sensor = bool(pr_caps.get("chamber_sensor", model_caps.get("chamber_sensor", True)))
         has_chamber_heater = bool(pr_caps.get("chamber_heater", model_caps.get("chamber_heater", False)))
         sc = sidecar_sensors.read_printer_sidecar_sensors(printer)
+        sc_bindings = sc.get("bindings") or {}
         chamber_val = _opt_float(temps.get("chamber")) if (connected and has_chamber_sensor) else None
         chamber_source = "native" if chamber_val is not None else None
-        if chamber_val is None and sc["chamber_temp_c"] is not None:
-            chamber_val = sc["chamber_temp_c"]
+        if chamber_val is None and sc_bindings.get("chamber_temp") is not None:
+            chamber_val = sc_bindings["chamber_temp"]
             chamber_source = "sidecar"
+        if plug_power_w is None and sc_bindings.get("plug_power_w") is not None:
+            plug_power_w = sc_bindings["plug_power_w"]
         res = {
             "printer_id": printer["id"],
             "name": printer["name"],
@@ -1723,7 +1726,6 @@ class PrinterManager:
                 "chamber_target": _opt_float(temps.get("chamber_target")) if (connected and has_chamber_heater) else None,
                 "chamber_source": chamber_source,
             },
-            "chamber_humidity": sc["chamber_humidity_pct"],
             "sidecar_sensors": sc["readings"],
             "fans": {
                 "part": _opt_float(((live or {}).get("fans") or {}).get("part")) if connected else None,

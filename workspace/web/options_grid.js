@@ -126,9 +126,23 @@ export function renderAutoPowerOptionPanel({
  */
 export function renderOptionsGridHtml({ items = [], openKey = null, animateKey = null, cols = 2, gridId = '' } = {}) {
   const rows = [];
-  for (let i = 0; i < items.length; i += cols) {
-    rows.push(items.slice(i, i + cols));
+  let curRow = [];
+  for (const it of items) {
+    if (it.fullWidth) {
+      if (curRow.length) {
+        rows.push(curRow);
+        curRow = [];
+      }
+      rows.push([it]);
+    } else {
+      curRow.push(it);
+      if (curRow.length >= cols) {
+        rows.push(curRow);
+        curRow = [];
+      }
+    }
   }
+  if (curRow.length) rows.push(curRow);
   const gridAttr = gridId ? ` data-og-grid="${esc(gridId)}"` : '';
   return `
     <div class="og-grid"${gridAttr} style="--og-cols:${cols}">
@@ -139,16 +153,17 @@ export function renderOptionsGridHtml({ items = [], openKey = null, animateKey =
           ${row.map((it) => {
             const isOpen = !it.static && it.key === openKey;
             const liveAttr = it.liveKey ? ` data-db-live="${esc(it.liveKey)}"` : '';
+            const fwCls = it.fullWidth ? 'full-width' : '';
             if (it.static) {
               return `
-                <div class="og-tile static ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}>
+                <div class="og-tile static ${fwCls} ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}>
                   <strong><span>${esc(it.title)}</span></strong>
                   <span${liveAttr}>${esc(it.summary)}</span>
                 </div>
               `;
             }
             return `
-              <button type="button" class="og-tile ${it.accentClass || ''} ${isOpen ? 'open' : ''}"${it.id ? ` id="${esc(it.id)}"` : ''} data-og-key="${esc(it.key)}"${it.disabled ? ' disabled' : ''}>
+              <button type="button" class="og-tile ${fwCls} ${it.accentClass || ''} ${isOpen ? 'open' : ''}"${it.id ? ` id="${esc(it.id)}"` : ''} data-og-key="${esc(it.key)}"${it.disabled ? ' disabled' : ''}>
                 <strong><span>${esc(it.title)}</span> ${chevronHtml(isOpen)}</strong>
                 <span${liveAttr}>${esc(it.summary)}</span>
               </button>

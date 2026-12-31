@@ -272,9 +272,59 @@ export function formatTempRibbonParts(temps = {}, sidecarSensors = []) {
   }
   for (const sc of (Array.isArray(sidecarSensors) ? sidecarSensors : [])) {
     if (!sc || !sc.available || !sc.display || sc.display === '—') continue;
-    if (sc.role === 'chamber_temp') continue; // already shown natively as Chamber
-    const lbl = sc.role === 'chamber_humidity' ? 'RH' : (sc.label || 'Sensor');
-    parts.push({ label: lbl, value: sc.display, heating: false });
+    const pl = String(sc.placement || 'tile').toLowerCase();
+    if (pl !== 'ribbon' && pl !== 'both') continue;
+    if (sc.bind === 'chamber_temp' && temps.chamber != null) continue; // already shown natively as Chamber
+    parts.push({ label: sc.label || 'Sensor', value: sc.display, heating: Boolean(sc.alert) });
   }
   return parts;
+}
+
+export function selectDashboardTileSensors(cfgSensors = [], liveSensors = []) {
+  const liveById = new Map((Array.isArray(liveSensors) ? liveSensors : []).map((s) => [s.id, s]));
+  const out = [];
+  for (const cfg of (Array.isArray(cfgSensors) ? cfgSensors : [])) {
+    if (!cfg || !cfg.entity_id) continue;
+    const pl = String(cfg.placement || 'tile').toLowerCase();
+    if (pl !== 'tile' && pl !== 'both') continue;
+    out.push({ cfg, live: liveById.get(cfg.id) || null });
+  }
+  return out;
+}
+
+export function suggestSensorDefaults(entity = {}, { hasNativeChamber = false, existingBindings = [] } = {}) {
+  const dc = String(entity.device_class || '').trim().toLowerCase();
+  const used = new Set((Array.isArray(existingBindings) ? existingBindings : []).filter(Boolean));
+  const rawName = String(entity.name || entity.entity_id || 'Sensor').trim();
+  const shortLabel = rawName.length > 26 ? rawName.slice(0, 26).trim() : rawName;
+  if (dc === 'temperature' && !hasNativeChamber && !used.has('chamber_temp')) {
+    return { label: 'Chamber', placement: 'both', bind: 'chamber_temp' };
+  }
+  if (dc === 'power' && !used.has('plug_power_w')) {
+    return { label: shortLabel || 'Power', placement: 'tile', bind: 'plug_power_w' };
+  }
+  return { label: shortLabel || 'Sensor', placement: 'tile', bind: null };
+}
+
+export function filterHaSensorEntities(entities = [], { query = '', category = 'all' } = {}) {
+  const list = Array.isArray(entities) ? entities : [];
+  const ql = String(query || '').trim().toLowerCase();
+  const cat = String(category || 'all').trim().toLowerCase();
+  const climateClasses = new Set(['temperature', 'humidity', 'atmospheric_pressure', 'pressure']);
+  const airPowerClasses = new Set(['power', 'energy', 'current', 'voltage', 'pm25', 'pm10', 'volatile_organic_compounds', 'aqi', 'carbon_dioxide', 'carbon_monoxide']);
+  return list.filter((e) => {
+    if (!e || !e.entity_id) return false;
+    const dc = String(e.device_class || '').toLowerCase();
+    const dom = String(e.domain || e.entity_id.split('.')[0] || '').toLowerCase();
+    if (cat === 'climate' && !climateClasses.has(dc)) return false;
+    if (cat === 'air_power' && !airPowerClasses.has(dc)) return false;
+    if (cat === 'binary' && dom !== 'binary_sensor') return false;
+    if (!ql) return true;
+    return (
+      e.entity_id.toLowerCase().includes(ql)
+      || String(e.name || '').toLowerCase().includes(ql)
+      || dc.includes(ql)
+      || dom.includes(ql)
+    );
+  });
 }

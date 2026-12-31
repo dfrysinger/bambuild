@@ -85,10 +85,13 @@ import {
   amsUnitLabel,
   amsUnitsForGroup,
   batchSlotEligibility,
+  filterHaSensorEntities,
   formatTempRibbonParts,
   formatTempTileSummary,
   partitionSelectedBatchSlots,
   printerAssetForModel,
+  selectDashboardTileSensors,
+  suggestSensorDefaults,
   checkScaleZLimit,
 } from '../workspace/web/shared/printer_ui_helpers.js';
 import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
@@ -1787,13 +1790,53 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
 
   assert.equal(formatTempTileSummary(24.4, 0), '24° · Off');
   assert.equal(formatTempTileSummary(215.2, 220), '215° → 220°C');
-  const rib = formatTempRibbonParts({ nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0 });
+  const rib = formatTempRibbonParts(
+    { nozzle: 24, nozzle_target: 0, nozzle_right: 25, nozzle_right_target: 210, bed: 60, bed_target: 60, chamber: 35, chamber_target: 0 },
+    [
+      { id: 'c', label: 'Chamber', placement: 'both', bind: 'chamber_temp', display: '35°C', available: true },
+      { id: 'rh', label: 'RH', placement: 'both', bind: null, display: '22%', available: true },
+      { id: 'pw', label: 'Power', placement: 'tile', bind: 'plug_power_w', display: '140 W', available: true },
+      { id: 'dr', label: 'Door', placement: 'ribbon', bind: null, display: 'Open', available: true, alert: true },
+    ],
+  );
   assert.deepEqual(rib.map((x) => [x.label, x.value, x.heating]), [
     ['L', '24°', false],
     ['R', '25°→210°', true],
     ['Bed', '60°→60°', true],
     ['Chamber', '35°', false],
+    ['RH', '22%', false],
+    ['Door', 'Open', true],
   ]);
+  const tiles = selectDashboardTileSensors(
+    [
+      { id: 'c', entity_id: 'sensor.t', placement: 'both', label: 'Chamber' },
+      { id: 'dr', entity_id: 'binary_sensor.door', placement: 'ribbon', label: 'Door' },
+      { id: 'pw', entity_id: 'sensor.p', placement: 'tile', label: 'Power' },
+    ],
+    [{ id: 'c', display: '35°C' }, { id: 'pw', display: '140 W' }],
+  );
+  assert.deepEqual(tiles.map((t) => [t.cfg.id, t.live?.display]), [['c', '35°C'], ['pw', '140 W']]);
+  assert.deepEqual(
+    suggestSensorDefaults({ entity_id: 'sensor.enclosure_temp', name: 'Enclosure', device_class: 'temperature' }, { hasNativeChamber: false }),
+    { label: 'Chamber', placement: 'both', bind: 'chamber_temp' },
+  );
+  assert.deepEqual(
+    suggestSensorDefaults({ entity_id: 'sensor.enclosure_temp', name: 'Enclosure', device_class: 'temperature' }, { hasNativeChamber: true }),
+    { label: 'Enclosure', placement: 'tile', bind: null },
+  );
+  assert.deepEqual(
+    suggestSensorDefaults({ entity_id: 'sensor.plug_w', name: 'Plug Power', device_class: 'power' }, {}),
+    { label: 'Plug Power', placement: 'tile', bind: 'plug_power_w' },
+  );
+  const haEnts = [
+    { entity_id: 'sensor.temp', domain: 'sensor', name: 'Chamber Temp', device_class: 'temperature' },
+    { entity_id: 'sensor.watts', domain: 'sensor', name: 'Plug Watts', device_class: 'power' },
+    { entity_id: 'binary_sensor.door', domain: 'binary_sensor', name: 'Door', device_class: 'door' },
+  ];
+  assert.deepEqual(filterHaSensorEntities(haEnts, { category: 'climate' }).map((e) => e.entity_id), ['sensor.temp']);
+  assert.deepEqual(filterHaSensorEntities(haEnts, { category: 'air_power' }).map((e) => e.entity_id), ['sensor.watts']);
+  assert.deepEqual(filterHaSensorEntities(haEnts, { category: 'binary' }).map((e) => e.entity_id), ['binary_sensor.door']);
+  assert.deepEqual(filterHaSensorEntities(haEnts, { query: 'door' }).map((e) => e.entity_id), ['binary_sensor.door']);
   const matched = amsUnitsForGroup(
     { key: 'RACK', trays: [{ slot: 'A1', unit_id: 33 }] },
     [{ id: 33, ams_type_name: 'ams_3p', is_rack: true }],

@@ -25,11 +25,14 @@ import {
   amsUnitLabel,
   amsUnitsForGroup,
   dashboardTempPresets,
+  filterHaSensorEntities,
   formatTempRibbonParts,
   formatTempTileSummary,
   groupAmsTraysByUnit,
   partitionSelectedBatchSlots,
   printerAssetForModel,
+  selectDashboardTileSensors,
+  suggestSensorDefaults,
 } from './shared/printer_ui_helpers.js';
 
 function fmtMinutes(mins) {
@@ -98,8 +101,9 @@ export function computeDashboardTopoKey({
   hasErr = false,
   hms = [],
   temps = {},
-  sensorsOpen = false,
-  haSensorRole = 'chamber_temp',
+  openSensorOpt = null,
+  animateSensorOpt = null,
+  haSensorCategory = 'all',
   haSensorsLoading = false,
   haSensorsCount = 0,
   sensorsSaving = false,
@@ -198,8 +202,9 @@ export function computeDashboardTopoKey({
     confirmAction ? confirmAction.action : '',
     errSig,
     bedMetaKey,
-    sensorsOpen ? '1' : '0',
-    haSensorRole || '',
+    openSensorOpt || '',
+    animateSensorOpt || '',
+    haSensorCategory || '',
     haSensorsLoading ? '1' : '0',
     haSensorsCount,
     sensorsSaving ? '1' : '0',
@@ -256,24 +261,38 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let amsProfilesRev = 0;
   let amsProfReqSeq = 0;
   let amsProfilesLoading = false;
-  let sensorsOpen = false;
+  let openSensorOpt = null; // null | sensor.id | '__add__'
+  let animateSensorOpt = null;
   let haSensorsList = null;
   let haSensorsConfigured = true;
+  let haSensorsError = null;
+  let haBindingsMeta = [
+    { id: 'chamber_temp', label: 'Chamber Temp' },
+    { id: 'plug_power_w', label: 'Printer Power (W)' },
+  ];
   let haSensorsLoading = false;
-  let haSensorRole = 'chamber_temp';
+  let haSensorCategory = 'all'; // 'all' | 'climate' | 'air_power' | 'binary'
   let haSensorQuery = '';
   let sensorsSaving = false;
   let renderedTopoKey = null;
 
-  async function ensureHaSensorsLoaded() {
-    if (haSensorsLoading || Array.isArray(haSensorsList)) return;
+  async function ensureHaSensorsLoaded({ force = false } = {}) {
+    if (haSensorsLoading || (!force && Array.isArray(haSensorsList))) return;
     haSensorsLoading = true;
+    haSensorsError = null;
     render();
     try {
       const res = await apiGet('/api/ha/sensors');
       haSensorsConfigured = Boolean(res?.configured);
+      if (Array.isArray(res?.bindings) && res.bindings.length) {
+        haBindingsMeta = res.bindings;
+      }
+      if (res?.ok === false && res?.error) {
+        haSensorsError = String(res.error);
+      }
       haSensorsList = Array.isArray(res?.entities) ? res.entities : [];
-    } catch (_) {
+    } catch (err) {
+      haSensorsError = err?.message || 'Failed to reach Home Assistant';
       haSensorsList = [];
     } finally {
       haSensorsLoading = false;
@@ -281,7 +300,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     }
   }
 
-  async function saveSidecarSensors(nextList, successMsg) {
+  async function saveSidecarSensors(nextList, successMsg, { openTileId = undefined } = {}) {
     if (sensorsSaving) return;
     const reqPid = printerId;
     sensorsSaving = true;
@@ -293,6 +312,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       if (dash && reqPid === printerId) {
         if (res?.printer) dash.printer = res.printer;
         if (res?.status) dash.status = res.status;
+        if (openTileId !== undefined) {
+          openSensorOpt = openTileId;
+          animateSensorOpt = openTileId;
+        }
       }
       if (successMsg) toast(successMsg, 2200);
     } catch (err) {
@@ -301,6 +324,32 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       sensorsSaving = false;
       if (isOpen) render();
     }
+  }
+
+  function renderHaPickerListHtml(queryStr = haSensorQuery) {
+    if (haSensorsLoading) return '<div class="db-muted" style="font-size:12px;padding:8px 0">Loading Home Assistant sensors…</div>';
+    if (!haSensorsConfigured) return '<div class="db-muted" style="font-size:12px;padding:6px 0">Configure BAM_HA_URL &amp; BAM_HA_TOKEN (or ~/.bambuild/ha-creds.json) to connect Home Assistant.</div>';
+    if (haSensorsError && !(haSensorsList || []).length) {
+      return `<div class="db-muted" style="font-size:12px;padding:6px 0">${esc(haSensorsError)} <button type="button" class="db-link-btn" data-sc-retry="1">Retry</button></div>`;
+    }
+    const cfgList = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
+    const wired = new Set(cfgList.map((s) => String(s.entity_id || '').toLowerCase()));
+    const filtered = filterHaSensorEntities(haSensorsList || [], { query: queryStr, category: haSensorCategory });
+    if (!filtered.length) return '<div class="db-muted" style="font-size:12px;padding:8px 0">No matching sensors</div>';
+    return filtered.slice(0, 40).map((e) => {
+      const linked = wired.has(e.entity_id);
+      return `
+        <div class="db-sc-pick-row">
+          <div class="db-sc-pick-info">
+            <strong>${esc(e.name || e.entity_id)}</strong>
+            <small>${esc(e.entity_id)} · ${esc(e.display || '—')}</small>
+          </div>
+          <button type="button" class="db-pill-btn ${linked ? '' : 'go'}" data-sc-add="${esc(e.entity_id)}" ${linked || sensorsSaving ? 'disabled' : ''}>
+            ${linked ? 'Linked' : '+ Add'}
+          </button>
+        </div>
+      `;
+    }).join('');
   }
 
   function root() { return $('printer-dashboard'); }
@@ -882,6 +931,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     stopPowerMonitor();
     openDashOpt = null;
     animateDashOpt = null;
+    openSensorOpt = null;
+    animateSensorOpt = null;
     heroMode = 'camera';
     renderedTopoKey = null;
     render();
@@ -1321,12 +1372,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       hasErr,
       hms,
       temps,
-      sensorsOpen,
-      haSensorRole,
+      openSensorOpt,
+      animateSensorOpt,
+      haSensorCategory,
       haSensorsLoading,
       haSensorsCount: Array.isArray(haSensorsList) ? haSensorsList.length : -1,
       sensorsSaving,
-      sidecarKey: (pr.sidecar_sensors || []).map((s) => `${s.id}:${s.role}:${s.entity_id}`).join(','),
+      sidecarKey: (pr.sidecar_sensors || []).map((s) => `${s.id}:${s.placement || 'tile'}:${s.bind || ''}:${s.label}:${s.entity_id}`).join(','),
     });
 
     const renderWifiMeterHtml = (wifiSignal) => {
@@ -1430,6 +1482,30 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           .map((p) => `<span class="db-tr-item ${p.heating ? 'heating' : ''}"><span class="db-tr-lbl">${esc(p.label)}</span> <strong>${esc(p.value)}</strong></span>`)
           .join('<span class="db-tr-sep">·</span>');
         if (ribbonEl.innerHTML !== nextRibbonHtml) ribbonEl.innerHTML = nextRibbonHtml;
+      }
+      const liveScList = Array.isArray(st?.sidecar_sensors) ? st.sidecar_sensors : [];
+      const liveScById = new Map(liveScList.map((s) => [s.id, s]));
+      for (const lv of liveScList) {
+        const valStr = lv.display || '—';
+        const tileVal = el.querySelector(`[data-db-live="sc-val-${CSS.escape(lv.id)}"]`);
+        if (tileVal) {
+          if (tileVal.textContent !== valStr) tileVal.textContent = valStr;
+          const tileBtn = tileVal.closest('.og-tile');
+          if (tileBtn) tileBtn.classList.toggle('sensor-alert', Boolean(lv.alert));
+        }
+        const panelVal = el.querySelector(`[data-db-live="sc-panel-val-${CSS.escape(lv.id)}"]`);
+        if (panelVal && panelVal.textContent !== valStr) panelVal.textContent = valStr;
+      }
+      const scSummaryEl = el.querySelector('[data-db-live="sc-summary"]');
+      if (scSummaryEl) {
+        const cfgSc = Array.isArray(pr.sidecar_sensors) ? pr.sidecar_sensors : [];
+        const sumTxt = cfgSc.length
+          ? cfgSc.map((s) => {
+              const lv = liveScById.get(s.id);
+              return lv && lv.display && lv.display !== '—' ? `${s.label} ${lv.display}` : s.label;
+            }).join(' · ')
+          : 'Add Home Assistant sensors';
+        if (scSummaryEl.textContent !== sumTxt) scSummaryEl.textContent = sumTxt;
       }
       setText('temp-opt-nozzle', formatTempTileSummary(temps.nozzle, temps.nozzle_target));
       if (hasNozzleR) {
@@ -1814,6 +1890,48 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }] : []),
     ];
 
+    const cfgSensors = Array.isArray(pr.sidecar_sensors) ? pr.sidecar_sensors : [];
+    const liveSensors = Array.isArray(st?.sidecar_sensors) ? st.sidecar_sensors : [];
+    const liveSensorsById = new Map(liveSensors.map((s) => [s.id, s]));
+    const tileSensors = selectDashboardTileSensors(cfgSensors, liveSensors);
+    const sensorPlaceLabel = (pl) => ({ ribbon: 'Ribbon', tile: 'Tile', both: 'Both' }[pl] || 'Tile');
+    const sensorBindLabel = (b) => haBindingsMeta.find((x) => x.id === b)?.label || b;
+    const renderHaPickerCardHtml = ({ title, subtitle, showWiredList = false, marginTop = '0' } = {}) => `
+      <div class="og-panel-card"${marginTop !== '0' ? ` style="margin-top:${marginTop}"` : ''}>
+        <div class="og-panel-head">
+          <div>
+            <strong>${esc(title || 'Home Assistant Sensors')}</strong>
+            <small>${esc(subtitle || 'Attach external sensors to the status ribbon, dashboard tiles, or printer telemetry.')}</small>
+          </div>
+        </div>
+        ${showWiredList && cfgSensors.length ? `
+          <div class="db-sc-wired">
+            ${cfgSensors.map((s) => {
+              const lv = liveSensorsById.get(s.id);
+              const pl = String(s.placement || 'tile').toLowerCase();
+              return `
+                <div class="db-sc-row">
+                  <div class="db-sc-row-info">
+                    <strong>${esc(s.label)} <span class="db-sc-badge">${esc(sensorPlaceLabel(pl))}</span>${s.bind ? `<span class="db-sc-badge">${esc(sensorBindLabel(s.bind))}</span>` : ''}</strong>
+                    <small>${esc(s.entity_id)}${lv?.display ? ` · ${esc(lv.display)}` : ''}</small>
+                  </div>
+                  <button type="button" class="db-pill-btn" data-sc-cycle-place="${esc(s.id)}" title="Switch Ribbon / Tile / Both" ${sensorsSaving ? 'disabled' : ''}>${esc(sensorPlaceLabel(pl))}</button>
+                  <button type="button" class="db-pill-btn danger" data-sc-remove="${esc(s.id)}" ${sensorsSaving ? 'disabled' : ''}>✕</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : ''}
+        <div class="db-sc-cats">
+          ${[['all', 'All'], ['climate', 'Temp & RH'], ['air_power', 'Air & Power'], ['binary', 'Binary']].map(([ck, cl]) => `
+            <button type="button" class="pg-chip ${haSensorCategory === ck ? 'on' : ''}" data-sc-cat="${ck}">${cl}</button>
+          `).join('')}
+        </div>
+        <input type="search" class="db-sc-search" data-sc-search="1" placeholder="Search Home Assistant sensors…" value="${esc(haSensorQuery)}" />
+        <div class="db-sc-pick-list" data-sc-pick-list="1">${renderHaPickerListHtml()}</div>
+      </div>
+    `;
+
     // Close any open AMS editor immediately if a print starts while it is open
     if (active && amsEditState) {
       amsEditState = null;
@@ -1984,47 +2102,146 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               ` : ''}
             </section>
 
-            <!-- Tier 2: Rarely-Changed Print Presets (Video & Auto Power-Off) + Mains Power -->
+            <!-- Tier 1/2: Universal External Sensors Card (options_grid tiles for tile/both placements) -->
+            ${(() => {
+              const showCard = tileSensors.length > 0 || openSensorOpt === '__add__';
+              if (!showCard) return '';
+              const renderSensorConfigPanel = (cfg, live) => {
+                const curPlace = String(cfg.placement || 'tile').toLowerCase();
+                const curBind = cfg.bind || null;
+                const valTxt = live?.display || '—';
+                const updTxt = live?.updated_at ? ` · ${fmtRelTime(live.updated_at)}` : '';
+                return `
+                  <div class="og-panel-card">
+                    <div class="og-panel-head">
+                      <div>
+                        <strong>${esc(cfg.label)} · <span data-db-live="sc-panel-val-${esc(cfg.id)}">${esc(valTxt)}</span></strong>
+                        <small>${esc(cfg.entity_id)} · ${esc(live?.provider_label || 'Home Assistant')}${esc(updTxt)}</small>
+                      </div>
+                    </div>
+                    <div class="db-sc-field">
+                      <span class="db-sc-field-lbl">Label</span>
+                      <div class="db-sc-label-row">
+                        <input type="text" class="db-sc-search" maxlength="40" value="${esc(cfg.label)}" data-sc-label-in="${esc(cfg.id)}" />
+                        <button type="button" class="db-pill-btn go" data-sc-label-save="${esc(cfg.id)}" ${sensorsSaving ? 'disabled' : ''}>Save</button>
+                      </div>
+                    </div>
+                    <div class="db-sc-field">
+                      <span class="db-sc-field-lbl">Show in</span>
+                      <div class="db-seg-group og-seg">
+                        ${[['ribbon', 'Ribbon'], ['tile', 'Tile'], ['both', 'Both']].map(([pk, pl]) => `
+                          <button type="button" class="db-seg ${curPlace === pk ? 'active' : ''}" data-sc-place="${esc(cfg.id)}:${pk}" ${sensorsSaving ? 'disabled' : ''}>${pl}</button>
+                        `).join('')}
+                      </div>
+                    </div>
+                    <div class="db-sc-field">
+                      <span class="db-sc-field-lbl">Augment Printer Telemetry</span>
+                      <div class="pg-chips">
+                        <button type="button" class="pg-chip ${!curBind ? 'on' : ''}" data-sc-bind="${esc(cfg.id)}:none" ${sensorsSaving ? 'disabled' : ''}>Standalone</button>
+                        ${haBindingsMeta.map((b) => `
+                          <button type="button" class="pg-chip ${curBind === b.id ? 'on' : ''}" data-sc-bind="${esc(cfg.id)}:${esc(b.id)}" ${sensorsSaving ? 'disabled' : ''}>${esc(b.label)}</button>
+                        `).join('')}
+                      </div>
+                    </div>
+                    <div class="db-sc-foot">
+                      <span class="db-muted" style="font-size:11.5px">${esc(sensorPlaceLabel(curPlace))}${curBind ? ` · Augments ${esc(sensorBindLabel(curBind))}` : ''}</span>
+                      <button type="button" class="db-pill-btn danger" data-sc-remove="${esc(cfg.id)}" ${sensorsSaving ? 'disabled' : ''}>Remove</button>
+                    </div>
+                  </div>
+                `;
+              };
+              const sensorTileItems = tileSensors.map(({ cfg, live }) => ({
+                key: cfg.id,
+                title: cfg.label,
+                summary: live?.display || '—',
+                liveKey: `sc-val-${cfg.id}`,
+                accentClass: live?.alert ? 'sensor-alert' : '',
+                renderPanel: () => renderSensorConfigPanel(cfg, live),
+              }));
+              return `
+                <section class="db-card">
+                  <div class="db-card-head">
+                    <span class="db-sec-title">Sensors</span>
+                    <button type="button" class="db-link-btn" data-sc-card-add="1">${openSensorOpt === '__add__' ? 'Done' : '+ Add'}</button>
+                  </div>
+                  ${sensorTileItems.length ? renderOptionsGridHtml({
+                    gridId: 'sensors',
+                    cols: sensorTileItems.length === 1 ? 1 : 2,
+                    openKey: openSensorOpt === '__add__' ? null : openSensorOpt,
+                    animateKey: animateSensorOpt === '__add__' ? null : animateSensorOpt,
+                    items: sensorTileItems,
+                  }) : ''}
+                  ${openSensorOpt === '__add__' ? renderHaPickerCardHtml({
+                    title: 'Add Home Assistant Sensor',
+                    subtitle: 'Tap any sensor or binary sensor to add it — tap its tile anytime to customize label, placement, or binding.',
+                    showWiredList: false,
+                    marginTop: sensorTileItems.length ? '8px' : '0',
+                  }) : ''}
+                </section>
+              `;
+            })()}
+
+            <!-- Tier 2: Rarely-Changed Print Presets (Video, Auto Power-Off & Sensors) + Mains Power -->
             <section class="db-card">
               <div class="db-card-head">
                 <span class="db-sec-title">Print Presets &amp; Power</span>
                 <span class="db-sec-hint">Saved per printer</span>
               </div>
 
-              ${renderOptionsGridHtml({
-                gridId: 'presets',
-                cols: 2,
-                openKey: openDashOpt,
-                animateKey: animateDashOpt,
-                items: [
-                  {
-                    key: 'video',
-                    title: 'Video',
-                    summary: videoSummaryLabel({ mode: vid.mode, hostCap: true }),
-                    renderPanel: () => renderVideoOptionPanel({
-                      mode: vid.mode || 'off',
-                      hostCap: true,
-                      includeTimelapse: false,
-                      ffmpegAvailable: vid.ffmpeg_available !== false,
-                      recording: Boolean(vid.recording),
-                      rendering: Boolean(vid.rendering),
-                      frameCount: Number(vid.frame_count || 0),
-                    }),
-                  },
-                  {
-                    key: 'auto_power',
-                    title: 'Auto Off',
-                    summary: autoPowerSummaryLabel(ap),
-                    accentClass: ap.enabled ? 'auto-on' : '',
-                    renderPanel: () => renderAutoPowerOptionPanel({
-                      ap,
-                      printerName: pr.name,
-                      showRules: true,
-                      rulesExpanded: autoPowerExpanded,
-                    }),
-                  },
-                ],
-              })}
+              ${(() => {
+                const scSummaryTxt = cfgSensors.length
+                  ? cfgSensors.map((s) => {
+                      const lv = liveSensorsById.get(s.id);
+                      return lv && lv.display && lv.display !== '—' ? `${s.label} ${lv.display}` : s.label;
+                    }).join(' · ')
+                  : 'Add Home Assistant sensors';
+                return renderOptionsGridHtml({
+                  gridId: 'presets',
+                  cols: 2,
+                  openKey: openDashOpt,
+                  animateKey: animateDashOpt,
+                  items: [
+                    {
+                      key: 'video',
+                      title: 'Video',
+                      summary: videoSummaryLabel({ mode: vid.mode, hostCap: true }),
+                      renderPanel: () => renderVideoOptionPanel({
+                        mode: vid.mode || 'off',
+                        hostCap: true,
+                        includeTimelapse: false,
+                        ffmpegAvailable: vid.ffmpeg_available !== false,
+                        recording: Boolean(vid.recording),
+                        rendering: Boolean(vid.rendering),
+                        frameCount: Number(vid.frame_count || 0),
+                      }),
+                    },
+                    {
+                      key: 'auto_power',
+                      title: 'Auto Off',
+                      summary: autoPowerSummaryLabel(ap),
+                      accentClass: ap.enabled ? 'auto-on' : '',
+                      renderPanel: () => renderAutoPowerOptionPanel({
+                        ap,
+                        printerName: pr.name,
+                        showRules: true,
+                        rulesExpanded: autoPowerExpanded,
+                      }),
+                    },
+                    {
+                      key: 'sensors',
+                      title: 'Sensors',
+                      summary: scSummaryTxt,
+                      liveKey: 'sc-summary',
+                      fullWidth: true,
+                      renderPanel: () => renderHaPickerCardHtml({
+                        title: 'Home Assistant Sensors',
+                        subtitle: 'Attach external sensors to the status ribbon, dashboard tiles, or printer telemetry.',
+                        showWiredList: true,
+                      }),
+                    },
+                  ],
+                });
+              })()}
 
               ${ap.armed ? `
                 <div class="db-armed-banner">
@@ -2046,83 +2263,6 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                   </button>
                 </div>
               ` : ''}
-
-              ${(() => {
-                const cfgSensors = Array.isArray(pr.sidecar_sensors) ? pr.sidecar_sensors : [];
-                const liveSensors = Array.isArray(st?.sidecar_sensors) ? st.sidecar_sensors : [];
-                const liveById = new Map(liveSensors.map((s) => [s.id, s]));
-                const roleLabel = (r) => ({ chamber_temp: 'Chamber Temp', chamber_humidity: 'Chamber RH', custom: 'Custom' }[r] || r);
-                const summaryTxt = cfgSensors.length
-                  ? cfgSensors.map((s) => {
-                      const lv = liveById.get(s.id);
-                      return lv && lv.display && lv.display !== '—' ? `${s.label} ${lv.display}` : s.label;
-                    }).join(' · ')
-                  : 'Augment with Home Assistant sensors';
-                const wiredEntities = new Set(cfgSensors.map((s) => String(s.entity_id || '').toLowerCase()));
-                const renderHaPickerRows = (qStr) => {
-                  if (haSensorsLoading) return '<div class="db-muted" style="font-size:12px;padding:8px 0">Loading Home Assistant sensors…</div>';
-                  if (!haSensorsConfigured) return '<div class="db-muted" style="font-size:12px;padding:6px 0">Configure BAM_HA_URL &amp; BAM_HA_TOKEN (or ~/.bambuild/ha-creds.json) to link Home Assistant sensors.</div>';
-                  const list = Array.isArray(haSensorsList) ? haSensorsList : [];
-                  const ql = String(qStr || '').trim().toLowerCase();
-                  const filtered = list.filter((e) => !ql || e.entity_id.includes(ql) || (e.name || '').toLowerCase().includes(ql) || (e.device_class || '').toLowerCase().includes(ql));
-                  if (!filtered.length) return '<div class="db-muted" style="font-size:12px;padding:8px 0">No matching sensors</div>';
-                  return filtered.slice(0, 30).map((e) => {
-                    const linked = wiredEntities.has(e.entity_id);
-                    const valTxt = e.state && !['unknown', 'unavailable'].includes(e.state.toLowerCase())
-                      ? `${e.state}${e.unit ? ` ${e.unit}` : ''}`
-                      : '—';
-                    return `
-                      <div class="db-sc-pick-row">
-                        <div class="db-sc-pick-info">
-                          <strong>${esc(e.name || e.entity_id)}</strong>
-                          <small>${esc(e.entity_id)} · ${esc(valTxt)}</small>
-                        </div>
-                        <button type="button" class="db-pill-btn ${linked ? '' : 'go'}" data-sc-add="${esc(e.entity_id)}" ${linked || sensorsSaving ? 'disabled' : ''}>
-                          ${linked ? 'Linked' : '+ Add'}
-                        </button>
-                      </div>
-                    `;
-                  }).join('');
-                };
-                return `
-                  <div class="db-auto-row db-divider-top">
-                    <div class="db-auto-info">
-                      <div class="db-auto-title">Sidecar Sensors</div>
-                      <div class="db-auto-sub">${esc(summaryTxt)}</div>
-                    </div>
-                    <button type="button" class="db-pill-btn" data-sc-toggle="1">${sensorsOpen ? 'Done' : (cfgSensors.length ? 'Manage' : '+ Add')}</button>
-                  </div>
-                  ${sensorsOpen ? `
-                    <div class="db-sc-panel">
-                      ${cfgSensors.length ? `
-                        <div class="db-sc-wired">
-                          ${cfgSensors.map((s) => {
-                            const lv = liveById.get(s.id);
-                            return `
-                              <div class="db-sc-row">
-                                <div class="db-sc-row-info">
-                                  <strong>${esc(s.label)} <span class="db-sc-role">${esc(roleLabel(s.role))}</span></strong>
-                                  <small>${esc(s.entity_id)}${lv && lv.display ? ` · ${esc(lv.display)}` : ''}</small>
-                                </div>
-                                <button type="button" class="db-pill-btn danger" data-sc-remove="${esc(s.id)}" ${sensorsSaving ? 'disabled' : ''}>Remove</button>
-                              </div>
-                            `;
-                          }).join('')}
-                        </div>
-                      ` : ''}
-                      <div class="db-sc-add-box">
-                        <div class="db-sc-roles">
-                          ${[['chamber_temp', 'Chamber Temp'], ['chamber_humidity', 'Chamber RH'], ['custom', 'Custom']].map(([rk, rl]) => `
-                            <button type="button" class="pg-chip ${haSensorRole === rk ? 'on' : ''}" data-sc-role="${rk}">${rl}</button>
-                          `).join('')}
-                        </div>
-                        <input type="search" id="db-sc-search" class="db-sc-search" placeholder="Search Home Assistant sensors…" value="${esc(haSensorQuery)}" />
-                        <div class="db-sc-pick-list" id="db-sc-pick-list">${renderHaPickerRows(haSensorQuery)}</div>
-                      </div>
-                    </div>
-                  ` : ''}
-                `;
-              })()}
             </section>
 
             <!-- Recent Recordings Thumbnail Strip + History Link -->
@@ -2647,6 +2787,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       onSetOpenKey: (nextKey, { animated } = {}) => {
         openDashOpt = nextKey;
         animateDashOpt = animated ? nextKey : null;
+        if (nextKey === 'sensors') ensureHaSensorsLoaded();
         render();
       },
       onVideoMode: (mode) => updateVideoMode(mode),
@@ -2666,6 +2807,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     });
 
     bindOptionsGridEvents(el, {
+      gridId: 'sensors',
+      openKey: openSensorOpt === '__add__' ? null : openSensorOpt,
+      onSetOpenKey: (nextKey, { animated } = {}) => {
+        openSensorOpt = nextKey;
+        animateSensorOpt = animated ? nextKey : null;
+        render();
+      },
+    });
+
+    bindOptionsGridEvents(el, {
       gridId: 'temps',
       openKey: openTempOpt,
       onSetOpenKey: (nextKey, { animated } = {}) => {
@@ -2675,15 +2826,76 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       },
     });
 
-    el.querySelector('[data-sc-toggle]')?.addEventListener('click', () => {
-      sensorsOpen = !sensorsOpen;
-      if (sensorsOpen) ensureHaSensorsLoaded();
+    el.querySelector('[data-sc-card-add]')?.addEventListener('click', () => {
+      openSensorOpt = openSensorOpt === '__add__' ? null : '__add__';
+      animateSensorOpt = openSensorOpt;
+      if (openSensorOpt === '__add__') ensureHaSensorsLoaded();
       render();
     });
-    el.querySelectorAll('[data-sc-role]').forEach((btn) => {
+    el.querySelectorAll('[data-sc-retry]').forEach((btn) => {
+      btn.addEventListener('click', () => ensureHaSensorsLoaded({ force: true }));
+    });
+    el.querySelectorAll('[data-sc-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        haSensorRole = btn.dataset.scRole || 'chamber_temp';
+        haSensorCategory = btn.dataset.scCat || 'all';
         render();
+      });
+    });
+    el.querySelectorAll('[data-sc-place]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [sid, nextPlace] = String(btn.dataset.scPlace || '').split(':');
+        const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
+        const next = cur.map((s) => (s.id === sid ? { ...s, placement: nextPlace } : s));
+        const keepOpen = (nextPlace === 'tile' || nextPlace === 'both') ? sid : null;
+        saveSidecarSensors(next, `Moved to ${nextPlace}`, { openTileId: keepOpen });
+      });
+    });
+    el.querySelectorAll('[data-sc-cycle-place]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.dataset.scCyclePlace;
+        const order = ['tile', 'both', 'ribbon'];
+        const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
+        let nextPlace = 'tile';
+        const next = cur.map((s) => {
+          if (s.id !== sid) return s;
+          const idx = order.indexOf(String(s.placement || 'tile').toLowerCase());
+          nextPlace = order[(idx + 1) % order.length];
+          return { ...s, placement: nextPlace };
+        });
+        saveSidecarSensors(next, `Show in: ${nextPlace}`);
+      });
+    });
+    el.querySelectorAll('[data-sc-bind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [sid, rawBind] = String(btn.dataset.scBind || '').split(':');
+        const nextBind = rawBind && rawBind !== 'none' ? rawBind : null;
+        const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
+        const next = cur.map((s) => {
+          if (s.id === sid) return { ...s, bind: nextBind };
+          if (nextBind && s.bind === nextBind) return { ...s, bind: null };
+          return s;
+        });
+        const lbl = nextBind ? (haBindingsMeta.find((b) => b.id === nextBind)?.label || nextBind) : 'Standalone';
+        saveSidecarSensors(next, `Binding: ${lbl}`);
+      });
+    });
+    const commitScLabel = (sid) => {
+      const inp = el.querySelector(`[data-sc-label-in="${CSS.escape(sid)}"]`);
+      const nextLbl = String(inp?.value || '').trim().slice(0, 40);
+      if (!nextLbl) return;
+      const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
+      const next = cur.map((s) => (s.id === sid ? { ...s, label: nextLbl } : s));
+      saveSidecarSensors(next, `Renamed to ${nextLbl}`);
+    };
+    el.querySelectorAll('[data-sc-label-save]').forEach((btn) => {
+      btn.addEventListener('click', () => commitScLabel(btn.dataset.scLabelSave));
+    });
+    el.querySelectorAll('[data-sc-label-in]').forEach((inp) => {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitScLabel(inp.dataset.scLabelIn);
+        }
       });
     });
     el.querySelectorAll('[data-sc-remove]').forEach((btn) => {
@@ -2691,65 +2903,43 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         const rid = btn.dataset.scRemove;
         const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? dash.printer.sidecar_sensors : [];
         const next = cur.filter((s) => s.id !== rid);
-        saveSidecarSensors(next, 'Removed sidecar sensor');
+        saveSidecarSensors(next, 'Removed sensor', { openTileId: openSensorOpt === rid ? null : undefined });
       });
     });
     const bindScAddButtons = (scopeEl) => {
       scopeEl.querySelectorAll('[data-sc-add]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const eid = btn.dataset.scAdd;
-          const meta = (Array.isArray(haSensorsList) ? haSensorsList : []).find((e) => e.entity_id === eid);
+          const meta = (Array.isArray(haSensorsList) ? haSensorsList : []).find((e) => e.entity_id === eid) || { entity_id: eid };
           const cur = Array.isArray(dash?.printer?.sidecar_sensors) ? [...dash.printer.sidecar_sensors] : [];
-          // Replace existing chamber_temp / chamber_humidity slot cleanly so there is only 1 per role
-          const filtered = (haSensorRole === 'chamber_temp' || haSensorRole === 'chamber_humidity')
-            ? cur.filter((s) => s.role !== haSensorRole)
-            : cur;
-          const defaultLbl = haSensorRole === 'chamber_temp'
-            ? 'Chamber'
-            : (haSensorRole === 'chamber_humidity' ? 'Chamber RH' : (meta?.name || eid));
-          filtered.push({
-            role: haSensorRole,
-            label: defaultLbl,
-            source: 'ha',
+          const hasNativeChamber = Boolean(dash?.printer?.capabilities?.chamber_sensor);
+          const sugg = suggestSensorDefaults(meta, {
+            hasNativeChamber,
+            existingBindings: cur.map((s) => s.bind).filter(Boolean),
+          });
+          cur.push({
+            provider: 'ha',
             entity_id: eid,
+            label: sugg.label,
+            placement: sugg.placement,
+            bind: sugg.bind,
             ...(meta?.unit ? { unit: meta.unit } : {}),
           });
-          saveSidecarSensors(filtered, `Linked ${defaultLbl}`);
+          saveSidecarSensors(cur, `Added ${sugg.label}`, { openTileId: openSensorOpt === '__add__' ? null : undefined });
         });
       });
     };
     bindScAddButtons(el);
-    const scSearch = el.querySelector('#db-sc-search');
-    if (scSearch) {
+    el.querySelectorAll('[data-sc-search]').forEach((scSearch) => {
       scSearch.addEventListener('input', () => {
         haSensorQuery = scSearch.value;
-        const listEl = el.querySelector('#db-sc-pick-list');
+        const panel = scSearch.closest('.og-panel-card') || el;
+        const listEl = panel.querySelector('[data-sc-pick-list]');
         if (!listEl || !Array.isArray(haSensorsList)) return;
-        const wired = new Set((dash?.printer?.sidecar_sensors || []).map((s) => String(s.entity_id || '').toLowerCase()));
-        const ql = String(haSensorQuery || '').trim().toLowerCase();
-        const filtered = haSensorsList.filter((e) => !ql || e.entity_id.includes(ql) || (e.name || '').toLowerCase().includes(ql) || (e.device_class || '').toLowerCase().includes(ql));
-        listEl.innerHTML = !filtered.length
-          ? '<div class="db-muted" style="font-size:12px;padding:8px 0">No matching sensors</div>'
-          : filtered.slice(0, 30).map((e) => {
-              const linked = wired.has(e.entity_id);
-              const valTxt = e.state && !['unknown', 'unavailable'].includes(e.state.toLowerCase())
-                ? `${e.state}${e.unit ? ` ${e.unit}` : ''}`
-                : '—';
-              return `
-                <div class="db-sc-pick-row">
-                  <div class="db-sc-pick-info">
-                    <strong>${esc(e.name || e.entity_id)}</strong>
-                    <small>${esc(e.entity_id)} · ${esc(valTxt)}</small>
-                  </div>
-                  <button type="button" class="db-pill-btn ${linked ? '' : 'go'}" data-sc-add="${esc(e.entity_id)}" ${linked || sensorsSaving ? 'disabled' : ''}>
-                    ${linked ? 'Linked' : '+ Add'}
-                  </button>
-                </div>
-              `;
-            }).join('');
+        listEl.innerHTML = renderHaPickerListHtml(haSensorQuery);
         bindScAddButtons(listEl);
       });
-    }
+    });
 
     el.querySelectorAll('[data-clip-id]').forEach((btn) => {
       btn.addEventListener('click', () => {

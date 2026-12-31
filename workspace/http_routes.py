@@ -972,7 +972,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/ha/sensors":
             q_str = (qs.get("q", [""])[0] or "").strip()
-            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str))
+            dom_raw = (qs.get("domains", [""])[0] or "").strip()
+            doms = tuple(d.strip() for d in dom_raw.split(",") if d.strip()) if dom_raw else None
+            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str, domains=doms or sidecar_sensors.DEFAULT_HA_DOMAINS))
             return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())
