@@ -4,6 +4,44 @@
 
 export const AMS_SLOT_LABEL_RE = /^(?:[A-D]\d+|R\d+|HT\d+|EXT)\b/i;
 
+export const BUSY_STATES = Object.freeze(['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED', 'SLICING']);
+
+export function isPrinterBusyState(st, { requireConnected = false } = {}) {
+  if (!st) return false;
+  if (requireConnected && !st.connected) return false;
+  const ps = String(st.state || '').toUpperCase();
+  return Boolean(st.busy || BUSY_STATES.includes(ps));
+}
+
+export function printerStatusMeta(st, {
+  includeProgress = true,
+  allowNullWhenUnknown = false,
+  offLabel = 'Off',
+  showStageForRunning = false,
+  showAmsScanning = false,
+} = {}) {
+  if (!st || (allowNullWhenUnknown && st.connected == null)) {
+    return allowNullWhenUnknown ? null : { cls: 'idle', label: 'Loading…' };
+  }
+  if (st.status_pending || String(st.state || '').toUpperCase() === 'CHECKING') {
+    return { cls: 'off', label: 'Checking…' };
+  }
+  if (!st.connected) return { cls: 'off', label: st.plug_state === 'OFF' ? offLabel : 'Offline' };
+  const ps = String(st.state || '').toUpperCase();
+  if (ps === 'RUNNING') {
+    if (showStageForRunning) return { cls: 'printing', label: st.stage_label || 'Printing' };
+    const pct = includeProgress && st.progress != null ? ` ${Math.round(st.progress)}%` : '';
+    return { cls: 'printing', label: `Printing${pct}` };
+  }
+  if (ps === 'PREPARE' || ps === 'SLICING') return { cls: 'printing', label: st.stage_label || 'Preparing' };
+  if (ps === 'PAUSE' || ps === 'PAUSED') return { cls: 'paused', label: showStageForRunning ? (st.stage_label || 'Paused') : 'Paused' };
+  if (ps === 'FAILED') return { cls: 'error', label: 'Failed' };
+  if (ps === 'FINISH') return { cls: 'done', label: 'Finished' };
+  if (st.drying) return { cls: 'drying', label: 'AMS Drying' };
+  if (showAmsScanning && st.ams_scanning) return { cls: 'paused', label: 'Checking AMS…' };
+  return { cls: 'idle', label: 'Ready' };
+}
+
 const PRINTER_MODEL_ASSETS = {
   A1_MINI: '/assets/printer-a1-mini.svg',
   A1MINI: '/assets/printer-a1-mini.svg',
@@ -277,7 +315,8 @@ export function formatTempRibbonParts(temps = {}, sidecarSensors = [], { connect
         const winner = scList.find((s) => s && s.available && s.bind === 'chamber_temp' && s.value != null && Number.isFinite(Number(s.value)));
         const pl = String(winner?.placement || 'tile').toLowerCase();
         if (pl === 'ribbon' || pl === 'both') {
-          parts.push(fmt(winner?.label || 'Chamber', temps.chamber, temps.chamber_target));
+          const item = fmt(winner?.label || 'Chamber', temps.chamber, temps.chamber_target);
+          parts.push({ ...item, heating: Boolean(item.heating || winner?.alert) });
           chamberShownInRibbon = true;
         }
       } else {
@@ -291,6 +330,10 @@ export function formatTempRibbonParts(temps = {}, sidecarSensors = [], { connect
     const pl = String(sc.placement || 'tile').toLowerCase();
     if (pl !== 'ribbon' && pl !== 'both') continue;
     if (chamberShownInRibbon && sc.bind === 'chamber_temp') continue;
+    if (sc.bind === 'chamber_temp' && sc.value != null && Number.isFinite(Number(sc.value))) {
+      parts.push({ ...fmt(sc.label || 'Chamber', sc.value, 0), heating: Boolean(sc.alert) });
+      continue;
+    }
     parts.push({ label: sc.label || 'Sensor', value: sc.display, heating: Boolean(sc.alert) });
   }
   return parts;

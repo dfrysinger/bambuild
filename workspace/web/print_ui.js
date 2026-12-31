@@ -25,7 +25,9 @@ import {
 import {
   bedPreheatPresets,
   groupAmsTraysByUnit,
+  isPrinterBusyState,
   printerAssetForModel,
+  printerStatusMeta,
   shouldGroupAmsTrays,
 } from './shared/printer_ui_helpers.js';
 
@@ -332,10 +334,7 @@ export function createPrintUI(ctx) {
   function isPrinterActivelyPrinting() {
     const st = livePrinterStatus || printCtx?.status || null;
     if (st && st.connected) {
-      const ps = String(st.state || '').toUpperCase();
-      if (st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED'].includes(ps)) return true;
-      // Live printer confirms it is idle/finished -> don't show stale "Printing"
-      return false;
+      return isPrinterBusyState(st, { requireConnected: true });
     }
     return Boolean(activeJob && activeJob.state === 'printing');
   }
@@ -366,7 +365,11 @@ export function createPrintUI(ctx) {
   }
 
   function resolvePrinterId() {
-    return getState()?.selected_printer_id || printCtx?.printer?.id || null;
+    return getState()?.selected_printer_id
+      || printCtx?.printer?.id
+      || printCtx?.printers?.[0]?.id
+      || printersOverview?.[0]?.id
+      || null;
   }
 
   async function pollBackgroundPrinterStatus() {
@@ -1021,7 +1024,7 @@ export function createPrintUI(ctx) {
     const showBootBar = isBooting || isBootCompleting;
     const isOffline = !isCheckingStatus && !st.connected && !isBooting;
     const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
-    const isBusy = Boolean(st.connected && (st.busy || st.drying));
+    const isBusy = isPrinterBusyState(st, { requireConnected: true }) || Boolean(st.connected && st.drying);
     const isAmsBusy = Boolean(st.connected && !isBusy && (st.ams_scanning ?? (Number(st.ams_status_main || 0) !== 0)));
     const amsOffline = Boolean(st.connected && !st.ams_online && !isAmsBusy);
     const bedInfo = (printCtx.bed_types || []).find((b) => b.key === printCtx.bed_type) || {
@@ -1746,8 +1749,8 @@ export function createPrintUI(ctx) {
         renderDrawer();
         refreshPrintersOverview();
       } else {
-        const pid = resolvePrinterId() || 'p1s-default';
-        onOpenDashboard?.(pid);
+        const pid = resolvePrinterId();
+        if (pid) onOpenDashboard?.(pid);
       }
     };
     el.querySelector('#pd-plate-card').onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
@@ -1956,7 +1959,7 @@ export function createPrintUI(ctx) {
     el._renderedView = 'ams_list';
     el._renderedHtml = null;
     const st = printCtx?.status || {};
-    const amsLocked = Boolean(st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED'].includes(String(st.state || '').toUpperCase()));
+    const amsLocked = isPrinterBusyState(st);
     const trays = st.trays || [];
     el.innerHTML = renderAmsTrayListHtml(trays, { backLabel: '‹ AMS Spools', showSync: true, readOnly: amsLocked });
     bindAmsTrayListEvents(el, {
@@ -1981,7 +1984,13 @@ export function createPrintUI(ctx) {
   function renderAmsEditView(el) {
     el._renderedView = 'ams_edit';
     el._renderedHtml = null;
-    if (!editState) { subView = 'ams_list'; renderDrawer(); return; }
+    const st = printCtx?.status || {};
+    if (!editState || isPrinterBusyState(st)) {
+      editState = null;
+      subView = 'ams_list';
+      renderAmsListView(el);
+      return;
+    }
     el.innerHTML = renderAmsSlotEditorHtml(editState, profilesCache, {
       showClose: true,
       loading: profilesLoading,
@@ -2006,19 +2015,7 @@ export function createPrintUI(ctx) {
   // ==================== MULTI-PRINTER SELECTOR & DIRECTORY ====================
 
   function printerRowStatusMeta(p) {
-    if (!p || p.connected == null) return null;
-    if (p.status_pending || String(p.state || '').toUpperCase() === 'CHECKING') {
-      return { cls: 'off', label: 'Checking…' };
-    }
-    if (!p.connected) return { cls: 'off', label: p.plug_state === 'OFF' ? 'Off' : 'Offline' };
-    const ps = String(p.state || '').toUpperCase();
-    if (ps === 'RUNNING') return { cls: 'printing', label: `Printing${p.progress != null ? ` ${Math.round(p.progress)}%` : ''}` };
-    if (ps === 'PREPARE' || ps === 'SLICING') return { cls: 'printing', label: p.stage_label || 'Preparing' };
-    if (ps === 'PAUSE' || ps === 'PAUSED') return { cls: 'paused', label: 'Paused' };
-    if (ps === 'FAILED') return { cls: 'error', label: 'Failed' };
-    if (ps === 'FINISH') return { cls: 'done', label: 'Finished' };
-    if (p.drying) return { cls: 'drying', label: 'AMS Drying' };
-    return { cls: 'idle', label: 'Ready' };
+    return printerStatusMeta(p, { allowNullWhenUnknown: true });
   }
 
   function formatModelSpecLine(m) {
@@ -2039,9 +2036,7 @@ export function createPrintUI(ctx) {
 
   function isPrinterIdleForRemove(p) {
     if (!p) return false;
-    if (p.busy) return false;
-    const ps = String(p.state || '').toUpperCase();
-    return !['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED', 'SLICING'].includes(ps);
+    return !isPrinterBusyState(p);
   }
 
   function renderPrintersView(el) {
@@ -2557,13 +2552,41 @@ export function createPrintUI(ctx) {
 
   // ==================== SSE EVENT HANDLERS & INIT ====================
 
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('bambuild:printer-config-changed', (ev) => {
+      const pid = ev?.detail?.printerId || null;
+      if (!pid) {
+        ctxCacheByPlate.clear();
+        hydratedVideoForPrinterId = null;
+        return;
+      }
+      for (const [k, cached] of ctxCacheByPlate.entries()) {
+        if (cached?.printer?.id === pid || k.endsWith(`::${pid}`)) {
+          ctxCacheByPlate.delete(k);
+        }
+      }
+      if (hydratedVideoForPrinterId === pid) {
+        hydratedVideoForPrinterId = null;
+      }
+      if (printCtx?.printer?.id === pid) {
+        if (ev.detail.video) printCtx.video = ev.detail.video;
+        if (ev.detail.auto_power) printCtx.auto_power = ev.detail.auto_power;
+        hydratePrinterAutomationOpts(printCtx);
+        if (drawerOpen) renderDrawer();
+      }
+    });
+  }
+
   $('btn-top-print')?.addEventListener('click', () => {
     const j = activeJob;
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     if (isPrinterActivelyPrinting() && onOpenDashboard) {
-      if (drawerOpen) closeDrawer();
-      onOpenDashboard(resolvePrinterId() || 'p1s-default');
-      return;
+      const pid = resolvePrinterId();
+      if (pid) {
+        if (drawerOpen) closeDrawer();
+        onOpenDashboard(pid);
+        return;
+      }
     }
     if (!isPipelineActive && (plateLoadingFlag || isPlateLoading?.())) return;
     if (drawerOpen) closeDrawer();
@@ -2776,9 +2799,9 @@ export function createPrintUI(ctx) {
         progMgr.complete(pKey, () => {
           progMgr.clear(pKey);
           if (drawerOpen) {
-            const targetPrId = job.printer_id || resolvePrinterId() || 'p1s-default';
+            const targetPrId = job.printer_id || resolvePrinterId();
             closeDrawer();
-            onOpenDashboard?.(targetPrId);
+            if (targetPrId) onOpenDashboard?.(targetPrId);
           }
         });
         toast(`Started print on ${job.printer_name || 'printer'}`, 3000);

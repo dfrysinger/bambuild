@@ -55,6 +55,7 @@ from bambu_core.printer_specs import (  # noqa: F401
     plate_family_for_model,
     printer_cameras,
     printer_capabilities_for_model,
+    printer_is_enclosed,
     process_preset_tag_for_model,
     redact_credentials,
     resolve_exclude_mm,
@@ -277,12 +278,19 @@ def load_printers(config_path=None):
     for idx, item in enumerate(raw_list, 1):
         item_dict = item or {}
         base = default_printer_config()
-        if item_dict.get("id") not in (None, "p1s-default") and "video_mode_file" not in item_dict:
+        is_default_entry = item_dict.get("id") in (None, "p1s-default")
+        is_direct_lan = bool(item_dict.get("ip") or item_dict.get("lan_ip"))
+        is_cloud_entry = str(item_dict.get("source") or "").strip().lower() == "cloud"
+        has_legacy_gateway_hint = bool(item_dict.get("gateway_url") or item_dict.get("printer_num") is not None)
+        if not is_default_entry and "video_mode_file" not in item_dict:
             base["video_mode_file"] = None
-        if (item_dict.get("ip") or item_dict.get("lan_ip")) and not item_dict.get("gateway_url"):
+        if (is_direct_lan or is_cloud_entry or (not is_default_entry and not has_legacy_gateway_hint)) and not item_dict.get("gateway_url"):
             base["gateway_url"] = ""
             base["bsgui_url"] = ""
             base["smart_plug_id"] = None
+        norm_model = normalize_printer_model(item_dict.get("model") or base["model"]) or "P1S"
+        if not is_default_entry and "asset" not in item_dict:
+            base["asset"] = "printer-%s.svg" % norm_model.lower().replace("_", "-")
         model_caps = printer_capabilities_for_model(item_dict.get("model") or base["model"])
         base["bed_mm"] = list(model_caps["bed_mm"])
         base["max_z_mm"] = float(model_caps["max_z_mm"])
@@ -1057,6 +1065,8 @@ class PrinterManager:
         """Return a sanitized UI-facing printer dict (NEVER includes access_code or camera credentials)."""
         caps = dict(p.get("capabilities") or {})
         caps["host_video_capture"] = bool(p.get("video_mode_file"))
+        if "enclosed" not in caps:
+            caps["enclosed"] = printer_is_enclosed(p.get("model") or "P1S")
         source = str(p.get("source") or "manual").strip().lower()
         if source not in ("cloud", "manual"):
             source = "manual"
@@ -1064,6 +1074,7 @@ class PrinterManager:
             "id": p["id"],
             "name": p["name"],
             "model": p.get("model") or "P1S",
+            "enclosed": bool(caps["enclosed"]),
             "source": source,
             "removable": source != "cloud",
             "plate_family": plate_family_for_model(p.get("model")),

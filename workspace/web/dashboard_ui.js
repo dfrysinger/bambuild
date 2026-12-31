@@ -1,6 +1,6 @@
 // Full-Screen Live Printing Dashboard — interactive Camera + Live-Tracking 3D Sliced/Model View,
-// guarded controls, live temperatures, AMS status, built-in video recording & clips, and standalone
-// auto power-off (zero Home Assistant dependency).
+// guarded controls, live temperatures, AMS status, built-in video recording & clips, optional
+// sidecar sensors, and standalone auto power-off.
 
 import { AssemblyView } from './assembly_view.js';
 import { openSheet, closeSheet, chevronHtml } from './ui_motion.js';
@@ -28,8 +28,10 @@ import {
   formatTempRibbonParts,
   formatTempTileSummary,
   groupAmsTraysByUnit,
+  isPrinterBusyState,
   partitionSelectedBatchSlots,
   printerAssetForModel,
+  printerStatusMeta,
   selectDashboardTileSensors,
 } from './shared/printer_ui_helpers.js';
 
@@ -149,6 +151,7 @@ export function computeDashboardTopoKey({
     printerId || '',
     pr?.name || '',
     pr?.model || '',
+    (pr?.enclosed === false || pr?.capabilities?.enclosed === false) ? '0' : '1',
     multiPrinter ? '1' : '0',
     stateBucket,
     hasActivePrint ? '1' : '0',
@@ -203,7 +206,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let isOpen = false;
   let openSeq = 0;
   let ctrlSeq = 0;
-  let printerId = 'p1s-default';
+  let pollReqSeq = 0;
+  let lastAppliedPollSeq = 0;
+  let printerId = '';
   let dash = null;
   let pollTimer = null;
   let powerMonitorTimer = null;
@@ -254,9 +259,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   function scrim() { return $('printer-dashboard-scrim'); }
 
   function isPrintingState(st) {
-    if (!st || !st.connected) return false;
-    const ps = String(st.state || '').toUpperCase();
-    return Boolean(st.busy || ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED', 'SLICING'].includes(ps));
+    return isPrinterBusyState(st, { requireConnected: true });
   }
 
   function statusMeta(st) {
@@ -265,20 +268,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       if (st?.plug_state === 'ON' && !st?.connected) return { label: 'Booting printer…', cls: 'paused' };
       return { label: 'Powering on…', cls: 'paused' };
     }
-    if (!st) return { label: 'Loading…', cls: 'idle' };
-    if (!st.connected) {
-      if (st.plug_state === 'OFF') return { label: 'Powered Off', cls: 'off' };
-      return { label: 'Offline', cls: 'off' };
-    }
-    const ps = String(st.state || 'IDLE').toUpperCase();
-    if (ps === 'RUNNING') return { label: st.stage_label || 'Printing', cls: 'printing' };
-    if (ps === 'PREPARE' || ps === 'SLICING') return { label: st.stage_label || 'Preparing', cls: 'printing' };
-    if (ps === 'PAUSE' || ps === 'PAUSED') return { label: st.stage_label || 'Paused', cls: 'paused' };
-    if (ps === 'FAILED') return { label: 'Failed', cls: 'error' };
-    if (ps === 'FINISH') return { label: 'Finished', cls: 'done' };
-    if (st.drying) return { label: 'AMS Drying', cls: 'drying' };
-    if (st.ams_scanning) return { label: 'Checking AMS…', cls: 'paused' };
-    return { label: 'Ready', cls: 'idle' };
+    return printerStatusMeta(st, {
+      offLabel: 'Powered Off',
+      showStageForRunning: true,
+      showAmsScanning: true,
+    });
   }
 
   // ==================== 3D LIVE VIEWER MANAGEMENT ====================
@@ -747,10 +741,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
   async function refreshDashboard({ silent = false } = {}) {
     const reqPid = printerId;
+    if (!reqPid) return;
     const reqSeq = openSeq;
+    const myReqSeq = ++pollReqSeq;
     try {
       const data = await apiGet(`/api/printers/${encodeURIComponent(reqPid)}/dashboard`);
-      if (!isOpen || reqPid !== printerId || reqSeq !== openSeq) return;
+      if (!isOpen || reqPid !== printerId || reqSeq !== openSeq || myReqSeq < lastAppliedPollSeq) return;
+      lastAppliedPollSeq = myReqSeq;
       dash = data;
       settlePowerTransitionIfReady(data?.status);
       onStatusChange?.(data?.status);
@@ -762,7 +759,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         if (heroMode === '3d_sliced' && loaded3dHasSlice) sync3DToLiveProgress();
       }
     } catch (e) {
-      if (reqPid !== printerId || reqSeq !== openSeq) return;
+      if (reqPid !== printerId || reqSeq !== openSeq || myReqSeq < lastAppliedPollSeq) return;
       if (!silent) toast(`Dashboard error: ${e.message}`, 3000);
     }
   }
@@ -792,7 +789,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   }
 
   async function open(prId = null) {
-    const switchingPrinter = Boolean(prId && prId !== printerId);
+    const nextPid = prId || printerId || '';
+    if (!nextPid) {
+      onOpenPrintersList?.();
+      return;
+    }
+    const switchingPrinter = Boolean(nextPid !== printerId);
     if (switchingPrinter) {
       dash = null;
       activeCamId = 'liveview';
@@ -807,8 +809,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       ctrlSeq += 1;
       busyAction = null;
     }
-    if (prId) printerId = prId;
+    printerId = nextPid;
     openSeq += 1;
+    lastAppliedPollSeq = pollReqSeq;
     const thisSeq = openSeq;
     isOpen = true;
     confirmAction = null;
@@ -1017,6 +1020,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (label) toast(label, 2200);
       if (dash && res?.status) {
+        lastAppliedPollSeq = ++pollReqSeq;
         dash.status = res.status;
         settlePowerTransitionIfReady(res.status);
         onStatusChange?.(res.status);
@@ -1045,6 +1049,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/auto-power`, patch);
       if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (dash && r.auto_power) dash.auto_power = r.auto_power;
+      if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
+          detail: { printerId: reqPid, kind: 'auto_power', auto_power: r.auto_power || null },
+        }));
+      }
       if (msg) toast(msg, 2200);
       render();
     } catch (e) {
@@ -1060,6 +1069,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       const r = await apiPost(`/api/printers/${encodeURIComponent(reqPid)}/video/config`, { mode });
       if (!isOpen || reqSeq !== openSeq || reqPid !== printerId) return;
       if (dash && r.video) dash.video = r.video;
+      if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
+          detail: { printerId: reqPid, kind: 'video', video: r.video || { mode } },
+        }));
+      }
       const labels = { hifps: 'Recording all prints', hifps_fail: 'Recording failures only', off: 'Video recording off' };
       toast(labels[mode] || mode, 2000);
       render();
@@ -1225,8 +1239,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const trayGroups = groupAmsTraysByUnit(trays);
     const hasRackUnit = amsUnitsList.some((u) => u.is_rack) || trayGroups.some((g) => g.key === 'RACK');
     const hasActivePrint = Boolean(active || st?.state === 'FINISH' || st?.state === 'FAILED');
-    const plugAvailable = Boolean(pr.has_smart_plug || st?.plug_state);
-    const plugBtnMode = powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off');
+    const canControlPlug = Boolean(pr.has_smart_plug || st?.plug_state);
+    const hasPowerReading = st?.plug_power_w != null && Number.isFinite(Number(st.plug_power_w));
+    const plugAvailable = Boolean(canControlPlug || hasPowerReading);
+    const plugBtnMode = !canControlPlug
+      ? (hasPowerReading ? 'meter' : 'none')
+      : (powerTransition ? `tr_${powerTransition.target}` : (st?.plug_state === 'ON' ? 'on' : 'off'));
     const printerOff = Boolean(!st?.connected && st?.plug_state === 'OFF');
     const renderTopoKey = computeDashboardTopoKey({
       dash,
@@ -1293,11 +1311,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         `</svg></span>`;
     };
 
-    const plugSubText = `${powerTransition
-      ? (powerTransition.target === 'off'
-        ? 'Powering off…'
-        : (st?.plug_state === 'ON' && !st?.connected ? 'Plug ON · Booting printer…' : 'Powering on…'))
-      : (st?.plug_state ? `Plug ${st.plug_state}` : 'Plug status unknown')}${!powerTransition && st?.plug_power_w != null ? ` · ${Math.round(st.plug_power_w)} W` : ''}`;
+    const plugSubText = !canControlPlug
+      ? (hasPowerReading ? `${Math.round(Number(st.plug_power_w))} W` : '')
+      : `${powerTransition
+        ? (powerTransition.target === 'off'
+          ? 'Powering off…'
+          : (st?.plug_state === 'ON' && !st?.connected ? 'Plug ON · Booting printer…' : 'Powering on…'))
+        : (st?.plug_state ? `Plug ${st.plug_state}` : 'Plug status unknown')}${!powerTransition && hasPowerReading ? ` · ${Math.round(Number(st.plug_power_w))} W` : ''}`;
 
     const formatTrayMeta = (tr) => {
       const isAct = Boolean(st?.active_slot && String(st.active_slot).toUpperCase() === String(tr.slot).toUpperCase());
@@ -1381,6 +1401,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
       const liveScList = Array.isArray(st?.sidecar_sensors) ? st.sidecar_sensors : [];
       for (const lv of liveScList) {
+        if (!lv || !lv.id) continue;
         const valStr = lv.display || '—';
         const tileVal = el.querySelector(`[data-db-live="sc-val-${CSS.escape(lv.id)}"]`);
         if (tileVal) {
@@ -1419,25 +1440,25 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           if (uMeta.textContent !== txt) uMeta.textContent = txt;
         }
       }
-      const slotBtnBySlot = new Map();
-      el.querySelectorAll('[data-db-edit-slot]').forEach((btn) => {
-        slotBtnBySlot.set(String(btn.dataset.dbEditSlot || ''), btn);
+      const slotCardBySlot = new Map();
+      el.querySelectorAll('[data-db-tray-slot]').forEach((card) => {
+        slotCardBySlot.set(String(card.getAttribute('data-db-tray-slot') || ''), card);
       });
       for (const tr of trays) {
-        const slotBtn = slotBtnBySlot.get(String(tr.slot || ''));
-        if (!slotBtn) continue;
+        const slotCard = slotCardBySlot.get(String(tr.slot || ''));
+        if (!slotCard) continue;
         const tm = formatTrayMeta(tr);
-        slotBtn.classList.toggle('active', tm.isAct);
-        const sw = slotBtn.querySelector('[data-db-live="tray-swatch"]');
+        slotCard.classList.toggle('active', tm.isAct);
+        const sw = slotCard.querySelector('[data-db-live="tray-swatch"]');
         if (sw) sw.style.background = safeCssColor(tr.color_hex, '#888');
-        const liveDot = slotBtn.querySelector('[data-db-live="tray-live"]');
+        const liveDot = slotCard.querySelector('[data-db-live="tray-live"]');
         if (liveDot) liveDot.classList.toggle('hidden', !tm.isAct);
-        const matEl = slotBtn.querySelector('[data-db-live="tray-mat"]');
+        const matEl = slotCard.querySelector('[data-db-live="tray-mat"]');
         if (matEl) {
           if (matEl.textContent !== tm.spoolTitle) matEl.textContent = tm.spoolTitle;
           matEl.title = tm.spoolTitle;
         }
-        const subEl = slotBtn.querySelector('[data-db-live="tray-sub"]');
+        const subEl = slotCard.querySelector('[data-db-live="tray-sub"]');
         if (subEl && subEl.textContent !== tm.subText) subEl.textContent = tm.subText;
       }
       if (ap.armed) {
@@ -1500,7 +1521,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       }
       if (active) {
         return `
-          <div class="db-tray db-tray-btn is-locked ${isAct ? 'active' : ''}" title="AMS slots cannot be edited while printing">
+          <div class="db-tray db-tray-btn is-locked ${isAct ? 'active' : ''}" data-db-tray-slot="${esc(tr.slot)}" title="AMS slots cannot be edited while printing">
             <div class="db-tray-top">
               <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
               <span class="db-tray-slot">${esc(tr.slot)}</span>
@@ -1516,7 +1537,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         `;
       }
       return `
-        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
+        <button type="button" class="db-tray db-tray-btn ${isAct ? 'active' : ''}" data-db-tray-slot="${esc(tr.slot)}" data-db-edit-slot="${esc(tr.slot)}" title="Edit or load/unload slot ${esc(tr.slot)}">
           <div class="db-tray-top">
             <span class="db-swatch" data-db-live="tray-swatch" style="background:${safeCssColor(tr.color_hex, '#888')}"></span>
             <span class="db-tray-slot">${esc(tr.slot)}</span>
@@ -2018,14 +2039,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               ${plugAvailable ? `
                 <div class="db-auto-row db-divider-top">
                   <div class="db-auto-info">
-                    <div class="db-auto-title">Printer Mains Power</div>
+                    <div class="db-auto-title">${canControlPlug ? 'Printer Mains Power' : 'Power Draw'}</div>
                     <div class="db-auto-sub" data-db-live="plug-sub">${esc(plugSubText)}</div>
                   </div>
-                  <button class="db-pill-btn ${powerTransition ? 'warn' : (st?.plug_state === 'ON' ? 'danger' : 'go')}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction || powerTransition ? 'disabled' : ''}>
-                    ${powerTransition
-                      ? (powerTransition.target === 'off' ? 'Powering Off…' : 'Powering On…')
-                      : (st?.plug_state === 'ON' ? 'Power Off' : 'Power On')}
-                  </button>
+                  ${canControlPlug ? `
+                    <button class="db-pill-btn ${powerTransition ? 'warn' : (st?.plug_state === 'ON' ? 'danger' : 'go')}" data-confirm="${st?.plug_state === 'ON' ? 'plug_off' : 'plug_on'}" ${busyAction || powerTransition ? 'disabled' : ''}>
+                      ${powerTransition
+                        ? (powerTransition.target === 'off' ? 'Powering Off…' : 'Powering On…')
+                        : (st?.plug_state === 'ON' ? 'Power Off' : 'Power On')}
+                    </button>
+                  ` : ''}
                 </div>
               ` : ''}
             </section>
@@ -2139,11 +2162,16 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
                     <div class="db-maint-sec db-divider-top">
                       <div class="db-maint-subhdr"><span>Fans</span><span class="db-sec-hint">0–100%</span></div>
                       <div class="db-fans-list">
-                        ${[
-                          { key: 'part', label: 'Part Cooling' },
-                          { key: 'aux', label: 'Aux Fan' },
-                          { key: 'chamber', label: 'Chamber Fan' },
-                        ].map((f) => {
+                        ${(() => {
+                          const isEnclosed = pr.enclosed !== false && pr.capabilities?.enclosed !== false;
+                          return [
+                            { key: 'part', label: 'Part Cooling' },
+                            ...(isEnclosed ? [
+                              { key: 'aux', label: 'Aux Fan' },
+                              { key: 'chamber', label: 'Chamber Fan' },
+                            ] : []),
+                          ];
+                        })().map((f) => {
                           const val = Math.round(Number(fans[f.key] || 0));
                           return `
                             <div class="db-fan-row">

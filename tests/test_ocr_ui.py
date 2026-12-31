@@ -897,6 +897,33 @@ class TestOcrUiRobustness(unittest.TestCase):
                 self.assertTrue(icon_off["orange"])
                 self.assertTrue(d.printer_offline())
 
+                # Mixed strong green + 1 stray warm anti-aliasing pixel MUST stay online (fixes o == 0 asymmetry)
+                im_stray = Image.new("RGB", (320, 220), (32, 34, 38))
+                ImageDraw.Draw(im_stray).rectangle((146, 94, 160, 104), fill=(51, 184, 100))
+                im_stray.putpixel((164, 101), (235, 110, 30))
+                d.im = im_stray
+                icon_stray = d.connection_icon()
+                self.assertIsNotNone(icon_stray)
+                self.assertGreaterEqual(icon_stray["green_px"], 20)
+                self.assertEqual(icon_stray["orange_px"], 1)
+                self.assertTrue(icon_stray["green"])
+                self.assertFalse(icon_stray["orange"])
+                self.assertFalse(d.printer_offline())
+
+                # Mixed tiny green fringe (3px) + strong orange warning (>=200px) MUST fail closed offline (kills M9)
+                im_m9 = Image.new("RGB", (320, 220), (32, 34, 38))
+                ImageDraw.Draw(im_m9).rectangle((146, 94, 166, 108), fill=(235, 110, 30))
+                for dx in range(3):
+                    im_m9.putpixel((170 + dx, 101), (69, 177, 70))
+                d.im = im_m9
+                icon_m9 = d.connection_icon()
+                self.assertIsNotNone(icon_m9)
+                self.assertEqual(icon_m9["green_px"], 3)
+                self.assertGreaterEqual(icon_m9["orange_px"], 200)
+                self.assertFalse(icon_m9["green"])
+                self.assertTrue(icon_m9["orange"])
+                self.assertTrue(d.printer_offline())
+
     def test_retina_native_im_used_by_ocr_crop_without_blur_downscale(self):
         """Retina OCR fix: ocr_crop crops directly from im.info['native_im'] and maps boxes back to point-space."""
         native = Image.new("RGB", (400, 200), (10, 20, 30))

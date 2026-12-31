@@ -25,7 +25,7 @@ import {
   showToast as toast,
 } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
-import { printerAssetForModel } from './shared/printer_ui_helpers.js';
+import { printerAssetForModel, printerStatusMeta } from './shared/printer_ui_helpers.js';
 import {
   CACHE_SCHEMA_VER,
   blobCache,
@@ -4253,15 +4253,7 @@ const dashboardUI = createDashboardUI({
 window.__bamDashboard = dashboardUI;
 
 function sidebarPrinterStatusMeta(p) {
-  if (!p.connected) return { cls: 'off', label: p.plug_state === 'OFF' ? 'Off' : 'Offline' };
-  const ps = String(p.state || '').toUpperCase();
-  if (ps === 'RUNNING') return { cls: 'printing', label: `Printing${p.progress != null ? ` ${Math.round(p.progress)}%` : ''}` };
-  if (ps === 'PREPARE' || ps === 'SLICING') return { cls: 'printing', label: p.stage_label || 'Preparing' };
-  if (ps === 'PAUSE' || ps === 'PAUSED') return { cls: 'paused', label: 'Paused' };
-  if (ps === 'FAILED') return { cls: 'error', label: 'Failed' };
-  if (ps === 'FINISH') return { cls: 'done', label: 'Finished' };
-  if (p.drying) return { cls: 'drying', label: 'AMS Drying' };
-  return { cls: 'idle', label: 'Ready' };
+  return printerStatusMeta(p);
 }
 
 function renderSidebarPrinters() {

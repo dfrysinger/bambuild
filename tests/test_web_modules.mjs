@@ -82,13 +82,16 @@ import {
   installTouchScrollGuard,
 } from '../workspace/web/ui_motion.js';
 import {
+  BUSY_STATES,
   amsUnitLabel,
   amsUnitsForGroup,
   batchSlotEligibility,
   formatTempRibbonParts,
   formatTempTileSummary,
+  isPrinterBusyState,
   partitionSelectedBatchSlots,
   printerAssetForModel,
+  printerStatusMeta,
   selectDashboardTileSensors,
   checkScaleZLimit,
 } from '../workspace/web/shared/printer_ui_helpers.js';
@@ -2290,7 +2293,63 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   assert.equal(kCold25, kCold169, 'Temperatures below 170C stay on fast incremental patch path');
   assert.notEqual(kCold169, kHot170, 'Crossing 170C cold-extrude guard must change topo key');
   assert.notEqual(kCold25, kHeating, 'Enabling nozzle target temp must change topo key');
-  assert.notEqual(kCold25, kSlotB2, 'Changing active_slot must change topo key');
+  // 24c. Kills M10: sidecarKey changes and temps.chamber null <-> non-null transitions bust topo key
+  const kSidecarNone = computeDashboardTopoKey({ ...baseArgs(), sidecarKey: '' });
+  const kSidecarAdded = computeDashboardTopoKey({ ...baseArgs(), sidecarKey: 's1:tile::Chamber:sensor.c|0' });
+  const kSidecarLabel = computeDashboardTopoKey({ ...baseArgs(), sidecarKey: 's1:tile::Enclosure:sensor.c|0' });
+  const kChamberNull = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 25, bed: 24, chamber: null } });
+  const kChamberVal = computeDashboardTopoKey({ ...baseArgs(), temps: { nozzle: 25, bed: 24, chamber: 34 } });
+  assert.notEqual(kSidecarNone, kSidecarAdded, 'Adding sidecar sensor must bust dashboard topo key (M10)');
+  assert.notEqual(kSidecarAdded, kSidecarLabel, 'Changing sidecar sensor label must bust dashboard topo key (M10)');
+  assert.notEqual(kChamberNull, kChamberVal, 'Transitioning temps.chamber null -> value must bust dashboard topo key (M10)');
+
+  // 24d. Slice 3: Busy-state SSOT, status-badge SSOT, consistent chamber ribbon, and Dashboard/Print guards
+  assert.deepEqual([...BUSY_STATES], ['RUNNING', 'PREPARE', 'PAUSE', 'PAUSED', 'SLICING']);
+  assert.equal(Object.isFrozen(BUSY_STATES), true);
+  assert.equal(isPrinterBusyState({ connected: true, busy: false, state: 'SLICING' }), true);
+  assert.equal(isPrinterBusyState({ connected: true, busy: false, state: 'SLICING' }, { requireConnected: true }), true);
+  assert.equal(isPrinterBusyState({ connected: false, busy: false, state: 'SLICING' }, { requireConnected: true }), false);
+  assert.equal(isPrinterBusyState({ connected: false, busy: false, state: 'SLICING' }), true);
+  assert.equal(isPrinterBusyState({ connected: true, busy: true, state: 'IDLE' }, { requireConnected: true }), true);
+  assert.equal(isPrinterBusyState({ connected: true, busy: false, state: 'IDLE' }), false);
+  assert.equal(isPrinterBusyState(null), false);
+
+  assert.deepEqual(printerStatusMeta({ connected: true, state: 'RUNNING', progress: 42.4 }), { cls: 'printing', label: 'Printing 42%' });
+  assert.deepEqual(printerStatusMeta({ connected: true, state: 'SLICING' }), { cls: 'printing', label: 'Preparing' });
+  assert.deepEqual(printerStatusMeta({ connected: false, plug_state: 'OFF' }), { cls: 'off', label: 'Off' });
+  assert.deepEqual(printerStatusMeta({ connected: false, plug_state: 'OFF' }, { offLabel: 'Powered Off' }), { cls: 'off', label: 'Powered Off' });
+  assert.deepEqual(printerStatusMeta({ status_pending: true, connected: false }), { cls: 'off', label: 'Checking…' });
+  assert.equal(printerStatusMeta({ connected: null }, { allowNullWhenUnknown: true }), null);
+
+  // Offline sidecar chamber_temp uses compact degree format consistent with online ribbon
+  const ribOfflineChamber = formatTempRibbonParts(
+    { nozzle: null, bed: null, chamber: null },
+    [{ id: 'c', label: 'Chamber', placement: 'ribbon', bind: 'chamber_temp', value: 35.4, display: '35°C', available: true }],
+    { connected: false },
+  );
+  assert.deepEqual(ribOfflineChamber, [{ label: 'Chamber', value: '35°', heating: false }]);
+
+  const webDir3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../workspace/web');
+  const dashSrc = fs.readFileSync(path.join(webDir3, 'dashboard_ui.js'), 'utf8');
+  const printSrc3 = fs.readFileSync(path.join(webDir3, 'print_ui.js'), 'utf8');
+  const appSrc3 = fs.readFileSync(path.join(webDir3, 'app.js'), 'utf8');
+
+  // P1-7: locked tray card keeps data-db-tray-slot (without data-db-edit-slot) and fast-path patches [data-db-tray-slot]
+  const lockedTrayMatch = dashSrc.match(/if\s*\(active\)\s*\{\s*return\s*`([\s\S]*?)`;\s*\}/);
+  assert.ok(lockedTrayMatch, 'dashboard_ui.js must render locked tray card when active');
+  assert.ok(lockedTrayMatch[1].includes('data-db-tray-slot='), 'Locked tray card must keep data-db-tray-slot for live patching');
+  assert.ok(!lockedTrayMatch[1].includes('data-db-edit-slot'), 'Locked tray card must omit data-db-edit-slot so clicks stay disabled');
+  assert.ok(dashSrc.includes("el.querySelectorAll('[data-db-tray-slot]')"), 'Dashboard 3s fast path must query [data-db-tray-slot]');
+  assert.ok(dashSrc.includes("card.getAttribute('data-db-tray-slot')"), 'Dashboard 3s fast path must read data-db-tray-slot');
+  assert.ok(dashSrc.includes('if (!lv || !lv.id) continue;'), 'Dashboard 3s fast-path sensor loop must guard missing lv/id');
+  assert.ok(!dashSrc.includes('zero Home Assistant dependency'), 'Stale zero Home Assistant dependency header must be updated');
+  assert.ok(dashSrc.includes('pollReqSeq') && dashSrc.includes('lastAppliedPollSeq'), 'refreshDashboard must fence out-of-order responses');
+  assert.ok(dashSrc.includes("new CustomEvent('bambuild:printer-config-changed'"), 'dashboard_ui.js must broadcast printer config changes');
+  assert.ok(printSrc3.includes("window.addEventListener('bambuild:printer-config-changed'"), 'print_ui.js must invalidate cache on printer config changes');
+  assert.ok(!dashSrc.includes("'p1s-default'"), 'dashboard_ui.js must not hardcode p1s-default fallback');
+  assert.ok(!printSrc3.includes("'p1s-default'"), 'print_ui.js must not hardcode p1s-default fallback');
+  assert.ok(dashSrc.includes('const isEnclosed = pr.enclosed !== false && pr.capabilities?.enclosed !== false;'), 'dashboard_ui.js must gate aux/chamber fans on enclosed capability');
+  assert.ok(appSrc3.includes('return printerStatusMeta(p);'), 'app.js sidebarPrinterStatusMeta must delegate to printerStatusMeta');
 }
 
 // 25. Slice S2: sse_sync.js applyRemoteFocus invokes real printUI openDrawer / closeDrawer

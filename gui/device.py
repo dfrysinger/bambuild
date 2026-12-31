@@ -527,9 +527,13 @@ class Device:
         px = [self.im.getpixel((x, yy))[:3] for x in range(box[0], box[2]) for yy in range(box[1], box[3])]
         g = sum(1 for p in px if ocr_ui.is_green_accent(p))
         o = sum(1 for p in px if p[0] > 180 and p[0] > p[1] + 50 and p[2] < 120)
-        # 1-bar weak Wi-Fi lights only the tiny base dot of the icon (~2-4 green px at 1x, 0 orange px)
-        # while the upper arcs stay gray; offline icons are either orange/red or all-gray (0 green px).
-        return {"green": g >= 2 and o == 0, "orange": o >= 5, "box": box, "green_px": g, "orange_px": o}
+        # 1-bar weak Wi-Fi lights only the tiny base dot of the icon (~2-4 green px at 1x) while upper arcs
+        # stay gray; offline icons are either orange/red (>=5 orange px) or all-gray (0 green px). Requiring
+        # `not is_orange` instead of `o == 0` stays tolerant of a stray warm anti-aliasing pixel next to a
+        # green icon while failing closed on any genuine orange warning icon even with green fringe pixels.
+        is_orange = o >= 5
+        is_green = g >= 2 and not is_orange
+        return {"green": is_green, "orange": is_orange, "box": box, "green_px": g, "orange_px": o}
 
     def read(self):
         """Full readable state of the Device tab."""

@@ -102,13 +102,31 @@ def test_printer_model_capabilities_in_load_printers(tmp_path):
     ]}), encoding="utf-8")
     loaded = {p["id"]: p for p in printers.load_printers(str(cfg))}
     assert loaded["mini"]["bed_mm"] == [180.0, 180.0] and loaded["mini"]["capabilities"]["max_bed_temp_c"] == 80
+    assert loaded["mini"]["capabilities"]["enclosed"] is False
+    assert loaded["mini"]["capabilities"]["chamber_sensor"] is False
+    assert loaded["mini"]["gateway_url"] == ""
+    assert loaded["mini"]["smart_plug_id"] is None
+    assert loaded["mini"]["asset"] == "printer-a1-mini.svg"
     assert loaded["p3c"]["bed_mm"] == [256.0, 256.0]
     assert loaded["p3c"]["capabilities"]["nozzle_count"] == 7
     assert loaded["p3c"]["capabilities"]["chamber_heater"] is False
+    assert loaded["p3c"]["capabilities"]["chamber_sensor"] is True
+    assert loaded["p3c"]["capabilities"]["enclosed"] is True
     assert loaded["h3c"]["bed_mm"] == [330.0, 320.0]
     assert loaded["h3c"]["capabilities"]["nozzle_count"] == 9
     assert loaded["h3c"]["capabilities"]["max_nozzle_temp_c"] == 350
     assert loaded["h3c"]["capabilities"]["chamber_heater"] is True
+    assert loaded["h3c"]["capabilities"]["chamber_sensor"] is True
+    assert loaded["h3c"]["capabilities"]["enclosed"] is True
+
+    # Every model in PRINTER_SPECS must explicitly declare chamber_sensor and enclosed booleans
+    for model_key, spec in printers.PRINTER_SPECS.items():
+        assert isinstance(spec.get("chamber_sensor"), bool), f"{model_key} missing bool chamber_sensor"
+        assert isinstance(spec.get("enclosed"), bool), f"{model_key} missing bool enclosed"
+    pub_mini = printers.PrinterManager.public_printer(loaded["mini"])
+    assert pub_mini["enclosed"] is False and pub_mini["capabilities"]["enclosed"] is False
+    pub_p3c = printers.PrinterManager.public_printer(loaded["p3c"])
+    assert pub_p3c["enclosed"] is True and pub_p3c["capabilities"]["enclosed"] is True
 
 
 def test_studio_capability_matrix_and_multicam_urls():
