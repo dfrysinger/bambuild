@@ -2454,7 +2454,7 @@ class ArchGuardsTest(unittest.TestCase):
                             isinstance(sub.func, ast.Attribute)
                             and sub.func.attr == "main"
                             and isinstance(sub.func.value, ast.Name)
-                            and sub.func.value.id in ("pytest", "unittest")
+                            and sub.func.value.id == "pytest"
                         ):
                             uses_dynamic_discovery = True
                 if has_globals_call and has_test_prefix:

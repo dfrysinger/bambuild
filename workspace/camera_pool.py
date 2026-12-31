@@ -325,7 +325,12 @@ class CameraPool:
             self._cam_stream_cond.notify_all()
         self.stop_workers(workers + tls_cancels)
 
-    def iter_mjpeg_frames(self, cache_key, src, timeout=15.0):
+    def evict_gen_for(self, printer_id):
+        """Return the current eviction generation counter for `printer_id`."""
+        with self._cam_stream_cond:
+            return self._evict_gen.get(str(printer_id or ""), 0)
+
+    def iter_mjpeg_frames(self, cache_key, src, timeout=15.0, expected_evict_gen=None):
         """Yield JPEG frames for any resolved camera source (RTSPS worker, shared :6000 TLS, or HTTP/RTSP)."""
         stype = src.get("type")
         if stype == "bambu_rtsps":
@@ -343,7 +348,10 @@ class CameraPool:
             is_leader = False
             cancel_handle = None
             with self._cam_stream_cond:
-                start_evict_gen = self._evict_gen.get(pid, 0)
+                cur_gen = self._evict_gen.get(pid, 0)
+                if expected_evict_gen is not None and cur_gen != expected_evict_gen:
+                    return
+                start_evict_gen = cur_gen
                 if not self._active_tls_streams.get(cache_key):
                     self._active_tls_streams[cache_key] = True
                     cancel_handle = _TlsStreamCancel()

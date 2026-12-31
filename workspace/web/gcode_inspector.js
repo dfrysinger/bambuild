@@ -1048,6 +1048,8 @@ export function createGcodeInspector(ctx) {
     return out;
   }
 
+  let stepNavGen = 0;
+
   function isPrintWorldActive() {
     const world = typeof getWorld === 'function' ? getWorld() : getState()?.world;
     return world === 'print' && !!getSliceMeta();
@@ -1057,6 +1059,7 @@ export function createGcodeInspector(ctx) {
     const animateStep = stepOpts.animateStep !== false;
     if (!isPrintWorldActive()) return false;
     const startPlateKey = getLoadedPlateKey();
+    const startNavGen = stepNavGen;
     const activeLayerProg = getActiveLayerProg();
     if (!gcodeOpen) {
       setLayerProgression(activeLayerProg + delta, { trackNozzle: true, animateStep });
@@ -1064,7 +1067,7 @@ export function createGcodeInspector(ctx) {
     }
     if (!gcodeCurrentData) {
       await loadForActiveLayer();
-      if (!isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
+      if (stepNavGen !== startNavGen || !isPrintWorldActive() || !gcodeOpen || getLoadedPlateKey() !== startPlateKey) return false;
     }
     const steps = getSteppableGcodeItems();
     const layers = getLayerList();
@@ -1230,6 +1233,7 @@ export function createGcodeInspector(ctx) {
     updateDashboard,
     buildTransitionTrailForItem,
     clearActiveLine: () => { activeGcodeLineLn = null; },
+    invalidateStepNav: () => { stepNavGen += 1; },
     resetLayerData: () => {
       gcodeCurrentData = null;
       gcodeChapters = [];

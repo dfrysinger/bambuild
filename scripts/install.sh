@@ -239,7 +239,8 @@ PYEOF
           APP_BUNDLE_ID="com.bambuild.camera"
           APP_SCRIPT="cloud/camera.py"
         fi
-        RETRY_CMD="${PYTHON_BIN} ${REPO_ROOT}/scripts/build_macos_app.py --dest ${APP_DEST} --name ${APP_NAME} --python ${VENV_PYTHON} --repo ${REPO_ROOT} --script ${APP_SCRIPT} --bundle-id ${APP_BUNDLE_ID} --update-launchagent ${dest}"
+        printf -v RETRY_CMD '%q %q --dest %q --name %q --python %q --repo %q --script %q --bundle-id %q --update-launchagent %q' \
+          "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build_macos_app.py" "${APP_DEST}" "${APP_NAME}" "${VENV_PYTHON}" "${REPO_ROOT}" "${APP_SCRIPT}" "${APP_BUNDLE_ID}" "${dest}"
         if /usr/bin/xcrun --find clang >/dev/null 2>&1 && [[ -x "/usr/bin/codesign" && -f "${REPO_ROOT}/scripts/build_macos_app.py" ]]; then
           if "${PYTHON_BIN}" "${REPO_ROOT}/scripts/build_macos_app.py" \
             --dest "${APP_DEST}" \

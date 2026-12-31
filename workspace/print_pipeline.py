@@ -13,6 +13,7 @@ Enforces Critical-lane invariants:
       non-printing exit and startup crash recovery).
 """
 import collections
+import contextlib
 import os
 import re
 import shutil
@@ -1011,9 +1012,22 @@ class PrintOrchestrator:
                 return False, "ams_mismatch", "Slot %s has %s (expected %s)" % (slot, live_mat or "unknown", exp_mat), st
         return True, None, None, st
 
+    def _pm_has_printer(self, printer_id, locked=False):
+        if not printer_id:
+            return False
+        pid = str(printer_id)
+        if not locked and hasattr(self.pm, "has_printer"):
+            return bool(self.pm.has_printer(pid))
+        by_id = getattr(self.pm, "by_id", None)
+        if isinstance(by_id, dict):
+            return pid in by_id
+        return any(str(p.get("id") or "") == pid for p in (getattr(self.pm, "printers", None) or ()))
+
     def start_print(self, req):
         """Validate synchronously, pin exact slice_key, register active job, and launch worker."""
         printer_id = req.get("printer_id") or self.selected_printer_id
+        if not self._pm_has_printer(printer_id):
+            raise ValueError("No printer configured or selected")
         pr = self.pm.get(printer_id)
         caps = pr.get("capabilities") or {}
         opts = req.get("options") or {}
@@ -1130,15 +1144,19 @@ class PrintOrchestrator:
             "updated_at": time.time(),
         }
 
-        with self.lock:
-            if pr["id"] in self._powering_off:
-                raise ValueError("printer %s is powering off" % pr["name"])
-            existing = self.jobs.get(pr["id"])
-            if existing and existing.get("state") in NON_TERMINAL_STATES:
-                raise ValueError("printer %s already has an active print job" % pr["name"])
-            self.jobs[pr["id"]] = job
-            self._cancel_events[job_id] = cancel_ev
-            self._print_job_slice_keys[job_id] = pinned_key
+        reg_guard = self.pm.registration_guard() if hasattr(self.pm, "registration_guard") else contextlib.nullcontext()
+        with reg_guard:
+            if not self._pm_has_printer(pr["id"], locked=True):
+                raise ValueError("printer %s is no longer configured" % pr["name"])
+            with self.lock:
+                if pr["id"] in self._powering_off:
+                    raise ValueError("printer %s is powering off" % pr["name"])
+                existing = self.jobs.get(pr["id"])
+                if existing and existing.get("state") in NON_TERMINAL_STATES:
+                    raise ValueError("printer %s already has an active print job" % pr["name"])
+                self.jobs[pr["id"]] = job
+                self._cancel_events[job_id] = cancel_ev
+                self._print_job_slice_keys[job_id] = pinned_key
         try:
             self._persist()
         except Exception:

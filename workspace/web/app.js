@@ -2256,6 +2256,7 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
 
   if (inAsm) {
     printView.cancelTransientMotion?.();
+    gcodeInspector?.invalidateStepNav?.();
     $('plates-bulk-bar')?.classList.add('hidden');
     $('print-host').classList.add('hidden');
     $('plate-view-switcher').classList.add('hidden');

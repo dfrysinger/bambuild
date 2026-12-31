@@ -736,8 +736,6 @@ class PrinterManager:
                 }
 
             active_pids = set(active_printer_ids or ())
-            if callable(active_printer_ids_fn):
-                active_pids |= set(active_printer_ids_fn() or ())
 
             cloud_by_serial = {}
             for d in devices:
@@ -752,6 +750,10 @@ class PrinterManager:
             changed = False
 
             with self._config_lock:
+                # Re-read active print job printer IDs under _config_lock (strict lock order:
+                # _config_lock -> orchestrator.lock) so cloud unbind cannot race job admission.
+                if callable(active_printer_ids_fn):
+                    active_pids |= set(active_printer_ids_fn() or ())
                 # Update in-memory cloud access codes and online hints under _config_lock
                 for s, d in cloud_by_serial.items():
                     code = str(d.get("dev_access_code") or "").strip()
@@ -1072,6 +1074,17 @@ class PrinterManager:
         }
 
     public_printer = _public_printer
+
+    def has_printer(self, printer_id):
+        """Return True iff `printer_id` is currently registered in this PrinterManager."""
+        if not printer_id:
+            return False
+        with self._config_lock:
+            return str(printer_id) in self.by_id
+
+    def registration_guard(self):
+        """Context manager serializing printer-registration checks with cloud unbind."""
+        return self._config_lock
 
     def list_printers_snapshot(self):
         """Return a thread-safe shallow snapshot of configured printer dicts."""
@@ -2248,11 +2261,20 @@ class PrinterManager:
     def iter_camera_mjpeg_frames(self, printer, cam=None, timeout=15.0):
         """Yield JPEG frames for any camera source (Bambu LAN :6000/:322, RTSP, HTTP MJPEG/snapshot, gateway)."""
         cid = sanitize_camera_id(cam) or "liveview"
+        pid = str((printer or {}).get("id") or "")
+        expected_evict_gen = None
+        if pid:
+            with self._config_lock:
+                if pid not in self.by_id:
+                    return
+                expected_evict_gen = self._camera_pool.evict_gen_for(pid)
         src = self.resolve_camera_source(printer, cam=cid)
         if not src:
             return
-        cache_key = (str((printer or {}).get("id") or ""), cid)
-        yield from self._camera_pool.iter_mjpeg_frames(cache_key, src, timeout=timeout)
+        cache_key = (pid, cid)
+        yield from self._camera_pool.iter_mjpeg_frames(
+            cache_key, src, timeout=timeout, expected_evict_gen=expected_evict_gen,
+        )
 
     def _get_or_start_cam_worker(self, cache_key, src):
         """Return an on-demand lingering RTSPS frame worker (auto-exits after 15s idle)."""
