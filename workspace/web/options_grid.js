@@ -156,7 +156,7 @@ export function renderOptionsGridHtml({ items = [], openKey = null, animateKey =
             const fwCls = it.fullWidth ? 'full-width' : '';
             if (it.static) {
               return `
-                <div class="og-tile static ${fwCls} ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}>
+                <div class="og-tile static ${fwCls} ${it.accentClass || ''}"${it.id ? ` id="${esc(it.id)}"` : ''}${it.titleAttr ? ` title="${esc(it.titleAttr)}"` : ''}>
                   <strong><span>${esc(it.title)}</span></strong>
                   <span${liveAttr}>${esc(it.summary)}</span>
                 </div>

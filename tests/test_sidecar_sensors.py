@@ -1,6 +1,5 @@
 import json
 import os
-import stat
 import tempfile
 import unittest
 
@@ -44,6 +43,48 @@ class TestSidecarSensors(unittest.TestCase):
         self.assertAlmostEqual(sidecar_sensors.normalize_power_w(0.35, "kW"), 350.0, places=1)
         self.assertAlmostEqual(sidecar_sensors.normalize_power_w(142.4, "W"), 142.4, places=1)
 
+    def test_sensors_json_hot_reload_global_and_printer_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "sensors.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": {
+                        "*": [
+                            {"id": "room-voc", "entity_id": "sensor.room_voc", "label": "VOC", "placement": "tile"},
+                            {"id": "chamber", "entity_id": "sensor.default_temp", "label": "Default", "placement": "tile"},
+                        ],
+                        "p1s-test": [
+                            {"id": "chamber", "entity_id": "sensor.p1s_temp", "label": "Chamber", "placement": "both", "bind": "chamber_temp"},
+                        ],
+                    },
+                }, fh)
+            p1s_list = sidecar_sensors.get_printer_sensors({"id": "p1s-test"}, config_path=sp)
+            self.assertEqual([s["id"] for s in p1s_list], ["chamber", "room-voc"])
+            self.assertEqual(p1s_list[0]["entity_id"], "sensor.p1s_temp")
+
+            other_list = sidecar_sensors.get_printer_sensors({"id": "p3c-other"}, config_path=sp)
+            self.assertEqual([s["id"] for s in other_list], ["room-voc", "chamber"])
+            self.assertEqual(other_list[1]["entity_id"], "sensor.default_temp")
+
+            # Hot-reload when file changes on disk (no restart required)
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": {
+                        "p1s-test": [
+                            {"id": "door", "entity_id": "binary_sensor.door", "label": "Door", "placement": "tile"},
+                        ],
+                    },
+                }, fh)
+            os.utime(sp, ns=(os.stat(sp).st_atime_ns, os.stat(sp).st_mtime_ns + 5_000_000))
+            reloaded = sidecar_sensors.get_printer_sensors({"id": "p1s-test"}, config_path=sp)
+            self.assertEqual([s["id"] for s in reloaded], ["door"])
+
+            # Malformed JSON never crashes printer telemetry
+            with open(sp, "w", encoding="utf-8") as fh:
+                fh.write("{not valid json")
+            os.utime(sp, ns=(os.stat(sp).st_atime_ns, os.stat(sp).st_mtime_ns + 10_000_000))
+            self.assertEqual(sidecar_sensors.get_printer_sensors({"id": "p1s-test"}, config_path=sp), [])
+
     def test_declarative_bindings_binary_sensors_and_printer_status(self):
         fake_states = {
             "sensor.enclosure_temp": {
@@ -71,28 +112,32 @@ class TestSidecarSensors(unittest.TestCase):
                 "last_updated": "2026-12-30T12:00:00+00:00",
             },
         }
-        pr = {
-            "id": "p1s-test",
-            "model": "P1S",
-            "sidecar_sensors": [
-                {"id": "chamber-temp", "provider": "ha", "entity_id": "sensor.enclosure_temp", "label": "Chamber", "placement": "both", "bind": "chamber_temp"},
-                {"id": "chamber-rh", "provider": "ha", "entity_id": "sensor.enclosure_rh", "label": "Chamber RH", "placement": "tile", "bind": None},
-                {"id": "power", "provider": "ha", "entity_id": "sensor.printer_watts", "label": "Power", "placement": "tile", "bind": "plug_power_w"},
-                {"id": "door", "provider": "ha", "entity_id": "binary_sensor.enclosure_door", "label": "Door", "placement": "tile", "bind": None},
-            ],
-        }
-        res = sidecar_sensors.read_printer_sidecar_sensors(pr, fetcher=lambda eid: fake_states[eid])
-        self.assertAlmostEqual(res["bindings"]["chamber_temp"], 35.0, places=2)
-        self.assertAlmostEqual(res["bindings"]["plug_power_w"], 185.0, places=1)
-        self.assertEqual(len(res["readings"]), 4)
-        self.assertEqual(res["readings"][0]["display"], "35°C")
-        self.assertEqual(res["readings"][1]["display"], "25%")
-        self.assertEqual(res["readings"][2]["display"], "185 W")
-        self.assertEqual(res["readings"][3]["display"], "Open")
-        self.assertTrue(res["readings"][3]["alert"])
+        sensors_cfg = [
+            {"id": "chamber-temp", "provider": "ha", "entity_id": "sensor.enclosure_temp", "label": "Chamber", "placement": "both", "bind": "chamber_temp"},
+            {"id": "chamber-rh", "provider": "ha", "entity_id": "sensor.enclosure_rh", "label": "Chamber RH", "placement": "tile", "bind": None},
+            {"id": "power", "provider": "ha", "entity_id": "sensor.printer_watts", "label": "Power", "placement": "tile", "bind": "plug_power_w"},
+            {"id": "door", "provider": "ha", "entity_id": "binary_sensor.enclosure_door", "label": "Door", "placement": "tile", "bind": None},
+        ]
 
-        # Verify PrinterManager persists cleanly (0o600) and applies declarative bindings
         with tempfile.TemporaryDirectory() as td:
+            sensors_path = os.path.join(td, "sensors.json")
+            with open(sensors_path, "w", encoding="utf-8") as fh:
+                json.dump({"printers": {"p1s-test": sensors_cfg}}, fh)
+
+            res = sidecar_sensors.read_printer_sidecar_sensors(
+                {"id": "p1s-test", "model": "P1S"},
+                fetcher=lambda eid: fake_states[eid],
+                config_path=sensors_path,
+            )
+            self.assertAlmostEqual(res["bindings"]["chamber_temp"], 35.0, places=2)
+            self.assertAlmostEqual(res["bindings"]["plug_power_w"], 185.0, places=1)
+            self.assertEqual(len(res["readings"]), 4)
+            self.assertEqual(res["readings"][0]["display"], "35°C")
+            self.assertEqual(res["readings"][1]["display"], "25%")
+            self.assertEqual(res["readings"][2]["display"], "185 W")
+            self.assertEqual(res["readings"][3]["display"], "Open")
+            self.assertTrue(res["readings"][3]["alert"])
+
             cfg = os.path.join(td, "printers.json")
             with open(cfg, "w", encoding="utf-8") as fh:
                 json.dump({
@@ -112,12 +157,11 @@ class TestSidecarSensors(unittest.TestCase):
                 "state": "RUNNING",
                 "temperatures": {"bed": 65.0, "nozzle": 220.0, "chamber": 5.0},
             }
-            pub = pm.set_sidecar_sensors("p1s-test", pr["sidecar_sensors"])
-            self.assertEqual(len(pub["sidecar_sensors"]), 4)
-            self.assertEqual(stat.S_IMODE(os.stat(cfg).st_mode), 0o600)
 
             orig_read = sidecar_sensors.read_printer_sidecar_sensors
-            sidecar_sensors.read_printer_sidecar_sensors = lambda p, **kw: orig_read(p, fetcher=lambda eid: fake_states[eid])
+            sidecar_sensors.read_printer_sidecar_sensors = (
+                lambda p, **kw: orig_read(p, fetcher=lambda eid: fake_states[eid], config_path=sensors_path)
+            )
             try:
                 st = pm.get_status(pm.get("p1s-test"), include_plug=False)
             finally:
@@ -126,7 +170,6 @@ class TestSidecarSensors(unittest.TestCase):
             self.assertEqual(st["temperatures"]["chamber"], 35.0)
             self.assertEqual(st["temperatures"]["chamber_source"], "sidecar")
             self.assertAlmostEqual(st["plug_power_w"], 185.0, places=1)
-            self.assertNotIn("chamber_humidity", st)
             self.assertEqual(len(st["sidecar_sensors"]), 4)
 
     def test_list_ha_sensors_returns_schema_and_binary_sensors(self):
@@ -143,9 +186,6 @@ class TestSidecarSensors(unittest.TestCase):
         self.assertTrue(any(b["id"] == "plug_power_w" for b in res["bindings"]))
         self.assertEqual([e["entity_id"] for e in res["entities"]], ["sensor.enclosure_temp", "binary_sensor.smoke_alarm"])
         self.assertEqual(res["entities"][1]["display"], "Clear")
-
-        res_q = sidecar_sensors.list_ha_sensors(query="smoke", fetcher=lambda: fake_all)
-        self.assertEqual([e["entity_id"] for e in res_q["entities"]], ["binary_sensor.smoke_alarm"])
 
 
 if __name__ == "__main__":

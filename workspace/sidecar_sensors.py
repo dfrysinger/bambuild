@@ -1,16 +1,18 @@
 """Generalized external sensor extension system for BamBuild printers.
 
-Provides a provider-agnostic, declarative extension architecture so external
-telemetry sources (starting with Home Assistant `sensor.*` and `binary_sensor.*`
-entities) can be attached to any printer dashboard with universal placements
-(`ribbon`, `tile`, `both`) and optional native telemetry bindings
-(`chamber_temp`, `plug_power_w`, ...).
+Config-driven & hot-reloaded (no management UI needed):
+- Humans or agents edit `~/.bambuild/sensors.json` (or `$BAM_SENSORS_CONFIG`)
+  to attach external telemetry sources (starting with Home Assistant `sensor.*`
+  and `binary_sensor.*` entities) to any printer ID or `"*"` (all printers).
+- Changes are hot-reloaded automatically on file mtime change — no restart needed.
+- Supports universal dashboard placements (`ribbon`, `tile`, `both`) and
+  declarative native telemetry bindings (`chamber_temp`, `plug_power_w`).
 
 Public-repo clean & secret-safe:
-- Provider credentials (e.g. Home Assistant URL and Bearer token) are loaded from
+- Provider credentials (Home Assistant URL & Bearer token) live strictly in
   environment (`BAM_HA_URL` / `BAM_HA_TOKEN` / `BAM_HA_CREDS`) or private `0600`
-  credential files (`~/.bambuild/ha-creds.json`, `~/.config/bambu-printer/ha-creds.json`),
-  kept in memory only, and never persisted to `printers.json` or returned by any API.
+  files (`~/.bambuild/ha-creds.json`, `~/.config/bambu-printer/ha-creds.json`) —
+  never in `sensors.json`, `printers.json`, or any API response.
 - Reads are TTL-cached per entity with short timeouts so external hiccups never
   block or degrade live printer telemetry.
 """
@@ -25,6 +27,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_HA_URL = "http://127.0.0.1:8123"
+DEFAULT_SENSORS_CONFIG = os.path.expanduser("~/.bambuild/sensors.json")
 DEFAULT_CREDS_PATHS = (
     os.path.expanduser("~/.bambuild/ha-creds.json"),
     os.path.expanduser("~/.config/bambu-printer/ha-creds.json"),
@@ -38,7 +41,8 @@ _CACHE_TTL_S = 10.0
 _CACHE_ERR_TTL_S = 15.0
 
 _cache_lock = threading.Lock()
-_state_cache = {}  # (provider_key, entity_id) -> (mono_ts, parsed_dict)
+_state_cache = {}   # (provider_id, base_url, entity_id) -> (mono_ts, parsed_dict)
+_cfg_cache = {}     # path -> (mtime_ns, size, parsed_dict)
 
 
 def _coerce_numeric(raw_state):
@@ -97,7 +101,7 @@ TELEMETRY_BINDINGS = {
 
 
 def list_telemetry_bindings():
-    """Return JSON-serializable telemetry binding metadata for dashboard UIs."""
+    """Return JSON-serializable telemetry binding metadata."""
     return [
         {
             "id": spec["id"],
@@ -110,12 +114,53 @@ def list_telemetry_bindings():
     ]
 
 
-def resolve_ha_config(creds_paths=None):
+def resolve_sensors_config_path(config_path=None):
+    if config_path:
+        return os.path.expanduser(str(config_path))
+    env_p = str(os.environ.get("BAM_SENSORS_CONFIG") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    return DEFAULT_SENSORS_CONFIG
+
+
+def load_sensors_config(config_path=None):
+    """Hot-reload `~/.bambuild/sensors.json` when its mtime or size changes.
+
+    Never raises on missing or malformed config so edits never break printer telemetry.
+    """
+    path = resolve_sensors_config_path(config_path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _cache_lock:
+            _cfg_cache.pop(path, None)
+        return {}
+
+    sig = (st.st_mtime_ns, st.st_size)
+    with _cache_lock:
+        hit = _cfg_cache.get(path)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        parsed = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        parsed = {}
+
+    with _cache_lock:
+        _cfg_cache[path] = (sig, parsed)
+    return parsed
+
+
+def resolve_ha_config(creds_paths=None, url_override=None):
     """Return `(base_url, token)` from env or local private creds file, or `(None, None)`."""
     env_tok = str(os.environ.get("BAM_HA_TOKEN") or "").strip()
     env_url = str(os.environ.get("BAM_HA_URL") or "").strip().rstrip("/")
+    ov_url = str(url_override or "").strip().rstrip("/")
     if env_tok:
-        return (env_url or DEFAULT_HA_URL), env_tok
+        return (env_url or ov_url or DEFAULT_HA_URL), env_tok
 
     paths = list(creds_paths) if creds_paths is not None else []
     env_creds = str(os.environ.get("BAM_HA_CREDS") or "").strip()
@@ -134,8 +179,9 @@ def resolve_ha_config(creds_paths=None):
                 continue
             tok = str(data.get("token") or data.get("ha_token") or "").strip()
             if tok:
-                url = env_url or str(data.get("url") or data.get("ha_url") or DEFAULT_HA_URL).strip().rstrip("/")
-                return (url or DEFAULT_HA_URL), tok
+                file_url = str(data.get("url") or data.get("ha_url") or "").strip().rstrip("/")
+                url = env_url or ov_url or file_url or DEFAULT_HA_URL
+                return url, tok
         except (OSError, ValueError):
             continue
     return None, None
@@ -189,8 +235,8 @@ class HomeAssistantProvider:
     label = "Home Assistant"
 
     @staticmethod
-    def resolve_config(creds_paths=None):
-        return resolve_ha_config(creds_paths=creds_paths)
+    def resolve_config(creds_paths=None, url_override=None):
+        return resolve_ha_config(creds_paths=creds_paths, url_override=url_override)
 
     @classmethod
     def read_entity(cls, entity_id, *, base_url=None, token=None, timeout=2.5, fetcher=None, now_mono=None):
@@ -270,6 +316,7 @@ class HomeAssistantProvider:
     ):
         meta = {
             "provider": {"id": cls.id, "label": cls.label},
+            "config_path": resolve_sensors_config_path(),
             "bindings": list_telemetry_bindings(),
             "placements": list(VALID_PLACEMENTS),
         }
@@ -338,7 +385,6 @@ class HomeAssistantProvider:
                 "device_class": dclass,
             })
 
-        # Prioritize common enclosure/printer sensor classes first when browsing unfiltered
         _prio_classes = {
             "temperature": 0,
             "humidity": 1,
@@ -374,41 +420,53 @@ def fetch_ha_entity_state(entity_id, *, base_url=None, token=None, timeout=2.5, 
 
 
 def list_ha_sensors(query=None, domains=DEFAULT_HA_DOMAINS, limit=200, *, base_url=None, token=None, timeout=5.0, fetcher=None):
-    """List Home Assistant entities and extension schema metadata for the dashboard picker."""
+    """Read-only Home Assistant entity discovery + schema metadata for agents & CLI tooling."""
     return HomeAssistantProvider.list_entities(
         query=query, domains=domains, limit=limit, base_url=base_url, token=token, timeout=timeout, fetcher=fetcher,
     )
 
 
-def sanitize_sidecar_sensors(raw_list):
-    """Validate and normalize a printer's external sensor extension bindings."""
+def sanitize_sidecar_sensors(raw_list, *, strict=True):
+    """Validate and normalize a printer's external sensor extension list."""
     if not raw_list:
         return []
     if not isinstance(raw_list, list):
-        raise ValueError("sidecar_sensors must be a list")
+        if strict:
+            raise ValueError("sidecar_sensors must be a list")
+        return []
     out = []
     seen_ids = set()
     for idx, item in enumerate(raw_list):
         if not isinstance(item, dict):
-            raise ValueError("each sidecar sensor must be an object")
+            if strict:
+                raise ValueError("each sidecar sensor must be an object")
+            continue
         entity_id = str(item.get("entity_id") or "").strip().lower()
         if not _SAFE_ENTITY_RE.fullmatch(entity_id):
-            raise ValueError("invalid entity_id: %r" % (item.get("entity_id"),))
+            if strict:
+                raise ValueError("invalid entity_id: %r" % (item.get("entity_id"),))
+            continue
         provider = str(item.get("provider") or "ha").strip().lower()
         if provider not in PROVIDERS:
-            raise ValueError("unsupported sensor provider: %r" % provider)
+            if strict:
+                raise ValueError("unsupported sensor provider: %r" % provider)
+            continue
         placement = str(item.get("placement") or "tile").strip().lower()
         if placement not in _VALID_PLACEMENT_SET:
-            raise ValueError(
-                "invalid placement: %r (expected one of %s)" % (placement, ", ".join(VALID_PLACEMENTS))
-            )
+            if strict:
+                raise ValueError(
+                    "invalid placement: %r (expected one of %s)" % (placement, ", ".join(VALID_PLACEMENTS))
+                )
+            placement = "tile"
         raw_bind = item.get("bind")
         bind = str(raw_bind).strip().lower() if raw_bind not in (None, "", "none") else None
         if bind is not None and bind not in TELEMETRY_BINDINGS:
-            raise ValueError(
-                "invalid telemetry bind: %r (expected one of %s)"
-                % (bind, ", ".join(sorted(TELEMETRY_BINDINGS.keys())))
-            )
+            if strict:
+                raise ValueError(
+                    "invalid telemetry bind: %r (expected one of %s)"
+                    % (bind, ", ".join(sorted(TELEMETRY_BINDINGS.keys())))
+                )
+            bind = None
         raw_id = str(item.get("id") or "").strip().lower()
         if not raw_id:
             raw_id = re.sub(r"[^a-z0-9_-]+", "-", entity_id.split(".", 1)[-1]).strip("-")[:40]
@@ -441,8 +499,39 @@ def sanitize_sidecar_sensors(raw_list):
     return out
 
 
-def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5):
-    """Evaluate all configured extension sensors on a printer.
+def get_printer_sensors(printer, *, config_path=None):
+    """Return normalized sensor extension list for a printer from `sensors.json` (hot-reloaded).
+
+    Supports:
+    - Inline `printer["sidecar_sensors"]` (used in tests / programmatic wiring), OR
+    - `~/.bambuild/sensors.json` (`printers["*"]` shared sensors + `printers[<printer_id>]`).
+    """
+    if isinstance(printer, dict) and isinstance(printer.get("sidecar_sensors"), list) and printer["sidecar_sensors"]:
+        return sanitize_sidecar_sensors(printer["sidecar_sensors"], strict=False)
+
+    pid = str((printer or {}).get("id") or "").strip() if isinstance(printer, dict) else str(printer or "").strip()
+    cfg = load_sensors_config(config_path=config_path)
+    pmap = cfg.get("printers") if isinstance(cfg.get("printers"), dict) else {}
+    raw_global = pmap.get("*") if isinstance(pmap.get("*"), list) else []
+    raw_printer = pmap.get(pid) if (pid and isinstance(pmap.get(pid), list)) else []
+    if not raw_global and not raw_printer:
+        return []
+
+    # Printer-specific entries override shared "*" entries with the same id
+    combined = list(raw_printer)
+    pr_ids = {str(x.get("id") or "").strip().lower() for x in raw_printer if isinstance(x, dict) and x.get("id")}
+    for g in raw_global:
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or "").strip().lower()
+        if gid and gid in pr_ids:
+            continue
+        combined.append(g)
+    return sanitize_sidecar_sensors(combined, strict=False)
+
+
+def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_path=None):
+    """Evaluate all configured extension sensors for a printer.
 
     Returns:
       {
@@ -451,33 +540,30 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5):
                        domain, device_class, value, unit, display, available, alert, updated_at}, ... ]
       }
     """
-    raw_cfgs = (printer or {}).get("sidecar_sensors")
-    if not isinstance(raw_cfgs, list) or not raw_cfgs:
+    cfgs = get_printer_sensors(printer, config_path=config_path)
+    if not cfgs:
         return {"bindings": {}, "readings": []}
+
+    file_cfg = load_sensors_config(config_path=config_path)
+    prov_opts = file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
+    ha_url_ov = (prov_opts.get("ha") or {}).get("url") if isinstance(prov_opts.get("ha"), dict) else None
 
     bindings = {}
     readings = []
     ha_cfg = None
 
-    for cfg in raw_cfgs:
-        if not isinstance(cfg, dict) or not cfg.get("entity_id"):
-            continue
-        prov_id = str(cfg.get("provider") or "ha").strip().lower()
+    for cfg in cfgs:
+        prov_id = cfg["provider"]
         prov = PROVIDERS.get(prov_id)
         if prov is None:
             continue
-        eid = str(cfg.get("entity_id") or "").strip().lower()
-        placement = str(cfg.get("placement") or "tile").strip().lower()
-        if placement not in _VALID_PLACEMENT_SET:
-            placement = "tile"
-        raw_bind = cfg.get("bind")
-        bind = str(raw_bind).strip().lower() if raw_bind not in (None, "", "none") else None
-        if bind not in TELEMETRY_BINDINGS:
-            bind = None
+        eid = cfg["entity_id"]
+        placement = cfg["placement"]
+        bind = cfg.get("bind")
 
         if fetcher is None and prov_id == "ha":
             if ha_cfg is None:
-                ha_cfg = prov.resolve_config()
+                ha_cfg = prov.resolve_config(url_override=ha_url_ov)
             base_url, token = ha_cfg
             if not base_url or not token:
                 continue
@@ -516,11 +602,11 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5):
             display = "—"
 
         readings.append({
-            "id": str(cfg.get("id") or eid),
+            "id": cfg["id"],
             "provider": prov.id,
             "provider_label": prov.label,
             "entity_id": eid,
-            "label": str(cfg.get("label") or st.get("name") or eid),
+            "label": cfg["label"],
             "placement": placement,
             "bind": bind,
             "domain": dom,
@@ -542,3 +628,4 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5):
 def clear_cache():
     with _cache_lock:
         _state_cache.clear()
+        _cfg_cache.clear()

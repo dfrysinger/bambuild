@@ -1075,7 +1075,7 @@ class PrinterManager:
             "has_access_code": bool(str(p.get("access_code") or "").strip()),
             "cameras": printer_cameras(p),
             "camera_labels": camera_labels_for_printer(p),
-            "sidecar_sensors": list(p.get("sidecar_sensors") or ()),
+            "sidecar_sensors": sidecar_sensors.get_printer_sensors(p),
             "capabilities": caps,
         }
 
@@ -1284,23 +1284,6 @@ class PrinterManager:
                 old_lan[1].close()
             except Exception:
                 pass
-        return pub
-
-    def set_sidecar_sensors(self, printer_id, sensors):
-        """Validate, assign, and persist (0o600, lock-free disk I/O) sidecar HA sensors for a printer."""
-        pid = str(printer_id or "").strip()
-        cleaned = sidecar_sensors.sanitize_sidecar_sensors(sensors)
-        with self._config_lock:
-            if not pid or pid not in self.by_id:
-                raise KeyError("unknown printer_id: %r" % printer_id)
-            pr = self.by_id[pid]
-            if cleaned:
-                pr["sidecar_sensors"] = cleaned
-            else:
-                pr.pop("sidecar_sensors", None)
-            self._last_status.pop(pid, None)
-            pub = self._public_printer(pr)
-        self._persist_printers_config()
         return pub
 
     def _read_ams_cache_disk(self):
