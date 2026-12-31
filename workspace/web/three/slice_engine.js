@@ -50,6 +50,26 @@ export const SLICE_CUTAWAY_CONSTS = Object.freeze({
 
 const GLSL_CULL_CLIP_POS = 'vec4(2.0, 2.0, 2.0, 1.0)';
 
+// Shared flat-ironing surface with shallow edge micro-dimples (identical on active topMesh and lower chunks/patches):
+// - Inner ~72% of each ironing pass stays dead-flat so it reads as ironed plastic, not a cylindrical bead
+// - Outer ~14% on each edge dips into a delicate micro-dimple + subtle shoulder catchlight so pass boundaries stay legible
+// - Per-pixel fwidth() + distance Nyquist fade prevents grazing-angle and far-zoom shimmer
+const GLSL_IRONING_FRAG_HELPER = `
+varying vec3 vIronData;
+float _bamIronShadeFactor() {
+  float amt = clamp(vIronData.y, 0.0, 1.0);
+  if (amt <= 0.001) return 1.0;
+  float fw = fwidth(vIronData.x);
+  float aa = 1.0 - smoothstep(0.32, 0.90, fw);
+  float eff = amt * aa;
+  float a = abs(vIronData.x);
+  float d = smoothstep(0.70, 1.0, a);
+  float dimple = d * d;
+  float lip = smoothstep(0.62, 0.88, a) * (1.0 - smoothstep(0.88, 1.0, a)) * sign(vIronData.x);
+  return 1.0 - 0.24 * dimple * eff + 0.045 * lip * eff;
+}
+`;
+
 const GLSL_SLICE_CUTAWAY_UNIFORMS = `
 uniform float uCutNear;
 `;
@@ -461,6 +481,7 @@ export const sliceEngineMethods = {
             attribute vec4 aCol;
             attribute vec2 aMiter;
             attribute float aCapX;
+            varying vec3 vIronData;
             ${GLSL_BRICK_MASK_UNIFORMS}
             ${GLSL_SLICE_CUTAWAY_HELPERS}
             ${GLSL_BRICK_MASK_HELPERS}`
@@ -490,6 +511,7 @@ export const sliceEngineMethods = {
             float _m1 = _open1 ? 0.0 : (aMiter.y * ${SLICE_CUTAWAY_CONSTS.MITER_UNPACK_SCALE});
             float _beadFade = 1.0;
             float _isIron = 0.0;
+            vIronData = vec3(0.0);
             float _cutSide = 0.0;
             bool _isCutFace = false;
             float _d0 = 0.0;
@@ -537,12 +559,17 @@ export const sliceEngineMethods = {
               float _pxPerBead = (_pitchMm / max(1.0, _viewDepth)) * uProjScaleY;
               // Distance-based bead mipmapping: keep full crisp groove AO close up (>=3.6 px/bead),
               // smoothly flatten sub-pixel dark weld valleys below Nyquist (<=1.2 px/bead) to suppress moire!
-              // Ironing passes (encoded via aCol.a < 0.75) soften groove depth for a smooth ironed sheen.
+              // Ironing passes (encoded via aCol.a < 0.75) render as a flat ironed plateau with crisp
+              // shallow edge micro-dimples via GLSL_IRONING_FRAG_HELPER (shared SSOT with topMesh).
               _isIron = step(aCol.a, 0.75);
-              _beadFade = smoothstep(1.2, 3.6, _pxPerBead) * mix(1.0, 0.32, _isIron);
+              float _isIronTop = _isIron * step(0.01, position.y);
+              _beadFade = smoothstep(1.2, 3.6, _pxPerBead);
+              float _ironPxFade = smoothstep(1.6, 4.8, _pxPerBead);
+              vIronData = vec3(sign(position.z), _isIronTop * _ironPxFade, _isIronTop);
+              vec3 _baseAo = mix(mix(vec3(0.74), vColor.rgb, _beadFade), vec3(0.84), _isIronTop);
               vColor.rgb = _isCutFace
                 ? (aCol.rgb * 0.72)
-                : (mix(vec3(0.74), vColor.rgb, _beadFade) * aCol.rgb);
+                : (_baseAo * aCol.rgb);
             }`
           )
           .replace(
@@ -581,7 +608,7 @@ export const sliceEngineMethods = {
                 _softN.z = mix(_softN.z, _softN.z * _hzScale, _isHorizN);
                 _softN.y = mix(_softN.y, mix(0.38, normal.y, _beadFade), _isSide);
                 if (_isIron > 0.5 && position.y > 0.0) {
-                  _softN = vec3(0.0, 1.0, sign(position.z) * 0.11);
+                  _softN = vec3(0.0, 1.0, 0.0);
                 }
                 objectNormal = normalize(vec3(
                   _u.x * _softN.x + _perp.x * _softN.z,
@@ -608,8 +635,19 @@ export const sliceEngineMethods = {
             `#include <project_vertex>
             if (_bamCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
           );
+        shader.fragmentShader = shader.fragmentShader
+          .replace(
+            '#include <common>',
+            `#include <common>
+            ${GLSL_IRONING_FRAG_HELPER}`
+          )
+          .replace(
+            '#include <color_fragment>',
+            `#include <color_fragment>
+            diffuseColor.rgb *= _bamIronShadeFactor();`
+          );
       };
-      mat.customProgramCacheKey = () => 'compact-bead-v39';
+      mat.customProgramCacheKey = () => 'compact-bead-v40';
       return mat;
     };
 
@@ -864,6 +902,7 @@ export const sliceEngineMethods = {
           attribute vec2 aMiter;
           attribute vec2 aMiterPartner;
           attribute float aIroning;
+          varying vec3 vIronData;
           uniform float uProjScaleY;
           uniform float uSegLimit;
           uniform float uActiveSegIdx;
@@ -879,6 +918,7 @@ export const sliceEngineMethods = {
           float _tLen = 1.0;
           float _tW = 0.42;
           float _tBeadFade = 1.0;
+          vIronData = vec3(0.0);
           #ifdef USE_INSTANCING
             vec3 _tc = instanceMatrix[3].xyz;
             vec3 _tvx = instanceMatrix[0].xyz;
@@ -933,7 +973,10 @@ export const sliceEngineMethods = {
               float _tIsHoriz = step(0.30, abs(normal.y));
               float _tPitchMm = mix(_tHy, _tW, _tIsHoriz);
               float _tPxPerBead = (_tPitchMm / max(1.0, _tViewDepth)) * uProjScaleY;
-              _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead) * mix(1.0, 0.32, step(0.5, aIroning));
+              _tBeadFade = smoothstep(1.2, 3.6, _tPxPerBead);
+              float _tIsIronTop = step(0.5, aIroning) * step(-0.01, position.y);
+              float _tIronPxFade = smoothstep(1.6, 4.8, _tPxPerBead);
+              vIronData = vec3(clamp(position.z * 2.0, -1.0, 1.0), _tIsIronTop * _tIronPxFade, _tIsIronTop);
               float _tRmNx = 0.0;
               float _tRmNz = normal.z;
               _bamEvalRoundMiter(
@@ -949,7 +992,7 @@ export const sliceEngineMethods = {
                 float _sNx = mix(_tRmNx, _tRmNx * _tHzScale, _tIsHorizN);
                 float _sNz = mix(_tRmNz, _tRmNz * _tHzScale, _tIsHorizN);
                 if (aIroning > 0.5 && position.y >= -0.01) {
-                  objectNormal = normalize(vec3(0.0, _tHy, position.z * 0.22 * _tW));
+                  objectNormal = vec3(0.0, 1.0, 0.0);
                 } else {
                   // Pre-scale by (_tLen, _tHy, _tW) so Three.js's InstancedMesh inverse-scale normal transform
                   // yields the exact metric-space rotated arc normal across the bisector seam!
@@ -970,7 +1013,9 @@ export const sliceEngineMethods = {
                 transformed.y = 0.50;
               }
               #ifdef USE_COLOR
-                vec3 _tAo = mix(vec3(0.74), color.rgb, _tBeadFade);
+                vec3 _tAo = (aIroning > 0.5 && position.y >= -0.01)
+                  ? vec3(0.84)
+                  : mix(vec3(0.74), color.rgb, _tBeadFade);
                 #ifdef USE_INSTANCING_COLOR
                   vColor.rgb = _tAo * instanceColor.rgb;
                 #else
@@ -985,8 +1030,29 @@ export const sliceEngineMethods = {
           `#include <project_vertex>
           if (_topCulled) { gl_Position = ${GLSL_CULL_CLIP_POS}; }`
         );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          ${GLSL_IRONING_FRAG_HELPER}`
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          diffuseColor.rgb *= _bamIronShadeFactor();`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          if (vIronData.z > 0.5) { roughnessFactor = 0.88; }`
+        )
+        .replace(
+          '#include <clearcoat_fragment>',
+          `#include <clearcoat_fragment>
+          if (vIronData.z > 0.5) { material.clearcoat = 0.0; }`
+        );
     };
-    topMat.customProgramCacheKey = () => 'top-bead-miter-v15';
+    topMat.customProgramCacheKey = () => 'top-bead-miter-v16';
     const topMiterAttr = new THREE.InstancedBufferAttribute(new Int8Array(maxLaySegs * 2), 2, true);
     const topMiterPartnerAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxLaySegs * 2).fill(-1), 2);
     const topIroningAttr = new THREE.InstancedBufferAttribute(new Uint8Array(maxLaySegs), 1, true);
