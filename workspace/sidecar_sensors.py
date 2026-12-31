@@ -12,14 +12,19 @@ Non-blocking & secret-safe:
 - Provider credentials (Home Assistant URL & Bearer token) live strictly in
   environment (`BAM_HA_URL` / `BAM_HA_TOKEN` / `BAM_HA_CREDS`) or private `0600`
   files (`~/.bambuild/ha-creds.json`, `~/.config/bambu-printer/ha-creds.json`) —
-  never in `sensors.json`, `printers.json`, or any API response.
+  never in `sensors.json`, `printers.json`, or any API response. Target URLs
+  stay bound to those trusted credential sources so `sensors.json` can never
+  redirect a Bearer token.
 - Authenticated HA HTTP requests refuse redirects so Bearer tokens can never be
   forwarded across origins, and only `http`/`https` schemes are permitted.
 - Live printer status reads (`blocking=False`, the default for live HA reads)
   serve immediately from cache (stale-while-revalidate) and refresh expired
-  entities in a deduplicated background thread with a per-provider circuit
-  breaker so HA outages never block or degrade printer telemetry.
+  entities in a bounded, deduplicated background worker pool with a per-provider
+  circuit breaker so HA outages never block or degrade printer telemetry.
 """
+import concurrent.futures
+import copy
+import http.client
 import json
 import math
 import os
@@ -45,12 +50,43 @@ _SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _CACHE_TTL_S = 10.0
 _STALE_GRACE_S = 120.0
 _CACHE_ERR_TTL_S = 15.0
+_MAX_CACHE_ENTRIES = 512
+_MAX_ENTITY_BYTES = 256 * 1024
+_MAX_STATES_BYTES = 8 * 1024 * 1024
 
 _cache_lock = threading.Lock()
-_state_cache = {}        # (provider_id, base_url, entity_id) -> (done_mono_ts, parsed_dict)
-_cfg_cache = {}          # path -> (mtime_ns, size, parsed_dict)
-_provider_err_until = {} # (provider_id, base_url) -> mono_deadline
+_state_cache = {}           # (provider_id, base_url, entity_id) -> (done_mono_ts, parsed_dict)
+_cfg_cache = {}             # path -> ((mtime_ns, size, ino, ctime_ns), parsed_dict)
+_provider_err_until = {}    # (provider_id, base_url) -> mono_deadline
 _inflight_entities = set()  # (provider_id, base_url, entity_id)
+_half_open_probes = set()   # (provider_id, base_url) currently executing a single half-open probe
+_refresh_executor = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="ha-sidecar",
+)
+
+
+def _prune_cache_locked(cache_dict, max_entries=_MAX_CACHE_ENTRIES):
+    while len(cache_dict) > max_entries:
+        cache_dict.pop(next(iter(cache_dict)), None)
+
+
+def _prune_state_cache_locked(now_m):
+    if len(_state_cache) <= _MAX_CACHE_ENTRIES:
+        return
+    expired = [k for k, (ts, _) in _state_cache.items() if (now_m - ts) >= _STALE_GRACE_S]
+    for k in expired:
+        _state_cache.pop(k, None)
+    _prune_cache_locked(_state_cache)
+
+
+def _prune_err_cache_locked(now_m):
+    if len(_provider_err_until) <= _MAX_CACHE_ENTRIES:
+        return
+    expired = [k for k, dl in _provider_err_until.items() if dl <= now_m and k not in _half_open_probes]
+    for k in expired:
+        _provider_err_until.pop(k, None)
+    _prune_cache_locked(_provider_err_until)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -84,13 +120,15 @@ def _coerce_numeric(raw_state):
 
 
 def normalize_temp_c(value, unit):
-    """Convert a temperature reading to Celsius (auto-converting °F -> °C)."""
+    """Convert a temperature reading to Celsius (auto-converting °F / ℉ -> °C)."""
     if value is None:
         return None
     u = str(unit or "").strip().upper()
-    if u in ("°F", "F", "FAHRENHEIT", "DEG F"):
-        return round((float(value) - 32.0) * 5.0 / 9.0, 2)
-    return round(float(value), 2)
+    if u in ("°F", "\u2109", "F", "FAHRENHEIT", "DEG F"):
+        res = round((float(value) - 32.0) * 5.0 / 9.0, 2)
+    else:
+        res = round(float(value), 2)
+    return 0.0 if res == 0.0 else res
 
 
 def normalize_power_w(value, unit):
@@ -99,8 +137,10 @@ def normalize_power_w(value, unit):
         return None
     u = str(unit or "").strip().lower()
     if u in ("kw", "kilowatt", "kilowatts"):
-        return round(float(value) * 1000.0, 1)
-    return round(float(value), 1)
+        res = round(float(value) * 1000.0, 1)
+    else:
+        res = round(float(value), 1)
+    return 0.0 if res == 0.0 else res
 
 
 # Declarative native telemetry augmentation bindings.
@@ -149,9 +189,10 @@ def resolve_sensors_config_path(config_path=None):
 
 
 def load_sensors_config(config_path=None):
-    """Hot-reload `~/.bambuild/sensors.json` when its mtime or size changes.
+    """Hot-reload `~/.bambuild/sensors.json` when its stat signature changes.
 
     Never raises on missing or malformed config so edits never break printer telemetry.
+    Never caches `{}` on transient `OSError` or torn JSON reads.
     """
     path = resolve_sensors_config_path(config_path)
     try:
@@ -161,39 +202,42 @@ def load_sensors_config(config_path=None):
             _cfg_cache.pop(path, None)
         return {}
 
-    sig = (st.st_mtime_ns, st.st_size)
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
     with _cache_lock:
         hit = _cfg_cache.get(path)
         if hit is not None and hit[0] == sig:
-            return hit[1]
+            return copy.deepcopy(hit[1])
 
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        parsed = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        parsed = {}
+        with _cache_lock:
+            _cfg_cache.pop(path, None)
+        return {}
+
+    if not isinstance(data, dict):
+        with _cache_lock:
+            _cfg_cache.pop(path, None)
+        return {}
 
     with _cache_lock:
-        _cfg_cache[path] = (sig, parsed)
-    return parsed
+        _cfg_cache[path] = (sig, data)
+        _prune_cache_locked(_cfg_cache)
+    return copy.deepcopy(data)
 
 
-def _ha_url_override_from_config(config_path=None):
-    file_cfg = load_sensors_config(config_path=config_path)
-    prov_opts = file_cfg.get("providers") if isinstance(file_cfg.get("providers"), dict) else {}
-    ha_opts = prov_opts.get("ha") if isinstance(prov_opts.get("ha"), dict) else {}
-    url = str(ha_opts.get("url") or "").strip().rstrip("/")
-    return url or None
+def resolve_ha_config(creds_paths=None):
+    """Return `(base_url, token)` from env or local private creds file, or `(None, None)`.
 
-
-def resolve_ha_config(creds_paths=None, url_override=None):
-    """Return `(base_url, token)` from env or local private creds file, or `(None, None)`."""
+    Target URLs stay strictly bound to trusted credential sources (`BAM_HA_URL` / `BAM_HA_TOKEN`
+    or `0600` `ha-creds.json`), falling back only to `DEFAULT_HA_URL`. Lower-privilege config
+    files such as `sensors.json` are never allowed to redirect an authenticated Bearer token.
+    """
     env_tok = str(os.environ.get("BAM_HA_TOKEN") or "").strip()
     env_url = str(os.environ.get("BAM_HA_URL") or "").strip().rstrip("/")
-    ov_url = str(url_override or "").strip().rstrip("/")
     if env_tok:
-        return (env_url or ov_url or DEFAULT_HA_URL), env_tok
+        return (env_url or DEFAULT_HA_URL), env_tok
 
     paths = list(creds_paths) if creds_paths is not None else []
     env_creds = str(os.environ.get("BAM_HA_CREDS") or "").strip()
@@ -213,14 +257,14 @@ def resolve_ha_config(creds_paths=None, url_override=None):
             tok = str(data.get("token") or data.get("ha_token") or "").strip()
             if tok:
                 file_url = str(data.get("url") or data.get("ha_url") or "").strip().rstrip("/")
-                url = env_url or ov_url or file_url or DEFAULT_HA_URL
+                url = env_url or file_url or DEFAULT_HA_URL
                 return url, tok
         except (OSError, ValueError):
             continue
     return None, None
 
 
-def _ha_get_json(base_url, token, path, timeout=2.5):
+def _ha_get_json(base_url, token, path, timeout=2.5, max_bytes=_MAX_ENTITY_BYTES):
     parsed = urllib.parse.urlparse(str(base_url or "").strip())
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError("invalid Home Assistant URL scheme or host")
@@ -230,8 +274,12 @@ def _ha_get_json(base_url, token, path, timeout=2.5):
         headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
         method="GET",
     )
+    cap = max(1, int(max_bytes))
     with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read() or b"null")
+        body = resp.read(cap + 1)
+        if len(body) > cap:
+            raise ValueError("Home Assistant response exceeded %d bytes" % cap)
+        return json.loads(body or b"null")
 
 
 def _format_binary_state(raw_state, device_class):
@@ -255,12 +303,17 @@ def _format_binary_state(raw_state, device_class):
 
 def _format_numeric_display(val, unit):
     u = str(unit or "").strip()
-    if u in ("°C", "°F", "%"):
-        return "%d%s" % (int(round(val)), u)
+    if u in ("°C", "°F", "\u2103", "\u2109", "%"):
+        iv = int(round(val))
+        return "%d%s" % (0 if iv == 0 else iv, u)
     if abs(val) >= 100 or float(val).is_integer():
-        num_s = "%d" % int(round(val))
+        iv = int(round(val))
+        num_s = "%d" % (0 if iv == 0 else iv)
     else:
-        num_s = "%.1f" % val
+        rv = round(float(val), 1)
+        if rv == 0.0:
+            rv = 0.0
+        num_s = "%.1f" % rv
     return ("%s %s" % (num_s, u)).strip()
 
 
@@ -301,87 +354,163 @@ def _parse_ha_state(eid, raw):
     }
 
 
-class HomeAssistantProvider:
+class SensorProvider:
+    """Minimal base interface for external sensor providers."""
+
+    id = ""
+    label = ""
+
+    @classmethod
+    def read_entity(cls, entity_id, *, timeout=2.5, fetcher=None, now_mono=None, blocking=True):
+        raise NotImplementedError
+
+    @classmethod
+    def read_entities_batch(cls, entity_ids, *, timeout=2.5, fetcher=None, now_mono=None, blocking=False):
+        """Read a batch of entities, honoring `blocking` consistently across providers."""
+        return {
+            eid: cls.read_entity(eid, timeout=timeout, fetcher=fetcher, now_mono=now_mono, blocking=blocking)
+            for eid in entity_ids
+        }
+
+
+class HomeAssistantProvider(SensorProvider):
     """Home Assistant REST API extension provider (`sensor.*` and `binary_sensor.*`)."""
 
     id = "ha"
     label = "Home Assistant"
 
     @staticmethod
-    def resolve_config(creds_paths=None, url_override=None):
-        return resolve_ha_config(creds_paths=creds_paths, url_override=url_override)
+    def resolve_config(creds_paths=None):
+        return resolve_ha_config(creds_paths=creds_paths)
+
+    @staticmethod
+    def _cache_lookup_locked(ckey, now_m):
+        """Return `(cached_or_stale_dict_or_None, is_fresh)` while `_cache_lock` is held."""
+        hit = _state_cache.get(ckey)
+        if hit is None:
+            return None, False
+        ts, cached = hit
+        ttl = _CACHE_TTL_S if cached.get("available") else _CACHE_ERR_TTL_S
+        age = now_m - ts
+        if age < ttl:
+            return dict(cached), True
+        if cached.get("available") and age < _STALE_GRACE_S:
+            return dict(cached), False
+        return None, False
 
     @classmethod
-    def _refresh_entity_sync(cls, eid, base_url, token, timeout=2.5, fetcher=None, now_mono=None):
+    def _refresh_entity_sync(
+        cls,
+        eid,
+        base_url,
+        token,
+        timeout=2.5,
+        fetcher=None,
+        now_mono=None,
+        _owns_half_open_probe=False,
+    ):
         pkey = (cls.id, str(base_url or "custom"))
         ckey = (cls.id, str(base_url or "custom"), eid)
         now_m = time.monotonic() if now_mono is None else float(now_mono)
+        acquired_probe = False
         with _cache_lock:
-            err_until = _provider_err_until.get(pkey, 0.0)
-            if fetcher is None and now_m < err_until:
-                return _empty_entity_state(eid), True
+            err_until = _provider_err_until.get(pkey)
+            if fetcher is None and err_until is not None:
+                if now_m < err_until or (not _owns_half_open_probe and pkey in _half_open_probes):
+                    prev = _state_cache.get(ckey)
+                    if prev is not None and prev[1].get("available") and (now_m - prev[0]) < _STALE_GRACE_S:
+                        return dict(prev[1]), True
+                    return _empty_entity_state(eid), True
+                if not _owns_half_open_probe:
+                    _half_open_probes.add(pkey)
+                    acquired_probe = True
 
         transport_failed = False
+        succeeded = False
         try:
-            raw = fetcher(eid) if fetcher is not None else _ha_get_json(
-                base_url, token, "/api/states/" + urllib.parse.quote(eid, safe=""), timeout=timeout,
-            )
-            parsed = _parse_ha_state(eid, raw)
-        except urllib.error.HTTPError as exc:
-            code = getattr(exc, "code", 0)
             try:
-                exc.close()
-            except Exception:
-                pass
-            parsed = _empty_entity_state(eid)
-            # Only auth (401/403), rate-limit (429), and server (5xx) errors indicate a provider-wide outage;
-            # per-entity 4xx responses (e.g. 404 missing/renamed entity) must NOT trip the breaker.
-            if code in (401, 403, 429) or code >= 500:
+                raw = fetcher(eid) if fetcher is not None else _ha_get_json(
+                    base_url, token, "/api/states/" + urllib.parse.quote(eid, safe=""), timeout=timeout,
+                )
+                parsed = _parse_ha_state(eid, raw)
+                succeeded = True
+            except urllib.error.HTTPError as exc:
+                code = getattr(exc, "code", 0)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                parsed = _empty_entity_state(eid)
+                # Only auth (401/403), rate-limit (429), and server (5xx) errors indicate a provider-wide outage;
+                # per-entity 4xx responses (e.g. 404 missing/renamed entity) must NOT trip the breaker.
+                if code in (401, 403, 429) or code >= 500:
+                    transport_failed = True
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+                parsed = _empty_entity_state(eid)
                 transport_failed = True
-        except (urllib.error.URLError, TimeoutError, OSError):
-            parsed = _empty_entity_state(eid)
-            transport_failed = True
-        except Exception:
-            parsed = _empty_entity_state(eid)
+            except Exception:
+                parsed = _empty_entity_state(eid)
 
-        done_m = time.monotonic() if now_mono is None else float(now_mono)
-        with _cache_lock:
-            prev = _state_cache.get(ckey)
-            keep_stale = (
-                transport_failed
-                and prev is not None
-                and prev[1].get("available")
-                and (done_m - prev[0]) < _STALE_GRACE_S
-            )
-            if not keep_stale:
-                _state_cache[ckey] = (done_m, dict(parsed))
-            if transport_failed and fetcher is None:
-                _provider_err_until[pkey] = done_m + _CACHE_ERR_TTL_S
-            elif not transport_failed and fetcher is None:
-                _provider_err_until.pop(pkey, None)
-        return (dict(prev[1]) if keep_stale else parsed), transport_failed
+            done_m = time.monotonic() if now_mono is None else float(now_mono)
+            with _cache_lock:
+                prev = _state_cache.get(ckey)
+                keep_stale = (
+                    transport_failed
+                    and prev is not None
+                    and prev[1].get("available")
+                    and (done_m - prev[0]) < _STALE_GRACE_S
+                )
+                if not keep_stale:
+                    _state_cache[ckey] = (done_m, dict(parsed))
+                    _prune_state_cache_locked(done_m)
+                if transport_failed and fetcher is None:
+                    _provider_err_until[pkey] = done_m + _CACHE_ERR_TTL_S
+                    _prune_err_cache_locked(done_m)
+                elif succeeded and fetcher is None:
+                    _provider_err_until.pop(pkey, None)
+            return (dict(prev[1]) if keep_stale else parsed), transport_failed
+        finally:
+            if acquired_probe:
+                with _cache_lock:
+                    _half_open_probes.discard(pkey)
 
     @classmethod
     def _schedule_background_refresh(cls, entity_ids, base_url, token, timeout=2.5):
         pkey = (cls.id, str(base_url or "custom"))
         now_m = time.monotonic()
         to_fetch = []
+        owns_probe = False
         with _cache_lock:
-            if now_m < _provider_err_until.get(pkey, 0.0):
-                return
-            for eid in entity_ids:
-                ckey = (cls.id, str(base_url or "custom"), eid)
-                if ckey in _inflight_entities:
-                    continue
-                _inflight_entities.add(ckey)
-                to_fetch.append(eid)
+            err_until = _provider_err_until.get(pkey)
+            if err_until is not None:
+                if now_m < err_until or pkey in _half_open_probes:
+                    return
+                # Half-open: permit at most ONE single-entity probe until it succeeds or re-trips.
+                for eid in entity_ids:
+                    ckey = (cls.id, str(base_url or "custom"), eid)
+                    if ckey in _inflight_entities:
+                        continue
+                    _inflight_entities.add(ckey)
+                    _half_open_probes.add(pkey)
+                    owns_probe = True
+                    to_fetch.append(eid)
+                    break
+            else:
+                for eid in entity_ids:
+                    ckey = (cls.id, str(base_url or "custom"), eid)
+                    if ckey in _inflight_entities:
+                        continue
+                    _inflight_entities.add(ckey)
+                    to_fetch.append(eid)
         if not to_fetch:
             return
 
         def _worker():
             try:
                 for eid in to_fetch:
-                    _, failed = cls._refresh_entity_sync(eid, base_url, token, timeout=timeout)
+                    _, failed = cls._refresh_entity_sync(
+                        eid, base_url, token, timeout=timeout, _owns_half_open_probe=owns_probe,
+                    )
                     if failed:
                         # Circuit breaker is now tripped for this provider; stop probing remaining entities.
                         break
@@ -389,9 +518,17 @@ class HomeAssistantProvider:
                 with _cache_lock:
                     for eid in to_fetch:
                         _inflight_entities.discard((cls.id, str(base_url or "custom"), eid))
+                    if owns_probe:
+                        _half_open_probes.discard(pkey)
 
-        t = threading.Thread(target=_worker, name="ha-sidecar-refresh", daemon=True)
-        t.start()
+        try:
+            _refresh_executor.submit(_worker)
+        except Exception:
+            with _cache_lock:
+                for eid in to_fetch:
+                    _inflight_entities.discard((cls.id, str(base_url or "custom"), eid))
+                if owns_probe:
+                    _half_open_probes.discard(pkey)
 
     @classmethod
     def read_entity(
@@ -418,26 +555,83 @@ class HomeAssistantProvider:
 
         ckey = (cls.id, str(base_url or "custom"), eid)
         now_m = time.monotonic() if now_mono is None else float(now_mono)
-        stale_candidate = None
         with _cache_lock:
-            hit = _state_cache.get(ckey)
-            if hit is not None:
-                ts, cached = hit
-                ttl = _CACHE_TTL_S if cached.get("available") else _CACHE_ERR_TTL_S
-                age = now_m - ts
-                if age < ttl:
-                    return dict(cached)
-                if cached.get("available") and age < _STALE_GRACE_S:
-                    stale_candidate = dict(cached)
+            cached, fresh = cls._cache_lookup_locked(ckey, now_m)
+        if fresh:
+            return cached
 
         if not blocking and fetcher is None:
             cls._schedule_background_refresh([eid], base_url, token, timeout=timeout)
-            return stale_candidate if stale_candidate is not None else empty
+            return cached if cached is not None else empty
 
         parsed, _ = cls._refresh_entity_sync(
             eid, base_url, token, timeout=timeout, fetcher=fetcher, now_mono=now_mono,
         )
         return parsed
+
+    @classmethod
+    def read_entities_batch(
+        cls,
+        entity_ids,
+        *,
+        base_url=None,
+        token=None,
+        timeout=2.5,
+        fetcher=None,
+        now_mono=None,
+        blocking=False,
+    ):
+        """Read a batch of HA entities using the shared TTL/stale-grace cache and bounded worker pool.
+
+        Returns `{entity_id: state_dict}`, or `None` when HA credentials are unconfigured (`fetcher is None`).
+        """
+        if not entity_ids:
+            return {}
+        if fetcher is None:
+            if not base_url or not token:
+                base_url, token = cls.resolve_config()
+            if not base_url or not token:
+                return None
+
+        norm_map = []
+        unique_eids = []
+        seen_set = set()
+        for raw_eid in entity_ids:
+            eid = str(raw_eid or "").strip().lower()
+            norm_map.append((raw_eid, eid))
+            if _SAFE_ENTITY_RE.fullmatch(eid) and eid not in seen_set:
+                seen_set.add(eid)
+                unique_eids.append(eid)
+
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        by_eid = {}
+        if not blocking and fetcher is None:
+            stale_eids = []
+            with _cache_lock:
+                for eid in unique_eids:
+                    ckey = (cls.id, str(base_url), eid)
+                    cached, fresh = cls._cache_lookup_locked(ckey, now_m)
+                    if not fresh:
+                        stale_eids.append(eid)
+                    by_eid[eid] = cached if cached is not None else _empty_entity_state(eid)
+            if stale_eids:
+                cls._schedule_background_refresh(stale_eids, base_url, token, timeout=timeout)
+        else:
+            for eid in unique_eids:
+                by_eid[eid] = cls.read_entity(
+                    eid,
+                    base_url=base_url,
+                    token=token,
+                    timeout=timeout,
+                    fetcher=fetcher,
+                    now_mono=now_mono,
+                    blocking=True,
+                )
+
+        return {
+            raw_eid: (dict(by_eid[eid]) if eid in by_eid else _empty_entity_state(eid))
+            for raw_eid, eid in norm_map
+        }
 
     @classmethod
     def list_entities(
@@ -471,12 +665,35 @@ class HomeAssistantProvider:
 
         if fetcher is None:
             if not base_url or not token:
-                ha_url_ov = _ha_url_override_from_config(config_path=config_path)
-                base_url, token = cls.resolve_config(url_override=ha_url_ov)
+                base_url, token = cls.resolve_config()
             if not base_url or not token:
                 return {"ok": True, "configured": False, "entities": [], **meta}
+            pkey = (cls.id, str(base_url))
+            with _cache_lock:
+                if time.monotonic() < _provider_err_until.get(pkey, 0.0):
+                    return {
+                        "ok": False,
+                        "configured": True,
+                        "error": "Home Assistant temporarily unavailable",
+                        "entities": [],
+                        **meta,
+                    }
         try:
-            states = fetcher() if fetcher is not None else _ha_get_json(base_url, token, "/api/states", timeout=timeout)
+            states = fetcher() if fetcher is not None else _ha_get_json(
+                base_url, token, "/api/states", timeout=timeout, max_bytes=_MAX_STATES_BYTES,
+            )
+        except urllib.error.HTTPError as e:
+            try:
+                e.close()
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "configured": True,
+                "error": "Home Assistant unreachable (%s)" % type(e).__name__,
+                "entities": [],
+                **meta,
+            }
         except Exception as e:
             return {
                 "ok": False,
@@ -661,17 +878,16 @@ def get_printer_sensors(printer, *, config_path=None):
     if not raw_global and not raw_printer:
         return []
 
-    # Printer-specific entries override shared "*" entries with the same id
-    combined = list(raw_printer)
-    pr_ids = {str(x.get("id") or "").strip().lower() for x in raw_printer if isinstance(x, dict) and x.get("id")}
-    for g in raw_global:
-        if not isinstance(g, dict):
-            continue
-        gid = str(g.get("id") or "").strip().lower()
-        if gid and gid in pr_ids:
-            continue
-        combined.append(g)
-    return sanitize_sidecar_sensors(combined, strict=False)
+    # Sanitize printer-specific and shared "*" entries first so canonical IDs are derived
+    # and invalid printer-specific entries never clobber valid "*" entries.
+    san_printer = sanitize_sidecar_sensors(raw_printer, strict=False)
+    san_global = sanitize_sidecar_sensors(raw_global, strict=False)
+    if not san_printer:
+        return san_global
+    if not san_global:
+        return san_printer
+    pr_ids = {s["id"] for s in san_printer}
+    return san_printer + [g for g in san_global if g["id"] not in pr_ids]
 
 
 def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_path=None, blocking=None):
@@ -679,7 +895,7 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_p
 
     When `fetcher is None` and `blocking` is not explicitly True, reads strictly
     from cache (stale-while-revalidate) and refreshes expired entities in a
-    deduplicated background thread so HA outages never block `get_status()`.
+    deduplicated background worker pool so HA outages never block `get_status()`.
 
     Returns:
       {
@@ -693,52 +909,36 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_p
         return {"bindings": {}, "readings": []}
 
     do_block = (fetcher is not None) if blocking is None else bool(blocking)
-    ha_url_ov = _ha_url_override_from_config(config_path=config_path)
+
+    # Batch reads per provider so every provider owns its cache/refresh SSOT and honors `blocking`.
+    eids_by_prov = {}
+    for cfg in cfgs:
+        prov_id = cfg["provider"]
+        if prov_id in PROVIDERS:
+            eids_by_prov.setdefault(prov_id, []).append(cfg["entity_id"])
+
+    states_by_prov = {}
+    for prov_id, eids in eids_by_prov.items():
+        prov = PROVIDERS[prov_id]
+        states_by_prov[prov_id] = prov.read_entities_batch(
+            eids, timeout=timeout, fetcher=fetcher, blocking=do_block,
+        )
 
     bindings = {}
     readings = []
-    ha_cfg = None
-    stale_ha_eids = []
 
     for cfg in cfgs:
         prov_id = cfg["provider"]
         prov = PROVIDERS.get(prov_id)
         if prov is None:
             continue
+        batch = states_by_prov.get(prov_id)
+        if batch is None:
+            continue
         eid = cfg["entity_id"]
         placement = cfg["placement"]
         bind = cfg.get("bind")
-
-        if fetcher is None and prov_id == "ha":
-            if ha_cfg is None:
-                ha_cfg = prov.resolve_config(url_override=ha_url_ov)
-            base_url, token = ha_cfg
-            if not base_url or not token:
-                continue
-            if do_block:
-                st = prov.read_entity(eid, base_url=base_url, token=token, timeout=timeout, blocking=True)
-            else:
-                ckey = (prov.id, str(base_url), eid)
-                now_m = time.monotonic()
-                st = None
-                needs_refresh = True
-                with _cache_lock:
-                    hit = _state_cache.get(ckey)
-                    if hit is not None:
-                        ts, cached = hit
-                        ttl = _CACHE_TTL_S if cached.get("available") else _CACHE_ERR_TTL_S
-                        age = now_m - ts
-                        if age < ttl:
-                            st = dict(cached)
-                            needs_refresh = False
-                        elif cached.get("available") and age < _STALE_GRACE_S:
-                            st = dict(cached)
-                if needs_refresh:
-                    stale_ha_eids.append(eid)
-                if st is None:
-                    st = _empty_entity_state(eid)
-        else:
-            st = prov.read_entity(eid, timeout=timeout, fetcher=fetcher, blocking=True)
+        st = batch.get(eid) or _empty_entity_state(eid)
 
         dom = st.get("domain") or (eid.split(".", 1)[0] if "." in eid else "")
         dclass = st.get("device_class") or ""
@@ -788,9 +988,6 @@ def read_printer_sidecar_sensors(printer, *, fetcher=None, timeout=2.5, config_p
             "updated_at": st.get("updated_at"),
         })
 
-    if stale_ha_eids and ha_cfg and ha_cfg[0] and ha_cfg[1]:
-        HomeAssistantProvider._schedule_background_refresh(stale_ha_eids, ha_cfg[0], ha_cfg[1], timeout=timeout)
-
     return {
         "bindings": bindings,
         "readings": readings,
@@ -803,3 +1000,4 @@ def clear_cache():
         _cfg_cache.clear()
         _provider_err_until.clear()
         _inflight_entities.clear()
+        _half_open_probes.clear()

@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
 
-from workspace import assembly, filaments, printers, sidecar_sensors, slicer_catalog, threemf
+from workspace import assembly, filaments, printers, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 
@@ -76,7 +76,7 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None):
             raise HostPathDeniedError("access denied for sensitive path")
 
     # Deny configured secret-bearing BamBuild files even when overridden via env
-    for env_cfg_key in ("BAM_PRINTERS_CONFIG", "BAMBUILD_SLICERS_FILE"):
+    for env_cfg_key in ("BAM_PRINTERS_CONFIG", "BAMBUILD_SLICERS_FILE", "BAM_HA_CREDS", "BAM_SENSORS_CONFIG"):
         raw_cfg_p = str(os.environ.get(env_cfg_key) or "").strip()
         if raw_cfg_p:
             cfg_real = os.path.realpath(os.path.abspath(os.path.expanduser(raw_cfg_p)))
@@ -969,26 +969,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.get_slicer_state(plate_id=pl_id, object_id=oid_q, part_id=pid_q))
             except (KeyError, ValueError) as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
-            return
-        if p == "/api/ha/sensors":
-            if not self._check_origin():
-                return
-            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_site == "cross-site":
-                self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
-                return
-            q_str = (qs.get("q", [""])[0] or "").strip()
-            dom_raw = (qs.get("domains", [""])[0] or "").strip()
-            if dom_raw:
-                req_doms = tuple(d.strip().lower() for d in dom_raw.split(",") if d.strip())
-                allowed = tuple(d for d in req_doms if d in sidecar_sensors.ALLOWED_HA_DOMAINS)
-                if not allowed:
-                    self._send_json(400, {"ok": False, "error": "only sensor and binary_sensor domains are permitted"})
-                    return
-                doms = allowed
-            else:
-                doms = sidecar_sensors.DEFAULT_HA_DOMAINS
-            self._send_json(200, sidecar_sensors.list_ha_sensors(query=q_str, domains=doms))
             return
         if p == "/api/printers/capabilities":
             self._send_json(200, hub.printer_capabilities_matrix())

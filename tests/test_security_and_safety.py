@@ -886,6 +886,38 @@ class SecurityAndSafetyTest(unittest.TestCase):
             self.hub.slice_region_3d_payload = orig_region
             self.hub.active_bed_mm = orig_bed
 
+    def test_validate_host_path_blocks_ha_creds_and_sensors_config_and_orphaned_route_removed(self):
+        """P1-1: validate_host_path denies env-overridden BAM_HA_CREDS & BAM_SENSORS_CONFIG; /api/ha/sensors is removed."""
+        tmp_home = os.path.join(self.td, "ha_home")
+        os.makedirs(tmp_home, exist_ok=True)
+        ha_creds = os.path.join(tmp_home, "custom-ha-creds.json")
+        sensors_cfg = os.path.join(tmp_home, "custom-sensors.json")
+        for p in (ha_creds, sensors_cfg):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write('{"token": "secret"}\n')
+
+        with mock.patch.dict(os.environ, {
+            "HOME": tmp_home,
+            "BAM_HA_CREDS": ha_creds,
+            "BAM_SENSORS_CONFIG": sensors_cfg,
+        }):
+            for blocked in (ha_creds, sensors_cfg):
+                for purpose in ("read", "write"):
+                    with self.assertRaises(
+                        http_routes.HostPathDeniedError,
+                        msg=f"validate_host_path({blocked!r}, purpose={purpose!r}) must be denied",
+                    ):
+                        http_routes.validate_host_path(blocked, purpose=purpose)
+                code, _ = self._req("POST", "/api/project/aux", body={
+                    "path": "Auxiliaries/Docs/leak.txt",
+                    "source_path": blocked,
+                })
+                self.assertEqual(code, 403, f"expected 403 for /api/project/aux source_path={blocked}")
+
+        # Orphaned GET /api/ha/sensors route has been removed
+        code_ha, _ = self._req("GET", "/api/ha/sensors")
+        self.assertEqual(code_ha, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1764,6 +1764,7 @@ class PrinterManager:
             out.setdefault("online", bool(out.get("connected")))
             out.setdefault("stale_pre_wake", False)
             out.setdefault("ams_scanning", False)
+            out.setdefault("sidecar_sensors", [])
             # Warm cache already has a real printer reading; never blank the UI back to "Checking…"
             # during quiet background refreshes — use status_refreshing instead.
             out["status_pending"] = False
@@ -1802,7 +1803,15 @@ class PrinterManager:
             "ams_scanning": False,
             "ams_units": [],
             "ext_tray": None,
-            "temperatures": {"bed": None, "bed_target": None, "nozzle": None, "nozzle_target": None, "chamber": None},
+            "temperatures": {
+                "bed": None,
+                "bed_target": None,
+                "nozzle": None,
+                "nozzle_target": None,
+                "chamber": None,
+                "chamber_source": None,
+            },
+            "sidecar_sensors": [],
             "fans": {"part": None, "aux": None, "chamber": None},
             "ams_online": False,
             "ams_cached": bool(merged_trays),
