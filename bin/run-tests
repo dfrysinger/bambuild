@@ -12,6 +12,7 @@ import inspect
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -161,7 +162,47 @@ def _build_plan(py):
         plan.append((os.path.relpath(hygiene, REPO), [py, hygiene, "--self-test"]))
     for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.mjs"))):
         plan.append((os.path.relpath(path, REPO), ["node", path]))
+    cargo_manifest = os.path.join(REPO, "desktop", "src-tauri", "Cargo.toml")
+    cargo_bin = shutil.which("cargo")
+    if cargo_bin and os.path.isfile(cargo_manifest) and os.environ.get("BAM_SKIP_RUST_TESTS") != "1":
+        plan.append((
+            "desktop/src-tauri (cargo test --locked)",
+            [cargo_bin, "test", "--locked", "--manifest-path", cargo_manifest],
+        ))
     return plan
+
+
+def _ensure_tauri_resources_placeholder():
+    """Create a temporary placeholder inside desktop/src-tauri/resources/ only if missing/empty."""
+    res_dir = os.path.join(REPO, "desktop", "src-tauri", "resources")
+    created_dir = False
+    created_file = None
+    if not os.path.exists(res_dir):
+        os.makedirs(res_dir, exist_ok=True)
+        created_dir = True
+        placeholder = os.path.join(res_dir, ".test-placeholder")
+        with open(placeholder, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        created_file = placeholder
+    elif os.path.isdir(res_dir) and not os.listdir(res_dir):
+        placeholder = os.path.join(res_dir, ".test-placeholder")
+        with open(placeholder, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        created_file = placeholder
+
+    def _cleanup():
+        if created_file:
+            try:
+                os.unlink(created_file)
+            except OSError:
+                pass
+        if created_dir:
+            try:
+                os.rmdir(res_dir)
+            except OSError:
+                pass
+
+    return _cleanup
 
 
 def main():
@@ -176,8 +217,13 @@ def main():
     passed = 0
 
     for rel, cmd in plan:
+        cleanup = _ensure_tauri_resources_placeholder() if rel.startswith("desktop/src-tauri") else None
         t0 = time.monotonic()
-        p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        try:
+            p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        finally:
+            if cleanup is not None:
+                cleanup()
         dt = time.monotonic() - t0
         if p.returncode != 0:
             print(f"FAIL {rel} ({dt:.2f}s, exit {p.returncode})", flush=True)

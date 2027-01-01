@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -155,6 +156,72 @@ class TestServerWindowsCompat(unittest.TestCase):
                 rc = proc.wait(timeout=12)
                 stderr_txt = proc.stderr.read().decode("utf-8", "replace")
                 self.assertEqual(rc, 75, f"expected exit code 75, got {rc}; stderr={stderr_txt}")
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        if stream and not stream.closed:
+                            stream.close()
+                    except Exception:
+                        pass
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_cli_startup_honors_desktop_settings_bind_host_and_exits_on_stdin_eof(self):
+        """Kill M5: CLI startup loads desktop_settings.json bind_host (defaulting fail-closed to 127.0.0.1)."""
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        server_py = os.path.join(repo, "workspace", "server.py")
+
+        # Reserve an ephemeral port for CLI --port argument
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            os.makedirs(state_dir, exist_ok=True)
+            env = dict(os.environ)
+            env["PYTHONPATH"] = repo
+            env["BAM_STATE_DIR"] = state_dir
+            env["BAM_WORKSPACE_SESSION"] = os.path.join(state_dir, "session.json")
+            env["BAM_CLOUD_SYNC"] = "0"
+            env.pop("BAM_DESKTOP_SETTINGS", None)
+            env.pop("BAM_WORKSPACE_PORT", None)
+
+            proc = subprocess.Popen(
+                [sys.executable, server_py, "--port", str(port), "--exit-on-stdin-eof"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            try:
+                health = None
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        err_txt = proc.stderr.read().decode("utf-8", "replace")
+                        self.fail(f"workspace/server.py exited early (rc={proc.returncode}): {err_txt}")
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+                        conn.request("GET", "/health")
+                        resp = conn.getresponse()
+                        body = resp.read().decode("utf-8")
+                        conn.close()
+                        if resp.status == 200:
+                            health = json.loads(body)
+                            break
+                    except OSError:
+                        time.sleep(0.08)
+                self.assertIsNotNone(health, f"server did not answer /health on 127.0.0.1:{port}")
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["bind_host"], "127.0.0.1")
+                self.assertEqual(health["port"], port)
+
+                proc.stdin.close()
+                rc = proc.wait(timeout=10)
+                err_txt = proc.stderr.read().decode("utf-8", "replace")
+                self.assertEqual(rc, 0, f"expected clean exit 0 after stdin EOF, got {rc}: {err_txt}")
             finally:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     try:

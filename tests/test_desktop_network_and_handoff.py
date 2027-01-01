@@ -1,4 +1,5 @@
 """Behavioral tests for desktop network API security, atomic restart gate, ffmpeg guard, and cloud manual_handoff (T2)."""
+import email.message
 import http.client
 import json
 import os
@@ -217,6 +218,163 @@ class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_non_loopback_peer_ip_and_loopback_peer_checks(self):
+        """Kill M1: non-loopback peer IP must be rejected even without proxy headers and with loopback Host."""
+        def _make_handler(client_addr, host="127.0.0.1:8012", extra_headers=None):
+            h = http_routes.Handler.__new__(http_routes.Handler)
+            h.client_address = client_addr
+            hdrs = email.message.Message()
+            if host is not None:
+                hdrs["Host"] = host
+            for k, v in (extra_headers or {}).items():
+                hdrs[k] = v
+            h.headers = hdrs
+            sent = []
+            h._send_json = lambda code, payload, **kw: sent.append((code, payload))
+            return h, sent
+
+        # Non-loopback peer with NO X-Forwarded-* headers and loopback Host
+        h_remote, sent_remote = _make_handler(("192.168.1.50", 54321), host="127.0.0.1:8012")
+        self.assertTrue(h_remote._is_remote_request())
+        self.assertFalse(h_remote._is_direct_loopback())
+        self.assertFalse(h_remote._require_direct_loopback())
+        self.assertEqual(len(sent_remote), 1)
+        self.assertEqual(sent_remote[0][0], 403)
+        self.assertFalse(sent_remote[0][1]["ok"])
+
+        # Direct loopback peers with loopback Host
+        for peer in (("127.0.0.1", 50000), ("::1", 50000), ("::ffff:127.0.0.1", 50000)):
+            h_local, sent_local = _make_handler(peer, host="127.0.0.1:8012")
+            self.assertFalse(h_local._is_remote_request(), f"expected loopback peer {peer} to be non-remote")
+            self.assertTrue(h_local._is_direct_loopback(), f"expected loopback peer {peer} to be direct loopback")
+            self.assertTrue(h_local._require_direct_loopback(), f"expected loopback peer {peer} to pass require check")
+            self.assertEqual(sent_local, [])
+
+    def test_reveal_handoff_and_desktop_capabilities_endpoints(self):
+        """Kill M2: verify POST /api/desktop/reveal-handoff and GET /api/desktop/capabilities boundaries."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            handoff_dir = os.path.join(state_dir, "handoff")
+            os.makedirs(handoff_dir, exist_ok=True)
+            valid_fp = os.path.join(handoff_dir, "valid_job.gcode.3mf")
+            with open(valid_fp, "wb") as fh:
+                fh.write(b"PK\x03\x04handoff")
+            outside_fp = os.path.join(td, "outside.gcode.3mf")
+            with open(outside_fp, "wb") as fh:
+                fh.write(b"PK\x03\x04outside")
+            sym_inside = os.path.join(handoff_dir, "escape.gcode.3mf")
+            try:
+                os.symlink(outside_fp, sym_inside)
+            except OSError:
+                sym_inside = None
+
+            with mock.patch.dict(os.environ, {"BAM_STATE_DIR": state_dir}, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                srv, port = self._start_server(hub)
+                try:
+                    # 1. POST /api/desktop/reveal-handoff rejects proxied requests and non-loopback Host
+                    st, _ = self._req(
+                        port, "POST", "/api/desktop/reveal-handoff",
+                        body={"path": valid_fp},
+                        headers={"X-Forwarded-For": "192.168.1.99"},
+                    )
+                    self.assertEqual(st, 403)
+                    st, _ = self._req(
+                        port, "POST", "/api/desktop/reveal-handoff",
+                        body={"path": valid_fp},
+                        headers={"Host": f"evil.example:{port}"},
+                    )
+                    self.assertEqual(st, 403)
+
+                    # 2. Rejects files outside ~/.bambuild/handoff and symlink escapes inside handoff
+                    st, _ = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": outside_fp})
+                    self.assertEqual(st, 403)
+                    if sym_inside is not None:
+                        st, _ = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": sym_inside})
+                        self.assertEqual(st, 403)
+
+                    # 3. Succeeds for valid file inside handoff dir
+                    with mock.patch.object(http_routes, "_reveal_file_in_os", return_value=True) as m_reveal:
+                        st, data = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": valid_fp})
+                        self.assertEqual(st, 200)
+                        self.assertTrue(data["ok"])
+                        self.assertEqual(data["path"], os.path.realpath(valid_fp))
+                        m_reveal.assert_called_once_with(os.path.realpath(valid_fp))
+
+                    # 4. GET /api/desktop/capabilities returns expected fields and redacts host path when proxied
+                    with mock.patch.object(platform_paths, "find_ffmpeg", return_value="/opt/fake/bin/ffmpeg"), \
+                         mock.patch.object(platform_paths, "detect_ffmpeg_install_method", return_value=("brew", ("brew", "install", "ffmpeg"))):
+                        st_loc, cap_loc = self._req(port, "GET", "/api/desktop/capabilities")
+                        self.assertEqual(st_loc, 200)
+                        self.assertTrue(cap_loc["ok"])
+                        self.assertEqual(cap_loc["platform"], sys.platform)
+                        self.assertTrue(cap_loc["ffmpeg_installed"])
+                        self.assertEqual(cap_loc["ffmpeg_path"], "/opt/fake/bin/ffmpeg")
+                        self.assertEqual(cap_loc["install_method"], "brew")
+                        self.assertTrue(cap_loc["manual_hint"])
+                        self.assertTrue(cap_loc["can_install_ffmpeg"])
+
+                        st_rem, cap_rem = self._req(
+                            port, "GET", "/api/desktop/capabilities",
+                            headers={"X-Forwarded-For": "192.168.1.99"},
+                        )
+                        self.assertEqual(st_rem, 200)
+                        self.assertTrue(cap_rem["ok"])
+                        self.assertTrue(cap_rem["ffmpeg_installed"])
+                        self.assertIsNone(cap_rem["ffmpeg_path"])
+                        self.assertFalse(cap_rem["can_install_ffmpeg"])
+
+                        st_cs, _ = self._req(
+                            port, "GET", "/api/desktop/capabilities",
+                            headers={"Sec-Fetch-Site": "cross-site"},
+                        )
+                        self.assertEqual(st_cs, 403)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_remote_proxy_blocks_home_files_for_project_aux_and_open(self):
+        """Kill M3: POST /api/project/aux source_path and POST /api/open must enforce remote=self._is_remote_request()."""
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = os.path.join(td, "home")
+            state_dir = os.path.join(fake_home, ".bambuild")
+            os.makedirs(state_dir, exist_ok=True)
+            home_file = os.path.join(fake_home, "private_note.txt")
+            with open(home_file, "w", encoding="utf-8") as fh:
+                fh.write("local home secret")
+
+            env = {
+                "HOME": fake_home,
+                "USERPROFILE": fake_home,
+                "BAM_STATE_DIR": state_dir,
+                "BAM_ALLOWED_ROOTS": "",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                # Confirm the file IS allowed for direct local requests (so 403 below proves remote=True ran)
+                self.assertEqual(
+                    http_routes._validate_hub_path(hub, home_file, purpose="read", remote=False),
+                    os.path.realpath(home_file),
+                )
+                srv, port = self._start_server(hub)
+                try:
+                    st_aux, data_aux = self._req(
+                        port, "POST", "/api/project/aux",
+                        body={"path": "Auxiliaries/note.txt", "source_path": home_file},
+                        headers={"X-Forwarded-For": "192.168.1.99"},
+                    )
+                    self.assertEqual(st_aux, 403, f"expected 403 for remote /api/project/aux source_path, got {st_aux}: {data_aux}")
+
+                    st_open, data_open = self._req(
+                        port, "POST", "/api/open",
+                        body={"file": home_file},
+                        headers={"X-Forwarded-For": "192.168.1.99"},
+                    )
+                    self.assertEqual(st_open, 403, f"expected 403 for remote /api/open, got {st_open}: {data_open}")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
     def _make_fake_sliced_file(self, folder, name="0123456789abcdef0123456789abcdef.gcode.3mf"):
@@ -356,6 +514,26 @@ class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
                     self.assertTrue(res["ok"])
                     self.assertEqual(len(fake_http.calls), 1)
                     self.assertEqual(fake_http.calls[0][1], "http://127.0.0.1:8011/action")
+
+    def test_effective_bsgui_url_non_darwin_suppression(self):
+        """Kill M4: _effective_bsgui_url suppresses legacy :8011 default on win32/linux unless BSGUI_URL is set."""
+        legacy_pr = {"bsgui_url": "http://127.0.0.1:8011"}
+        custom_pr = {"bsgui_url": "http://127.0.0.1:9011"}
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BSGUI_URL", None)
+            for plat in ("win32", "linux"):
+                with mock.patch.object(sys, "platform", plat):
+                    self.assertEqual(printers._effective_bsgui_url(legacy_pr), "", f"expected empty on {plat}")
+                    self.assertEqual(printers._effective_bsgui_url(custom_pr), "http://127.0.0.1:9011")
+
+            with mock.patch.object(sys, "platform", "darwin"):
+                self.assertEqual(printers._effective_bsgui_url(legacy_pr), "http://127.0.0.1:8011")
+
+        with mock.patch.dict(os.environ, {"BSGUI_URL": "http://127.0.0.1:8011"}, clear=False):
+            for plat in ("win32", "linux"):
+                with mock.patch.object(sys, "platform", plat):
+                    self.assertEqual(printers._effective_bsgui_url(legacy_pr), "http://127.0.0.1:8011")
 
 
 if __name__ == "__main__":

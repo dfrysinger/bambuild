@@ -972,4 +972,84 @@ mod tests {
         assert_eq!(splash_base_url_for_os(true), "http://tauri.localhost/index.html");
         assert_eq!(splash_base_url_for_os(false), "tauri://localhost/index.html");
     }
+
+    #[test]
+    fn decode_http_body_handles_content_length_and_chunked_and_rejects_invalid_chunks() {
+        // 1. Standard Content-Length response
+        let body_json = r#"{"ok":true,"app":"bambuild","pid":9001,"clients":0,"mode":"print","file":null}"#;
+        let cl_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body_json.len(),
+            body_json
+        );
+        let (code, body) = decode_http_body(cl_resp.as_bytes()).expect("content-length response must decode");
+        assert_eq!(code, 200);
+        assert_eq!(body, body_json);
+        assert_eq!(
+            classify_health_json(&body),
+            HealthProbeResult::BamBuild {
+                pid: Some(9001),
+                legacy: false,
+            }
+        );
+
+        let err_resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy";
+        assert_eq!(decode_http_body(err_resp), Some((503, "busy".to_string())));
+
+        // 2. Single-chunk Transfer-Encoding: chunked JSON body
+        let single_chunk = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body_json.len(),
+            body_json
+        );
+        let (code_s, body_s) =
+            decode_http_body(single_chunk.as_bytes()).expect("single-chunk response must decode");
+        assert_eq!(code_s, 200);
+        assert_eq!(body_s, body_json);
+        assert_eq!(
+            classify_health_json(&body_s),
+            HealthProbeResult::BamBuild {
+                pid: Some(9001),
+                legacy: false,
+            }
+        );
+
+        // 3. Multi-chunk Transfer-Encoding: chunked JSON body (with mixed case & chunk extension)
+        let part1 = r#"{"ok":true,"app":"bambuild","#;
+        let part2 = r#""pid":4242,"clients":2,"#;
+        let part3 = r#""mode":"print","file":null}"#;
+        let multi_chunk = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n{:x};ext=1\r\n{}\r\n{:X}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2,
+            part3.len(),
+            part3
+        );
+        let (code_m, body_m) =
+            decode_http_body(multi_chunk.as_bytes()).expect("multi-chunk response must decode");
+        assert_eq!(code_m, 200);
+        assert_eq!(body_m, format!("{}{}{}", part1, part2, part3));
+        assert_eq!(
+            classify_health_json(&body_m),
+            HealthProbeResult::BamBuild {
+                pid: Some(4242),
+                legacy: false,
+            }
+        );
+
+        // 4. Invalid / truncated chunked bodies must return None
+        let truncated = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort";
+        assert_eq!(decode_http_body(truncated), None);
+
+        let bad_hex = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(decode_http_body(bad_hex), None);
+
+        let missing_zero = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\"";
+        assert_eq!(decode_http_body(missing_zero), None);
+
+        let no_delim = b"HTTP/1.1 200 OK\r\nContent-Length: 2";
+        assert_eq!(decode_http_body(no_delim), None);
+    }
 }
