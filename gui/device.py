@@ -114,14 +114,14 @@ def printer_names_match(expected_name, observed_name, expected_model=None, stric
 
 
 _ROW_STATUS_WORD_LATIN = (
-    r"idle|printing|offline|online|busy|paused|pause|finish|finished|ready|"
+    r"lan(?:\s+only)?|idle|printing|offline|online|busy|paused|pause|finish|finished|ready|"
     r"connected|disconnected|preparing|running|failed|"
     r"leerlauf|druckt|drucken|pausiert|verbunden|getrennt|"
     r"inactif|impression|en\s+pause|connect[eé]|d[eé]connect[eé]|"
     r"inactivo|imprimiendo|pausado|conectado|desconectado"
 )
 _ROW_STATUS_WORD_CJK = (
-    r"空闲|空閒|离线|離線|在线|在線|打印中|列印中|暂停|暫停|忙碌|"
+    r"局域网|區域網路|空闲|空閒|离线|離線|在线|在線|打印中|列印中|暂停|暫停|忙碌|"
     r"待機中|印刷中|一時停止|オフライン|オンライン|"
     r"대기\s*중|출력\s*중|오프라인|온라인"
 )
@@ -629,16 +629,19 @@ class Device:
             [w for w in self.all_windows() if w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40],
             key=lambda w: (-w["layer"], w["y"], w["x"]),
         )
+        seen_pops = []
         for pop in wins:
             pim = bsapp.capture(pop["id"])
             if pim is None:
                 continue
             pwords = ocr_ui.call_ocr(pim, scale=2, languages=vlangs)
-            hit = _pick_printer_row(_group_ocr_rows(pwords), expected_name, expected_model=expected_model)
+            prows = _group_ocr_rows(pwords)
+            hit = _pick_printer_row(prows, expected_name, expected_model=expected_model)
             if hit is None:
                 hit = _pick_printer_row(pwords, expected_name, expected_model=expected_model)
             if hit is not None:
                 return hit, (pop["x"], pop["y"])
+            seen_pops.append((pop, pim, [r for r, _ in prows]))
 
         im = bsapp.capture(self.wid)
         if im is None:
@@ -649,11 +652,21 @@ class Device:
         dwords = ocr_ui.ocr_crop(im, reg, scale=2, languages=vlangs)
         def _skip_anchor(_txt, rbox):
             return bool(anchor_box and abs(ocr_ui.box_center(rbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and rbox[0] < anchor_box[2])
-        hit = _pick_printer_row(_group_ocr_rows(dwords), expected_name, expected_model=expected_model, exclude_fn=_skip_anchor)
+        drows = _group_ocr_rows(dwords)
+        hit = _pick_printer_row(drows, expected_name, expected_model=expected_model, exclude_fn=_skip_anchor)
         if hit is None:
             hit = _pick_printer_row(dwords, expected_name, expected_model=expected_model, exclude_fn=_skip_anchor)
         if hit is not None:
             return hit, None
+        for idx, (pop, pim, prows_txt) in enumerate(seen_pops[:2]):
+            evidence.shot("printer selector popup %d" % idx, pim)
+        evidence.step(
+            "printer selector list miss",
+            want=expected_name,
+            expected_model=expected_model,
+            popups=[{"layer": p["layer"], "w": p["w"], "h": p["h"], "rows": rtxt[:12]} for p, _, rtxt in seen_pops],
+            main_rows=[r for r, _ in drows[:12]],
+        )
         return None, None
 
     def select_printer(self, expected_name, expected_model=None, settle_s=8.0):

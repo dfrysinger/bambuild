@@ -1668,6 +1668,9 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             ("Workshop P3C (West) (Idle) v", "Workshop P3C (West)"),
             ("Workshop P3C (West) (Offline)", "Workshop P3C (West)"),
             ("Workshop P3C (West) Idle ▾", "Workshop P3C (West)"),
+            ("Workshop P3C (West)(LAN)", "Workshop P3C (West)"),
+            ("Sim P3C #2(LAN)", "Sim P3C #2"),
+            ("Sim H2D #3 (LAN) (Idle)", "Sim H2D #3"),
             ("Workshop P3C (Idle) ▾", "Workshop P3C"),
             ("Bambu Lab P3C (Online)", "Bambu Lab P3C"),
         ):
