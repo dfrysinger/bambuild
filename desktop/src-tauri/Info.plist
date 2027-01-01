@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>BamBuild connects to Bambu Lab 3D printers on your local network (LAN mode, telemetry, file transfer, and live camera streaming) and supports optional local-network remote access.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>BamBuild sends Apple Events to Bambu Studio and Bambu Connect on macOS for one-click slicing and printing.</string>
+</dict>
+</plist>

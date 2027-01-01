@@ -64,6 +64,7 @@
     <p id="subtitle">Connecting to the local BamBuild workspace server.</p>
     <div id="err-box" class="err-box hidden"></div>
     <div id="acts" class="acts hidden">
+      <button id="btn-retry" class="primary hidden" type="button">Retry</button>
       <button id="btn-restart" class="primary" type="button">Restart Server</button>
       <button id="btn-logs" type="button">Open Server Log</button>
     </div>
@@ -85,17 +86,22 @@
       document.getElementById('acts').classList.remove('hidden');
       if (!canRestart) {
         document.getElementById('btn-restart').classList.add('hidden');
+        document.getElementById('btn-retry').classList.remove('hidden');
       }
     }
     const invoke = window.__TAURI__?.core?.invoke;
-    document.getElementById('btn-restart')?.addEventListener('click', async () => {
+    async function triggerRestartOrRetry(label) {
       if (typeof invoke === 'function') {
-        document.getElementById('title').textContent = 'Restarting BamBuild…';
+        document.getElementById('title').textContent = label;
+        document.getElementById('subtitle').textContent = 'Checking the local BamBuild workspace server…';
+        document.getElementById('err-box').classList.add('hidden');
         document.getElementById('spinner').classList.remove('hidden');
         document.getElementById('acts').classList.add('hidden');
         try { await invoke('restart_server'); } catch (e) { console.error(e); }
       }
-    });
+    }
+    document.getElementById('btn-restart')?.addEventListener('click', () => triggerRestartOrRetry('Restarting BamBuild…'));
+    document.getElementById('btn-retry')?.addEventListener('click', () => triggerRestartOrRetry('Retrying Connection…'));
     document.getElementById('btn-logs')?.addEventListener('click', async () => {
       if (typeof invoke === 'function') {
         try { await invoke('open_server_log'); } catch (e) { console.error(e); }

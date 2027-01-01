@@ -12,9 +12,11 @@ both. It only acts: printer status comes from Bambu's cloud report and the camer
 
 Listens on 127.0.0.1 only. Never returns serials, IPs or access codes (none are on screen anyway).
 """
+import argparse
 import http.server
 import json
 import os
+import signal
 import socketserver
 import sys
 import threading
@@ -185,7 +187,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.send_json(200, {"ok": True, "pid": os.getpid(), "app_pid": bsapp.app_pid(), "busy": state["busy"]})
+            return self.send_json(
+                200,
+                {"ok": True, "app": "bsgui", "pid": os.getpid(), "app_pid": bsapp.app_pid(), "busy": state["busy"]},
+            )
         self.send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
@@ -227,15 +232,134 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def main():
-    bsapp.ensure_running()
-    log("bsgui listening on 127.0.0.1:%d" % PORT)
-    Server(("127.0.0.1", PORT), Handler).serve_forever()
+def _detach_stdin_for_eof_watch():
+    """Move fd 0 to a private non-inheritable fd and repoint fd 0 to os.devnull."""
+    priv_fd = os.dup(0)
+    os.set_inheritable(priv_fd, False)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
+    return priv_fd
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="bsgui: macOS Bambu Studio GUI automation server")
+    ap.add_argument("--port", type=int, default=None, help="listen port (default BSGUI_PORT or 8011)")
+    ap.add_argument(
+        "--exit-on-stdin-eof",
+        action="store_true",
+        help="shut down cleanly and exit 0 when parent stdin pipe closes",
+    )
+    ap.add_argument(
+        "--no-eager-launch",
+        action="store_true",
+        help="do not launch Bambu Studio on startup; launch on demand when an action is called",
+    )
+    args = ap.parse_args(argv)
+
+    port = int(args.port) if args.port is not None else int(os.environ.get("BSGUI_PORT") or PORT)
+    if not args.no_eager_launch:
+        bsapp.ensure_running()
+
+    priv_stdin_fd = _detach_stdin_for_eof_watch() if args.exit_on_stdin_eof else None
+    try:
+        srv = Server(("127.0.0.1", port), Handler)
+    except Exception:
+        if priv_stdin_fd is not None:
+            try:
+                os.close(priv_stdin_fd)
+            except OSError:
+                pass
+        raise
+
+    if priv_stdin_fd is not None:
+        def _stdin_eof_watcher(fd):
+            try:
+                while True:
+                    chunk = os.read(fd, 1)
+                    if not chunk:
+                        break
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=_stdin_eof_watcher,
+            args=(priv_stdin_fd,),
+            name="bsgui-stdin-eof-watcher",
+            daemon=True,
+        ).start()
+
+    _sig_pipe = None
+    if threading.current_thread() is threading.main_thread():
+        _r_fd, _w_fd = os.pipe()
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(_w_fd, False)
+        _sig_pipe = (_r_fd, _w_fd)
+        _sig_sent = [False]
+
+        def _shutdown_watcher():
+            try:
+                if os.read(_r_fd, 1) == b"1":
+                    srv.shutdown()
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(_r_fd)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_shutdown_watcher, name="bsgui-sig-watcher", daemon=True).start()
+
+        def _handle_term(_signum, _frame):
+            if not _sig_sent[0]:
+                _sig_sent[0] = True
+                try:
+                    os.write(_w_fd, b"1")
+                except OSError:
+                    pass
+
+        for _sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if _sig is None:
+                continue
+            try:
+                signal.signal(_sig, _handle_term)
+            except Exception:
+                pass
+
+    log("bsgui listening on 127.0.0.1:%d" % port)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if _sig_pipe is not None:
+            try:
+                os.write(_sig_pipe[1], b"0")
+            except OSError:
+                pass
+            try:
+                os.close(_sig_pipe[1])
+            except OSError:
+                pass
+        srv.server_close()
 
 
 if __name__ == "__main__":
-    # Under launchd this runs Python.app's executable (for the permission grant), which macOS treats as a normal
-    # app: a Dock icon that bounces forever. Prohibited = background-only, no Dock icon, never activated.
-    from AppKit import NSApplication
-    NSApplication.sharedApplication().setActivationPolicy_(2)    # NSApplicationActivationPolicyProhibited
+    # Under launchd or Tauri this runs a Python binary that macOS may treat as a GUI app:
+    # a Dock icon that bounces forever. Prohibited = background-only, no Dock icon, never activated.
+    if sys.platform == "darwin":
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().setActivationPolicy_(2)    # NSApplicationActivationPolicyProhibited
     main()

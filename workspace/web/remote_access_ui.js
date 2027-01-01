@@ -21,6 +21,7 @@ export function createRemoteAccessUI({ $, toast }) {
   let ackChecked = false;
   let busy = false;
   let ffmpegBusy = false;
+  let firewallBusy = false;
   let statusNotice = null; // { kind: 'info'|'warn'|'err', text: string }
 
   async function copyText(text, label = 'Copied') {
@@ -117,6 +118,26 @@ export function createRemoteAccessUI({ $, toast }) {
       statusNotice = { kind: 'err', text: e.message || 'Failed to update network setting' };
     } finally {
       busy = false;
+      render();
+    }
+  }
+
+  async function runWindowsFirewall() {
+    if (firewallBusy) return;
+    firewallBusy = true;
+    statusNotice = { kind: 'info', text: 'Opening Windows Administrator prompt to allow BamBuild on Private networks…' };
+    render();
+    try {
+      const res = await apiPost('/api/desktop/firewall', {});
+      statusNotice = {
+        kind: 'info',
+        text: res.message || 'Windows Defender Firewall rule added for Private networks.',
+      };
+      toast?.('Windows Firewall rule added for BamBuild', 3000);
+    } catch (e) {
+      statusNotice = { kind: 'err', text: e.message || 'Failed to add Windows Firewall rule' };
+    } finally {
+      firewallBusy = false;
       render();
     }
   }
@@ -218,6 +239,11 @@ export function createRemoteAccessUI({ $, toast }) {
               <button type="button" class="mini active-btn" id="ra-disable-lan" ${(busy || activeJob) ? 'disabled' : ''}>
                 ${busy ? 'Applying…' : 'Switch Back to Local Only (127.0.0.1)'}
               </button>
+              ${capState.os === 'windows' ? `
+                <button type="button" class="mini" id="ra-win-firewall" ${firewallBusy ? 'disabled' : ''}>
+                  ${firewallBusy ? 'Adding Firewall Rule…' : 'Allow in Windows Firewall'}
+                </button>
+              ` : ''}
             </div>
           `}
         `}
@@ -274,6 +300,7 @@ export function createRemoteAccessUI({ $, toast }) {
     });
     body.querySelector('#ra-enable-lan')?.addEventListener('click', () => applyBindHost('0.0.0.0'));
     body.querySelector('#ra-disable-lan')?.addEventListener('click', () => applyBindHost('127.0.0.1'));
+    body.querySelector('#ra-win-firewall')?.addEventListener('click', () => runWindowsFirewall());
     body.querySelector('#ra-install-ffmpeg')?.addEventListener('click', () => runInstallFfmpeg());
   }
 
@@ -290,6 +317,20 @@ export function createRemoteAccessUI({ $, toast }) {
     isOpen = false;
     $('remote-access-scrim')?.classList.add('hidden');
     $('remote-access-modal')?.classList.add('hidden');
+    // Clear #remote-access (and ?open=remote-access) so subsequent tray clicks trigger hashchange/open cleanly
+    try {
+      if (typeof window !== 'undefined' && window.history?.replaceState && window.location) {
+        const hashMatches = window.location.hash === '#remote-access';
+        const params = new URLSearchParams(window.location.search || '');
+        const hasOpenParam = params.get('open') === 'remote-access';
+        if (hashMatches || hasOpenParam) {
+          if (hasOpenParam) params.delete('open');
+          const qs = params.toString();
+          const cleanUrl = `${window.location.pathname || '/'}${qs ? `?${qs}` : ''}`;
+          window.history.replaceState(null, '', cleanUrl);
+        }
+      }
+    } catch (_) {}
   }
 
   function init() {

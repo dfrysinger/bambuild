@@ -183,7 +183,7 @@ print(sys.argv[1])
         log "  [dry-run] render ${tpl} -> ${dest}"
         if [[ "${base}" == "workspace" || "${base}" == "camera" ]]; then
           if [[ "${base}" == "workspace" ]]; then
-            APP_DEST="${HOME}/Applications/BamBuild.app"
+            APP_DEST="${HOME}/Applications/BamBuildWorkspace.app"
             APP_BUNDLE_ID="com.bambuild.workspace"
           else
             APP_DEST="${HOME}/Applications/BamBuildCamera.app"
@@ -229,8 +229,10 @@ PYEOF
 
       if [[ "${base}" == "workspace" || "${base}" == "camera" ]]; then
         if [[ "${base}" == "workspace" ]]; then
-          APP_DEST="${HOME}/Applications/BamBuild.app"
-          APP_NAME="BamBuild"
+          # Use BamBuildWorkspace.app (not BamBuild.app) so the LaunchAgent wrapper
+          # never collides with the Tauri desktop app installed at /Applications/BamBuild.app.
+          APP_DEST="${HOME}/Applications/BamBuildWorkspace.app"
+          APP_NAME="BamBuildWorkspace"
           APP_BUNDLE_ID="com.bambuild.workspace"
           APP_SCRIPT="workspace/server.py"
         else
@@ -286,10 +288,15 @@ log "  First-run setup: Open http://127.0.0.1:8012 -> Printers -> '+ Add Printer
 log "  Start manually: ${VENV_PYTHON} ${REPO_ROOT}/workspace/server.py --port 8012"
 if [[ "${OS_NAME}" == "Darwin" && "${SKIP_LAUNCHAGENTS}" -eq 0 ]]; then
   log ""
-  log "macOS LaunchAgents:"
-  log "  Start Workspace service:"
+  log "macOS LaunchAgents (CLI/agent background services):"
+  log "  Start Workspace service (127.0.0.1:8012):"
   log "    launchctl bootstrap gui/\$UID ~/Library/LaunchAgents/com.bambuild.workspace.plist"
-  log "  Optional Bambu Studio GUI fallback (com.bambuild.bsgui):"
-  log "    If you use Bambu Studio GUI automation, grant Accessibility & Screen Recording"
-  log "    (TCC) permission to Python.app in System Settings -> Privacy & Security."
+  log "  Start Bambu Studio GUI bridge (bsgui, 127.0.0.1:8011 — one-click printing on macOS):"
+  log "    launchctl bootstrap gui/\$UID ~/Library/LaunchAgents/com.bambuild.bsgui.plist"
+  log "    Note: Grant Accessibility & Screen Recording (TCC) permission to Python.app in"
+  log "    System Settings -> Privacy & Security so bsgui can drive Bambu Studio."
+  if [[ -d "/Applications/BamBuild.app" ]]; then
+    log "  Desktop app detected at /Applications/BamBuild.app:"
+    log "    BamBuild.app will automatically attach to running LaunchAgents (workspace & bsgui)."
+  fi
 fi

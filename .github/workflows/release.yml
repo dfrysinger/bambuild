@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-desktop:
@@ -43,6 +43,57 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Derive bundle version from git tag (when pushed on refs/tags/vX.Y.Z)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, re
+
+          ref = os.environ.get("GITHUB_REF", "")
+          m = re.match(r"^refs/tags/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$", ref)
+          if not m:
+              raise SystemExit(f"Tag ref {ref!r} does not match refs/tags/vX.Y.Z")
+          ver = m.group(1)
+          print(f"Patching desktop bundle version to {ver}")
+
+          conf_path = "desktop/src-tauri/tauri.conf.json"
+          with open(conf_path, "r", encoding="utf-8") as fh:
+              conf = json.load(fh)
+          conf["version"] = ver
+          with open(conf_path, "w", encoding="utf-8") as fh:
+              json.dump(conf, fh, indent=2)
+              fh.write("\n")
+
+          cargo_path = "desktop/src-tauri/Cargo.toml"
+          with open(cargo_path, "r", encoding="utf-8") as fh:
+              cargo_txt = fh.read()
+          new_cargo, n = re.subn(
+              r'(?m)^version\s*=\s*"[^"]+"',
+              f'version = "{ver}"',
+              cargo_txt,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit("Failed to patch version in desktop/src-tauri/Cargo.toml")
+          with open(cargo_path, "w", encoding="utf-8") as fh:
+              fh.write(new_cargo)
+
+          lock_path = "desktop/src-tauri/Cargo.lock"
+          with open(lock_path, "r", encoding="utf-8") as fh:
+              lock_txt = fh.read()
+          new_lock, n_lock = re.subn(
+              r'(?m)(name = "bambuild-desktop"\nversion = )"[^"]+"',
+              rf'\g<1>"{ver}"',
+              lock_txt,
+              count=1,
+          )
+          if n_lock != 1:
+              raise SystemExit("Failed to patch bambuild-desktop version in desktop/src-tauri/Cargo.lock")
+          with open(lock_path, "w", encoding="utf-8") as fh:
+              fh.write(new_lock)
+          PYEOF
+
       - name: Install Linux Tauri, Xvfb & WebKitGTK smoke dependencies
         if: runner.os == 'Linux'
         run: |
@@ -62,7 +113,7 @@ jobs:
 
       - name: Stage relocatable standalone Python + Pillow + BamBuild runtime
         run: |
-          pip install pillow
+          pip install pillow==11.2.1
           python scripts/stage_python_runtime.py --mode standalone --python-version 3.12
 
       - name: Install Tauri CLI
@@ -84,12 +135,38 @@ jobs:
           _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           _TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           _TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          _WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          _WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          _TAURI_WINDOWS_SIGNING_THUMBPRINT: ${{ secrets.TAURI_WINDOWS_SIGNING_THUMBPRINT }}
+          _AZURE_KEY_VAULT_URI: ${{ secrets.AZURE_KEY_VAULT_URI }}
+          _AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          _AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          _AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
         run: |
-          for k in APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+          for k in \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID \
+            TAURI_SIGNING_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            WINDOWS_CERTIFICATE \
+            WINDOWS_CERTIFICATE_PASSWORD \
+            TAURI_WINDOWS_SIGNING_THUMBPRINT \
+            AZURE_KEY_VAULT_URI \
+            AZURE_CLIENT_ID \
+            AZURE_CLIENT_SECRET \
+            AZURE_TENANT_ID; do
             env_var="_${k}"
             v="${!env_var:-}"
             if [ -n "$v" ]; then
-              printf '%s=%s\n' "$k" "$v" >> "$GITHUB_ENV"
+              {
+                printf '%s<<__BAM_EOF__\n' "$k"
+                printf '%s\n' "$v"
+                printf '__BAM_EOF__\n'
+              } >> "$GITHUB_ENV"
             fi
           done
 
@@ -97,7 +174,30 @@ jobs:
         working-directory: desktop
         run: npx tauri build --bundles ${{ matrix.bundles }}
 
-      - name: Packaged launch & clean-exit smoke test (macOS)
+      - name: Codesign nested macOS bundled Python Mach-O binaries (when signing identity is set)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BUNDLE="desktop/src-tauri/target/release/bundle/macos/BamBuild.app"
+          PY_ROOT="${APP_BUNDLE}/Contents/Resources/python"
+          if [ -d "${PY_ROOT}" ]; then
+            find "${PY_ROOT}" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'python3*' \) -print0 | \
+              while IFS= read -r -d '' bin_path; do
+                if file -b "${bin_path}" | grep -q "Mach-O"; then
+                  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${bin_path}"
+                fi
+              done
+            codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_BUNDLE}"
+            codesign --verify --deep --strict "${APP_BUNDLE}"
+            DMG_PATH="$(ls desktop/src-tauri/target/release/bundle/dmg/*.dmg | head -n 1 || true)"
+            if [ -n "${DMG_PATH}" ]; then
+              hdiutil create -volname "BamBuild" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+              codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG_PATH}"
+            fi
+          fi
+
+      - name: Packaged launch & clean-exit smoke test (macOS — workspace + bundled bsgui)
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -109,34 +209,53 @@ jobs:
           BAM_STATE_DIR="$SMOKE_STATE" BAM_DESKTOP_PORT=18012 BAM_CLOUD_SYNC=0 "$APP_BIN" &
           APP_PID=$!
           trap 'kill "$APP_PID" 2>/dev/null || true; rm -rf "$SMOKE_STATE"' EXIT
-          PY_PID="$(python3 -c '
+          read -r PY_PID BSGUI_PID < <(python3 -c '
           import json, subprocess, time, urllib.request
-          for _ in range(80):
-              try:
-                  with urllib.request.urlopen("http://127.0.0.1:18012/health", timeout=1) as r:
-                      d = json.loads(r.read().decode())
-                      assert d.get("app") == "bambuild" and d.get("managed_by") == "tauri", d
-                      cmd = subprocess.check_output(["ps", "-o", "command=", "-p", str(d["pid"])], text=True)
-                      assert "BamBuild.app/Contents/Resources" in cmd, cmd
-                      print(d["pid"])
-                      raise SystemExit(0)
-              except Exception:
-                  time.sleep(0.25)
-          raise SystemExit("macOS packaged launch timed out")
-          ')"
+          ws_pid = None
+          bsgui_pid = None
+          for _ in range(100):
+              if ws_pid is None:
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:18012/health", timeout=1) as r:
+                          d = json.loads(r.read().decode())
+                          assert d.get("app") == "bambuild" and d.get("managed_by") == "tauri", d
+                          cmd = subprocess.check_output(["ps", "-o", "command=", "-p", str(d["pid"])], text=True)
+                          assert "BamBuild.app/Contents/Resources" in cmd, cmd
+                          ws_pid = int(d["pid"])
+                  except Exception:
+                      pass
+              if bsgui_pid is None:
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8011/health", timeout=1) as r:
+                          b = json.loads(r.read().decode())
+                          assert b.get("ok") is True and b.get("pid"), b
+                          bcmd = subprocess.check_output(["ps", "-o", "command=", "-p", str(b["pid"])], text=True)
+                          assert "BamBuild.app/Contents/Resources" in bcmd, bcmd
+                          bsgui_pid = int(b["pid"])
+                  except Exception:
+                      pass
+              if ws_pid is not None and bsgui_pid is not None:
+                  print(ws_pid, bsgui_pid)
+                  raise SystemExit(0)
+              time.sleep(0.25)
+          raise SystemExit(f"macOS packaged launch timed out (ws_pid={ws_pid}, bsgui_pid={bsgui_pid})")
+          ')
           kill -TERM "$APP_PID"
           wait "$APP_PID" || true
           python3 -c "
           import os, time
-          pid = int('${PY_PID}')
-          for _ in range(40):
-              try:
-                  os.kill(pid, 0)
-                  time.sleep(0.2)
-              except OSError:
-                  print('MACOS_CLEAN_EXIT_OK', pid)
-                  raise SystemExit(0)
-          raise SystemExit(f'Orphan Python process remained alive: {pid}')
+          for label, pid in (('workspace', int('${PY_PID}')), ('bsgui', int('${BSGUI_PID}'))):
+              alive = True
+              for _ in range(40):
+                  try:
+                      os.kill(pid, 0)
+                      time.sleep(0.2)
+                  except OSError:
+                      alive = False
+                      break
+              if alive:
+                  raise SystemExit(f'Orphan {label} Python process remained alive: {pid}')
+          print('MACOS_CLEAN_EXIT_OK', '${PY_PID}', '${BSGUI_PID}')
           "
 
       - name: Packaged NSIS install, launch & clean-exit smoke test (Windows)

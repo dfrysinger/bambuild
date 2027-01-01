@@ -30,6 +30,8 @@ from workspace import assembly, filaments, print_pipeline, printers, slicer_cata
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 _FFMPEG_INSTALL_LOCK = threading.Lock()
+_FIREWALL_LOCK = threading.Lock()
+WINDOWS_FIREWALL_RULE_NAME = "BamBuild Local Server"
 _CLOUD_PENDING_TTL_S = 600.0
 _CLOUD_PENDING_LOCK = threading.Lock()
 _CLOUD_PENDING_BY_HUB = weakref.WeakKeyDictionary()
@@ -261,6 +263,48 @@ def _reveal_file_in_os(file_path):
         )
         return True
     return False
+
+
+def _add_windows_firewall_rule(program_path):
+    """Trigger a one-time elevated `netsh advfirewall` allow rule for `program_path` on Private networks.
+
+    Uses full `%SystemRoot%\\System32` paths and `shell=False` (never unqualified executable lookup).
+    """
+    if not program_path or not str(program_path).strip():
+        return False, "Python executable path is unavailable."
+    prog = os.path.abspath(str(program_path))
+    if any(ch in prog for ch in ('"', "'", "`", "$", "\r", "\n", ";", "|", "&")):
+        return False, "Refusing to pass unexpected characters in executable path to netsh."
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    netsh_exe = os.path.join(sys_root, "System32", "netsh.exe")
+    # Pass netsh arguments safely via Start-Process -Verb RunAs -Wait -PassThru and propagate ExitCode
+    ps_cmd = (
+        f"$p = Start-Process -FilePath '{netsh_exe}' -Verb RunAs -Wait -PassThru "
+        f"-ArgumentList @('advfirewall','firewall','add','rule',"
+        f"'name=\"{WINDOWS_FIREWALL_RULE_NAME}\"',"
+        f"'dir=in','action=allow','program=\"{prog}\"','profile=private','enable=yes'); "
+        f"exit $p.ExitCode"
+    )
+    try:
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except OSError as exc:
+        return False, f"Could not invoke Windows PowerShell: {exc}"
+    except subprocess.TimeoutExpired:
+        return False, "Timed out waiting for Windows Administrator firewall prompt."
+    if proc.returncode == 0:
+        return True, f'Added Windows Defender Firewall rule "{WINDOWS_FIREWALL_RULE_NAME}" for Private networks.'
+    detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-500:]
+    if detail:
+        return False, f"Windows Firewall prompt failed or was canceled (exit {proc.returncode}): {detail}"
+    return False, f"Windows Firewall prompt failed or was canceled (exit {proc.returncode})."
 
 
 class _PayloadTooLargeError(Exception):
@@ -1005,8 +1049,14 @@ class Handler(BaseHTTPRequestHandler):
             ff_path = platform_paths.find_ffmpeg()
             method, _argv = platform_paths.detect_ffmpeg_install_method()
             direct_local = self._is_direct_loopback()
+            os_name = (
+                "windows"
+                if str(sys.platform).lower().startswith("win")
+                else ("macos" if sys.platform == "darwin" else "linux")
+            )
             self._send_json(200, {
                 "ok": True,
+                "os": os_name,
                 "platform": sys.platform,
                 "ffmpeg_installed": bool(ff_path),
                 "ffmpeg_path": ff_path if direct_local else None,
@@ -1959,6 +2009,36 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(200 if ok else 500, payload)
                 finally:
                     _FFMPEG_INSTALL_LOCK.release()
+                return
+            if p == "/api/desktop/firewall":
+                if not self._require_direct_loopback():
+                    return
+                self._read_json()
+                if not str(sys.platform).lower().startswith("win"):
+                    self._send_json(400, {
+                        "ok": False,
+                        "error": "Windows Defender Firewall helper is only available on Windows.",
+                    })
+                    return
+                if not _FIREWALL_LOCK.acquire(blocking=False):
+                    self._send_json(409, {"ok": False, "error": "firewall_update_in_progress"})
+                    return
+                try:
+                    ok, msg = _add_windows_firewall_rule(sys.executable)
+                    if ok:
+                        self._send_json(200, {
+                            "ok": True,
+                            "rule_name": WINDOWS_FIREWALL_RULE_NAME,
+                            "program": sys.executable,
+                            "message": msg or "Windows Defender Firewall rule added.",
+                        })
+                    else:
+                        self._send_json(500, {
+                            "ok": False,
+                            "error": msg or "Failed to add Windows Defender Firewall rule.",
+                        })
+                finally:
+                    _FIREWALL_LOCK.release()
                 return
             if p == "/api/desktop/reveal-handoff":
                 if not self._require_direct_loopback():

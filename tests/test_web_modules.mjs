@@ -3712,6 +3712,116 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   const kMissing = dashMod.computeDashboardTopoKey({ printerId: 'p1', ffmpegBannerKey: '0:1:0:' });
   const kInstalled = dashMod.computeDashboardTopoKey({ printerId: 'p1', ffmpegBannerKey: '1:1:0:' });
   assert.notEqual(kMissing, kInstalled, 'computeDashboardTopoKey must react to ffmpeg readiness changes');
+
+  // Verify remote_access_ui.js close() clears #remote-access hash via history.replaceState
+  // and renders the opt-in "Allow in Windows Firewall" button ONLY on Windows when LAN is enabled.
+  const prevWindow = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevFetch = globalThis.fetch;
+  try {
+    let replacedUrl = null;
+    const makeClassList = () => {
+      const set = new Set();
+      return {
+        add: (c) => set.add(c),
+        remove: (c) => set.delete(c),
+        toggle: (c, f) => (f ? set.add(c) : set.delete(c)),
+        has: (c) => set.has(c),
+      };
+    };
+    const bodyEl = {
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const els = {
+      'remote-access-scrim': { classList: makeClassList(), addEventListener: () => {} },
+      'remote-access-modal': { classList: makeClassList(), addEventListener: () => {} },
+      'remote-access-body': bodyEl,
+      'btn-remote-access': { classList: makeClassList(), addEventListener: () => {}, title: '' },
+      'ra-modal-close': { addEventListener: () => {} },
+    };
+    globalThis.window = {
+      location: { pathname: '/', search: '?open=remote-access', hash: '#remote-access' },
+      history: {
+        replaceState: (_s, _t, url) => {
+          replacedUrl = url;
+          globalThis.window.location.hash = '';
+          globalThis.window.location.search = '';
+        },
+      },
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+    };
+    globalThis.document = {
+      addEventListener: () => {},
+    };
+    let mockOs = 'windows';
+    let mockBind = '0.0.0.0';
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/desktop/network')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            bind_host: mockBind,
+            configured_bind_host: mockBind,
+            port: 8012,
+            lan_warning_acknowledged: mockBind === '0.0.0.0',
+            managed_by: 'tauri',
+            lan_urls: mockBind === '0.0.0.0' ? ['http://192.168.1.50:8012'] : [],
+            can_edit: true,
+            active_print_job: false,
+            restart_required: false,
+          }),
+        };
+      }
+      if (String(url).includes('/api/desktop/capabilities')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            os: mockOs,
+            platform: mockOs === 'windows' ? 'win32' : 'darwin',
+            ffmpeg_installed: true,
+            ffmpeg_path: 'C:\\ffmpeg\\ffmpeg.exe',
+            install_method: 'winget',
+            can_install_ffmpeg: false,
+            is_remote: false,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const ui = mod.createRemoteAccessUI({ $: (id) => els[id] || null, toast: () => {} });
+    ui.open();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(bodyEl.innerHTML, /id="ra-win-firewall"/, 'Windows + LAN enabled must show Allow in Windows Firewall button');
+    assert.match(bodyEl.innerHTML, /Allow in Windows Firewall/);
+
+    // macOS must NOT render the Windows Firewall button
+    mockOs = 'macos';
+    await ui.refresh();
+    assert.doesNotMatch(bodyEl.innerHTML, /id="ra-win-firewall"/, 'Non-Windows must not show Windows Firewall button');
+
+    // Windows + local-only must NOT render the Windows Firewall button
+    mockOs = 'windows';
+    mockBind = '127.0.0.1';
+    await ui.refresh();
+    assert.doesNotMatch(bodyEl.innerHTML, /id="ra-win-firewall"/, 'Local-only mode must not show Windows Firewall button');
+
+    // close() must clear #remote-access and ?open=remote-access via history.replaceState
+    ui.close();
+    assert.equal(replacedUrl, '/', 'close() must clear #remote-access hash and ?open=remote-access param');
+    assert.equal(ui.isOpen(), false);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDoc;
+    globalThis.fetch = prevFetch;
+  }
 }
 
   console.log('WEB_MODULES_TESTS_PASS');

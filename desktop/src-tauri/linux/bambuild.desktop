@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Graphics;3DGraphics;Engineering;
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}}{{exec_arg}}
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application

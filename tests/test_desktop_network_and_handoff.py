@@ -3,6 +3,7 @@ import email.message
 import http.client
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -861,6 +862,117 @@ class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+
+class TestWindowsFirewallEndpoint(unittest.TestCase):
+    def _start_server(self, hub):
+        handler = http_routes.make_handler(hub)
+        srv = ws_server.WorkspaceHTTPServer(("127.0.0.1", 0), handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, port
+
+    def _req(self, port, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        hdrs = dict(headers or {})
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        if method == "POST":
+            hdrs.setdefault("Host", f"127.0.0.1:{port}")
+            hdrs.setdefault("Origin", f"http://127.0.0.1:{port}")
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        conn.close()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {"raw": raw}
+        return resp.status, data
+
+    def test_firewall_endpoint_guards_and_mocked_windows_flow(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {"BAM_STATE_DIR": td}
+            with mock.patch.dict(os.environ, env, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                srv, port = self._start_server(hub)
+                try:
+                    # 1. Remote / proxied / cross-origin / DNS-rebinding -> 403
+                    for bad_hdrs in (
+                        {"X-Forwarded-For": "192.168.1.50"},
+                        {"Forwarded": "for=10.0.0.9"},
+                        {"Sec-Fetch-Site": "cross-site"},
+                        {"Origin": "http://evil.example"},
+                        {"Host": "attacker.example:8012"},
+                    ):
+                        st, _ = self._req(port, "POST", "/api/desktop/firewall", body={}, headers=bad_hdrs)
+                        self.assertEqual(st, 403, f"expected 403 for {bad_hdrs!r}, got {st}")
+
+                    # 2. Non-Windows (darwin & linux) -> 400
+                    for plat, expected_os in (("darwin", "macos"), ("linux", "linux")):
+                        with mock.patch.object(http_routes.sys, "platform", plat):
+                            st_cap, cap = self._req(port, "GET", "/api/desktop/capabilities")
+                            self.assertEqual(st_cap, 200)
+                            self.assertEqual(cap["os"], expected_os)
+
+                            st, data = self._req(port, "POST", "/api/desktop/firewall", body={})
+                            self.assertEqual(st, 400, f"expected 400 on {plat}, got {st}: {data}")
+                            self.assertFalse(data["ok"])
+
+                    # 3. Mocked Windows flow: success (200) and failure/cancel (500)
+                    with mock.patch.object(http_routes.sys, "platform", "win32"), \
+                         mock.patch.object(platform_paths, "find_ffmpeg", return_value=r"C:\ffmpeg\ffmpeg.exe"), \
+                         mock.patch.object(platform_paths, "detect_ffmpeg_install_method", return_value=("winget", ("winget", "install", "--id", "Gyan.FFmpeg"))):
+                        st_cap, cap = self._req(port, "GET", "/api/desktop/capabilities")
+                        self.assertEqual(st_cap, 200)
+                        self.assertEqual(cap["os"], "windows")
+
+                        with mock.patch.object(
+                            http_routes,
+                            "_add_windows_firewall_rule",
+                            return_value=(True, "Added rule"),
+                        ) as m_add:
+                            st_ok, data_ok = self._req(port, "POST", "/api/desktop/firewall", body={})
+                            self.assertEqual(st_ok, 200)
+                            self.assertTrue(data_ok["ok"])
+                            self.assertEqual(data_ok["rule_name"], http_routes.WINDOWS_FIREWALL_RULE_NAME)
+                            m_add.assert_called_once_with(sys.executable)
+
+                        with mock.patch.object(
+                            http_routes,
+                            "_add_windows_firewall_rule",
+                            return_value=(False, "UAC canceled"),
+                        ):
+                            st_err, data_err = self._req(port, "POST", "/api/desktop/firewall", body={})
+                            self.assertEqual(st_err, 500)
+                            self.assertFalse(data_err["ok"])
+                            self.assertIn("UAC canceled", data_err["error"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_add_windows_firewall_rule_uses_qualified_systemroot_and_private_profile(self):
+        captured = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.dict(os.environ, {"SystemRoot": r"C:\Windows"}, clear=False), \
+             mock.patch.object(http_routes.subprocess, "run", side_effect=_fake_run):
+            ok, msg = http_routes._add_windows_firewall_rule(r"C:\Program Files\BamBuild\resources\python\python.exe")
+        self.assertTrue(ok, msg)
+        self.assertFalse(captured["kwargs"].get("shell", True))
+        self.assertIn("WindowsPowerShell", captured["cmd"][0])
+        ps_script = captured["cmd"][-1]
+        self.assertIn("netsh.exe", ps_script)
+        self.assertIn("BamBuild Local Server", ps_script)
+        self.assertIn("profile=private", ps_script)
+        self.assertIn("-Verb RunAs", ps_script)
 
 
 if __name__ == "__main__":
