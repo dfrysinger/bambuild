@@ -114,7 +114,9 @@ def printer_names_match(expected_name, observed_name, expected_model=None, stric
 
 
 _ROW_STATUS_SUFFIX_RE = re.compile(
-    r"(?:\s*[\(\[（【][^)\]）】]*[\)\]）】]|\s+(?:idle|printing|offline|online|busy|paused|pause|finish|finished|ready|connected|disconnected|preparing|running|failed))+$",
+    r"(?:\s*[\(\[（【][^)\]）】]*[\)\]）】]"
+    r"|\s+(?:idle|printing|offline|online|busy|paused|pause|finish|finished|ready|connected|disconnected|preparing|running|failed|leerlauf|inactif|inactivo)"
+    r"|\s*(?:空闲|离线|打印中|暂停|待機中))+$",
     re.I,
 )
 
@@ -1140,7 +1142,7 @@ class Device:
         ams = self.read_ams()
         if not ams["slots"]:
             raise bsapp.GuiError("AMS slots not visible", exit_code=3, shot=bsapp.save_shot(self.im, "ams"))
-        s = ams["slots"][slot]
+        s, _idx, _lbl = self._resolve_slot_entry(slot, slots=ams["slots"])
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
             bsapp.click(s["xy"][0], s["xy"][1] - 20)
@@ -1190,6 +1192,7 @@ class Device:
         if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot unload during a print", exit_code=4)
         # Cloud-first: when no slot was specified, cloud tray_now already tells us which slot (if any) is loaded.
+        tn = None
         if slot is None and use_cloud:
             tn = c.get("tray_now")
             if tn is None:
@@ -1197,23 +1200,44 @@ class Device:
                                tray_now=None, cloud_verified=True)
                 return {"changed": False, "loaded": False, "note": "hotend empty (cloud tray_now is unloaded)",
                         "cloud_verified": True}
-            slots = [tn] + [i for i in (0, 1, 2, 3) if i != tn]
+        ams = self.read_ams()
+        ams_slots = ams.get("slots") or []
+        if not ams_slots:
+            raise bsapp.GuiError("AMS slots not visible", exit_code=3, shot=bsapp.save_shot(self.im, "ams"))
+        candidates = []
+        if slot is not None:
+            entry, _idx, lbl = self._resolve_slot_entry(slot, slots=ams_slots)
+            candidates.append((entry, slot, lbl))
         else:
-            slots = [slot] if slot is not None else [0, 1, 2, 3]
-        for sl in slots:
-            if not self.read_ams()["slots"][sl]["exists"]:
+            first_idx = None
+            if tn is not None:
+                try:
+                    entry, idx, lbl = self._resolve_slot_entry(tn, slots=ams_slots)
+                    first_idx = idx
+                    candidates.append((entry, entry.get("slot") or idx, lbl))
+                except bsapp.GuiError:
+                    pass
+            for i, entry in enumerate(ams_slots):
+                if i == first_idx:
+                    continue
+                lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
+                candidates.append((entry, entry.get("slot") or i, lbl))
+        tried_labels = []
+        for entry, sl_arg, sl_lbl in candidates:
+            if not entry.get("exists"):
                 continue
-            self._select_slot(sl)
+            tried_labels.append(sl_lbl)
+            self._select_slot(sl_arg)
             if self._button_enabled("Unload"):
                 if dry_run:
-                    return {"dry_run": True, "slot": sl, "would_click": "Unload"}
+                    return {"dry_run": True, "slot": sl_lbl, "would_click": "Unload"}
                 cv = self._filament_cycle("Unload", lambda: not self._button_enabled("Unload"), 240,
                                           cloud_done=lambda r: r["tray_now"] is None,
                                           cloud_desc="nozzle target 0, tray_now unloaded")
-                evidence.claim("filament from A%d unloaded (Unload button now disabled)" % (sl + 1), slot=sl,
+                evidence.claim("filament from %s unloaded (Unload button now disabled)" % sl_lbl, slot=sl_lbl,
                                cloud_verified=cv)
-                return {"changed": True, "loaded": False, "slot": sl, "cloud_verified": cv}
-        evidence.claim("nothing to unload: no slot had Unload enabled", slots_tried=slots)
+                return {"changed": True, "loaded": False, "slot": sl_lbl, "cloud_verified": cv}
+        evidence.claim("nothing to unload: no slot had Unload enabled", slots_tried=tried_labels)
         return {"changed": False, "loaded": False, "note": "no slot had Unload enabled (hotend empty?)"}
 
     def _button_enabled(self, label):
@@ -1238,17 +1262,32 @@ class Device:
         if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot load during a print", exit_code=4)
         s = self._select_slot(slot)
+        slot_idx = (
+            s.get("id")
+            if isinstance(s.get("id"), int) and not isinstance(s.get("id"), bool)
+            else (slot if isinstance(slot, int) and not isinstance(slot, bool) else None)
+        )
+        if s.get("slot"):
+            slot_label = str(s["slot"]).strip().upper()
+        elif isinstance(slot, int) and not isinstance(slot, bool):
+            slot_label = "A%d" % (slot + 1)
+        else:
+            slot_label = str(slot).strip().upper()
         if not s["exists"]:
-            raise bsapp.GuiError("slot A%d is empty" % (slot + 1), exit_code=4)
+            raise bsapp.GuiError("slot %s is empty" % slot_label, exit_code=4)
         if not self._button_enabled("Load"):
             raise bsapp.GuiError("Load is not available (filament already in the hotend? unload first)", exit_code=4)
         if dry_run:
-            return {"dry_run": True, "slot": slot, "would_click": "Load"}
-        cv = self._filament_cycle("Load", lambda: not self._button_enabled("Load"), 300,
-                                  cloud_done=lambda r: r["tray_now"] == slot,
-                                  cloud_desc="nozzle target 0, tray_now == %d" % slot)
-        evidence.claim("A%d loaded (Load button now disabled for it)" % (slot + 1), slot=slot, cloud_verified=cv)
-        return {"changed": True, "loaded": True, "slot": slot, "cloud_verified": cv}
+            return {"dry_run": True, "slot": slot_label, "would_click": "Load"}
+        cv = self._filament_cycle(
+            "Load",
+            lambda: not self._button_enabled("Load"),
+            300,
+            cloud_done=lambda r: self._cloud_tray_now_matches(r, slot_idx, slot_label),
+            cloud_desc="nozzle target 0, tray_now matches %s" % slot_label,
+        )
+        evidence.claim("%s loaded (Load button now disabled for it)" % slot_label, slot=slot_label, cloud_verified=cv)
+        return {"changed": True, "loaded": True, "slot": slot_label, "cloud_verified": cv}
 
     # ------------------------------------------------------------- AMS slot settings
     # "Materials Setting" dialog (437x484, opened by the slot's pencil). Positions are dialog-relative.
@@ -1339,7 +1378,7 @@ class Device:
         return (cx, cy)
 
     def _resolve_slot_entry(self, slot, slots=None):
-        """Resolve an AMS slot spec (canonical label like 'A1'/'B2'/'HT1'/'R5' OR legacy 0-based int) -> (entry, idx, label)."""
+        """Resolve an AMS slot spec (canonical label like 'A1'/'B2'/'HT1'/'R5' OR legacy 0-based / cloud tray_now int) -> (entry, idx, label)."""
         if slots is None:
             slots = self.read_ams()["slots"]
         if isinstance(slot, int) and not isinstance(slot, bool):
@@ -1352,6 +1391,23 @@ class Device:
                 if entry.get("id") == idx:
                     lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
                     return entry, i, lbl
+            # Cloud tray_now encoding (e.g. 128..135 -> HT1..HT8, (32<<8)|tid -> R<n>/A<n>, 4..15 -> B1..D4)
+            from bambu_core import printer_specs as _ps
+            cands = []
+            if idx >= 256:
+                uid, tid = idx >> 8, idx & 0xFF
+                cands.append(_ps.format_ams_slot(uid, tid, has_regular_unit0=True))
+                cands.append(_ps.format_ams_slot(uid, tid, has_regular_unit0=False))
+            else:
+                fmt = _ps.format_tray_now(idx)
+                if fmt:
+                    cands.append(fmt)
+            for cand_lbl in cands:
+                cu = str(cand_lbl).strip().upper()
+                for i, entry in enumerate(slots):
+                    lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
+                    if lbl == cu:
+                        return entry, i, lbl
             raise bsapp.GuiError("AMS slot index %r not found (have %d slots)" % (slot, len(slots)), exit_code=4)
 
         raw = str(slot or "").strip().upper()
@@ -1361,8 +1417,51 @@ class Device:
             lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
             if lbl == raw:
                 return entry, i, lbl
+        # Vortek standalone rack fallback: R1..R9 matches A1..A9 when the visible rack has >=5 A-slots
+        m_rack = re.fullmatch(r"R([1-9])", raw)
+        if m_rack and any(str(e.get("slot") or "").upper() in ("A5", "A6", "A7", "A8", "A9") for e in slots):
+            alt = "A" + m_rack.group(1)
+            for i, entry in enumerate(slots):
+                lbl = str(entry.get("slot") or ("A%d" % (i + 1))).upper()
+                if lbl == alt:
+                    return entry, i, lbl
         visible = [str(s.get("slot") or ("A%d" % (i + 1))) for i, s in enumerate(slots)]
         raise bsapp.GuiError("AMS slot %r not found on screen (visible: %s)" % (slot, visible), exit_code=4)
+
+    @staticmethod
+    def _cloud_tray_now_matches(report, slot_idx, slot_label):
+        """True when cloud `report['tray_now']` refers to `(slot_idx, slot_label)` across 4-slot, multi-AMS, Vortek, and AMS-HT."""
+        if not isinstance(report, dict):
+            return False
+        tn = report.get("tray_now")
+        if tn is None:
+            return False
+        lbl = str(slot_label or "").strip().upper()
+        if isinstance(tn, str) and tn.strip().upper() == lbl:
+            return True
+        try:
+            tn_int = int(tn)
+        except (TypeError, ValueError):
+            return False
+        from bambu_core import printer_specs as _ps
+        if tn_int >= 256:
+            uid, tid = tn_int >> 8, tn_int & 0xFF
+            cand_r = _ps.format_ams_slot(uid, tid, has_regular_unit0=True)
+            cand_a = _ps.format_ams_slot(uid, tid, has_regular_unit0=False)
+            return lbl in (cand_r, cand_a)
+        fmt = _ps.format_tray_now(tn_int)
+        if fmt and fmt.upper() == lbl:
+            return True
+        trays = report.get("ams_trays") or {}
+        m_rack = re.fullmatch(r"[AR]([1-9])", lbl)
+        if m_rack:
+            rack_tid = int(m_rack.group(1)) - 1
+            has_b_d = any(isinstance(k, str) and re.fullmatch(r"[B-D][1-4]", k) for k in trays)
+            if not has_b_d and tn_int == rack_tid:
+                return True
+        if slot_idx is not None and not lbl and tn_int == slot_idx:
+            return True
+        return False
 
     @staticmethod
     def _cloud_tray_for_slot(report, slot_idx, slot_label):

@@ -298,10 +298,24 @@ def _vortek_card_chips(im, word_list, region):
         cy1 = min(im.height, int(nb[1] - 16))
         lbl = None
         if cx1 > cx0 + 4 and cy1 > cy0 + 4:
-            crop = im.crop((cx0, cy0, cx1, cy1))
+            native = getattr(im, "info", {}).get("native_im")
+            used_native = False
+            if isinstance(native, Image.Image) and im.width > 0 and im.height > 0:
+                sx = native.width / float(im.width)
+                sy = native.height / float(im.height)
+                nx0, ny0 = max(0, int(round(cx0 * sx))), max(0, int(round(cy0 * sy)))
+                nx1, ny1 = min(native.width, int(round(cx1 * sx))), min(native.height, int(round(cy1 * sy)))
+                if nx1 > nx0 and ny1 > ny0:
+                    crop = native.crop((nx0, ny0, nx1, ny1))
+                    used_native = True
+                else:
+                    crop = im.crop((cx0, cy0, cx1, cy1))
+            else:
+                crop = im.crop((cx0, cy0, cx1, cy1))
             bg = crop.getpixel((crop.width - 1, 0))[:3]
-            padded = ImageOps.expand(crop, border=24, fill=bg)
-            for sc in (2, 3):
+            border = max(24, int(round(24 * (native.width / float(im.width))))) if used_native else 24
+            padded = ImageOps.expand(crop, border=border, fill=bg)
+            for sc in ((1, 2, 3) if used_native else (2, 3)):
                 for pt, _ in call_ocr(padded, scale=sc, languages=("en-US",)):
                     dm = _BARE_RACK_SLOT_RE.fullmatch(pt.strip())
                     if dm:
@@ -398,7 +412,13 @@ def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_p
 _VORTEK_POPUP_FOOTER_RE = re.compile(r"(?:0\.[2468]\s*mm|cutter)", re.I)
 
 
-def _find_vortek_popup_slot(im, want, words):
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    return s[n // 2] if n % 2 == 1 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _find_vortek_popup_slot(im, want, words, region=None):
     """Locate a P3C (7-slot) or H3C (9-slot) Vortek popup card from the 2-row staggered card grid.
 
     Vision OCR frequently drops the tiny dark-circle slot numbers (`1`, `2`, `3`, `6`, `7`),
@@ -406,22 +426,49 @@ def _find_vortek_popup_slot(im, want, words):
     even slots (`A2, A4, A6[, A8]`); bottom row left-to-right is odd slots (`A1, A3, A5, A7[, A9]`).
     """
     m = re.fullmatch(r"[AR]([1-9])", want)
-    if not m or im.height < 260 or im.width < 300:
+    if not m:
+        return None
+    if region is not None:
+        rx0, ry0, rx1, ry1 = [float(v) for v in region]
+    else:
+        rx0, ry0, rx1, ry1 = 0.0, 0.0, float(im.width), float(im.height)
+    if (ry1 - ry0) < 260.0 or (rx1 - rx0) < 300.0:
         return None
     slot_num = int(m.group(1))
     footers = []
     for t, b in words or ():
         if _VORTEK_POPUP_FOOTER_RE.search(t.strip()):
             cx, cy = box_center(b)
+            if not (rx0 <= cx <= rx1 and ry0 <= cy <= ry1):
+                continue
             if not any(abs(cx - fx) < 40.0 and abs(cy - fy) < 40.0 for fx, fy in footers):
                 footers.append((cx, cy))
     if len(footers) < 5:
         return None
-    mid_y = im.height * 0.52
+    ys = [pt[1] for pt in footers]
+    min_y, max_y = min(ys), max(ys)
+    if (max_y - min_y) < 40.0:
+        return None
+    mid_y = (min_y + max_y) / 2.0
     top_row = sorted([pt for pt in footers if pt[1] < mid_y], key=lambda p: p[0])
     bot_row = sorted([pt for pt in footers if pt[1] >= mid_y], key=lambda p: p[0])
-    if not top_row or not bot_row:
+    if len(top_row) < 2 or len(bot_row) not in (len(top_row), len(top_row) + 1):
         return None
+    row_dxs = []
+    for r in (top_row, bot_row):
+        for a, b in zip(r, r[1:]):
+            row_dxs.append(b[0] - a[0])
+    if not row_dxs:
+        return None
+    median_dx = _median(row_dxs)
+    if median_dx <= 0:
+        return None
+    if any(dx > 1.65 * median_dx or dx < 0.35 * median_dx for dx in row_dxs):
+        return None
+    dy = _median([pt[1] for pt in bot_row]) - _median([pt[1] for pt in top_row])
+    if dy < 40.0:
+        return None
+    y_off = min(110.0, max(28.0, round(dy * 0.425, 2)))
     if slot_num % 2 == 0:
         idx = (slot_num // 2) - 1
         row = top_row
@@ -431,8 +478,8 @@ def _find_vortek_popup_slot(im, want, words):
     if idx < 0 or idx >= len(row):
         return None
     fx, fy = row[idx]
-    # Spool center sits ~15px left and ~68px above the "0.4 mm" / "Cutter" footer label
-    return (max(8.0, fx - 15.0), max(8.0, fy - 68.0))
+    # Spool center sits ~15px left and proportionally above the "0.4 mm" / "Cutter" footer label
+    return (max(rx0 + 8.0, fx - 15.0), max(ry0 + 8.0, fy - y_off))
 
 
 def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
@@ -463,16 +510,20 @@ def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
             for t, _ in seen_words
         )
         if not has_prefixed:
-            vortek_xy = _find_vortek_popup_slot(im, want, seen_words)
+            vortek_xy = _find_vortek_popup_slot(im, want, seen_words, region=region)
             if vortek_xy is not None:
                 return vortek_xy
+            bx0, by0, bx1, by1 = [float(v) for v in box]
+            box_w = bx1 - bx0
+            box_h = by1 - by0
+            is_full_window = (region is None) or (box_w >= im.width * 0.85 and box_h >= im.height * 0.85)
             for t, b in seen_words:
                 raw = t.strip()
                 if digit_pat.fullmatch(raw):
                     cx, cy = box_center(b)
-                    if im.height >= 260 and im.width >= 300:
-                        cx = min(im.width - 8.0, cx + 32.0)
-                        cy = min(im.height - 8.0, cy + 35.0)
+                    if is_full_window and box_h >= 260.0 and box_w >= 300.0:
+                        cx = min(bx1 - 8.0, cx + 32.0)
+                        cy = min(by1 - 8.0, cy + 35.0)
                     return (cx, cy)
     if want == "A1" and a1_step_x:
         a2 = find_popup_slot(im, "A2", region=region, scales=scales, a1_step_x=None)

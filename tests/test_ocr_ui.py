@@ -1786,6 +1786,113 @@ class TestOcrUiRobustness(unittest.TestCase):
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_p3c, "A1", words_p3c[:4]))
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(Image.new("RGB", (200, 200)), "A1", words_p3c))
 
+    def test_vortek_popup_bottom_half_region_gap_fail_closed_and_native_card_crop(self):
+        """P1-5: Vortek 7/9-slot popup works in bottom-half / region-scoped captures, fails closed on missing
+        footer gaps, avoids +32/+35 heuristic on small sub-regions, and _vortek_card_chips uses native_im."""
+        def _footer_box(cx, cy):
+            return (cx - 24.0, cy - 10.0, cx + 24.0, cy + 10.0)
+
+        # (a) Full-window 1920x964 capture with 7-slot P3C popup in bottom half (all y > 0.52 * 964 = 501.3)
+        im_full = Image.new("RGB", (1920, 964), (30, 32, 36))
+        p3c_region = (500, 520, 1180, 920)
+        words_p3c_bot = [
+            ("0.4 mm", _footer_box(650.0, 660.0)),   # A2
+            ("0.4 mm", _footer_box(790.0, 660.0)),   # A4
+            ("0.4 mm", _footer_box(930.0, 660.0)),   # A6
+            ("0.4 mm", _footer_box(600.0, 820.0)),   # A1
+            ("0.4 mm", _footer_box(740.0, 820.0)),   # A3
+            ("0.4 mm", _footer_box(880.0, 820.0)),   # A5
+            ("Cutter", _footer_box(1020.0, 820.0)),  # A7
+        ]
+        # Both full-window (region=None) and region-scoped calls locate all 7 slots accurately
+        for reg in (None, p3c_region):
+            self.assertEqual(ocr_ui._find_vortek_popup_slot(im_full, "A2", words_p3c_bot, region=reg), (635.0, 592.0))
+            self.assertEqual(ocr_ui._find_vortek_popup_slot(im_full, "A3", words_p3c_bot, region=reg), (725.0, 752.0))
+            self.assertEqual(ocr_ui._find_vortek_popup_slot(im_full, "R7", words_p3c_bot, region=reg), (1005.0, 752.0))
+
+        # 9-slot H3C in bottom half with compact row pitch (dy=100 -> proportional y_off=42.5, not hardcoded 68)
+        h3c_region = (400, 540, 1240, 920)
+        words_h3c_bot = [
+            ("0.4 mm", _footer_box(550.0, 660.0)),   # A2
+            ("0.4 mm", _footer_box(690.0, 660.0)),   # A4
+            ("0.4 mm", _footer_box(830.0, 660.0)),   # A6
+            ("0.4 mm", _footer_box(970.0, 660.0)),   # A8
+            ("0.4 mm", _footer_box(500.0, 760.0)),   # A1
+            ("0.4 mm", _footer_box(640.0, 760.0)),   # A3
+            ("0.4 mm", _footer_box(780.0, 760.0)),   # A5
+            ("0.4 mm", _footer_box(920.0, 760.0)),   # A7
+            ("Cutter", _footer_box(1060.0, 760.0)),  # A9
+        ]
+        self.assertEqual(
+            ocr_ui._find_vortek_popup_slot(im_full, "R9", words_h3c_bot, region=h3c_region),
+            (1045.0, 717.5),
+        )
+        self.assertEqual(
+            ocr_ui._find_vortek_popup_slot(im_full, "A4", words_h3c_bot, region=h3c_region),
+            (675.0, 617.5),
+        )
+
+        # (b) Missing 1 footer gap (e.g., A3 dropped from P3C or A5 dropped from H3C) MUST fail closed -> None!
+        words_p3c_missing_a3 = [w for w in words_p3c_bot if abs(ocr_ui.box_center(w[1])[0] - 740.0) > 1.0]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A3", words_p3c_missing_a3, region=p3c_region))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A5", words_p3c_missing_a3, region=p3c_region))
+        words_h3c_missing_a5 = [w for w in words_h3c_bot if abs(ocr_ui.box_center(w[1])[0] - 780.0) > 1.0]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "R5", words_h3c_missing_a5, region=h3c_region))
+        # Missing top footer causing row imbalance (len(top)=2, len(bot)=4) -> fail closed
+        words_p3c_missing_a4 = [w for w in words_p3c_bot if abs(ocr_ui.box_center(w[1])[0] - 790.0) > 1.0]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A4", words_p3c_missing_a4, region=p3c_region))
+        # Single-row footers (max_y - min_y < 40) -> fail closed
+        single_row = [("0.4 mm", _footer_box(500.0 + i * 140.0, 700.0)) for i in range(6)]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A1", single_row, region=p3c_region))
+
+        # (c) find_popup_slot passes region to _find_vortek_popup_slot AND avoids +32/+35 shift on small sub-regions
+        with mock.patch.object(ocr_ui, "ocr_crop", return_value=[("3", (580.0, 620.0, 596.0, 636.0))]):
+            sub_xy = ocr_ui.find_popup_slot(im_full, "A3", region=(500, 550, 900, 850), scales=(1,))
+            self.assertEqual(sub_xy, (588.0, 628.0), "sub-region bare digit must not get full-window +32/+35 shift")
+
+        # (d) _vortek_card_chips crops from native_im when attached while keeping logical click coordinates
+        logical_im = Image.new("RGB", (400, 200), (20, 20, 20))
+        native_im = Image.new("RGB", (800, 400), (90, 95, 100))
+        logical_im.info["native_im"] = native_im
+        seen_crop_sizes = []
+
+        def _fake_card_ocr(padded, scale=1, languages=None):
+            seen_crop_sizes.append((padded.size, padded.getpixel((0, 0))))
+            return [("3", (10.0, 10.0, 20.0, 20.0))]
+
+        card_words = [
+            ("PLA", (40.0, 20.0, 80.0, 36.0)),
+            ("0.4 Std", (35.0, 86.0, 95.0, 102.0)),
+        ]
+        with mock.patch.object(ocr_ui, "call_ocr", side_effect=_fake_card_ocr):
+            chips = ocr_ui._vortek_card_chips(logical_im, card_words, (0, 0, 400, 200))
+        self.assertEqual(len(chips), 1)
+        self.assertEqual(chips[0][0], "A3")
+        # Logical click_xy stays in 400x200 space, while crop came from 2x native_im (RGB 90,95,100)
+        self.assertAlmostEqual(chips[0][1][0], 52.0, delta=0.5)
+        self.assertAlmostEqual(chips[0][1][1], 57.0, delta=0.5)
+        self.assertEqual(seen_crop_sizes[0][1], (90, 95, 100))
+
+    def test_localized_printer_row_status_suffix_stripping(self):
+        """P1-5: _strip_row_status strips common non-English unparenthesized status suffixes cleanly."""
+        cases = (
+            ("Workshop P3C 空闲", "Workshop P3C"),
+            ("Workshop P3C 离线", "Workshop P3C"),
+            ("Workshop P3C 打印中", "Workshop P3C"),
+            ("Workshop P3C 暂停", "Workshop P3C"),
+            ("Workshop P3C Leerlauf", "Workshop P3C"),
+            ("Workshop P3C Inactif", "Workshop P3C"),
+            ("Workshop P3C Inactivo", "Workshop P3C"),
+            ("Workshop P3C 待機中", "Workshop P3C"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(device._strip_row_status(raw), expected)
+                self.assertTrue(
+                    device._printer_row_matches("Workshop P3C", raw, expected_model="P3C", strict_custom=True),
+                    f"Failed to match localized status row {raw!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

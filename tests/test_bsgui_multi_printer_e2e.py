@@ -1441,6 +1441,330 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             # info="3" -> AMS 2 Pro (ams_type == 3) from SER_SECONDARY, NOT type 1 from SER_PRIMARY!
             self.assertEqual(st_sec["ams_units"][0]["ams_type"], 3)
 
+    def test_r8_slice2_vortek_r_mapping_readback_double_click_and_popup_dismiss(self):
+        """P1-5 & P2: printjob.send() with mapping=['R3'] on P3C Vortek matches bare-digit OCR readback 'A3',
+        routes double-click through bsapp.double_click(), sorts popups by -layer, and dismisses stuck popups."""
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "vortek_part.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=False)
+
+            d = object.__new__(device.Device)
+            d.pid = 777
+            d.wid = 888
+            d.printer_name = "Workshop P3C"
+            d.printer_model = "P3C"
+            d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+            d.im = _make_studio_image()
+            d.words = [("Print plate", (1730.0, 48.0, 1840.0, 72.0))]
+
+            send_w = {"id": 900, "x": 400, "y": 150, "w": 800, "h": 620, "layer": 0, "name": "Send print job"}
+            pre_pop = {"id": 901, "x": 100, "y": 100, "w": 260, "h": 260, "layer": 100, "name": "PreExisting"}
+            low_pop = {"id": 902, "x": 450, "y": 300, "w": 600, "h": 360, "layer": 100, "name": "Lower"}
+            top_pop = {"id": 903, "x": 450, "y": 300, "w": 600, "h": 360, "layer": 101, "name": "VortekTop"}
+
+            ui_state = {"mapped": "A1", "popup_open": False, "dialog_open": True}
+            clicks = []
+            dclicks = []
+            keys = []
+            captured_ids = []
+
+            def _fake_all_windows():
+                wins = [
+                    {"id": d.wid, "x": 0, "y": 0, "w": 1920, "h": 964, "layer": 0, "name": "vortek_part"},
+                    send_w,
+                    pre_pop,
+                ]
+                if ui_state["popup_open"]:
+                    wins.extend([low_pop, top_pop])
+                return wins
+
+            def _fake_click(x, y, origin=None, settle=0.15, pid=None):
+                clicks.append((x, y, origin))
+                if origin == (send_w["x"], send_w["y"]) and abs(x - 120.0) < 5.0 and abs(y - 360.0) < 5.0:
+                    ui_state["popup_open"] = True
+
+            def _fake_double_click(x, y, origin=None, settle=0.15, pid=None):
+                dclicks.append((x, y, origin))
+                # Commit slot 3 on double-click, deliberately keep popup open to exercise escape dismissal!
+                ui_state["mapped"] = "A3"
+
+            def _fake_key(name_or_code, cmd=False):
+                keys.append(name_or_code)
+                if name_or_code == "escape":
+                    if ui_state["popup_open"]:
+                        ui_state["popup_open"] = False
+                    else:
+                        ui_state["dialog_open"] = False
+
+            def _fake_capture(wid):
+                captured_ids.append(wid)
+                return Image.new("RGB", (600, 360), (40, 40, 42))
+
+            def _fake_read_send_dialog(w, catalog=None):
+                return {
+                    "job": "vortek_part_Plate 1",
+                    "time": "10m",
+                    "weight_g": 12.5,
+                    "printer": "Workshop P3C",
+                    "printer_xy": (180.0, 210.0),
+                    "mapping": [ui_state["mapped"]],
+                    "chip_xy": [(120.0, 360.0)],
+                    "toggle_xy": {
+                        "timelapse": {"on": (240.0, 480.0), "off": (280.0, 480.0)},
+                        "bed_leveling": {"on": (540.0, 480.0), "off": (580.0, 480.0)},
+                    },
+                    "timelapse": "off",
+                    "bed_leveling": "on",
+                }
+
+            d.show_device_tab = lambda **kw: d
+            d.verify_selected_printer = lambda *a, **kw: "Workshop P3C"
+            d.all_windows = _fake_all_windows
+            d.find = lambda pat: {"x": 1785.0, "y": 60.0, "box": (1730, 48, 1840, 72)}
+            d.dialog = lambda name, timeout=5.0: send_w if ui_state["dialog_open"] else None
+
+            with mock.patch.object(printjob.device, "Device", return_value=d), \
+                 mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(printjob.cloud, "read_for_printer", return_value={"state": "IDLE", "subtask_name": ""}), \
+                 mock.patch.object(printjob, "open_file", return_value={"opened": f3mf}), \
+                 mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                 mock.patch.object(printjob, "read_send_dialog", side_effect=_fake_read_send_dialog), \
+                 mock.patch.object(printjob, "_find_popup_slot_in_image", return_value=(225.0, 232.0)), \
+                 mock.patch.object(printjob.bsapp, "Foreground"), \
+                 mock.patch.object(printjob.bsapp, "capture", side_effect=_fake_capture), \
+                 mock.patch.object(printjob.bsapp, "click", side_effect=_fake_click), \
+                 mock.patch.object(printjob.bsapp, "double_click", side_effect=_fake_double_click), \
+                 mock.patch.object(printjob.bsapp, "key", side_effect=_fake_key), \
+                 mock.patch.object(printjob.time, "sleep"):
+                res = printjob.send(
+                    f3mf,
+                    mapping=["R3"],
+                    dry_run=True,
+                    plate=1,
+                    pre_sliced=True,
+                    printer_name="Workshop P3C",
+                    printer_model="P3C",
+                )
+
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["dialog"]["mapping"], ["A3"])
+            # Must pick newly-opened highest-layer popup (id=903, layer=101), ignoring pre-existing 901 & lower 902
+            self.assertIn(903, captured_ids)
+            self.assertNotIn(901, captured_ids)
+            self.assertNotIn(902, captured_ids)
+            # Must have routed double-click through bsapp.double_click and dismissed stuck popup with escape
+            self.assertEqual(len(dclicks), 1)
+            self.assertEqual(dclicks[0], (225.0, 232.0, (top_pop["x"], top_pop["y"])))
+            self.assertGreaterEqual(keys.count("escape"), 2)
+            # Sanity: on non-Vortek printer, R3 MUST NOT match A3
+            self.assertFalse(printjob._slot_labels_match("R3", "A3", vortek=False))
+            self.assertTrue(printjob._slot_labels_match("R3", "A3", vortek=True))
+
+    def test_r8_slice2_device_multi_ams_vortek_ht_select_load_unload(self):
+        """P2: device.py _select_slot / load / unload work with string labels ('B2', 'R5', 'HT1'),
+        7/9-slot Vortek racks, and cloud tray_now encodings without TypeError or IndexError."""
+        def _make_dev(slots_list, cloud_seq):
+            d = object.__new__(device.Device)
+            d.pid = 555
+            d.wid = 666
+            d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+            d.im = _make_studio_image()
+            d.words = []
+            d.show_device_tab = lambda **kw: d
+            d.refresh = lambda: d
+            d.read_ams = lambda: {"humidity_pct": 20, "slots": [dict(s) for s in slots_list]}
+            d.icon_state = lambda g=None: "idle"
+            d.geom = lambda: {"nozzle_region": (10, 10, 90, 30)}
+            d.need = lambda pat, what=None: {"x": 50.0, "y": 50.0, "box": (40, 40, 60, 60), "text": pat}
+            d.text = lambda reg: "30 / %d" % d._st["nozzle_t"]
+            d._st = {"nozzle_t": 0, "load_en": True, "unload_en": True, "cloud_idx": 0}
+            d._button_enabled = lambda lbl: d._st["load_en"] if lbl == "Load" else d._st["unload_en"]
+
+            def _cloud_read():
+                idx = min(d._st["cloud_idx"], len(cloud_seq) - 1)
+                return dict(cloud_seq[idx])
+
+            d._cloud_read = _cloud_read
+
+            def _wait_both(screen_pred, cloud_pred, timeout, every=1.5, use_cloud=None):
+                d._st["cloud_idx"] += 1
+                c_now = d._cloud_read()
+                d._st["nozzle_t"] = c_now.get("nozzle_target", 0)
+                if d._st["nozzle_t"] == 0:
+                    d._st["load_en"] = False
+                    d._st["unload_en"] = False
+                return bool(screen_pred()), bool(cloud_pred(c_now)), c_now
+
+            d._wait_both = _wait_both
+            return d
+
+        # 1. Mixed multi-AMS + Vortek 9-slot + AMS-HT slots: load("B2"), load("R5"), load("HT1")
+        mixed_slots = (
+            [{"id": i, "slot": f"A{i+1}", "exists": True, "xy": (100 + i * 50, 400)} for i in range(4)]
+            + [{"id": 4 + i, "slot": f"B{i+1}", "exists": True, "xy": (100 + i * 50, 470)} for i in range(4)]
+            + [{"id": 8 + i, "slot": f"R{i+1}", "exists": True, "xy": (100 + i * 50, 540)} for i in range(9)]
+            + [{"id": 17, "slot": "HT1", "exists": True, "xy": (600, 470)}]
+        )
+        for label, target_tray_now in (("B2", 5), ("R5", (32 << 8) | 4), ("HT1", 128)):
+            with self.subTest(load_slot=label, tray_now=target_tray_now):
+                cloud_seq = [
+                    {"state": "IDLE", "nozzle_target": 0, "tray_now": None, "ams_trays": {"A1": {}, "B2": {}, "R5": {}, "HT1": {}}},
+                    {"state": "IDLE", "nozzle_target": 250, "tray_now": None, "ams_trays": {"A1": {}, "B2": {}, "R5": {}, "HT1": {}}},
+                    {"state": "IDLE", "nozzle_target": 0, "tray_now": target_tray_now, "ams_trays": {"A1": {}, "B2": {}, "R5": {}, "HT1": {}}},
+                ]
+                d = _make_dev(mixed_slots, cloud_seq)
+                clicked = []
+                with mock.patch.object(device.bsapp, "Foreground"), \
+                     mock.patch.object(device.bsapp, "click", side_effect=lambda x, y, **kw: clicked.append((x, y))), \
+                     mock.patch.object(device.time, "sleep"):
+                    r = d.load(label)
+                self.assertTrue(r["changed"])
+                self.assertTrue(r["loaded"])
+                self.assertEqual(r["slot"], label)
+                self.assertTrue(r["cloud_verified"])
+                expected_entry = next(s for s in mixed_slots if s["slot"] == label)
+                self.assertEqual(clicked[0], (expected_entry["xy"][0], expected_entry["xy"][1] - 20))
+
+        # 2. Standalone 7-slot P3C rack: unload(slot=None) iterates past slot 3 (e.g. slot 6 = A7) and resolves tray_now=128 (HT1)
+        p3c_slots = [
+            {"id": i, "slot": f"A{i+1}", "exists": True, "xy": (100 + i * 50, 400)} for i in range(7)
+        ] + [{"id": 7, "slot": "HT1", "exists": True, "xy": (500, 470)}]
+        cloud_unload_ht = [
+            {"state": "IDLE", "nozzle_target": 0, "tray_now": 128, "ams_trays": {"HT1": {}}},
+            {"state": "IDLE", "nozzle_target": 250, "tray_now": 128, "ams_trays": {"HT1": {}}},
+            {"state": "IDLE", "nozzle_target": 0, "tray_now": None, "ams_trays": {"HT1": {}}},
+        ]
+        d_ht = _make_dev(p3c_slots, cloud_unload_ht)
+        ht_clicks = []
+        with mock.patch.object(device.bsapp, "Foreground"), \
+             mock.patch.object(device.bsapp, "click", side_effect=lambda x, y, **kw: ht_clicks.append((x, y))), \
+             mock.patch.object(device.time, "sleep"):
+            r_un = d_ht.unload(slot=None)
+        self.assertTrue(r_un["changed"])
+        self.assertEqual(r_un["slot"], "HT1")
+        self.assertEqual(ht_clicks[0], (500, 450), "tray_now=128 must select HT1 directly, not index slots[128]")
+
+        # Unload(slot=None) without cloud iterates all 7 slots and finds slot A7 (index 6)
+        d_7 = _make_dev(p3c_slots[:7], [])
+        d_7._cloud_read = lambda: None
+        selected_order = []
+        orig_sel = device.Device._select_slot
+
+        def _track_select(sl):
+            entry = orig_sel(d_7, sl)
+            selected_order.append(entry["slot"])
+            return entry
+
+        d_7._select_slot = _track_select
+        d_7._button_enabled = lambda lbl: bool(selected_order and selected_order[-1] == "A7" and lbl == "Unload")
+        with mock.patch.object(device.bsapp, "Foreground"), \
+             mock.patch.object(device.bsapp, "click"), \
+             mock.patch.object(device.time, "sleep"):
+            r_dry = d_7.unload(slot=None, dry_run=True)
+        self.assertTrue(r_dry["dry_run"])
+        self.assertEqual(r_dry["slot"], "A7")
+        self.assertEqual(selected_order, ["A1", "A2", "A3", "A4", "A5", "A6", "A7"])
+
+    def test_r8_slice2_server_dry_error_popover_cleanup_and_connect_escape(self):
+        """P2: server._run_action cleans popovers on dry=True error when frame is None, skips when frame is set;
+        bsapp.double_click checks _covered_by(); bambu_connect presses escape when dropdown picked is None."""
+        # 1. gui/server.py dry=True error cleanup (real Studio vs static frame fixture)
+        with mock.patch.object(bsapp, "ensure_unlocked", return_value=True), \
+             mock.patch.object(bsapp, "app_pid", return_value=4242), \
+             mock.patch.object(device.Device, "__init__", side_effect=bsapp.GuiError("boom", exit_code=3)), \
+             mock.patch.object(device.Device, "close_popovers", return_value="escaped") as m_close:
+            code1, res1 = gui_server._run_action("light", {"on": True}, dry=True)
+            self.assertEqual(code1, 3)
+            self.assertFalse(res1["ok"])
+            self.assertEqual(res1.get("popover_cleanup"), "escaped")
+            m_close.assert_called_once_with(opener=None)
+
+            m_close.reset_mock()
+            code2, res2 = gui_server._run_action("light", {"on": True, "frame": "0,25,1280,800"}, dry=True)
+            self.assertEqual(code2, 3)
+            self.assertFalse(res2["ok"])
+            self.assertNotIn("popover_cleanup", res2)
+            m_close.assert_not_called()
+
+        # 2. bsapp.double_click runs _covered_by() check and posts click_state 1 then 2
+        mouse_events = []
+        with mock.patch.object(bsapp, "target_frame", return_value=(100, 50, 1920, 964)), \
+             mock.patch.object(bsapp, "app_pid", return_value=4242), \
+             mock.patch.object(bsapp, "_covered_by", return_value=None) as m_cov, \
+             mock.patch.object(bsapp, "_hover"), \
+             mock.patch.object(bsapp, "_mouse", side_effect=lambda k, x, y, click_state=1: mouse_events.append((k, x, y, click_state))), \
+             mock.patch.object(bsapp.time, "sleep"):
+            bsapp.double_click(20, 30, origin=(100, 50), settle=0.0)
+        m_cov.assert_called_once_with(4242, 120, 80)
+        self.assertEqual([e[3] for e in mouse_events], [1, 1, 2, 2])
+        self.assertTrue(all((e[1], e[2]) == (120, 80) for e in mouse_events))
+
+        # 3. bambu_connect.send sends escape before clicking cancel_xy when printer dropdown picked is None
+        with tempfile.TemporaryDirectory() as td:
+            orca_3mf = os.path.join(td, "orca_mismatch.gcode.3mf")
+            _make_min_save_3mf(orca_3mf, plate_name="Plate 1", orca=True)
+            fake_im = Image.new("RGB", (1280, 800), (24, 26, 30))
+            events = []
+            fake_state = {
+                "modal_box": (200, 150, 1080, 620),
+                "printer": "Bambu Labs P1S",
+                "printer_xy": (320.0, 240.0),
+                "mapping": ["A1"],
+                "chip_xy": [(280.0, 340.0)],
+                "toggle_xy": {"timelapse": {"on": (400, 480), "off": (450, 480)}, "bed_leveling": {"on": (800, 480), "off": (850, 480)}},
+                "timelapse": "off",
+                "bed_leveling": "on",
+                "cancel_xy": (860.0, 590.0),
+                "send_xy": (960.0, 590.0),
+            }
+            ui_stage = {"step": "import"}
+
+            def _fake_connect_click(x, y, **kw):
+                events.append(("click", x, y))
+                if ui_stage["step"] == "import":
+                    ui_stage["step"] = "preview"
+                elif ui_stage["step"] == "preview":
+                    ui_stage["step"] = "modal"
+
+            def _fake_connect_ocr(im, languages=None):
+                if ui_stage["step"] == "import":
+                    return [
+                        ("Import file", (350.0, 220.0, 480.0, 245.0)),
+                        ("Import Gcode 3MF", (620.0, 420.0, 780.0, 450.0)),
+                    ]
+                if ui_stage["step"] == "preview":
+                    return [
+                        ("Print", (1080.0, 120.0, 1160.0, 150.0)),
+                        ("Bed type: Textured PEI", (900.0, 220.0, 1150.0, 245.0)),
+                    ]
+                return [
+                    ("Send to print", (240.0, 180.0, 380.0, 205.0)),
+                    ("Send", (920.0, 575.0, 990.0, 605.0)),
+                ]
+
+            with mock.patch.object(bambu_connect, "is_available", return_value=True), \
+                 mock.patch.object(bambu_connect, "_dismiss_stale_modals"), \
+                 mock.patch.object(bambu_connect.bsapp, "ensure_running", return_value=1234), \
+                 mock.patch.object(bambu_connect.bsapp, "check_frame", return_value=5678), \
+                 mock.patch.object(bambu_connect.bsapp, "capture", return_value=fake_im), \
+                 mock.patch.object(bambu_connect.bsapp, "save_shot", return_value=os.path.join(td, "shot.png")), \
+                 mock.patch.object(bambu_connect.bsapp, "Foreground"), \
+                 mock.patch.object(bambu_connect.bsapp, "click", side_effect=_fake_connect_click), \
+                 mock.patch.object(bambu_connect.bsapp, "key", side_effect=lambda k, **kw: events.append(("key", k))), \
+                 mock.patch.object(bambu_connect.subprocess, "run"), \
+                 mock.patch.object(bambu_connect.screen_status, "ocr", side_effect=_fake_connect_ocr), \
+                 mock.patch.object(bambu_connect.ocr_ui, "ocr_crop", return_value=[]), \
+                 mock.patch.object(bambu_connect, "read_send_modal", return_value=fake_state), \
+                 mock.patch.object(bambu_connect.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(bambu_connect.cloud, "read_for_printer", return_value={"state": "IDLE", "subtask_name": ""}), \
+                 mock.patch.object(bambu_connect.time, "sleep"):
+                with self.assertRaises(bsapp.GuiError) as ctx:
+                    bambu_connect.send(orca_3mf, dry_run=True, printer_name="Workshop P3C", printer_model="P3C")
+            self.assertEqual(ctx.exception.exit_code, 4)
+            self.assertIn(("key", "escape"), events)
+            self.assertIn(("click", 860.0, 590.0), events)
+            self.assertLess(events.index(("key", "escape")), events.index(("click", 860.0, 590.0)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -582,6 +582,9 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     modal_im = bsapp.capture(wid)
                     modal_words = screen_status.ocr(modal_im, languages=vlangs)
                     state = read_send_modal(modal_im, modal_words, catalog=cat)
+                else:
+                    bsapp.key("escape")
+                    time.sleep(0.3)
             if printer_name and not device.printer_names_match(
                 printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):

@@ -43,6 +43,33 @@ def normalize_slot_label(slot):
     return ocr_ui.normalize_slot_label(slot)
 
 
+def _is_vortek_printer(printer_name=None, printer_model=None, dialog_printer=None):
+    """True when the target or Send-dialog printer is a Vortek rack model (P3C / H3C)."""
+    for cand in (printer_model, printer_name, dialog_printer):
+        if not cand:
+            continue
+        m = printer_specs.canonical_bambu_model(cand)
+        if m in ("P3C", "H3C"):
+            return True
+        if re.search(r"\b(?:P3C|H3C)\b", str(cand), re.I):
+            return True
+    return False
+
+
+def _slot_labels_match(want, observed, vortek=False):
+    """Compare canonical slot labels; on Vortek printers match rack labels `R1..R9` with bare-digit `A1..A9`."""
+    if not want or not observed:
+        return False
+    if want == observed:
+        return True
+    if vortek:
+        mw = re.fullmatch(r"[AR]([1-9])", want)
+        mo = re.fullmatch(r"[AR]([1-9])", observed)
+        if mw and mo and mw.group(1) == mo.group(1):
+            return True
+    return False
+
+
 def _find_popup_slot_in_image(im, slot):
     """Dynamically locate `slot` inside a filament mapping popup capture via single-pass OCR."""
     return ocr_ui.find_popup_slot(im, slot, scales=(1, 2))
@@ -545,9 +572,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     exit_code=4,
                     shot=shot,
                 )
+            is_vortek = _is_vortek_printer(printer_name, printer_model, state.get("printer"))
             norm_mapping = [normalize_slot_label(s) for s in (mapping or [])]
             for i, slot in enumerate(norm_mapping):
-                if i < len(state["mapping"]) and state["mapping"][i] == slot:
+                if i < len(state["mapping"]) and _slot_labels_match(slot, state["mapping"][i], vortek=is_vortek):
                     continue
                 if i >= len(state["chip_xy"]):
                     shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-chips")
@@ -559,12 +587,16 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                         shot=shot,
                     )
                 chip_xy = state["chip_xy"][i]
+                pre_ids = {x["id"] for x in d.all_windows()}
                 bsapp.click(*chip_xy, origin=(w["x"], w["y"]))
                 time.sleep(1.0)
-                pop = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
+                cand_pops = [x for x in d.all_windows() if x["layer"] >= 100 and x["w"] > 200]
+                new_pops = [x for x in cand_pops if x["id"] not in pre_ids]
+                pop = sorted(new_pops or cand_pops, key=lambda x: -x["layer"])
                 if not pop:
                     raise bsapp.GuiError("filament mapping popup did not open", exit_code=3)
-                pop_im = bsapp.capture(pop[0]["id"])
+                target_pop = pop[0]
+                pop_im = bsapp.capture(target_pop["id"])
                 slot_xy = _find_popup_slot_in_image(pop_im, slot)
                 if slot_xy is None:
                     shot = bsapp.save_shot(pop_im, "map-popup")
@@ -576,23 +608,22 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     pop_im,
                     boxes=[(slot_xy[0] - 12, slot_xy[1] - 12, slot_xy[0] + 12, slot_xy[1] + 12)],
                 )
-                bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
+                bsapp.click(*slot_xy, origin=(target_pop["x"], target_pop["y"]))
                 time.sleep(0.6)
                 # P3C/H3C Vortek popups (layer-101 non-key panel) may require a second click / double-click
                 # to commit the selection after the first click activates the popup.
-                if any(x["id"] == pop[0]["id"] for x in d.all_windows()):
-                    bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
+                if any(x["id"] == target_pop["id"] for x in d.all_windows()):
+                    bsapp.click(*slot_xy, origin=(target_pop["x"], target_pop["y"]))
                     time.sleep(0.6)
-                if any(x["id"] == pop[0]["id"] for x in d.all_windows()):
-                    sx = pop[0]["x"] + slot_xy[0]
-                    sy = pop[0]["y"] + slot_xy[1]
-                    for click_state in (1, 2):
-                        for kind in (bsapp.Quartz.kCGEventLeftMouseDown, bsapp.Quartz.kCGEventLeftMouseUp):
-                            ev = bsapp.Quartz.CGEventCreateMouseEvent(None, kind, (sx, sy), bsapp.Quartz.kCGMouseButtonLeft)
-                            bsapp.Quartz.CGEventSetIntegerValueField(ev, bsapp.Quartz.kCGMouseEventClickState, click_state)
-                            bsapp.Quartz.CGEventPost(bsapp.Quartz.kCGHIDEventTap, ev)
-                            time.sleep(0.05)
-                    time.sleep(0.8)
+                if any(x["id"] == target_pop["id"] for x in d.all_windows()):
+                    bsapp.double_click(*slot_xy, origin=(target_pop["x"], target_pop["y"]), settle=0.8)
+                # Dismiss any still-open popup before re-reading the Send dialog (prevents zombie popovers)
+                if any(x["id"] == target_pop["id"] for x in d.all_windows()):
+                    bsapp.key("escape")
+                    time.sleep(0.4)
+                if any(x["id"] == target_pop["id"] for x in d.all_windows()):
+                    bsapp.click(max(12.0, min(w["w"] - 12.0, 20.0)), 14.0, origin=(w["x"], w["y"]))
+                    time.sleep(0.4)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
             state = read_send_dialog(w, catalog=cat)
             for opt, v in want.items():
@@ -621,7 +652,14 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                        soft=True):
                     bad.append("plate")
             evidence.shot("send dialog", bsapp.capture(w["id"]))
-            if norm_mapping and state["mapping"][:len(norm_mapping)] != norm_mapping:
+            is_vortek = _is_vortek_printer(printer_name, printer_model, state.get("printer"))
+            if norm_mapping and (
+                len(state["mapping"]) < len(norm_mapping)
+                or any(
+                    not _slot_labels_match(w_slot, o_slot, vortek=is_vortek)
+                    for w_slot, o_slot in zip(norm_mapping, state["mapping"])
+                )
+            ):
                 bad.append("mapping")
             if bad:
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "senddlg")

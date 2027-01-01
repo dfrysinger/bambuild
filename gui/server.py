@@ -136,8 +136,15 @@ def _run_action(cmd, args, dry):
 
         # A popover left open when Bambu Studio loses focus becomes a zombie that only a restart clears
         # (2026-12-17, the speed slider). Clean it up while STILL holding `lock` — only when this action
-        # actually targeted Bambu Studio (never touch Bambu Studio after a Bambu Connect action).
-        if not dry and target_app == "bambu_studio" and (cmd == "speed" or code != 0):
+        # actually targeted Bambu Studio (never touch Bambu Studio after a Bambu Connect action or static frame fixture).
+        should_cleanup = (
+            target_app == "bambu_studio"
+            and (
+                (not dry and (cmd == "speed" or code != 0))
+                or (dry and code != 0 and not (args or {}).get("frame"))
+            )
+        )
+        if should_cleanup:
             try:
                 d = device.Device.__new__(device.Device)
                 d.pid = bsapp.app_pid()

@@ -922,10 +922,10 @@ class Foreground:
         return False
 
 
-def _mouse(kind, sx, sy):
+def _mouse(kind, sx, sy, click_state=1):
     ev = Quartz.CGEventCreateMouseEvent(None, kind, (sx, sy), Quartz.kCGMouseButtonLeft)
     if kind in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
-        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, 1)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, click_state)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
 
@@ -1023,6 +1023,15 @@ def _click_at(sx, sy, settle):
     time.sleep(settle)
 
 
+def _double_click_at(sx, sy, settle):
+    for click_state in (1, 2):
+        _mouse(Quartz.kCGEventLeftMouseDown, sx, sy, click_state=click_state)
+        time.sleep(0.05)
+        _mouse(Quartz.kCGEventLeftMouseUp, sx, sy, click_state=click_state)
+        time.sleep(0.05)
+    time.sleep(settle)
+
+
 def _hover(sx, sy):
     _mouse(Quartz.kCGEventMouseMoved, sx - 2, sy - 2)   # hover first: wx custom buttons track mouse-enter
     time.sleep(0.12)
@@ -1030,14 +1039,7 @@ def _hover(sx, sy):
     time.sleep(0.12)
 
 
-def click(x, y, origin=None, settle=0.15, pid=None):
-    """Click at window point (x, y). origin = (screen x, screen y) of the window (default FRAME).
-
-    Never clicks through another app. If something else owns that spot (a notification — most are persistent
-    here — another app's dialog, a macOS alert), it waits COVER_WAIT_S for it to leave, then slides the app's
-    window under the click point out from under it (positions are window-relative, so moving keeps them valid;
-    resizing would reflow the layout), clicks there, and puts the window back. Learned 2026-12-17: persistent
-    notifications sat over Print plate and took the selftest's clicks."""
+def _perform_click(x, y, click_fn, origin=None, settle=0.15, pid=None):
     ox, oy = origin or target_frame()[:2]
     sx, sy = ox + x, oy + y
     pid = pid or app_pid()
@@ -1049,7 +1051,7 @@ def click(x, y, origin=None, settle=0.15, pid=None):
         time.sleep(0.5)
         cov = _covered_by(pid, sx, sy)
     if not cov:
-        _click_at(sx, sy, settle)
+        click_fn(sx, sy, settle)
         return
     _last_cover[cov[1]] = time.time()
     hit = _ax_window_at(pid, sx, sy)
@@ -1074,7 +1076,7 @@ def click(x, y, origin=None, settle=0.15, pid=None):
             _evidence_step("click target covered; window slid aside", by=cov[1], shift=(dx, dy),
                            point=(round(sx), round(sy)), tries=len(tried) + 1)
             _hover(nx, ny)
-            _click_at(nx, ny, settle)
+            click_fn(nx, ny, settle)
             return
         im = capture_screen()
         _evidence_shot("screen: click target covered by %s" % cov[1], im, points=[(sx, sy)])
@@ -1083,6 +1085,22 @@ def click(x, y, origin=None, settle=0.15, pid=None):
     finally:
         _ax_move(win, wx, wy)
         time.sleep(0.2)
+
+
+def click(x, y, origin=None, settle=0.15, pid=None):
+    """Click at window point (x, y). origin = (screen x, screen y) of the window (default FRAME).
+
+    Never clicks through another app. If something else owns that spot (a notification — most are persistent
+    here — another app's dialog, a macOS alert), it waits COVER_WAIT_S for it to leave, then slides the app's
+    window under the click point out from under it (positions are window-relative, so moving keeps them valid;
+    resizing would reflow the layout), clicks there, and puts the window back. Learned 2026-12-17: persistent
+    notifications sat over Print plate and took the selftest's clicks."""
+    _perform_click(x, y, _click_at, origin=origin, settle=settle, pid=pid)
+
+
+def double_click(x, y, origin=None, settle=0.15, pid=None):
+    """Double-click at window point (x, y) with the same `_covered_by()` occlusion check as `click()`."""
+    _perform_click(x, y, _double_click_at, origin=origin, settle=settle, pid=pid)
 
 
 def key(name_or_code, cmd=False):
