@@ -724,11 +724,16 @@ def check_frame(pid, app_path=None):
         raise GuiError("%s has no visible window (minimised or hidden?)" % os.path.basename(eff_path))
     b = mw[1]
     if not _frame_ok(b):
-        pin_frame(pid)
-        time.sleep(0.5)
-        mw = main_window(pid)
-        b = mw[1]
-        if not _frame_ok(b):
+        for wait_s in (0.5, 1.0):
+            pin_frame(pid)
+            time.sleep(wait_s)
+            mw = main_window(pid)
+            if not mw:
+                break
+            b = mw[1]
+            if _frame_ok(b):
+                break
+        if not mw or not _frame_ok(b):
             raise GuiError("could not pin the window frame (got %s)" % dict(b))
     return mw[0]
 

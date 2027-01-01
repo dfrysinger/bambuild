@@ -148,6 +148,9 @@ def bambu_cloud_token_path(platform=None):
     plat = _norm_platform(platform)
     legacy = _expand(os.path.join("~", ".config", "bambu-printer", "cloud-token.json"))
     if plat.startswith("win"):
+        cfg_dir = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()
+        if cfg_dir:
+            return os.path.join(_expand(cfg_dir), "cloud-token.json")
         primary = os.path.join(bambuild_config_dir(plat), "cloud-token.json")
         if not os.path.isfile(primary) and os.path.isfile(legacy):
             return legacy

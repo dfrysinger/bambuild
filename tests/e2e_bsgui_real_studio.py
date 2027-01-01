@@ -301,13 +301,15 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             os.environ["BAMBUILD_HOME"] = str(bambuild_home)
             os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
 
-            # Wait for cloned Studio main window
+            # Wait for cloned Studio main window (+ cold-start settle matching bsapp.ensure_running)
             wid = None
             deadline = time.time() + 45.0
             while time.time() < deadline:
                 mw = bsapp.main_window(studio_proc.pid)
                 if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
-                    wid = mw[0]
+                    time.sleep(5.0)
+                    mw2 = bsapp.main_window(studio_proc.pid)
+                    wid = mw2[0] if mw2 else mw[0]
                     break
                 time.sleep(1.0)
             if wid is None:

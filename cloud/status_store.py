@@ -39,10 +39,9 @@ def _fallback_token_file():
     if sys.platform.startswith("win"):
         cfg_dir = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()
         if cfg_dir:
-            base = os.path.abspath(os.path.expanduser(cfg_dir))
-        else:
-            appdata = str(os.environ.get("APPDATA") or "").strip()
-            base = os.path.abspath(os.path.join(appdata, "BamBuild")) if appdata else os.path.expanduser("~/AppData/Roaming/BamBuild")
+            return os.path.join(os.path.abspath(os.path.expanduser(cfg_dir)), "cloud-token.json")
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        base = os.path.abspath(os.path.join(appdata, "BamBuild")) if appdata else os.path.expanduser("~/AppData/Roaming/BamBuild")
         primary = os.path.join(base, "cloud-token.json")
         if not os.path.isfile(primary) and os.path.isfile(legacy):
             return legacy

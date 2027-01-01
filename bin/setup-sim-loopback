@@ -21,11 +21,15 @@ for arg in "$@"; do
   esac
 done
 
-echo "[1/3] Enabling host-local loopback aliases 127.0.0.2..127.0.0.17 (sudo password required once)..."
-if [ "$(uname -s)" = "Darwin" ]; then
-  sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ifconfig lo0 alias "127.0.0.$i" up; i=$((i + 1)); done'
+if "$PY" "$REPO/bin/sim-studio" --check-loopback >/dev/null 2>&1; then
+  echo "[1/3] Host-local loopback aliases 127.0.0.2..127.0.0.17 already enabled (skipping sudo)."
 else
-  sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ip addr replace "127.0.0.$i/8" dev lo; i=$((i + 1)); done'
+  echo "[1/3] Enabling host-local loopback aliases 127.0.0.2..127.0.0.17 (sudo password required once)..."
+  if [ "$(uname -s)" = "Darwin" ]; then
+    sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ifconfig lo0 alias "127.0.0.$i" up; i=$((i + 1)); done'
+  else
+    sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ip addr replace "127.0.0.$i/8" dev lo; i=$((i + 1)); done'
+  fi
 fi
 
 echo "[2/3] Verifying loopback aliases and preparing APFS CoW test clone (stock BambuStudio.app untouched)..."
