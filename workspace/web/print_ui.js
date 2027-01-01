@@ -104,6 +104,16 @@ export function createPrintUI(ctx) {
   let confirmRemovePrinterId = null;
   let selectingPrinterId = null;
   let skipNextActivePrinterRefreshFor = null;
+  let cloudAuth = null; // { signed_in, email, has_token, pending_verification, verification_type, remote }
+  let cloudModalOpen = false;
+  let cloudModalStep = 'login'; // 'login' | 'verify'
+  let cloudModalBusy = false;
+  let cloudModalError = '';
+  let cloudModalMessage = '';
+  let cloudModalVerifyType = 'email_code';
+  let cloudModalEmail = '';
+  let slicerEnginesReady = null; // null = unchecked, true = >=1 slicer available, false = 0 available
+  let slicerEnginesCheckedAt = 0;
   let editState = null;
   let profilesCache = [];
   let profilesLoading = false;
@@ -590,6 +600,264 @@ export function createPrintUI(ctx) {
 
   // ==================== OPEN / CLOSE & POLLING ====================
 
+  async function refreshCloudStatus() {
+    try {
+      const data = await apiGet('/api/cloud/status');
+      cloudAuth = {
+        signed_in: Boolean(data?.signed_in),
+        email: data?.email || null,
+        has_token: Boolean(data?.has_token),
+        pending_verification: Boolean(data?.pending_verification),
+        verification_type: data?.verification_type || null,
+        remote: false,
+      };
+    } catch (e) {
+      if (String(e?.message || '').toLowerCase().includes('localhost')) {
+        cloudAuth = { signed_in: false, email: null, has_token: false, remote: true };
+      } else if (!cloudAuth) {
+        cloudAuth = { signed_in: false, email: null, has_token: false, remote: isRemoteClientSession() };
+      }
+    }
+    if (drawerOpen && (subView === 'printers' || !printCtx?.printer)) renderDrawer();
+    return cloudAuth;
+  }
+
+  async function ensureSlicerReadiness(force = false) {
+    const now = Date.now();
+    if (!force && slicerEnginesReady !== null && (now - slicerEnginesCheckedAt) < 30000) {
+      return slicerEnginesReady;
+    }
+    try {
+      const data = await apiGet('/api/slicer/engines?all=1');
+      const list = Array.isArray(data?.engines) ? data.engines : [];
+      slicerEnginesReady = list.some((e) => Boolean(e && e.available));
+      slicerEnginesCheckedAt = Date.now();
+      if (drawerOpen && subView === 'main') renderDrawer();
+    } catch (_) {
+      // Non-fatal; leave unknown rather than showing a false alarm
+    }
+    return slicerEnginesReady;
+  }
+
+  function closeCloudLoginModal() {
+    cloudModalOpen = false;
+    cloudModalBusy = false;
+    cloudModalError = '';
+    cloudModalMessage = '';
+    cloudModalStep = 'login';
+    const body = $('cloud-login-body');
+    if (body) body.innerHTML = '';
+    $('cloud-login-scrim')?.classList.add('hidden');
+    $('cloud-login-modal')?.classList.add('hidden');
+  }
+
+  function openCloudLoginModal() {
+    if (cloudAuth?.remote || isRemoteClientSession()) {
+      toast('Bambu Cloud sign-in is only available directly on localhost', 3200);
+      return;
+    }
+    cloudModalOpen = true;
+    cloudModalStep = 'login';
+    cloudModalBusy = false;
+    cloudModalError = '';
+    cloudModalMessage = '';
+    $('cloud-login-scrim')?.classList.remove('hidden');
+    $('cloud-login-modal')?.classList.remove('hidden');
+    renderCloudLoginModal();
+  }
+
+  async function handleCloudSignInSuccess(res, fallbackEmail) {
+    const syncedN = Number(res?.synced_count ?? (Array.isArray(res?.printers) ? res.printers.length : 0));
+    cloudAuth = {
+      signed_in: true,
+      email: res?.email || fallbackEmail || null,
+      has_token: true,
+      pending_verification: false,
+      verification_type: null,
+      remote: false,
+    };
+    closeCloudLoginModal();
+    await refreshPrintersOverview();
+    onPrintersChanged?.();
+    if (drawerOpen) {
+      if (subView === 'main') {
+        await refreshContext().catch(() => {});
+      } else {
+        renderDrawer();
+      }
+    }
+    toast(
+      syncedN > 0
+        ? `Signed in to Bambu Cloud — synced ${syncedN} printer${syncedN === 1 ? '' : 's'}`
+        : 'Signed in to Bambu Cloud',
+      3200,
+    );
+  }
+
+  function renderCloudLoginModal() {
+    const body = $('cloud-login-body');
+    if (!body || !cloudModalOpen) return;
+    if (cloudModalStep === 'verify') {
+      const isTfa = cloudModalVerifyType === 'tfa';
+      body.innerHTML = `
+        <p class="cl-desc">${esc(cloudModalMessage || (isTfa ? 'Enter the 6-digit code from your authenticator app.' : 'Enter the verification code sent to your email.'))}</p>
+        ${cloudModalError ? `<div class="cl-notice err">${esc(cloudModalError)}</div>` : ''}
+        <form class="cl-form" id="cl-verify-form" autocomplete="off">
+          <label class="cl-field">
+            <span>${isTfa ? 'Authenticator Code' : 'Email Verification Code'}</span>
+            <input type="text" id="cl-code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required placeholder="6-digit code" ${cloudModalBusy ? 'disabled' : ''} />
+          </label>
+          <div class="cl-acts">
+            <button type="button" class="pd-edit-btn" id="cl-back" ${cloudModalBusy ? 'disabled' : ''}>← Back</button>
+            <button type="submit" class="pd-add-pr-btn primary" id="cl-submit" ${cloudModalBusy ? 'disabled' : ''}>${cloudModalBusy ? 'Verifying…' : 'Verify'}</button>
+          </div>
+        </form>
+      `;
+      body.querySelector('#cl-back')?.addEventListener('click', () => {
+        cloudModalStep = 'login';
+        cloudModalError = '';
+        cloudModalMessage = '';
+        renderCloudLoginModal();
+      });
+      body.querySelector('#cl-verify-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (cloudModalBusy) return;
+        const codeIn = body.querySelector('#cl-code');
+        const code = String(codeIn?.value || '').trim();
+        if (!code) {
+          cloudModalError = 'Please enter your verification code.';
+          renderCloudLoginModal();
+          return;
+        }
+        cloudModalBusy = true;
+        cloudModalError = '';
+        renderCloudLoginModal();
+        try {
+          const res = await apiPost('/api/cloud/verify', { code, email: cloudModalEmail });
+          cloudModalBusy = false;
+          if (res?.signed_in) {
+            await handleCloudSignInSuccess(res, cloudModalEmail);
+          } else {
+            cloudModalError = res?.error || 'Verification did not complete.';
+            renderCloudLoginModal();
+          }
+        } catch (err) {
+          cloudModalBusy = false;
+          cloudModalError = err?.message || 'Verification failed.';
+          renderCloudLoginModal();
+        }
+      });
+      body.querySelector('#cl-code')?.focus();
+      return;
+    }
+
+    body.innerHTML = `
+      <p class="cl-desc">Connect your Bambu Lab account to sync bound printers automatically. Credentials are sent directly to Bambu Cloud and never logged.</p>
+      ${cloudModalError ? `<div class="cl-notice err">${esc(cloudModalError)}</div>` : ''}
+      <form class="cl-form" id="cl-login-form" autocomplete="on">
+        <label class="cl-field">
+          <span>Bambu Account Email</span>
+          <input type="email" id="cl-email" required autocomplete="username" placeholder="you@example.com" value="${esc(cloudModalEmail)}" ${cloudModalBusy ? 'disabled' : ''} />
+        </label>
+        <label class="cl-field">
+          <span>Password</span>
+          <input type="password" id="cl-password" required autocomplete="current-password" placeholder="Bambu Lab password" ${cloudModalBusy ? 'disabled' : ''} />
+        </label>
+        <div class="cl-acts">
+          <button type="button" class="pd-edit-btn" id="cl-cancel" ${cloudModalBusy ? 'disabled' : ''}>Cancel</button>
+          <button type="submit" class="pd-add-pr-btn primary" id="cl-submit" ${cloudModalBusy ? 'disabled' : ''}>${cloudModalBusy ? 'Signing in…' : 'Sign In'}</button>
+        </div>
+        <div class="cl-foot-note">Saved token is stored locally with owner-only (0600) permissions.</div>
+      </form>
+    `;
+    body.querySelector('#cl-cancel')?.addEventListener('click', closeCloudLoginModal);
+    body.querySelector('#cl-login-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (cloudModalBusy) return;
+      const emailIn = body.querySelector('#cl-email');
+      const pwIn = body.querySelector('#cl-password');
+      const email = String(emailIn?.value || '').trim();
+      const password = String(pwIn?.value || '');
+      if (pwIn) pwIn.value = '';
+      if (!email || !password) {
+        cloudModalError = 'Email and password are required.';
+        renderCloudLoginModal();
+        return;
+      }
+      cloudModalEmail = email;
+      cloudModalBusy = true;
+      cloudModalError = '';
+      renderCloudLoginModal();
+      try {
+        const res = await apiPost('/api/cloud/login', { email, password });
+        cloudModalBusy = false;
+        if (res?.needs_verification) {
+          cloudModalStep = 'verify';
+          cloudModalVerifyType = res.verification_type || 'email_code';
+          cloudModalMessage = res.message || 'Verification code required.';
+          renderCloudLoginModal();
+          return;
+        }
+        if (res?.signed_in) {
+          await handleCloudSignInSuccess(res, email);
+          return;
+        }
+        cloudModalError = res?.error || 'Sign-in did not complete.';
+        renderCloudLoginModal();
+      } catch (err) {
+        cloudModalBusy = false;
+        cloudModalError = err?.message || 'Bambu Cloud sign-in failed.';
+        renderCloudLoginModal();
+      }
+    });
+    const focusTarget = cloudModalEmail ? body.querySelector('#cl-password') : body.querySelector('#cl-email');
+    focusTarget?.focus();
+  }
+
+  async function signOutBambuCloud() {
+    try {
+      await apiPost('/api/cloud/logout', {});
+      cloudAuth = { signed_in: false, email: null, has_token: false, pending_verification: false, remote: false };
+      toast('Signed out of Bambu Cloud', 2200);
+      await refreshPrintersOverview();
+      onPrintersChanged?.();
+      if (drawerOpen) renderDrawer();
+    } catch (err) {
+      toast(`Sign out failed: ${err.message}`, 3000);
+    }
+  }
+
+  function renderOnboardingCardHtml({ idPrefix = 'pr' } = {}) {
+    const remoteBlocked = Boolean(cloudAuth?.remote || isRemoteClientSession());
+    return `
+      <div class="pd-onboard-card">
+        <div class="pd-onboard-title">Connect Your First Printer</div>
+        <p class="pd-onboard-copy">Sign in to Bambu Cloud to sync your bound printers automatically, or add a printer directly on your local network.</p>
+        <div class="pd-onboard-acts">
+          ${remoteBlocked
+            ? '<span class="muted" style="font-size:11.5px">Open BamBuild on localhost to sign in to Bambu Cloud</span>'
+            : `<button type="button" class="pd-add-pr-btn primary" id="${esc(idPrefix)}-onboard-cloud">Sign in to Bambu Cloud</button>`}
+          <button type="button" class="pd-edit-btn" id="${esc(idPrefix)}-onboard-lan">+ Add LAN Printer</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSlicerMissingBannerHtml() {
+    if (slicerEnginesReady !== false) return '';
+    return `
+      <div class="pd-dep-banner" role="status">
+        <div class="pd-dep-banner-head">
+          <strong>No slicer found — install Bambu Studio or OrcaSlicer to slice &amp; print</strong>
+        </div>
+        <div class="pd-dep-links">
+          <a href="https://bambulab.com/en/download/studio" target="_blank" rel="noopener noreferrer">Download Bambu Studio ↗</a>
+          <a href="https://github.com/SoftFever/OrcaSlicer/releases" target="_blank" rel="noopener noreferrer">Download OrcaSlicer ↗</a>
+        </div>
+      </div>
+    `;
+  }
+
   async function openDrawer({ speculative = true } = {}) {
     clearOverviewRetry();
     drawerOpen = true;
@@ -606,6 +874,8 @@ export function createPrintUI(ctx) {
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
+    ensureSlicerReadiness().catch(() => {});
+    refreshCloudStatus().catch(() => {});
 
     try {
       await refreshContext();
@@ -613,7 +883,7 @@ export function createPrintUI(ctx) {
       if (speculative && !alreadyInFlight && !printCtx?.slice_summary && !printCtx?.plate?.has_gcode && !(printCtx?.violations?.length)) {
         triggerSpeculativeSlice();
       }
-      if (drawerOpen && !printCtx?.status?.status_pending && !printCtx?.status?.status_refreshing) {
+      if (drawerOpen && printCtx?.printer && !printCtx?.status?.status_pending && !printCtx?.status?.status_refreshing) {
         refreshContext(null, { fresh: true }).catch(() => {});
       }
     } catch (e) {
@@ -682,7 +952,7 @@ export function createPrintUI(ctx) {
     if (addPrinterOpen) ensurePrinterModels();
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
-    await refreshPrintersOverview();
+    await Promise.all([refreshPrintersOverview(), refreshCloudStatus()]);
     startPolling();
   }
 
@@ -1022,7 +1292,8 @@ export function createPrintUI(ctx) {
 
   function renderMainPrintView(el) {
     const pl = printCtx.plate || {};
-    const pr = printCtx.printer || { name: 'P1S', model: 'P1S', capabilities: {} };
+    const hasConfiguredPrinters = Boolean(printCtx.printer && Array.isArray(printCtx.printers) && printCtx.printers.length > 0);
+    const pr = printCtx.printer || { name: 'No Printer', model: 'P1S', capabilities: {} };
     const st = printCtx.status || {};
     const sum = printCtx.slice_summary;
     const pre = printCtx.pre_slice || {};
@@ -1092,7 +1363,11 @@ export function createPrintUI(ctx) {
           : (isOffline && st.plug_state === 'OFF'
             ? `Turns on ${pr.name} automatically`
             : `${pr.name} ${st.state || 'Ready'}`)));
-    if (blockingErrors.length > 0) {
+    if (!hasConfiguredPrinters) {
+      ctaDisabled = true;
+      ctaTitle = 'Connect a Printer to Print';
+      ctaSub = 'Sign in to Bambu Cloud or add a LAN printer';
+    } else if (blockingErrors.length > 0) {
       ctaDisabled = true;
       ctaTitle = `Fix ${blockingErrors.length} Error${blockingErrors.length === 1 ? '' : 's'} to Print`;
       ctaSub = 'Warnings alone never block printing';
@@ -1131,6 +1406,8 @@ export function createPrintUI(ctx) {
         <h3>${esc(plateTitle)}</h3>
         <button class="pd-x" id="pd-close" aria-label="Close">×</button>
       </div>
+
+      ${renderSlicerMissingBannerHtml()}
 
       <!-- Morphing Summary Card + Smoothly Animated Inline Slice Breakdown -->
       <div class="pd-telemetry ${breakdownOpen ? 'expanded' : ''}" id="pd-summary-card">
@@ -1199,7 +1476,8 @@ export function createPrintUI(ctx) {
         </div>
       ` : ''}
 
-      <!-- 2-Up Hardware Cards (Clean 2-line layout: Printer + Build Plate) -->
+      <!-- 2-Up Hardware Cards (or First-Run Onboarding Card when 0 printers configured) -->
+      ${!hasConfiguredPrinters ? renderOnboardingCardHtml({ idPrefix: 'pd' }) : `
       <div class="pd-hw-grid">
         <div class="pd-hw-card ${isBooting || isBusy || isAmsBusy || amsOffline ? 'waking' : (isOffline ? 'err' : '')} clickable" id="pd-printer-card" title="${multiPrinter ? 'Switch printer or open dashboard' : 'Open printer dashboard'}">
           <div class="pd-hw-top">
@@ -1224,17 +1502,18 @@ export function createPrintUI(ctx) {
           </div>
         </div>
       </div>
+      `}
 
       ${openOptPop === 'plate' ? `<div class="ui-acc ${animateOptPop === 'plate' ? '' : 'open'}" ${animateOptPop === 'plate' ? 'data-acc-enter="plate"' : ''}><div class="ui-acc-inner">${renderPlateTypePopoverHtml()}</div></div>` : ''}
 
       <!-- Inline Hardware Recovery Strips -->
-      ${amsOffline ? `
+      ${hasConfiguredPrinters && amsOffline ? `
         <div class="pd-inline-strip warn">
           <span><strong>AMS not responding</strong> · Using External</span>
           <button class="pd-strip-btn" id="pd-retry-hw">Retry</button>
         </div>
       ` : ''}
-      ${isOffline && st.plug_state !== 'OFF' ? `
+      ${hasConfiguredPrinters && isOffline && st.plug_state !== 'OFF' ? `
         <div class="pd-inline-strip err">
           <span><strong>${esc(pr.name)} offline</strong></span>
           <div class="pd-issue-acts">
@@ -1245,6 +1524,7 @@ export function createPrintUI(ctx) {
       ` : ''}
 
       <!-- Gestalt AMS-First Filament Mapping -->
+      ${hasConfiguredPrinters ? `
       <div class="pd-sec-row">
         <span class="pd-sec-title">AMS Filaments ${isBooting || isCheckingStatus || isAmsBusy ? '<span class="pd-mini-spin"></span>' : ''}</span>
         <button class="pd-link" id="pd-edit-ams">Edit AMS</button>
@@ -1252,6 +1532,7 @@ export function createPrintUI(ctx) {
       <div class="pd-map-list">
         ${(printCtx.mappings || []).map((m) => renderAmsMappingCardHtml(m, amsOffline)).join('')}
       </div>
+      ` : ''}
       ${printCtx.prime_tower?.needed ? `
         <div class="pd-pt-strip">
           <div class="pd-pt-copy">
@@ -1797,19 +2078,33 @@ export function createPrintUI(ctx) {
         }
       };
     }
-    el.querySelector('#pd-printer-card').onclick = () => {
-      if (multiPrinter) {
-        printersListMode = 'select';
-        printersListFromDrawer = true;
-        subView = 'printers';
-        renderDrawer();
-        refreshPrintersOverview();
-      } else {
-        const pid = resolvePrinterId();
-        if (pid) onOpenDashboard?.(pid);
-      }
-    };
-    el.querySelector('#pd-plate-card').onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
+    const prCard = el.querySelector('#pd-printer-card');
+    if (prCard) {
+      prCard.onclick = () => {
+        if (multiPrinter) {
+          printersListMode = 'select';
+          printersListFromDrawer = true;
+          subView = 'printers';
+          renderDrawer();
+          refreshPrintersOverview();
+        } else {
+          const pid = resolvePrinterId();
+          if (pid) onOpenDashboard?.(pid);
+        }
+      };
+    }
+    el.querySelector('#pd-onboard-cloud')?.addEventListener('click', () => openCloudLoginModal());
+    el.querySelector('#pd-onboard-lan')?.addEventListener('click', () => {
+      printersListMode = 'select';
+      printersListFromDrawer = true;
+      addPrinterOpen = true;
+      subView = 'printers';
+      ensurePrinterModels();
+      renderDrawer();
+      refreshPrintersOverview();
+    });
+    const plateCard = el.querySelector('#pd-plate-card');
+    if (plateCard) plateCard.onclick = () => { openOptPop = openOptPop === 'plate' ? null : 'plate'; renderDrawer(); };
     el.querySelectorAll('[data-pick-bed]').forEach((b) => {
       b.onclick = async () => {
         openOptPop = null;
@@ -1856,7 +2151,8 @@ export function createPrintUI(ctx) {
     });
 
     // AMS rows & dropdown
-    el.querySelector('#pd-edit-ams').onclick = () => { subView = 'ams_list'; renderDrawer(); };
+    const editAmsBtn = el.querySelector('#pd-edit-ams');
+    if (editAmsBtn) editAmsBtn.onclick = () => { subView = 'ams_list'; renderDrawer(); };
     el.querySelectorAll('[data-ams-toggle]').forEach((row) => {
       row.onclick = () => {
         const key = row.dataset.amsToggle;
@@ -2222,21 +2518,43 @@ export function createPrintUI(ctx) {
 
     const emptyHtml = (printersOverview === null)
       ? '<div class="muted" style="padding:18px;text-align:center">Loading printers…</div>'
-      : `<div class="pd-pr-empty">
-          <div class="pd-pr-empty-title">No printers configured yet</div>
-          <div class="pd-tray-sub">Add a Bambu Lab printer to configure bed size, slicer presets, and optional LAN monitoring.</div>
-          ${addPrinterOpen ? '' : '<button type="button" class="pd-add-pr-btn primary" id="pr-empty-add">+ Add Printer</button>'}
-        </div>`;
+      : (addPrinterOpen ? '' : renderOnboardingCardHtml({ idPrefix: 'pr' }));
+
+    const cloudSignedIn = Boolean(cloudAuth?.signed_in);
+    const cloudRemote = Boolean(cloudAuth?.remote || isRemoteClientSession());
+    const cloudBarHtml = cloudSignedIn
+      ? `
+        <div class="pd-cloud-bar connected">
+          <div class="pd-cloud-meta">
+            <span class="pd-cloud-pill">Cloud Connected</span>
+            ${cloudAuth?.email ? `<span class="pd-cloud-email" title="${esc(cloudAuth.email)}">${esc(cloudAuth.email)}</span>` : ''}
+          </div>
+          <div class="pd-cloud-acts">
+            <button type="button" class="pd-edit-btn pd-sync-pr-btn" id="pr-sync-cloud" ${syncingCloudPrinters ? 'disabled' : ''} title="Sync printers from Bambu Cloud">${syncingCloudPrinters ? 'Syncing…' : '↻ Sync'}</button>
+            <button type="button" class="pd-edit-btn" id="pr-cloud-logout" title="Sign out of Bambu Cloud">Sign out</button>
+          </div>
+        </div>
+      `
+      : `
+        <div class="pd-cloud-bar">
+          <div class="pd-cloud-meta">
+            <span class="muted" style="font-size:12px">${cloudRemote ? 'Bambu Cloud sign-in requires localhost' : 'Bambu Cloud not connected'}</span>
+          </div>
+          <div class="pd-cloud-acts">
+            ${cloudRemote ? '' : '<button type="button" class="pd-add-pr-btn" id="pr-cloud-signin">Sign in to Bambu Cloud</button>'}
+          </div>
+        </div>
+      `;
 
     const html = `
       <div class="pd-head">
         ${headLeft}
         <div class="pd-head-acts">
-          <button type="button" class="pd-edit-btn pd-sync-pr-btn" id="pr-sync-cloud" ${syncingCloudPrinters ? 'disabled' : ''} title="Sync printers from Bambu Cloud">${syncingCloudPrinters ? 'Syncing…' : '↻ Sync'}</button>
           <button type="button" class="pd-add-pr-btn" id="pr-toggle-add">${addPrinterOpen ? 'Close' : '+ Add'}</button>
           <button class="pd-x" id="pr-close">×</button>
         </div>
       </div>
+      ${cloudBarHtml}
       ${addFormHtml}
       <div class="pd-tray-list">
         ${list.length === 0
@@ -2279,7 +2597,7 @@ export function createPrintUI(ctx) {
             }).join('')}
       </div>
     `;
-    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${syncingCloudPrinters ? 'y' : 'n'}:${scanningLanPrinters ? 'l' : 'd'}:${Array.isArray(discoveredLanPrinters) ? discoveredLanPrinters.length : 'x'}:${confirmRemovePrinterId || ''}:${selectingPrinterId || ''}`;
+    const viewKey = `printers:${printersListMode}:${printersListFromDrawer ? 'in' : 'ext'}:${addPrinterOpen ? 'add' : 'list'}:${models.length}:${addPrinterSaving ? 's' : 'i'}:${syncingCloudPrinters ? 'y' : 'n'}:${scanningLanPrinters ? 'l' : 'd'}:${Array.isArray(discoveredLanPrinters) ? discoveredLanPrinters.length : 'x'}:${confirmRemovePrinterId || ''}:${selectingPrinterId || ''}:${cloudSignedIn ? 'cin' : 'cout'}:${cloudAuth?.email || ''}`;
     if (!commitDrawerHtml(el, viewKey, html)) return;
     el.querySelector('#pr-back')?.addEventListener('click', () => {
       addPrinterOpen = false;
@@ -2290,6 +2608,17 @@ export function createPrintUI(ctx) {
       renderDrawer();
     });
     el.querySelector('#pr-close').onclick = closeDrawer;
+    el.querySelector('#pr-cloud-signin')?.addEventListener('click', () => openCloudLoginModal());
+    el.querySelector('#pr-onboard-cloud')?.addEventListener('click', () => openCloudLoginModal());
+    el.querySelector('#pr-cloud-logout')?.addEventListener('click', () => signOutBambuCloud());
+    el.querySelector('#pr-onboard-lan')?.addEventListener('click', () => {
+      addPrinterOpen = true;
+      ensurePrinterModels();
+      renderDrawer();
+      if (window.matchMedia?.('(pointer: fine)')?.matches) {
+        el.querySelector('#pr-add-name')?.focus();
+      }
+    });
 
     el.querySelector('#pr-sync-cloud')?.addEventListener('click', async () => {
       if (syncingCloudPrinters) return;
@@ -2658,6 +2987,11 @@ export function createPrintUI(ctx) {
     if (drawerOpen) closeDrawer();
     else openDrawer({ speculative: true });
   });
+  $('cloud-login-close')?.addEventListener('click', closeCloudLoginModal);
+  $('cloud-login-scrim')?.addEventListener('click', closeCloudLoginModal);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && cloudModalOpen) closeCloudLoginModal();
+  });
   $('print-drawer-scrim')?.addEventListener('click', closeDrawer);
   $('as-jump')?.addEventListener('click', () => {
     const pid = $('as-jump')?.dataset?.plateId;
@@ -2681,6 +3015,8 @@ export function createPrintUI(ctx) {
   return {
     openDrawer,
     openPrintersList,
+    openCloudLoginModal,
+    closeCloudLoginModal,
     setPrintersOverview(list) {
       if (Array.isArray(list)) {
         printersOverview = list;

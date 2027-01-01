@@ -126,6 +126,7 @@ def _allowed_slicer_roots(platform=None):
             "/usr/local/bin",
             "/opt",
             "/var/lib/flatpak",
+            os.path.expanduser("~/.local/share/flatpak"),
             os.path.expanduser("~/.local/bin"),
             os.path.expanduser("~/Applications"),
         ]
@@ -343,7 +344,7 @@ def _infer_binary(app_path=None, binary=None, family="bambu", plist_exe=None):
     return cands[0] if cands else ""
 
 
-def _infer_profiles_dir(app_path=None, binary=None, profiles_dir=None):
+def _infer_profiles_dir(app_path=None, binary=None, profiles_dir=None, family=None):
     if profiles_dir:
         pd = os.path.abspath(os.path.expanduser(str(profiles_dir).strip()))
         if os.path.isdir(pd):
@@ -363,6 +364,20 @@ def _infer_profiles_dir(app_path=None, binary=None, profiles_dir=None):
             os.path.abspath(os.path.join(bdir, "..", "resources", "profiles", "BBL")),
             os.path.abspath(os.path.join(bdir, "resources", "profiles", "BBL")),
         ]
+    if sys.platform.startswith("linux"):
+        fam = str(family or "").strip().lower() or None
+        for fp_cfg in platform_paths.linux_flatpak_slicer_config_dirs(fam):
+            cands.append(os.path.join(fp_cfg, "system", "BBL"))
+        if fam in (None, "bambu"):
+            cands.extend((
+                "/var/lib/flatpak/app/com.bambulab.BambuStudio/current/active/files/share/bambu-studio/resources/profiles/BBL",
+                os.path.expanduser("~/.local/share/flatpak/app/com.bambulab.BambuStudio/current/active/files/share/bambu-studio/resources/profiles/BBL"),
+            ))
+        if fam in (None, "orca"):
+            cands.extend((
+                "/var/lib/flatpak/app/io.github.softfever.OrcaSlicer/current/active/files/share/orca-slicer/resources/profiles/BBL",
+                os.path.expanduser("~/.local/share/flatpak/app/io.github.softfever.OrcaSlicer/current/active/files/share/orca-slicer/resources/profiles/BBL"),
+            ))
     for c in cands:
         if os.path.isdir(c):
             return c
@@ -399,7 +414,7 @@ def _build_engine_record(spec, *, builtin=False, discovered=False):
         bundle_id=safe_spec_bid or safe_bid_pl,
     )
     binary = _infer_binary(app_path=app_path, binary=spec.get("binary"), family=family, plist_exe=exe_pl)
-    profiles_dir = _infer_profiles_dir(app_path=app_path, binary=binary, profiles_dir=spec.get("profiles_dir"))
+    profiles_dir = _infer_profiles_dir(app_path=app_path, binary=binary, profiles_dir=spec.get("profiles_dir"), family=family)
     version = str(spec.get("version") or ver_pl or "").strip() or None
     bundle_id = safe_spec_bid or safe_bid_pl or (
         "com.orcaslicer.OrcaSlicer" if family == "orca" else "com.bambulab.bambu-studio"

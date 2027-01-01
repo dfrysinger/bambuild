@@ -4,6 +4,7 @@ Zero-dependency leaf module shared across `bambu_core/`, `cloud/`, `gui/slicer.p
 and `workspace/`. Preserves exact legacy macOS (`darwin`) paths while supporting
 Windows (`win32`) and Linux (`linux`) cleanly.
 """
+import glob
 import json
 import os
 import shutil
@@ -107,6 +108,18 @@ def default_camera_dir(platform=None):
     return os.path.join(gateway_data_dir(platform), "camera")
 
 
+def linux_flatpak_slicer_config_dirs(family=None):
+    """Return Linux Flatpak config directories for Bambu Studio and/or OrcaSlicer."""
+    fam = str(family or "").strip().lower()
+    bambu = _expand(os.path.join("~", ".var", "app", "com.bambulab.BambuStudio", "config", "BambuStudio"))
+    orca = _expand(os.path.join("~", ".var", "app", "io.github.softfever.OrcaSlicer", "config", "OrcaSlicer"))
+    if fam == "bambu":
+        return [bambu]
+    if fam == "orca":
+        return [orca]
+    return [bambu, orca]
+
+
 def bambu_studio_user_data_dir(platform=None):
     """Return Bambu Studio's user data directory on macOS, Windows, or Linux."""
     env = str(os.environ.get("BAMBU_STUDIO_DATA_DIR") or "").strip()
@@ -122,7 +135,13 @@ def bambu_studio_user_data_dir(platform=None):
         return _expand(os.path.join("~", "AppData", "Roaming", "BambuStudio"))
     xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
     base = _expand(xdg) if xdg else _expand(os.path.join("~", ".config"))
-    return os.path.join(base, "BambuStudio")
+    native = os.path.join(base, "BambuStudio")
+    if os.path.isdir(native):
+        return native
+    flatpak = linux_flatpak_slicer_config_dirs("bambu")[0]
+    if os.path.isdir(flatpak):
+        return flatpak
+    return native
 
 
 def default_slicer_app_path(family="bambu", platform=None):
@@ -205,6 +224,8 @@ def bambu_studio_system_filament_dir(platform=None):
         "/usr/share/bambu-studio/resources/profiles/BBL/filament",
         "/opt/bambu-studio/resources/profiles/BBL/filament",
         "/var/lib/flatpak/app/com.bambulab.BambuStudio/current/active/files/share/bambu-studio/resources/profiles/BBL/filament",
+        _expand(os.path.join("~", ".local", "share", "flatpak", "app", "com.bambulab.BambuStudio", "current", "active", "files", "share", "bambu-studio", "resources", "profiles", "BBL", "filament")),
+        os.path.join(linux_flatpak_slicer_config_dirs("bambu")[0], "system", "BBL", "filament"),
     ):
         if os.path.isdir(cand):
             return cand
@@ -233,9 +254,14 @@ def find_ffmpeg(platform=None):
         local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
         if local_app:
             cands.append(os.path.join(local_app, "Microsoft", "WinGet", "Links", "ffmpeg.exe"))
+            winget_pkg_glob = os.path.join(
+                local_app, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*", "**", "bin", "ffmpeg.exe"
+            )
+            cands.extend(sorted(glob.glob(winget_pkg_glob, recursive=True)))
         cands.extend((
             r"C:\ffmpeg\bin\ffmpeg.exe",
             os.path.join(str(os.environ.get("ProgramFiles") or r"C:\Program Files"), "ffmpeg", "bin", "ffmpeg.exe"),
+            r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
         ))
     else:
         cands.extend(("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"))
@@ -280,7 +306,17 @@ def ffmpeg_manual_install_hint(platform=None):
     """Return plain-language manual ffmpeg install command for the target OS."""
     plat = _norm_platform(platform)
     if plat == "darwin":
-        return "brew install ffmpeg"
+        has_brew = bool(
+            shutil.which("brew")
+            or (os.path.isfile("/opt/homebrew/bin/brew") and os.access("/opt/homebrew/bin/brew", os.X_OK))
+            or (os.path.isfile("/usr/local/bin/brew") and os.access("/usr/local/bin/brew", os.X_OK))
+        )
+        if has_brew:
+            return "brew install ffmpeg"
+        return (
+            "brew install ffmpeg  # requires Homebrew (https://brew.sh), "
+            "or place a standalone macOS ffmpeg binary in ~/.bambuild/bin/ffmpeg"
+        )
     if plat.startswith("win"):
         return "winget install --id Gyan.FFmpeg -e"
     return "sudo apt install ffmpeg  # or: sudo dnf install ffmpeg / sudo pacman -S ffmpeg"

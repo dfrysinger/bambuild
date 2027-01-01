@@ -489,10 +489,13 @@ def resolve_gateway_printer_num(printer, all_printers=None):
 def load_printers(config_path=None):
     """Load and validate 0..N printer configurations.
 
-    Distinguishes a missing/unreadable config file (synthesizes an in-memory default
-    `p1s-default`) from an explicitly persisted empty list `{"printers": []}` (never
-    resurrects `p1s-default`). Only inherits `BAM_VIDEO_MODE_FILE` on `p1s-default`
-    or when explicitly specified in the entry.
+    When `printers.json` does not exist:
+      - If `PRINTER_GATEWAY_URL` is explicitly set (legacy gateway mode), synthesizes
+        an in-memory default `p1s-default`.
+      - Otherwise returns `[]` so fresh installs start in a clean empty state without
+        polling a phantom dead localhost gateway.
+    Explicitly persisted `{"printers": []}` always returns `[]`.
+    Only inherits `BAM_VIDEO_MODE_FILE` on `p1s-default` or when explicitly specified.
     """
     path = config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_CONFIG_PATH
     path = os.path.expanduser(path)
@@ -508,9 +511,12 @@ def load_printers(config_path=None):
         except (OSError, ValueError):
             raw_list = None
     if raw_list is None:
-        synth = default_printer_config()
-        synth["_synthesized_default"] = True
-        raw_list = [synth]
+        if str(os.environ.get("PRINTER_GATEWAY_URL") or "").strip():
+            synth = default_printer_config()
+            synth["_synthesized_default"] = True
+            raw_list = [synth]
+        else:
+            return []
     elif len(raw_list) == 0:
         return []
 
@@ -1287,6 +1293,20 @@ class PrinterManager:
             "note": (res or {}).get("note"),
         }
 
+    def close_cloud_hub(self):
+        """Close the active Bambu Cloud MQTT hub and clear in-memory cloud credentials."""
+        with self._config_lock:
+            self._cloud_access_codes.clear()
+            self._cloud_online_hints.clear()
+        with self._cloud_hub_lock:
+            hub = self._cloud_hub
+            self._cloud_hub = None
+        if hub is not None:
+            try:
+                hub.close()
+            except Exception:
+                pass
+
     def close(self):
         self._camera_pool.close()
         with self._lan_clients_guard:
@@ -1297,14 +1317,7 @@ class PrinterManager:
                 client.close()
             except Exception:
                 pass
-        with self._cloud_hub_lock:
-            hub = self._cloud_hub
-            self._cloud_hub = None
-        if hub is not None:
-            try:
-                hub.close()
-            except Exception:
-                pass
+        self.close_cloud_hub()
 
     @staticmethod
     def _public_printer(p):

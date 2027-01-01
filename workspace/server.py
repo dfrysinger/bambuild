@@ -509,7 +509,12 @@ class WorkspaceHub:
         st["slice_queue"] = self.orchestrator.get_slice_queue_state()
         pr_id = self.orchestrator.selected_printer_id
         st["selected_printer_id"] = pr_id
-        pr_sel = self.printer_mgr.get(pr_id) if hasattr(self, "printer_mgr") else None
+        pr_sel = None
+        if pr_id and hasattr(self, "printer_mgr"):
+            try:
+                pr_sel = self.printer_mgr.get(pr_id)
+            except KeyError:
+                pr_sel = None
         st["bed_mm"] = [float(x) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM)]
         st["max_z_mm"] = float(
             (pr_sel or {}).get("max_z_mm")
@@ -3432,10 +3437,31 @@ class WorkspaceHub:
 
     def get_print_context(self, plate_id=None, printer_id=None, manual_picks=None, fresh=False):
         """Return complete bootstrap payload for the Unified Print Drawer (non-blocking unless fresh=True)."""
-        pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
-        pr_model = str((pr or {}).get("model") or "").strip().upper()
-        max_z_mm = self._printer_max_z_mm(pr)
-        status = self.printer_mgr.get_status(pr, include_plug=True) if fresh else self.printer_mgr.get_status_cached(pr)
+        req_pid = printer_id or self.orchestrator.selected_printer_id
+        has_printers = bool(self.printer_mgr.list_printers_snapshot())
+        if req_pid or has_printers:
+            pr = self.printer_mgr.get(req_pid)
+            pr_model = str((pr or {}).get("model") or "").strip().upper()
+            max_z_mm = self._printer_max_z_mm(pr)
+            status = self.printer_mgr.get_status(pr, include_plug=True) if fresh else self.printer_mgr.get_status_cached(pr)
+        else:
+            pr = None
+            pr_model = ""
+            max_z_mm = 250.0
+            status = {
+                "connected": False,
+                "online": False,
+                "state": "OFFLINE",
+                "busy": False,
+                "drying": False,
+                "ams_online": False,
+                "ams_status_main": 0,
+                "plug_state": None,
+                "temperatures": {},
+                "trays": [],
+                "status_pending": False,
+                "status_refreshing": False,
+            }
         with self.lock:
             pl = self._active_plate_record_locked(plate_id)
             f = pl["file"] if pl else None
@@ -3445,7 +3471,9 @@ class WorkspaceHub:
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
             bed_type = sess.get_bed_type(plate_num=pn) if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
-            cached_sum = self._get_slice_summary_for_printer_locked(f, pn, printer_model=pr_model, printer_id=pr.get("id")) if f else None
+            cached_sum = self._get_slice_summary_for_printer_locked(
+                f, pn, printer_model=pr_model, printer_id=(pr.get("id") if pr else None)
+            ) if f else None
             parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
             lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
             cached_gcode = pl.get("_cached_gcode_path") if pl else None
@@ -3454,8 +3482,8 @@ class WorkspaceHub:
             can_redo = bool(sess and sess.redo_stack)
             picks = manual_picks if manual_picks is not None else (self._manual_ams_picks.get(pl["id"] if pl else "") or {})
 
-        bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
-        excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
+        bed_mm = tuple((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
+        excl_mm = layout.resolve_exclude_mm((pr or {}).get("exclude_mm"))
         with self.lock:
             pt_info = self._prime_tower_for_plate_locked(pl, mesh, bed_mm=bed_mm)
         viols = layout.detect_plate_violations(
@@ -3473,7 +3501,7 @@ class WorkspaceHub:
                     max_z_mm=max_z_mm, printer_model=pr_model,
                 )
                 cached_sum["printer_model"] = pr_model
-                cached_sum["printer_id"] = pr.get("id")
+                cached_sum["printer_id"] = pr.get("id") if pr else None
                 if f:
                     with self.lock:
                         self.slice_summaries[(f, pn)] = cached_sum
@@ -3487,7 +3515,7 @@ class WorkspaceHub:
                         self._summarizing_keys.add(sum_key)
                         should_spawn = True
                 if should_spawn:
-                    def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep, sk=sum_key, mz=max_z_mm, pm=pr_model, pid=pr.get("id")):
+                    def _bg_summarize(p_obj=parsed, cli_obj=cached_cli, pts=parts, sp=cached_gcode or f, pnum=pn, fp=f, bm=bed_mm, em=excl_mm, lr=lint_rep, sk=sum_key, mz=max_z_mm, pm=pr_model, pid=(pr.get("id") if pr else None)):
                         try:
                             s_out = slice_summary.summarize_slice(
                                 p_obj, result_json=cli_obj, plate_parts=pts, source_path=sp, plate_num=pnum,
@@ -3529,11 +3557,13 @@ class WorkspaceHub:
         mappings = filaments.auto_match_filaments(model_fils, status["trays"], manual_picks=picks)
         mats = [m["model_material"] for m in mappings]
         preheat_def = print_pipeline.default_preheat_for_materials(
-            mats, max_bed_temp_c=(pr.get("capabilities") or {}).get("max_bed_temp_c")
+            mats, max_bed_temp_c=((pr or {}).get("capabilities") or {}).get("max_bed_temp_c")
         )
 
         sq = self.orchestrator.get_slice_queue_state()
         pl_id = pl["id"] if pl else None
+        pr_id_val = pr["id"] if pr else None
+        pub_printers = self.printer_mgr.list_public()
         return {
             "ok": True,
             "plate": {
@@ -3543,11 +3573,11 @@ class WorkspaceHub:
                 "has_gcode": bool(pl.get("has_gcode")) if pl else False,
                 "part_count": len([p for p in parts if not p.get("hidden") and not p.get("parked")]),
             },
-            "printer": next((x for x in self.printer_mgr.list_public() if x["id"] == pr["id"]), None),
-            "printers": self.printer_mgr.list_public(),
+            "printer": next((x for x in pub_printers if x["id"] == pr_id_val), None) if pr_id_val else None,
+            "printers": pub_printers,
             "status": status,
-            "owned_wake": pr["id"] in self.orchestrator.owned_wake_printers,
-            "boot": self.orchestrator.get_boot_progress(pr["id"], status),
+            "owned_wake": bool(pr_id_val and pr_id_val in self.orchestrator.owned_wake_printers),
+            "boot": self.orchestrator.get_boot_progress(pr_id_val, status) if pr_id_val else {"active": False, "elapsed_s": 0.0, "timeout_s": self.orchestrator.boot_timeout_s, "timed_out": False},
             "timeouts": {
                 "boot_s": self.orchestrator.boot_timeout_s,
                 "slice_s": self.orchestrator.slice_timeout_s,
@@ -3557,8 +3587,8 @@ class WorkspaceHub:
             "bed_type": bed_type,
             "bed_types": [dict(v, key=k) for k, v in plate_ops.BED_TYPES.items()],
             "prime_tower": pt_info,
-            "video": self.video_mgr.get_status(pr["id"]),
-            "auto_power": self.auto_power.get_state(pr["id"]),
+            "video": self.video_mgr.get_status(pr_id_val) if pr_id_val else {"mode": "off", "ffmpeg_available": bool(self.video_mgr.ffmpeg), "recording": False, "rendering": False, "frame_count": 0},
+            "auto_power": self.auto_power.get_state(pr_id_val) if pr_id_val else {"enabled": False, "armed": False},
             "slice_summary": cached_sum,
             "summary_pending": bool(cached_sum is None and parsed is not None),
             "lint_status": (lint_rep or {}).get("status", "ready") if parsed is not None else None,
@@ -3568,7 +3598,7 @@ class WorkspaceHub:
             "violations": viols,
             "mappings": mappings,
             "preheat_default": preheat_def,
-            "job": self.orchestrator.reconcile_job_with_status(pr["id"], status),
+            "job": self.orchestrator.reconcile_job_with_status(pr_id_val, status) if pr_id_val else None,
             "can_undo": can_undo,
             "can_redo": can_redo,
         }
@@ -3777,7 +3807,10 @@ class WorkspaceHub:
         return blob
 
     def get_printer_dashboard(self, printer_id=None):
-        pr = self.printer_mgr.get(printer_id or self.orchestrator.selected_printer_id)
+        req_pid = printer_id or self.orchestrator.selected_printer_id
+        if not req_pid and not self.printer_mgr.list_printers_snapshot():
+            raise KeyError("no printer configured")
+        pr = self.printer_mgr.get(req_pid)
         pid = pr["id"]
         status = self.printer_mgr.get_status(pr, include_plug=True)
         job = self.orchestrator.reconcile_job_with_status(pid, status)
@@ -3959,6 +3992,8 @@ class WorkspaceHub:
                     mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
                     parts = (mesh or {}).get("parts") or []
                     printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+                    if not printer_id and not self.printer_mgr.list_printers_snapshot():
+                        raise ValueError("No printer configured — sign in to Bambu Cloud or add a LAN printer first.")
                     pr = self.printer_mgr.get(printer_id)
                     bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
                     excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))

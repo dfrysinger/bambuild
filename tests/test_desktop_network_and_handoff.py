@@ -179,6 +179,8 @@ class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
                     self.assertTrue(hub.orchestrator._restarting)
 
                     # Concurrent start_print must be rejected with server_restarting!
+                    if not hub.printer_mgr.printers:
+                        hub.add_printer({"name": "Restart Test P1S", "model": "P1S"})
                     pr_id = hub.printer_mgr.printers[0]["id"]
                     with self.assertRaises(printers.PrinterBusyError) as ctx:
                         hub.orchestrator.start_print({
@@ -214,7 +216,165 @@ class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
                         self.assertEqual(st, 400)
                         self.assertEqual(data["error"], "automatic_install_unavailable")
                         self.assertTrue(data.get("manual_hint"))
+
+                    # Non-zero exit must return HTTP 500 with real output in "error"
+                    fake_fail = mock.Mock(returncode=1, stdout="", stderr="Error: Formula ffmpeg not found")
+                    with mock.patch.object(
+                        platform_paths, "detect_ffmpeg_install_method",
+                        return_value=("brew", ("brew", "install", "ffmpeg")),
+                    ), mock.patch.object(http_routes.subprocess, "run", return_value=fake_fail), \
+                       mock.patch.object(platform_paths, "find_ffmpeg", return_value=None):
+                        st_err, data_err = self._req(port, "POST", "/api/desktop/install-ffmpeg", body={})
+                        self.assertEqual(st_err, 500)
+                        self.assertFalse(data_err["ok"])
+                        self.assertIn("Formula ffmpeg not found", data_err.get("error", ""))
+
+                    # Successful install calls video_mgr.on_ffmpeg_installed(ff_path) and re-enables
+                    # printers that defaulted to "off" solely because ffmpeg was missing (never overriding explicit "off")
+                    hub.add_printer({"name": "Auto Cam P1S", "model": "P1S"})
+                    hub.add_printer({"name": "Explicit Off P1S", "model": "P1S"})
+                    pid_auto = hub.printer_mgr.printers[0]["id"]
+                    pid_explicit = hub.printer_mgr.printers[1]["id"]
+                    with mock.patch.object(platform_paths, "find_ffmpeg", return_value=None):
+                        from workspace import video_recorder
+                        hub.video_mgr = video_recorder.VideoRecorderManager(
+                            hub.printer_mgr,
+                            videos_dir=os.path.join(td, "videos"),
+                            config_path=os.path.join(td, "automation.json"),
+                        )
+                    self.assertEqual(hub.video_mgr.get_mode(pid_auto), "off")
+                    hub.video_mgr.set_mode(pid_explicit, "off")
+                    fake_ok = mock.Mock(returncode=0, stdout="installed ffmpeg", stderr="")
+                    with mock.patch.object(
+                        platform_paths, "detect_ffmpeg_install_method",
+                        return_value=("brew", ("brew", "install", "ffmpeg")),
+                    ), mock.patch.object(http_routes.subprocess, "run", return_value=fake_ok), \
+                       mock.patch.object(platform_paths, "find_ffmpeg", return_value="/opt/fake/bin/ffmpeg"):
+                        st_ok, data_ok = self._req(port, "POST", "/api/desktop/install-ffmpeg", body={})
+                        self.assertEqual(st_ok, 200)
+                        self.assertTrue(data_ok["ok"])
+                        self.assertTrue(data_ok["ffmpeg_installed"])
+                        self.assertEqual(hub.video_mgr.ffmpeg, "/opt/fake/bin/ffmpeg")
+                        self.assertEqual(hub.video_mgr.get_mode(pid_auto), "hifps")
+                        self.assertEqual(hub.video_mgr.get_mode(pid_explicit), "off")
                 finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_cloud_auth_routes_login_2fa_logout_and_loopback_security(self):
+        """Verify /api/cloud/status, /login (direct + 2FA), /verify, /logout, 403 remote guard, and secret hygiene."""
+        from cloud import bambu_cloud
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = os.path.join(td, "cloud-token.json")
+            env = {
+                "BAM_STATE_DIR": td,
+                "BAM_PRINTERS_CONFIG": os.path.join(td, "printers.json"),
+                "BAMBU_CLOUD_TOKEN": tok_file,
+            }
+            secret_pw = "SuperSecret-Pass-999!"
+            secret_tok = "tok_live_secret_value_abc123"
+            secret_tfa_key = "tfa_key_mem_only_xyz"
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("PRINTER_GATEWAY_URL", None)
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                srv, port = self._start_server(hub)
+                try:
+                    # 1. Remote / proxied callers and DNS-rebinding Hosts receive 403 on ALL 4 cloud routes
+                    for hdr in ({"X-Forwarded-For": "100.64.0.9"}, {"Host": f"evil.example:{port}"}):
+                        st_s, _ = self._req(port, "GET", "/api/cloud/status", headers=hdr)
+                        self.assertEqual(st_s, 403)
+                        st_l, _ = self._req(port, "POST", "/api/cloud/login", body={"email": "a@b.c", "password": "x"}, headers=hdr)
+                        self.assertEqual(st_l, 403)
+                        st_v, _ = self._req(port, "POST", "/api/cloud/verify", body={"code": "123456"}, headers=hdr)
+                        self.assertEqual(st_v, 403)
+                        st_o, _ = self._req(port, "POST", "/api/cloud/logout", body={}, headers=hdr)
+                        self.assertEqual(st_o, 403)
+
+                    # 2. Initially signed out
+                    st, data = self._req(port, "GET", "/api/cloud/status")
+                    self.assertEqual(st, 200)
+                    self.assertFalse(data["signed_in"])
+                    self.assertFalse(data["pending_verification"])
+
+                    # 3. Direct login success saves 0600 token, syncs printers, never exposes token or password
+                    def _fake_api_direct(method, path, body=None, token=None, base=None):
+                        if path == "/v1/user-service/user/login":
+                            return 200, {"accessToken": secret_tok, "expiresIn": 3600}, {}
+                        if path == "/v1/design-user-service/my/preference":
+                            return 200, {"uid": "u_42", "email": "maker@example.com"}, {}
+                        if path == "/v1/iot-service/api/user/bind":
+                            return 200, {"devices": [{"dev_id": "01P00A000000111", "name": "Studio P1S", "dev_product_name": "P1S"}]}, {}
+                        return 404, {}, {}
+
+                    with mock.patch.object(bambu_cloud, "api", side_effect=_fake_api_direct), \
+                         mock.patch.object(bambu_cloud, "fetch_bound_devices", return_value=("u_42", [{
+                             "dev_id": "01P00A000000111", "name": "Studio P1S", "model": "P1S",
+                             "dev_product_name": "P1S", "dev_model_name": "C12", "online": True, "dev_access_code": "11112222",
+                         }])), \
+                         mock.patch.object(bambu_cloud.BambuCloudMqttHub, "start"):
+                        st_l, d_l = self._req(port, "POST", "/api/cloud/login", body={"email": "maker@example.com", "password": secret_pw})
+                        self.assertEqual(st_l, 200)
+                        self.assertTrue(d_l["ok"])
+                        self.assertTrue(d_l["signed_in"])
+                        self.assertEqual(d_l["synced_count"], 1)
+                        raw_l = json.dumps(d_l)
+                        self.assertNotIn(secret_tok, raw_l)
+                        self.assertNotIn(secret_pw, raw_l)
+                        self.assertTrue(os.path.isfile(tok_file))
+                        self.assertEqual(os.stat(tok_file).st_mode & 0o777, 0o600)
+
+                    # GET /api/cloud/status reports signed_in without token string
+                    st_s2, d_s2 = self._req(port, "GET", "/api/cloud/status")
+                    self.assertEqual(st_s2, 200)
+                    self.assertTrue(d_s2["signed_in"])
+                    self.assertEqual(d_s2["email"], "maker@example.com")
+                    self.assertNotIn(secret_tok, json.dumps(d_s2))
+
+                    # 4. Logout deletes token file cleanly
+                    st_out, d_out = self._req(port, "POST", "/api/cloud/logout", body={})
+                    self.assertEqual(st_out, 200)
+                    self.assertFalse(d_out["signed_in"])
+                    self.assertFalse(os.path.exists(tok_file))
+
+                    # 5. 2FA login holds tfa_key strictly in RAM (never in HTTP response) and completes via /api/cloud/verify
+                    def _fake_api_tfa(method, path, body=None, token=None, base=None):
+                        if path == "/v1/user-service/user/login":
+                            return 200, {"loginType": "tfa", "tfaKey": secret_tfa_key}, {}
+                        if path == "/api/sign-in/tfa":
+                            self.assertEqual(body.get("tfaKey"), secret_tfa_key)
+                            self.assertEqual(body.get("tfaCode"), "654321")
+                            return 200, {"expiresIn": 7200}, {"Set-Cookie": f"token={secret_tok}; Path=/; HttpOnly"}
+                        if path == "/v1/design-user-service/my/preference":
+                            return 200, {"uid": "u_99"}, {}
+                        if path == "/v1/iot-service/api/user/bind":
+                            return 200, {"devices": []}, {}
+                        return 404, {}, {}
+
+                    with mock.patch.object(bambu_cloud, "api", side_effect=_fake_api_tfa), \
+                         mock.patch.object(bambu_cloud, "fetch_bound_devices", return_value=("u_99", [])):
+                        st_2fa, d_2fa = self._req(port, "POST", "/api/cloud/login", body={"email": "tfa@example.com", "password": secret_pw})
+                        self.assertEqual(st_2fa, 200)
+                        self.assertTrue(d_2fa["needs_verification"])
+                        self.assertEqual(d_2fa["verification_type"], "tfa")
+                        self.assertNotIn(secret_tfa_key, json.dumps(d_2fa))
+                        self.assertNotIn(secret_pw, json.dumps(d_2fa))
+
+                        st_chk, d_chk = self._req(port, "GET", "/api/cloud/status")
+                        self.assertEqual(st_chk, 200)
+                        self.assertTrue(d_chk["pending_verification"])
+                        self.assertNotIn(secret_tfa_key, json.dumps(d_chk))
+
+                        st_ver, d_ver = self._req(port, "POST", "/api/cloud/verify", body={"code": "654321"})
+                        self.assertEqual(st_ver, 200)
+                        self.assertTrue(d_ver["ok"])
+                        self.assertTrue(d_ver["signed_in"])
+                        self.assertNotIn(secret_tok, json.dumps(d_ver))
+                        self.assertNotIn("654321", json.dumps(d_ver))
+                        self.assertTrue(os.path.isfile(tok_file))
+                finally:
+                    hub.printer_mgr.close()
                     srv.shutdown()
                     srv.server_close()
 
@@ -293,13 +453,20 @@ class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
                         st, _ = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": sym_inside})
                         self.assertEqual(st, 403)
 
-                    # 3. Succeeds for valid file inside handoff dir
+                    # 3. Succeeds for valid file inside handoff dir; returns HTTP 500 + error when opener fails
                     with mock.patch.object(http_routes, "_reveal_file_in_os", return_value=True) as m_reveal:
                         st, data = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": valid_fp})
                         self.assertEqual(st, 200)
                         self.assertTrue(data["ok"])
                         self.assertEqual(data["path"], os.path.realpath(valid_fp))
                         m_reveal.assert_called_once_with(os.path.realpath(valid_fp))
+
+                    with mock.patch.object(http_routes, "_reveal_file_in_os", return_value=False):
+                        st_fail, data_fail = self._req(port, "POST", "/api/desktop/reveal-handoff", body={"path": valid_fp})
+                        self.assertEqual(st_fail, 500)
+                        self.assertFalse(data_fail["ok"])
+                        self.assertTrue(data_fail.get("error"))
+                        self.assertEqual(data_fail["path"], os.path.realpath(valid_fp))
 
                     # 4. GET /api/desktop/capabilities returns expected fields and redacts host path when proxied
                     with mock.patch.object(platform_paths, "find_ffmpeg", return_value="/opt/fake/bin/ffmpeg"), \

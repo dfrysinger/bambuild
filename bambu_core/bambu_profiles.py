@@ -145,6 +145,7 @@ def bambu_system_profile_dir(app_path=None):
         os.path.join(platform_paths.bambu_studio_user_data_dir(), "system", "BBL"),
         os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),
         os.path.join(os.path.expanduser("~"), ".config", "BambuStudio", "system", "BBL"),
+        *(os.path.join(d, "system", "BBL") for d in platform_paths.linux_flatpak_slicer_config_dirs()),
         os.path.join(ap, "Contents", "Resources", "profiles", "BBL"),
         os.path.join(ap_dir, "resources", "profiles", "BBL"),
         os.path.join(os.path.dirname(ap_dir), "share", "bambu-studio", "resources", "profiles", "BBL"),

@@ -102,6 +102,7 @@ export function computeDashboardTopoKey({
   hms = [],
   temps = {},
   sidecarKey = '',
+  ffmpegBannerKey = '',
 } = {}) {
   const stateBucket = !st
     ? 'loading'
@@ -199,10 +200,11 @@ export function computeDashboardTopoKey({
     errSig,
     bedMetaKey,
     sidecarKey,
+    ffmpegBannerKey,
   ].join('||');
 }
 
-export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onStatusChange, onAmsUpdated, onClose }) {
+export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onOpenCloudLogin, onAddLanPrinter, onStatusChange, onAmsUpdated, onClose }) {
   let isOpen = false;
   let openSeq = 0;
   let ctrlSeq = 0;
@@ -254,6 +256,58 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let amsProfReqSeq = 0;
   let amsProfilesLoading = false;
   let renderedTopoKey = null;
+  let desktopCaps = null;
+  let ffmpegInstalling = false;
+  let ffmpegInstallErr = '';
+
+  async function refreshDesktopCaps() {
+    try {
+      desktopCaps = await apiGet('/api/desktop/capabilities');
+      if (isOpen) render();
+    } catch (_) {}
+  }
+
+  async function runDashboardInstallFfmpeg() {
+    if (ffmpegInstalling) return;
+    ffmpegInstalling = true;
+    ffmpegInstallErr = '';
+    render();
+    try {
+      const res = await apiPost('/api/desktop/install-ffmpeg', {});
+      await refreshDesktopCaps();
+      if (res?.ffmpeg_installed) {
+        toast('ffmpeg installed — camera streaming & recording are ready', 3200);
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('bambuild:capabilities-changed', {
+            detail: { capabilities: desktopCaps },
+          }));
+        }
+        await refreshDashboard({ silent: true });
+        startCameraStream(true);
+      } else {
+        ffmpegInstallErr = res?.error || res?.output || 'ffmpeg was not found after installation';
+      }
+    } catch (e) {
+      ffmpegInstallErr = e?.message || 'Failed to install ffmpeg';
+    } finally {
+      ffmpegInstalling = false;
+      if (isOpen) render();
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('bambuild:capabilities-changed', (ev) => {
+      if (ev?.detail?.capabilities) {
+        desktopCaps = ev.detail.capabilities;
+        if (isOpen) {
+          render();
+          if (desktopCaps.ffmpeg_installed) refreshDashboard({ silent: true });
+        }
+      } else if (isOpen) {
+        refreshDesktopCaps();
+      }
+    });
+  }
 
   function root() { return $('printer-dashboard'); }
   function scrim() { return $('printer-dashboard-scrim'); }
@@ -791,7 +845,13 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   async function open(prId = null) {
     const nextPid = prId || printerId || '';
     if (!nextPid) {
-      onOpenPrintersList?.();
+      printerId = '';
+      dash = { printers: [] };
+      isOpen = true;
+      renderedTopoKey = null;
+      render();
+      openSheet(root(), scrim());
+      refreshDesktopCaps();
       return;
     }
     const switchingPrinter = Boolean(nextPid !== printerId);
@@ -836,6 +896,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     renderedTopoKey = null;
     render();
     openSheet(root(), scrim());
+    refreshDesktopCaps();
     await refreshDashboard();
     if (!isOpen || thisSeq !== openSeq) return;
     if (!camAbort) startCameraStream(false);
@@ -1171,6 +1232,27 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
           </div>
         </div>
 
+        ${desktopCaps && desktopCaps.ffmpeg_installed === false ? `
+          <div class="db-ff-banner" role="status">
+            <div class="db-ff-banner-head">
+              <strong>ffmpeg required for live camera &amp; recording</strong>
+              ${desktopCaps.can_install_ffmpeg ? `
+                <button type="button" class="pd-add-pr-btn primary" data-act="install-ffmpeg" ${ffmpegInstalling ? 'disabled' : ''}>
+                  ${ffmpegInstalling ? 'Installing ffmpeg…' : 'Install ffmpeg'}
+                </button>
+              ` : ''}
+            </div>
+            <div>Install <code>ffmpeg</code> to enable RTSPS live camera streaming and automatic print video recording.</div>
+            ${!desktopCaps.can_install_ffmpeg && desktopCaps.manual_hint ? `
+              <div class="db-ff-cmd-row">
+                <code class="mono">${esc(desktopCaps.manual_hint)}</code>
+                <button type="button" class="pd-edit-btn" data-act="copy-ffmpeg-hint">Copy</button>
+              </div>
+            ` : ''}
+            ${ffmpegInstallErr ? `<div class="db-ff-err">${esc(ffmpegInstallErr)}</div>` : ''}
+          </div>
+        ` : ''}
+
         ${st.connected ? `
           <button type="button" class="db-temp-ribbon" data-act="open-temps" title="Open temperature controls">
             <span class="db-temp-ribbon-items" data-db-live="temp-ribbon">
@@ -1192,6 +1274,40 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   function render() {
     const el = root();
     if (!el || !isOpen) return;
+
+    if (!printerId || (dash && Array.isArray(dash.printers) && dash.printers.length === 0)) {
+      const emptyTopo = 'empty-printers';
+      if (renderedTopoKey !== emptyTopo) {
+        renderedTopoKey = emptyTopo;
+        el.innerHTML = `
+          <div class="db-shell">
+            <header class="db-header">
+              <div class="db-head-left">
+                <div class="db-head-titles">
+                  <div class="db-head-name">Printer Dashboard</div>
+                  <div class="db-head-sub">No printers connected</div>
+                </div>
+              </div>
+              <div class="db-head-right">
+                <button class="db-close-btn" data-act="close" aria-label="Close Dashboard">✕</button>
+              </div>
+            </header>
+            <div class="db-scroll">
+              <div class="pd-onboard-card">
+                <div class="pd-onboard-title">Connect Your First Printer</div>
+                <p class="pd-onboard-copy">Sign in to Bambu Cloud to sync your bound printers automatically, or add a printer directly on your local network.</p>
+                <div class="pd-onboard-acts">
+                  <button type="button" class="pd-add-pr-btn primary" data-act="onboard-cloud">Sign in to Bambu Cloud</button>
+                  <button type="button" class="pd-edit-btn" data-act="onboard-lan">+ Add LAN Printer</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        wireEvents();
+      }
+      return;
+    }
 
     const pr = dash?.printer || { id: printerId, name: 'Printer', model: 'P1S' };
     const st = dash?.status || null;
@@ -1301,6 +1417,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       hms,
       temps,
       sidecarKey: `${(st?.sidecar_sensors || []).map((s) => `${s.id}:${s.placement || 'tile'}:${s.bind || ''}:${s.label}:${s.entity_id}`).join(',')}|${!st?.connected && formatTempRibbonParts(temps, st?.sidecar_sensors, { connected: false }).length ? '1' : '0'}`,
+      ffmpegBannerKey: `${desktopCaps ? (desktopCaps.ffmpeg_installed ? '1' : '0') : 'u'}:${desktopCaps?.can_install_ffmpeg ? '1' : '0'}:${ffmpegInstalling ? '1' : '0'}:${ffmpegInstallErr || ''}`,
     });
 
     const renderWifiMeterHtml = (wifiSignal) => {
@@ -2747,6 +2864,22 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         } else if (a === 'cancel-confirm') {
           confirmAction = null;
           render();
+        } else if (a === 'install-ffmpeg') {
+          runDashboardInstallFfmpeg();
+        } else if (a === 'copy-ffmpeg-hint') {
+          const hint = desktopCaps?.manual_hint || '';
+          if (hint) {
+            navigator.clipboard?.writeText?.(hint).then(
+              () => toast(`Copied: ${hint}`, 2200),
+              () => toast(hint, 3000),
+            );
+          }
+        } else if (a === 'onboard-cloud') {
+          if (onOpenCloudLogin) onOpenCloudLogin();
+          else { close(); onOpenPrintersList?.({ mode: 'select' }); }
+        } else if (a === 'onboard-lan') {
+          if (onAddLanPrinter) onAddLanPrinter();
+          else { close(); onOpenPrintersList?.({ mode: 'select', openAddForm: true }); }
         } else if (a === 'do-confirm' && confirmAction) {
           const ca = confirmAction;
           runControl(ca.action, ca.payload, `${ca.confirmLabel} sent`);

@@ -21,13 +21,46 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 from http.server import BaseHTTPRequestHandler
 
 from bambu_core import platform_paths
+from cloud import bambu_cloud
 from workspace import assembly, filaments, print_pipeline, printers, slicer_catalog, threemf
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 _FFMPEG_INSTALL_LOCK = threading.Lock()
+_CLOUD_PENDING_TTL_S = 600.0
+_CLOUD_PENDING_LOCK = threading.Lock()
+_CLOUD_PENDING_BY_HUB = weakref.WeakKeyDictionary()
+
+
+def _get_pending_cloud_login(hub):
+    """Return non-expired in-memory pending Bambu Cloud verification state for `hub`, or None."""
+    with _CLOUD_PENDING_LOCK:
+        st = _CLOUD_PENDING_BY_HUB.get(hub)
+        if not isinstance(st, dict):
+            return None
+        if time.monotonic() >= float(st.get("expires_at") or 0.0):
+            _CLOUD_PENDING_BY_HUB.pop(hub, None)
+            return None
+        return dict(st)
+
+
+def _set_pending_cloud_login(hub, email, verification_type, tfa_key=None):
+    """Hold pending 2FA/email verification metadata strictly in RAM with TTL (never written to disk)."""
+    with _CLOUD_PENDING_LOCK:
+        _CLOUD_PENDING_BY_HUB[hub] = {
+            "email": str(email or "").strip(),
+            "verification_type": str(verification_type or "email_code").strip().lower(),
+            "tfa_key": tfa_key,
+            "expires_at": time.monotonic() + _CLOUD_PENDING_TTL_S,
+        }
+
+
+def _clear_pending_cloud_login(hub):
+    with _CLOUD_PENDING_LOCK:
+        _CLOUD_PENDING_BY_HUB.pop(hub, None)
 _LAN_HOSTS_CACHE_LOCK = threading.Lock()
 _LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": 0, "hosts": frozenset()}
 _LAN_HOSTS_TTL_S = 15.0
@@ -946,6 +979,22 @@ class Handler(BaseHTTPRequestHandler):
                 "restart_required": bool(cfg["bind_host"] != live_host),
             })
             return
+        if p == "/api/cloud/status":
+            if not self._check_origin():
+                return
+            if not self._require_direct_loopback():
+                return
+            auth_st = bambu_cloud.cloud_auth_status()
+            pending = _get_pending_cloud_login(hub)
+            self._send_json(200, {
+                "ok": True,
+                "signed_in": bool(auth_st.get("signed_in")),
+                "email": auth_st.get("email"),
+                "has_token": bool(auth_st.get("has_token")),
+                "pending_verification": pending is not None,
+                "verification_type": pending.get("verification_type") if pending else None,
+            })
+            return
         if p == "/api/desktop/capabilities":
             if not self._check_origin():
                 return
@@ -1762,6 +1811,99 @@ class Handler(BaseHTTPRequestHandler):
                     "lan_warning_acknowledged": saved["lan_warning_acknowledged"],
                 })
                 return
+            if p == "/api/cloud/login":
+                if not self._require_direct_loopback():
+                    return
+                body = self._read_json()
+                email = str((body or {}).get("email") or "").strip()
+                password = str((body or {}).get("password") or "")
+                if not email or not password:
+                    self._send_json(400, {"ok": False, "error": "email and password are required"})
+                    return
+                res = bambu_cloud.start_login(email, password)
+                password = None
+                if not res.get("ok"):
+                    _clear_pending_cloud_login(hub)
+                    self._send_json(401, {"ok": False, "error": res.get("error") or "Bambu Cloud login failed"})
+                    return
+                if res.get("needs_verification"):
+                    vtype = res.get("verification_type") or "email_code"
+                    _set_pending_cloud_login(hub, email=email, verification_type=vtype, tfa_key=res.get("tfa_key"))
+                    self._send_json(200, {
+                        "ok": True,
+                        "signed_in": False,
+                        "needs_verification": True,
+                        "verification_type": vtype,
+                        "message": res.get("message") or "Verification code required.",
+                    })
+                    return
+                _clear_pending_cloud_login(hub)
+                hub.cloud_sync_enabled = True
+                synced_count = 0
+                try:
+                    sync_res = hub.sync_cloud_printers(force=True)
+                    synced_count = int((sync_res or {}).get("cloud_count") or 0)
+                except Exception:
+                    synced_count = 0
+                self._send_json(200, {
+                    "ok": True,
+                    "signed_in": True,
+                    "email": res.get("email") or email,
+                    "synced_count": synced_count,
+                    "printers": hub.printer_mgr.list_public(),
+                })
+                return
+            if p == "/api/cloud/verify":
+                if not self._require_direct_loopback():
+                    return
+                body = self._read_json()
+                code = str((body or {}).get("code") or "").strip()
+                if not code:
+                    self._send_json(400, {"ok": False, "error": "verification code is required"})
+                    return
+                pending = _get_pending_cloud_login(hub)
+                if pending is None:
+                    self._send_json(400, {"ok": False, "error": "No pending verification session — please sign in again"})
+                    return
+                email = str(pending.get("email") or (body or {}).get("email") or "").strip()
+                vtype = pending.get("verification_type") or "email_code"
+                tfa_key = pending.get("tfa_key")
+                res = bambu_cloud.complete_login_verification(
+                    email,
+                    code,
+                    tfa_key=tfa_key,
+                    verification_type=vtype,
+                )
+                code = None
+                if not res.get("ok"):
+                    self._send_json(401, {"ok": False, "error": res.get("error") or "Verification failed"})
+                    return
+                _clear_pending_cloud_login(hub)
+                hub.cloud_sync_enabled = True
+                synced_count = 0
+                try:
+                    sync_res = hub.sync_cloud_printers(force=True)
+                    synced_count = int((sync_res or {}).get("cloud_count") or 0)
+                except Exception:
+                    synced_count = 0
+                self._send_json(200, {
+                    "ok": True,
+                    "signed_in": True,
+                    "email": res.get("email") or email,
+                    "synced_count": synced_count,
+                    "printers": hub.printer_mgr.list_public(),
+                })
+                return
+            if p == "/api/cloud/logout":
+                if not self._require_direct_loopback():
+                    return
+                self._read_json()
+                _clear_pending_cloud_login(hub)
+                bambu_cloud.logout()
+                if hasattr(hub, "printer_mgr") and hasattr(hub.printer_mgr, "close_cloud_hub"):
+                    hub.printer_mgr.close_cloud_hub()
+                self._send_json(200, {"ok": True, "signed_in": False})
+                return
             if p == "/api/desktop/install-ffmpeg":
                 if not self._require_direct_loopback():
                     return
@@ -1789,17 +1931,32 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     ff_path = platform_paths.find_ffmpeg()
                     if ff_path and hasattr(hub, "video_mgr"):
-                        hub.video_mgr.ffmpeg = ff_path
+                        if hasattr(hub.video_mgr, "on_ffmpeg_installed"):
+                            hub.video_mgr.on_ffmpeg_installed(ff_path)
+                        else:
+                            hub.video_mgr.ffmpeg = ff_path
                     ok = proc.returncode == 0 and bool(ff_path)
                     out_tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
-                    self._send_json(200 if ok else 500, {
+                    payload = {
                         "ok": ok,
                         "install_method": method,
                         "ffmpeg_installed": bool(ff_path),
                         "ffmpeg_path": ff_path,
                         "returncode": proc.returncode,
                         "output": out_tail,
-                    })
+                    }
+                    if not ok:
+                        if proc.returncode != 0:
+                            payload["error"] = (
+                                f"ffmpeg install failed (exit {proc.returncode}): {out_tail}"
+                                if out_tail
+                                else f"ffmpeg install failed (exit {proc.returncode})"
+                            )
+                        else:
+                            payload["error"] = (
+                                "ffmpeg install finished, but ffmpeg binary was not found on this system"
+                            )
+                    self._send_json(200 if ok else 500, payload)
                 finally:
                     _FFMPEG_INSTALL_LOCK.release()
                 return
@@ -1821,7 +1978,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(403, {"ok": False, "error": "file must be inside ~/.bambuild/handoff"})
                     return
                 opened = _reveal_file_in_os(target_fp)
-                self._send_json(200, {"ok": bool(opened), "path": target_fp})
+                if not opened:
+                    self._send_json(500, {
+                        "ok": False,
+                        "error": "Could not open file manager on this system",
+                        "path": target_fp,
+                    })
+                    return
+                self._send_json(200, {"ok": True, "path": target_fp})
                 return
             if p == "/api/telemetry":
                 self._send_json(200, hub.record_telemetry(self._read_json()))

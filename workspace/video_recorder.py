@@ -86,6 +86,7 @@ class VideoRecorderManager:
         self._stop = threading.Event()
         self._thread = None
         self._modes = {}
+        self._auto_off_no_ffmpeg = set()
         self._state = {}
         self._pending_stage_jobs = []
         self._last_tele_err_at = {}
@@ -112,8 +113,32 @@ class VideoRecorderManager:
         for pr in self.printer_mgr.printers:
             pid = pr["id"]
             if pid not in self._modes:
-                self._modes[pid] = self._default_mode_for_printer(pr)
+                default_mode = self._default_mode_for_printer(pr)
+                self._modes[pid] = default_mode
+                if default_mode == "off" and not self.ffmpeg and not pr.get("builtin_video_mode"):
+                    self._auto_off_no_ffmpeg.add(pid)
             self._state.setdefault(pid, self._new_printer_state())
+
+    def on_ffmpeg_installed(self, ff_path):
+        """Activate freshly installed ffmpeg and restore printers stuck in 'off' solely due to missing ffmpeg."""
+        if not ff_path:
+            return []
+        switched = []
+        with self._lock:
+            self.ffmpeg = ff_path
+            for pid in list(self._auto_off_no_ffmpeg):
+                if self._modes.get(pid) == "off":
+                    self._modes[pid] = "hifps"
+                    switched.append(pid)
+                self._auto_off_no_ffmpeg.discard(pid)
+            for pr in list(getattr(self.printer_mgr, "printers", ()) or ()):
+                pid = pr["id"]
+                if pid not in self._modes:
+                    mode = self._default_mode_for_printer(pr)
+                    self._modes[pid] = mode
+                    if mode != "off":
+                        switched.append(pid)
+        return switched
 
     @staticmethod
     def _new_printer_state():
@@ -160,6 +185,7 @@ class VideoRecorderManager:
             raise ValueError("invalid video mode %r (expected hifps, hifps_fail, or off)" % mode)
         with self._lock:
             self._modes[printer_id] = m
+            self._auto_off_no_ffmpeg.discard(printer_id)
             self._save_modes_locked()
             st = self._state.setdefault(printer_id, self._new_printer_state())
             if m == "off":

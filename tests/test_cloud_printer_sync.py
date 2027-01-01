@@ -1102,12 +1102,14 @@ class TestCloudPrinterSync(unittest.TestCase):
     def test_synthesized_default_not_persisted_busy_defer_and_post_fetch_active_pids(self):
         """_synthesized_default is never persisted, busy synth default is deferred, and post-fetch active_pids blocks unbind."""
         with tempfile.TemporaryDirectory() as td:
-            # 1. Adding a manual printer when _synthesized_default exists must NOT persist fake p1s-default
+            # 1. Adding a manual printer when _synthesized_default exists (legacy PRINTER_GATEWAY_URL mode)
+            #    must NOT persist fake p1s-default
             cfg_path = os.path.join(td, "printers.json")
-            pm = printers.PrinterManager(
-                config_path=cfg_path,
-                ams_cache_path=os.path.join(td, "ams.json"),
-            )
+            with mock.patch.dict(os.environ, {"PRINTER_GATEWAY_URL": "http://127.0.0.1:8010"}, clear=False):
+                pm = printers.PrinterManager(
+                    config_path=cfg_path,
+                    ams_cache_path=os.path.join(td, "ams.json"),
+                )
             try:
                 self.assertTrue(pm.printers[0].get("_synthesized_default"))
                 with mock.patch.object(bambu_cloud.BambuCloudMqttHub, "start"):

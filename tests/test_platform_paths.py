@@ -79,6 +79,65 @@ class TestPlatformPaths(unittest.TestCase):
             with mock.patch.dict(os.environ, {"BAMBUILD_FFMPEG": fake_ff}, clear=False):
                 self.assertEqual(platform_paths.find_ffmpeg("linux"), os.path.abspath(fake_ff))
 
+    def test_find_ffmpeg_windows_winget_packages_and_macos_no_brew_hint(self):
+        with tempfile.TemporaryDirectory() as td:
+            local_app = os.path.join(td, "LocalAppData")
+            winget_ff = os.path.join(
+                local_app, "Microsoft", "WinGet", "Packages",
+                "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
+                "ffmpeg-7.1-full_build", "bin", "ffmpeg.exe",
+            )
+            os.makedirs(os.path.dirname(winget_ff), exist_ok=True)
+            with open(winget_ff, "wb") as fh:
+                fh.write(b"MZ")
+            env = {
+                "BAM_STATE_DIR": os.path.join(td, "state"),
+                "LOCALAPPDATA": local_app,
+                "ProgramFiles": os.path.join(td, "ProgramFiles"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(platform_paths.shutil, "which", return_value=None):
+                os.environ.pop("BAMBUILD_FFMPEG", None)
+                self.assertEqual(platform_paths.find_ffmpeg("win32"), winget_ff)
+
+            # macOS hint when Homebrew is missing mentions both brew and standalone option
+            with mock.patch.object(platform_paths.shutil, "which", return_value=None), \
+                 mock.patch.object(platform_paths.os.path, "isfile", return_value=False):
+                hint = platform_paths.ffmpeg_manual_install_hint("darwin")
+                self.assertIn("brew install ffmpeg", hint)
+                self.assertIn("standalone", hint.lower())
+
+    def test_linux_flatpak_profile_dirs_detected(self):
+        from bambu_core import bambu_profiles
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = os.path.join(td, "home")
+            bs_fp_bbl = os.path.join(fake_home, ".var", "app", "com.bambulab.BambuStudio", "config", "BambuStudio", "system", "BBL")
+            orca_fp_bbl = os.path.join(fake_home, ".var", "app", "io.github.softfever.OrcaSlicer", "config", "OrcaSlicer", "system", "BBL")
+            os.makedirs(os.path.join(bs_fp_bbl, "filament"), exist_ok=True)
+            os.makedirs(orca_fp_bbl, exist_ok=True)
+
+            env = {
+                "HOME": fake_home,
+                "XDG_CONFIG_HOME": os.path.join(fake_home, ".config"),
+                "BSGUI_APP": os.path.join(td, "nonexistent_app"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(sys, "platform", "linux"):
+                os.environ.pop("BAMBU_STUDIO_DATA_DIR", None)
+                self.assertEqual(
+                    platform_paths.bambu_studio_user_data_dir("linux"),
+                    os.path.join(fake_home, ".var", "app", "com.bambulab.BambuStudio", "config", "BambuStudio"),
+                )
+                self.assertEqual(
+                    bambu_profiles.bambu_system_profile_dir(),
+                    bs_fp_bbl,
+                )
+                self.assertEqual(
+                    slicer_engines._infer_profiles_dir(family="orca"),
+                    orca_fp_bbl,
+                )
+
     def test_desktop_settings_fail_closed(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "desktop_settings.json")

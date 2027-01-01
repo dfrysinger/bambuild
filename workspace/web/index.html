@@ -726,6 +726,18 @@
     </div>
   </div>
 
+  <!-- In-App Bambu Cloud Login Modal (Two-step Email/Password -> Email Code / Authenticator 2FA) -->
+  <div id="cloud-login-scrim" class="print-scrim hidden"></div>
+  <div id="cloud-login-modal" class="op-modal cl-modal hidden" role="dialog" aria-modal="true" aria-label="Sign in to Bambu Cloud">
+    <div class="op-shell cl-shell">
+      <div class="op-head">
+        <strong>Sign in to Bambu Cloud</strong>
+        <button id="cloud-login-close" class="dup-ico-btn" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div id="cloud-login-body" class="op-body cl-body"></div>
+    </div>
+  </div>
+
   <!-- Full-Screen Live Printing Dashboard (Camera + Interactive Live 3D Sliced/Model + Controls + Automation) -->
   <div id="printer-dashboard-scrim" class="pd-scrim hidden"></div>
   <section id="printer-dashboard" class="printer-dashboard hidden" role="dialog" aria-modal="true" aria-label="Printer Dashboard"></section>

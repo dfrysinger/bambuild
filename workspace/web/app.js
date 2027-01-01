@@ -4260,7 +4260,15 @@ const dashboardUI = createDashboardUI({
   $,
   toast,
   onOpenHistory: (opts) => historyUI.open(opts),
-  onOpenPrintersList: () => printUI?.openPrintersList?.({ mode: 'dashboard' }),
+  onOpenPrintersList: (opts) => printUI?.openPrintersList?.(opts || { mode: 'dashboard' }),
+  onOpenCloudLogin: () => {
+    dashboardUI.close?.();
+    printUI?.openCloudLoginModal?.();
+  },
+  onAddLanPrinter: () => {
+    dashboardUI.close?.();
+    printUI?.openPrintersList?.({ mode: 'select', openAddForm: true });
+  },
   onStatusChange: () => { refreshSidebarPrinters(); },
   onAmsUpdated: () => {
     if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
@@ -4306,10 +4314,10 @@ function renderSidebarPrinters() {
       };
       return;
     }
-    listEl.innerHTML = '<button type="button" class="sb-add-pr-btn" id="btn-sb-add-printer">+ Add Printer</button>';
+    listEl.innerHTML = '<button type="button" class="sb-add-pr-btn" id="btn-sb-add-printer">+ Connect Printer</button>';
     listEl.querySelector('#btn-sb-add-printer').onclick = () => {
       setMobDrawer(null);
-      printUI?.openPrintersList?.({ mode: 'select', openAddForm: true });
+      printUI?.openPrintersList?.({ mode: 'select' });
     };
     return;
   }

@@ -129,11 +129,16 @@ export function createRemoteAccessUI({ $, toast }) {
     try {
       const res = await apiPost('/api/desktop/install-ffmpeg', {});
       await refresh();
-      if (res.ok && res.ffmpeg_installed) {
+      if (res.ffmpeg_installed) {
         statusNotice = { kind: 'info', text: `ffmpeg installed at ${res.ffmpeg_path}.` };
-        toast?.('ffmpeg installed — RTSPS camera streaming is ready', 3200);
+        toast?.('ffmpeg installed — camera streaming & recording are ready', 3200);
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('bambuild:capabilities-changed', {
+            detail: { capabilities: capState },
+          }));
+        }
       } else {
-        statusNotice = { kind: 'err', text: `ffmpeg install did not complete: ${res.output || res.error || 'unknown error'}` };
+        statusNotice = { kind: 'err', text: res.error || res.output || 'ffmpeg binary was not found after install' };
       }
     } catch (e) {
       statusNotice = { kind: 'err', text: e.message || 'Failed to install ffmpeg' };

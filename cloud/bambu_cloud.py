@@ -116,7 +116,15 @@ def save_token(d):
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(d, f)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -128,6 +136,209 @@ def save_token(d):
 
 def load_token(token_path=None):
     return status_store.load_token(token_path or _token_path())
+
+
+def cloud_auth_status(token_path=None):
+    """Return safe Bambu Cloud auth metadata (NEVER returns access/refresh tokens)."""
+    try:
+        tok_data = load_token(token_path)
+    except (OSError, ValueError):
+        return {"signed_in": False, "email": None, "has_token": False}
+    if not isinstance(tok_data, dict):
+        return {"signed_in": False, "email": None, "has_token": False}
+    tok = str(tok_data.get("access_token") or "").strip()
+    has_token = bool(tok)
+    expires_at = tok_data.get("expires_at")
+    expired = False
+    if has_token and isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+        expired = time.time() >= float(expires_at)
+    email = str(tok_data.get("email") or "").strip() or None
+    return {
+        "signed_in": bool(has_token and not expired),
+        "email": email,
+        "has_token": has_token,
+    }
+
+
+def _extract_tfa_cookie_token(hdr):
+    """Extract `token=...` from HTTP Set-Cookie headers without logging or leaking secrets."""
+    if not hdr:
+        return None
+    cookies = []
+    get_all = getattr(hdr, "get_all", None)
+    if callable(get_all):
+        cookies = list(get_all("Set-Cookie") or ())
+    if not cookies:
+        raw = hdr.get("Set-Cookie") if hasattr(hdr, "get") else None
+        if raw:
+            cookies = [raw]
+    for c_hdr in cookies:
+        for part in str(c_hdr).replace(",", ";").split(";"):
+            s = part.strip()
+            if s.startswith("token="):
+                val = s.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
+
+
+def _safe_login_error(code, resp, default="Bambu Cloud login failed"):
+    if isinstance(resp, dict):
+        for key in ("error", "message", "msg"):
+            val = resp.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:200]
+        if resp.get("code") not in (None, "", 0, "0"):
+            return "%s (code %s)" % (default, resp.get("code"))
+    if code and int(code) >= 400:
+        return "%s (HTTP %s)" % (default, code)
+    return default
+
+
+def _finalize_login_token(tok, resp_payload=None, email=None):
+    """Fetch account profile & bound printers, persist token (0600), and return safe status."""
+    r = resp_payload if isinstance(resp_payload, dict) else {}
+    _, pref, _ = api("GET", "/v1/design-user-service/my/preference", token=tok)
+    if not isinstance(pref, dict) or not pref.get("uid"):
+        return {"ok": False, "error": "Signed in, but could not read the Bambu account profile"}
+    _, bind, _ = api("GET", "/v1/iot-service/api/user/bind", token=tok)
+    devs = (bind.get("devices") if isinstance(bind, dict) else None) or []
+    dev = None
+    if devs:
+        dev = devs[0] if len(devs) == 1 else next(
+            (d for d in devs if "P1S" in (d.get("dev_product_name") or "")),
+            devs[0],
+        )
+    try:
+        expires_in = int(r.get("expiresIn") or 90 * 86400)
+    except (TypeError, ValueError):
+        expires_in = 90 * 86400
+    expires = time.time() + max(60, expires_in)
+    resolved_email = str(email or pref.get("email") or "").strip() or None
+    token_doc = {
+        "access_token": tok,
+        "refresh_token": r.get("refreshToken"),
+        "expires_at": expires,
+        "uid": pref["uid"],
+        "email": resolved_email,
+        "dev_id": dev["dev_id"] if isinstance(dev, dict) and dev.get("dev_id") else None,
+        "dev_name": dev.get("name") if isinstance(dev, dict) else None,
+    }
+    save_token(token_doc)
+    return {
+        "ok": True,
+        "signed_in": True,
+        "email": resolved_email,
+        "expires_at": expires,
+        "device_count": len(devs),
+        "dev_name": token_doc["dev_name"],
+        "dev_product_name": dev.get("dev_product_name") if isinstance(dev, dict) else None,
+    }
+
+
+def start_login(email, password):
+    """Begin non-interactive Bambu Cloud login; returns signed_in or needs_verification metadata.
+
+    Never logs or returns passwords or cloud tokens.
+    """
+    acct = str(email or "").strip()
+    pw = str(password or "")
+    if not acct or not pw:
+        return {"ok": False, "error": "Email and password are required"}
+    try:
+        code, r, _hdr = api(
+            "POST",
+            "/v1/user-service/user/login",
+            {"account": acct, "password": pw, "apiError": ""},
+        )
+    except Exception as exc:
+        return {"ok": False, "error": "Could not reach Bambu Cloud: %s" % str(exc)[:160]}
+    finally:
+        pw = None
+        password = None
+
+    r = r if isinstance(r, dict) else {}
+    tok = r.get("accessToken")
+    if tok:
+        return _finalize_login_token(tok, r, email=acct)
+
+    ltype = str(r.get("loginType") or "").strip()
+    if ltype == "verifyCode":
+        try:
+            api("POST", "/v1/user-service/user/sendemail/code", {"email": acct, "type": "codeLogin"})
+        except Exception as exc:
+            return {"ok": False, "error": "Could not send verification email: %s" % str(exc)[:160]}
+        return {
+            "ok": True,
+            "signed_in": False,
+            "needs_verification": True,
+            "verification_type": "email_code",
+            "tfa_key": None,
+            "message": "Verification code sent to %s." % acct,
+        }
+    if ltype == "tfa":
+        return {
+            "ok": True,
+            "signed_in": False,
+            "needs_verification": True,
+            "verification_type": "tfa",
+            "tfa_key": r.get("tfaKey"),
+            "message": "Enter the verification code from your authenticator app.",
+        }
+    return {"ok": False, "error": _safe_login_error(code, r)}
+
+
+def complete_login_verification(email, code, tfa_key=None, verification_type="email_code"):
+    """Complete Bambu Cloud email-code or authenticator TFA verification and persist token (0600).
+
+    Never logs or returns verification codes or cloud tokens.
+    """
+    acct = str(email or "").strip()
+    vcode = str(code or "").strip()
+    vtype = str(verification_type or "email_code").strip().lower()
+    if not vcode:
+        return {"ok": False, "error": "Verification code is required"}
+    try:
+        if vtype == "tfa":
+            if not tfa_key:
+                return {"ok": False, "error": "Missing 2FA session key — please sign in again"}
+            http_code, r, hdr = api(
+                "POST",
+                "/api/sign-in/tfa",
+                {"tfaKey": tfa_key, "tfaCode": vcode},
+                base="https://bambulab.com",
+            )
+            r = r if isinstance(r, dict) else {}
+            tok = _extract_tfa_cookie_token(hdr) or r.get("accessToken")
+        else:
+            if not acct:
+                return {"ok": False, "error": "Email is required to verify code"}
+            http_code, r, _hdr = api(
+                "POST",
+                "/v1/user-service/user/login",
+                {"account": acct, "code": vcode},
+            )
+            r = r if isinstance(r, dict) else {}
+            tok = r.get("accessToken")
+    except Exception as exc:
+        return {"ok": False, "error": "Verification request failed: %s" % str(exc)[:160]}
+    finally:
+        vcode = None
+        code = None
+
+    if not tok:
+        return {"ok": False, "error": _safe_login_error(http_code, r, default="Verification failed")}
+    return _finalize_login_token(tok, r, email=acct)
+
+
+def logout(token_path=None):
+    """Remove saved Bambu Cloud token file cleanly."""
+    path = token_path or _token_path()
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return {"ok": True, "signed_in": False}
 
 
 def fetch_bound_devices(token_path=None, timeout=15.0):
@@ -242,35 +453,37 @@ def extract_lan_ip_from_print(raw_print):
 def login():
     email = input("Bambu account email: ").strip()
     pw = getpass.getpass("Bambu password (not shown): ")
-    code, r, hdr = api("POST", "/v1/user-service/user/login", {"account": email, "password": pw, "apiError": ""})
+    res = start_login(email, pw)
     pw = None
-    tok = r.get("accessToken")
-    if not tok and r.get("loginType") == "verifyCode":
-        api("POST", "/v1/user-service/user/sendemail/code", {"email": email, "type": "codeLogin"})
-        c = input("Code from the email Bambu just sent: ").strip()
-        code, r, hdr = api("POST", "/v1/user-service/user/login", {"account": email, "code": c})
-        tok = r.get("accessToken")
-    elif not tok and r.get("loginType") == "tfa":
-        c = input("Code from your authenticator app: ").strip()
-        code, r2, hdr = api("POST", "/api/sign-in/tfa", {"tfaKey": r.get("tfaKey"), "tfaCode": c},
-                            base="https://bambulab.com")
-        cookie = hdr.get("Set-Cookie") or "" if hdr else ""
-        tok = next((p.split("=", 1)[1] for p in cookie.replace(",", ";").split(";")
-                    if p.strip().startswith("token=")), None)
-        r = r2
-    if not tok:
-        sys.exit("login failed: HTTP %s %s" % (code, {k: v for k, v in r.items() if k in ("error", "code", "loginType")}))
-    _, pref, _ = api("GET", "/v1/design-user-service/my/preference", token=tok)
-    _, bind, _ = api("GET", "/v1/iot-service/api/user/bind", token=tok)
-    devs = bind.get("devices") or []
-    if not pref.get("uid") or not devs:
-        sys.exit("signed in, but could not read the account id or printer list")
-    dev = devs[0] if len(devs) == 1 else next((d for d in devs if "P1S" in (d.get("dev_product_name") or "")), devs[0])
-    expires = time.time() + int(r.get("expiresIn") or 90 * 86400)
-    save_token({"access_token": tok, "refresh_token": r.get("refreshToken"), "expires_at": expires,
-                "uid": pref["uid"], "dev_id": dev["dev_id"], "dev_name": dev.get("name")})
-    print("Signed in. Printer '%s' (%s). Token saved to %s, valid until %s."
-          % (dev.get("name"), dev.get("dev_product_name"), _token_path(), time.strftime("%Y-%m-%d", time.localtime(expires))))
+    if not res.get("ok"):
+        sys.exit("login failed: %s" % res.get("error", "unknown error"))
+    if res.get("needs_verification"):
+        vtype = res.get("verification_type") or "email_code"
+        prompt = (
+            "Code from your authenticator app: "
+            if vtype == "tfa"
+            else "Code from the email Bambu just sent: "
+        )
+        c = input(prompt).strip()
+        res = complete_login_verification(
+            email,
+            c,
+            tfa_key=res.get("tfa_key"),
+            verification_type=vtype,
+        )
+        c = None
+        if not res.get("ok"):
+            sys.exit("login failed: %s" % res.get("error", "unknown error"))
+    expires = res.get("expires_at") or (time.time() + 90 * 86400)
+    print(
+        "Signed in. Printer '%s' (%s). Token saved to %s, valid until %s."
+        % (
+            res.get("dev_name") or "none",
+            res.get("dev_product_name") or "none",
+            _token_path(),
+            time.strftime("%Y-%m-%d", time.localtime(expires)),
+        )
+    )
 
 
 # ------------------------------------------------------------------ minimal MQTT 3.1.1

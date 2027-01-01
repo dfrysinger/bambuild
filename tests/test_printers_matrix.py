@@ -2009,6 +2009,53 @@ console.log('SLICE4_JS_OK');
             )
             self.assertIsNone(src_shared)
 
+    def test_fresh_install_empty_printers_vs_explicit_gateway_url(self):
+        """Fresh BAM_STATE_DIR with no printers.json starts with 0 printers unless PRINTER_GATEWAY_URL is explicitly set."""
+        from unittest import mock
+        from workspace import server as ws_server
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_cfg = os.path.join(td, "printers.json")
+            env_fresh = {
+                "BAM_STATE_DIR": td,
+                "BAM_PRINTERS_CONFIG": missing_cfg,
+                "BAM_AMS_CACHE": os.path.join(td, "ams.json"),
+            }
+            with mock.patch.dict(os.environ, env_fresh, clear=False):
+                os.environ.pop("PRINTER_GATEWAY_URL", None)
+                self.assertEqual(printers.load_printers(missing_cfg), [])
+
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                try:
+                    self.assertEqual(hub.printer_mgr.printers, [])
+                    self.assertIsNone(hub.orchestrator.selected_printer_id)
+                    snap = hub.snapshot_state()
+                    self.assertIsNone(snap["selected_printer_id"])
+                    self.assertEqual(snap["bed_mm"], [256.0, 256.0])
+                    self.assertEqual(hub.active_bed_mm(), (256.0, 256.0))
+                    ctx = hub.get_print_context()
+                    self.assertTrue(ctx["ok"])
+                    self.assertIsNone(ctx["printer"])
+                    self.assertEqual(ctx["printers"], [])
+                    self.assertFalse(ctx["status"]["connected"])
+                    with self.assertRaises(KeyError):
+                        hub.get_printer_dashboard()
+                finally:
+                    hub.printer_mgr.close()
+
+            # Explicit PRINTER_GATEWAY_URL preserves legacy synthesized p1s-default
+            with mock.patch.dict(
+                os.environ,
+                {**env_fresh, "PRINTER_GATEWAY_URL": "http://127.0.0.1:8010"},
+                clear=False,
+            ):
+                loaded_gw = printers.load_printers(missing_cfg)
+                self.assertEqual(len(loaded_gw), 1)
+                self.assertEqual(loaded_gw[0]["id"], "p1s-default")
+                self.assertTrue(loaded_gw[0].get("_synthesized_default"))
+                self.assertEqual(loaded_gw[0]["gateway_url"], "http://127.0.0.1:8010")
+
+
 
 
 

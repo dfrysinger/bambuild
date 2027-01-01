@@ -3694,7 +3694,7 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   }
 }
 
-// Remote Access UI helpers (formatBindBadge + truthful LAN warning constant)
+// Remote Access UI helpers (formatBindBadge + truthful LAN warning constant) & ffmpeg topo key
 {
   const mod = await import('../workspace/web/remote_access_ui.js');
   assert.deepEqual(mod.formatBindBadge({ bind_host: '127.0.0.1', port: 8012 }), {
@@ -3707,6 +3707,11 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   });
   assert.match(mod.LAN_SECURITY_WARNING, /no login password/i);
   assert.match(mod.LAN_SECURITY_WARNING, /Tailscale/i);
+
+  const dashMod = await import('../workspace/web/dashboard_ui.js');
+  const kMissing = dashMod.computeDashboardTopoKey({ printerId: 'p1', ffmpegBannerKey: '0:1:0:' });
+  const kInstalled = dashMod.computeDashboardTopoKey({ printerId: 'p1', ffmpegBannerKey: '1:1:0:' });
+  assert.notEqual(kMissing, kInstalled, 'computeDashboardTopoKey must react to ffmpeg readiness changes');
 }
 
   console.log('WEB_MODULES_TESTS_PASS');
