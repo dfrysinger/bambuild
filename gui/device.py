@@ -520,10 +520,12 @@ class Device:
                     bsapp.activate(self.pid)
                     time.sleep(0.2)
                 bsapp.click(cx, cy)
-                # Poll for Bambu Studio's layer-101 printer-list popup (cold Device tab can take >0.8s to paint it).
-                for _ in range(10):
+                # Poll for Bambu Studio's layer-101 printer-list popup (cold Device tab can take 2–3s to paint it).
+                had_popup = False
+                for _ in range(15):
                     time.sleep(0.2)
                     if any(w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40 for w in self.all_windows()):
+                        had_popup = True
                         time.sleep(0.2)
                         break
                 xy, origin = self._find_printer_in_list(
@@ -531,9 +533,12 @@ class Device:
                 )
                 if xy is not None:
                     break
-                # If a popup did open (just didn't list the target printer), don't re-click the toggle button
-                # (which would close it) — break and fail closed cleanly.
+                # If a popup finished painting while OCRing the main window, scan it once before bailing!
                 if any(w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40 for w in self.all_windows()):
+                    if not had_popup:
+                        xy, origin = self._find_printer_in_list(
+                            expected_name, expected_model=expected_model, anchor_box=box["box"],
+                        )
                     break
                 evidence.step(
                     "printer selector click produced no popup",
