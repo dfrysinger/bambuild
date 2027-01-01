@@ -279,8 +279,9 @@ def stage_standalone_python(py_dir, python_version="3.12", target_platform=None)
         )
         if not entries:
             raise RuntimeError(f"uv python install produced no runtime directory in {tmp_install}")
-        # Preserve symlinks during copy so _dedupe_python_binaries can remove redundant bin aliases cleanly
-        shutil.copytree(entries[0], py_dir, symlinks=True)
+        # Dereference symlinks so staged runtimes are self-contained on Windows (no symlink privilege errors)
+        # and macOS/Linux; _dedupe_python_binaries removes redundant bin/python and bin/python3 copies by name.
+        shutil.copytree(entries[0], py_dir, symlinks=False)
 
     py_exe = _find_python_exe_in_dir(py_dir, target_platform=plat)
     if not py_exe:

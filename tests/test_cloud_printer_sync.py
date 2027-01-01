@@ -1266,18 +1266,22 @@ class TestCloudPrinterSync(unittest.TestCase):
                         os.environ[k] = v
 
     def test_server_signal_handler_is_async_signal_safe(self):
-        """workspace/server.py _handle_term must only write to a pipe (no threading.Event/Thread in signal handler)."""
+        """workspace/server_lifecycle.py (or server.py) _handle_term must only write to a pipe (no threading.Event/Thread in signal handler)."""
         import ast
 
-        srv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workspace", "server.py")
-        with open(srv_path, "r", encoding="utf-8") as fh:
-            tree = ast.parse(fh.read(), filename=srv_path)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         handle_term = None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_handle_term":
-                handle_term = node
+        for rel in ("workspace/server_lifecycle.py", "workspace/server.py"):
+            fpath = os.path.join(repo_root, rel)
+            with open(fpath, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fpath)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "_handle_term":
+                    handle_term = node
+                    break
+            if handle_term is not None:
                 break
-        self.assertIsNotNone(handle_term, "_handle_term not found in workspace/server.py")
+        self.assertIsNotNone(handle_term, "_handle_term not found in workspace/server_lifecycle.py or workspace/server.py")
         calls = []
         for sub in ast.walk(handle_term):
             if isinstance(sub, ast.Call):

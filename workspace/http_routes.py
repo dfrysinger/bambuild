@@ -6,174 +6,63 @@ or `Handler` subclass binding `hub` / `_hub_getter`).
 import base64
 import gzip
 import inspect
-import ipaddress
 import json
 import mimetypes
 import os
 import queue
-import shutil
-import socket
-import subprocess
+import subprocess  # noqa: F401 (re-exported for test patching compat)
 import sys
-import tempfile
-import threading
-import time
 import urllib.parse
 import urllib.request
 import uuid
-import weakref
 from http.server import BaseHTTPRequestHandler
 
 from bambu_core import platform_paths
-from cloud import bambu_cloud
-from workspace import assembly, filaments, print_pipeline, printers, slicer_catalog, threemf
+from workspace import (
+    assembly,
+    desktop_routes,
+    filaments,
+    http_security,
+    print_pipeline,
+    printers,
+    slicer_catalog,
+    threemf,
+)
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
-_FFMPEG_INSTALL_LOCK = threading.Lock()
-_FIREWALL_LOCK = threading.Lock()
-WINDOWS_FIREWALL_RULE_NAME = "BamBuild Local Server"
-_CLOUD_PENDING_TTL_S = 600.0
-_CLOUD_PENDING_LOCK = threading.Lock()
-_CLOUD_PENDING_BY_HUB = weakref.WeakKeyDictionary()
 
+# Backwards-compatible re-exports from extracted leaf modules (`desktop_routes`, `http_security`)
+_FFMPEG_INSTALL_LOCK = desktop_routes._FFMPEG_INSTALL_LOCK
+_FIREWALL_LOCK = desktop_routes._FIREWALL_LOCK
+WINDOWS_FIREWALL_RULE_NAME = desktop_routes.WINDOWS_FIREWALL_RULE_NAME
+_CLOUD_PENDING_TTL_S = desktop_routes._CLOUD_PENDING_TTL_S
+_CLOUD_PENDING_LOCK = desktop_routes._CLOUD_PENDING_LOCK
+_CLOUD_PENDING_BY_HUB = desktop_routes._CLOUD_PENDING_BY_HUB
+_get_pending_cloud_login = desktop_routes._get_pending_cloud_login
+_set_pending_cloud_login = desktop_routes._set_pending_cloud_login
+_clear_pending_cloud_login = desktop_routes._clear_pending_cloud_login
+_reveal_file_in_os = desktop_routes._reveal_file_in_os
+_add_windows_firewall_rule = desktop_routes._add_windows_firewall_rule
 
-def _get_pending_cloud_login(hub):
-    """Return non-expired in-memory pending Bambu Cloud verification state for `hub`, or None."""
-    with _CLOUD_PENDING_LOCK:
-        st = _CLOUD_PENDING_BY_HUB.get(hub)
-        if not isinstance(st, dict):
-            return None
-        if time.monotonic() >= float(st.get("expires_at") or 0.0):
-            _CLOUD_PENDING_BY_HUB.pop(hub, None)
-            return None
-        return dict(st)
-
-
-def _set_pending_cloud_login(hub, email, verification_type, tfa_key=None):
-    """Hold pending 2FA/email verification metadata strictly in RAM with TTL (never written to disk)."""
-    with _CLOUD_PENDING_LOCK:
-        _CLOUD_PENDING_BY_HUB[hub] = {
-            "email": str(email or "").strip(),
-            "verification_type": str(verification_type or "email_code").strip().lower(),
-            "tfa_key": tfa_key,
-            "expires_at": time.monotonic() + _CLOUD_PENDING_TTL_S,
-        }
-
-
-def _clear_pending_cloud_login(hub):
-    with _CLOUD_PENDING_LOCK:
-        _CLOUD_PENDING_BY_HUB.pop(hub, None)
-_LAN_HOSTS_CACHE_LOCK = threading.Lock()
-_LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": 0, "hosts": frozenset()}
-_LAN_HOSTS_TTL_S = 15.0
-
-
-def _canonicalize_host_token(raw):
-    """Normalize a hostname or IP literal (stripping IPv6 brackets and %zone)."""
-    s = str(raw or "").strip().lower()
-    if not s:
-        return None
-    if s.startswith("[") and s.endswith("]"):
-        s = s[1:-1].strip()
-    if "%" in s:
-        s = s.split("%", 1)[0].strip()
-    if not s:
-        return None
-    if ":" in s:
-        try:
-            return str(ipaddress.IPv6Address(s))
-        except ValueError:
-            return None
-    return s
-
-
-def _parse_host_header(raw_host):
-    """Parse an HTTP Host header into a normalized hostname (without port), or None if malformed."""
-    if not raw_host:
-        return None
-    s = str(raw_host).strip()
-    if not s or any(ch in s for ch in ("/", "\\", "?", "#", "@", " ", "\t", "\r", "\n")):
-        return None
-    try:
-        parsed = urllib.parse.urlsplit("//" + s)
-        _ = parsed.port  # validate optional port syntax/range
-        host = parsed.hostname
-    except ValueError:
-        return None
-    return _canonicalize_host_token(host)
-
-
-def _env_allowed_hosts():
-    """Return set of explicitly allowlisted hostnames from comma-separated BAM_ALLOWED_HOSTS."""
-    raw = str(os.environ.get("BAM_ALLOWED_HOSTS") or "").strip()
-    if not raw:
-        return frozenset()
-    out = set()
-    for item in raw.split(","):
-        tok = _canonicalize_host_token(item)
-        if tok:
-            out.add(tok)
-    return frozenset(out)
-
-
-def _detect_lan_ipv6s():
-    """Return sorted local non-unspecified, non-multicast IPv6 addresses for Host allowlisting."""
-    ips = set()
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
-            raw = str(info[4][0] or "").split("%", 1)[0].strip()
-            if not raw:
-                continue
-            try:
-                addr = ipaddress.IPv6Address(raw)
-            except ValueError:
-                continue
-            if addr.is_unspecified or addr.is_multicast:
-                continue
-            ips.add(str(addr))
-    except OSError:
-        pass
-    return sorted(ips)
+HostPathDeniedError = http_security.HostPathDeniedError
+is_within_root = http_security.is_within_root
+_is_within_root = http_security.is_within_root
+validate_host_path = http_security.validate_host_path
+_safe_bambuild_subdirs = http_security._safe_bambuild_subdirs
+_canonicalize_host_token = http_security._canonicalize_host_token
+_parse_host_header = http_security._parse_host_header
+_env_allowed_hosts = http_security._env_allowed_hosts
+_detect_lan_ipv4s = http_security._detect_lan_ipv4s
+_detect_lan_ipv6s = http_security._detect_lan_ipv6s
+_validate_hub_path = http_security._validate_hub_path
 
 
 def _get_lan_allowed_hosts():
-    """Return cached (15s TTL) set of LAN IPv4/IPv6 addresses and local hostnames for 0.0.0.0 mode."""
-    now = time.monotonic()
-    fn_id = id(_detect_lan_ipv4s)
-    with _LAN_HOSTS_CACHE_LOCK:
-        if (
-            _LAN_HOSTS_CACHE["fn_id"] == fn_id
-            and (now - _LAN_HOSTS_CACHE["ts"]) < _LAN_HOSTS_TTL_S
-            and _LAN_HOSTS_CACHE["hosts"]
-        ):
-            return _LAN_HOSTS_CACHE["hosts"]
-    hosts = set()
-    for ip in _detect_lan_ipv4s():
-        tok = _canonicalize_host_token(ip)
-        if tok:
-            hosts.add(tok)
-    for ip6 in _detect_lan_ipv6s():
-        tok = _canonicalize_host_token(ip6)
-        if tok:
-            hosts.add(tok)
-    try:
-        hn = (socket.gethostname() or "").strip().lower()
-    except OSError:
-        hn = ""
-    if hn:
-        hosts.add(hn)
-        short = hn.split(".", 1)[0]
-        if short:
-            hosts.add(short)
-            hosts.add(short + ".local")
-        if not hn.endswith(".local"):
-            hosts.add(hn + ".local")
-    frozen = frozenset(hosts)
-    with _LAN_HOSTS_CACHE_LOCK:
-        _LAN_HOSTS_CACHE["ts"] = now
-        _LAN_HOSTS_CACHE["fn_id"] = fn_id
-        _LAN_HOSTS_CACHE["hosts"] = frozen
-    return frozen
+    """Return cached LAN Host allowlist, honoring monkeypatches on `http_routes._detect_lan_ipv4s`."""
+    return http_security._get_lan_allowed_hosts(
+        detect_ipv4s_fn=_detect_lan_ipv4s,
+        detect_ipv6s_fn=_detect_lan_ipv6s,
+    )
 
 
 def _sanitize_job_for_caller(job, remote=False):
@@ -192,322 +81,17 @@ def _sanitize_job_for_caller(job, remote=False):
     return out
 
 
-def _detect_lan_ipv4s():
-    """Return sorted non-loopback, non-link-local IPv4 addresses for LAN URL display."""
-    ips = set()
-    # Primary outbound route interface check (no packets sent on UDP connect)
-    for probe in (("192.0.2.1", 80), ("10.255.255.255", 1)):
-        s = None
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(0.2)
-            s.connect(probe)
-            ip = s.getsockname()[0]
-            if ip:
-                ips.add(ip)
-        except OSError:
-            pass
-        finally:
-            if s is not None:
-                try:
-                    s.close()
-                except OSError:
-                    pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip:
-                ips.add(ip)
-    except OSError:
-        pass
-    out = []
-    for raw in sorted(ips):
-        try:
-            addr = ipaddress.IPv4Address(raw)
-        except ValueError:
-            continue
-        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
-            continue
-        out.append(raw)
-    return out
-
-
-def _reveal_file_in_os(file_path):
-    """Open the OS file manager highlighting `file_path` (non-blocking, shell=False)."""
-    plat = str(sys.platform).lower()
-    if plat == "darwin":
-        subprocess.Popen(
-            ["open", "-R", file_path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return True
-    if plat.startswith("win"):
-        subprocess.Popen(
-            ["explorer.exe", "/select," + file_path],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **platform_paths.popen_detached_kwargs("win32"),
-        )
-        return True
-    opener = shutil.which("xdg-open")
-    if opener:
-        subprocess.Popen(
-            [opener, os.path.dirname(file_path) or "."],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **platform_paths.popen_detached_kwargs("linux"),
-        )
-        return True
-    return False
-
-
-def _add_windows_firewall_rule(program_path):
-    """Trigger a one-time elevated `netsh advfirewall` allow rule for `program_path` on Private networks.
-
-    Uses full `%SystemRoot%\\System32` paths and `shell=False` (never unqualified executable lookup).
-    """
-    if not program_path or not str(program_path).strip():
-        return False, "Python executable path is unavailable."
-    prog = os.path.abspath(str(program_path))
-    if any(ch in prog for ch in ('"', "'", "`", "$", "\r", "\n", ";", "|", "&")):
-        return False, "Refusing to pass unexpected characters in executable path to netsh."
-    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
-    ps_exe = os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    netsh_exe = os.path.join(sys_root, "System32", "netsh.exe")
-    # Pass netsh arguments safely via Start-Process -Verb RunAs -Wait -PassThru and propagate ExitCode
-    ps_cmd = (
-        f"$p = Start-Process -FilePath '{netsh_exe}' -Verb RunAs -Wait -PassThru "
-        f"-ArgumentList @('advfirewall','firewall','add','rule',"
-        f"'name=\"{WINDOWS_FIREWALL_RULE_NAME}\"',"
-        f"'dir=in','action=allow','program=\"{prog}\"','profile=private','enable=yes'); "
-        f"exit $p.ExitCode"
-    )
-    try:
-        proc = subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except OSError as exc:
-        return False, f"Could not invoke Windows PowerShell: {exc}"
-    except subprocess.TimeoutExpired:
-        return False, "Timed out waiting for Windows Administrator firewall prompt."
-    if proc.returncode == 0:
-        return True, f'Added Windows Defender Firewall rule "{WINDOWS_FIREWALL_RULE_NAME}" for Private networks.'
-    detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-500:]
-    if detail:
-        return False, f"Windows Firewall prompt failed or was canceled (exit {proc.returncode}): {detail}"
-    return False, f"Windows Firewall prompt failed or was canceled (exit {proc.returncode})."
-
-
 class _PayloadTooLargeError(Exception):
     """Raised when an HTTP request body exceeds the configured size limit."""
-
-
-class HostPathDeniedError(ValueError):
-    """Raised when an HTTP or hub path violates the host filesystem allow/deny policy."""
-
-
-def _is_within_root(path_str, root_str, *, case_insensitive=False):
-    if not root_str:
-        return False
-    p = path_str.casefold() if case_insensitive else path_str
-    r = root_str.casefold() if case_insensitive else root_str
-    try:
-        return os.path.commonpath([r, p]) == r
-    except ValueError:
-        return False
-
-
-def _safe_bambuild_subdirs(home):
-    """Return the read/list-allowed subdirectories inside BamBuild state directories."""
-    state_dirs = [os.path.realpath(os.path.join(home, ".bambuild"))]
-    cfg_state = os.path.realpath(platform_paths.bambuild_state_dir())
-    if cfg_state not in state_dirs:
-        state_dirs.append(cfg_state)
-    subdirs = []
-    for sd in state_dirs:
-        for sub in ("work", "uploads", "downloads", "handoff"):
-            p = os.path.realpath(os.path.join(sd, sub))
-            if p not in subdirs:
-                subdirs.append(p)
-    return state_dirs, subdirs
-
-
-def validate_host_path(path, *, purpose="read", allowed_roots=None, remote=False, allowed_files=None):
-    """Canonicalize and enforce fail-closed host path policy for HTTP filesystem routes."""
-    if path is None or not str(path).strip():
-        raise ValueError("path is required")
-    if platform_paths.is_unc_or_device_path(path):
-        raise HostPathDeniedError("UNC and device paths are denied")
-    canon = os.path.realpath(os.path.abspath(os.path.expanduser(str(path).strip())))
-    home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
-    is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
-
-    temp_roots = []
-    for cand in (tempfile.gettempdir(), "/tmp", "/private/tmp"):
-        if cand:
-            rc = os.path.realpath(os.path.abspath(cand))
-            if rc not in temp_roots:
-                temp_roots.append(rc)
-
-    denied_dirs = [
-        os.path.realpath(os.path.join(home, ".ssh")),
-        os.path.realpath(os.path.join(home, ".aws")),
-        os.path.realpath(os.path.join(home, ".gnupg")),
-        os.path.realpath(os.path.join(home, ".netrc")),
-        os.path.realpath(os.path.join(home, ".git-credentials")),
-        os.path.realpath(os.path.join(home, ".kube")),
-        os.path.realpath(os.path.join(home, ".docker")),
-        os.path.realpath(os.path.join(home, ".config", "bambu-printer")),
-        os.path.realpath(os.path.join(home, ".config", "bambuild")),
-        os.path.realpath(os.path.join(home, "Library", "Keychains")),
-        "/etc",
-        os.path.realpath("/etc"),
-        "/private/etc",
-        "/proc",
-        os.path.realpath("/proc"),
-        "/System",
-        os.path.realpath("/System"),
-        "/var/db",
-        os.path.realpath("/var/db"),
-        "/private/var/db",
-        "/Library/Keychains",
-        os.path.realpath("/Library/Keychains"),
-    ]
-    # Windows credential & system directories (enforced on win32 and simulated Windows env)
-    appdata = str(os.environ.get("APPDATA") or "").strip()
-    local_appdata = str(os.environ.get("LOCALAPPDATA") or "").strip()
-    sys_root = str(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "").strip()
-    if appdata:
-        denied_dirs.append(os.path.realpath(os.path.join(appdata, "Microsoft", "Credentials")))
-        denied_dirs.append(os.path.realpath(os.path.join(appdata, "Microsoft", "Protect")))
-    if local_appdata:
-        denied_dirs.append(os.path.realpath(os.path.join(local_appdata, "Microsoft")))
-    if sys_root:
-        denied_dirs.append(os.path.realpath(sys_root))
-    if is_win:
-        denied_dirs.append(os.path.realpath(r"C:\Windows"))
-        denied_dirs.append(os.path.realpath(os.path.join(home, "AppData", "Roaming", "Microsoft", "Credentials")))
-        denied_dirs.append(os.path.realpath(os.path.join(home, "AppData", "Local", "Microsoft")))
-
-    for denied in denied_dirs:
-        if _is_within_root(canon, denied, case_insensitive=True):
-            raise HostPathDeniedError("access denied for sensitive path")
-
-    # Deny configured secret-bearing BamBuild files even when overridden via env
-    for env_cfg_key in (
-        "BAM_PRINTERS_CONFIG",
-        "BAMBUILD_SLICERS_FILE",
-        "BAM_HA_CREDS",
-        "BAM_SENSORS_CONFIG",
-        "BAM_DESKTOP_SETTINGS",
-    ):
-        raw_cfg_p = str(os.environ.get(env_cfg_key) or "").strip()
-        if raw_cfg_p:
-            cfg_real = os.path.realpath(os.path.abspath(os.path.expanduser(raw_cfg_p)))
-            if _is_within_root(canon, cfg_real, case_insensitive=True):
-                raise HostPathDeniedError("access denied for sensitive configuration file")
-
-    # Inside ~/.bambuild (and BAM_STATE_DIR), allow read/list ONLY for project working/upload/download/handoff subdirs
-    # (blocking printers.json, desktop_settings.json, server.lock, ams_cache.json, workspace_session.json, etc.)
-    state_dirs, safe_bambuild_subdirs = _safe_bambuild_subdirs(home)
-    if any(_is_within_root(canon, sd, case_insensitive=True) for sd in state_dirs):
-        if purpose == "write":
-            raise HostPathDeniedError("write access denied for protected configuration path")
-        if not any(_is_within_root(canon, sub, case_insensitive=True) for sub in safe_bambuild_subdirs):
-            raise HostPathDeniedError("access denied for sensitive BamBuild state path")
-
-    base_l = os.path.basename(canon).casefold()
-    if base_l == ".env" or base_l.startswith(".env."):
-        raise HostPathDeniedError("access denied for sensitive file")
-    cfg_root = os.path.realpath(os.path.join(home, ".config"))
-    if _is_within_root(canon, cfg_root, case_insensitive=True):
-        if ("token" in base_l and base_l.endswith(".json")) or "secret" in base_l:
-            raise HostPathDeniedError("access denied for sensitive credential file")
-    if purpose == "write":
-        # Block writes to persistence/config/shell dotfiles in $HOME even when $HOME is under /tmp
-        write_denied_dirs = [
-            os.path.realpath(os.path.join(home, "Library", "LaunchAgents")),
-            os.path.realpath(os.path.join(home, ".bambuild")),
-            os.path.realpath(os.path.join(home, ".config")),
-        ]
-        for sd in state_dirs:
-            if sd not in write_denied_dirs:
-                write_denied_dirs.append(sd)
-        if appdata:
-            write_denied_dirs.append(
-                os.path.realpath(os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"))
-            )
-        for wd in write_denied_dirs:
-            if _is_within_root(canon, wd, case_insensitive=True):
-                raise HostPathDeniedError("write access denied for protected configuration path")
-        if os.path.dirname(canon).casefold() == home.casefold() and base_l.startswith("."):
-            raise HostPathDeniedError("write access denied for home dotfile")
-
-    if remote:
-        # Remote callers (non-loopback peers or proxied requests) are strictly bounded to
-        # safe BamBuild subdirs, explicit BAM_ALLOWED_ROOTS, and loaded project scope (never $HOME).
-        roots = list(safe_bambuild_subdirs)
-    else:
-        roots = [home] + list(temp_roots)
-
-    env_roots = os.environ.get("BAM_ALLOWED_ROOTS") or ""
-    for raw_r in env_roots.split(os.pathsep):
-        raw_r = raw_r.strip()
-        if raw_r:
-            roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(raw_r))))
-    for extra in (allowed_roots or ()):
-        if extra:
-            roots.append(os.path.realpath(os.path.abspath(os.path.expanduser(str(extra)))))
-
-    if any(_is_within_root(canon, r, case_insensitive=is_win) for r in roots):
-        return canon
-
-    if remote and purpose != "write" and allowed_files:
-        for af in allowed_files:
-            if not af:
-                continue
-            af_real = os.path.realpath(os.path.abspath(os.path.expanduser(str(af))))
-            if (canon.casefold() == af_real.casefold()) if is_win else (canon == af_real):
-                return canon
-
-    raise HostPathDeniedError("path outside allowed roots")
-
-
-def _validate_hub_path(hub, path, purpose="read", remote=False):
-    fn = getattr(hub, "validate_host_path", None)
-    if callable(fn):
-        try:
-            params = inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            params = {}
-        if "remote" in params:
-            return fn(path, purpose=purpose, remote=remote)
-        return fn(path, purpose=purpose)
-    return validate_host_path(path, purpose=purpose, remote=remote)
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
     MAX_UPLOAD_BODY_BYTES = 256 * 1024 * 1024
-    _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-    _LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
-    _PROXY_HEADERS = (
-        "X-Forwarded-For",
-        "X-Forwarded-Host",
-        "X-Forwarded-Proto",
-        "X-Forwarded-Port",
-        "Forwarded",
-    )
+    _LOOPBACK_HOSTS = http_security.LOOPBACK_HOSTS
+    _LOOPBACK_PEERS = http_security.LOOPBACK_PEERS
+    _PROXY_HEADERS = http_security.PROXY_HEADERS
 
     hub = None
     web_dir = None
@@ -515,35 +99,15 @@ class Handler(BaseHTTPRequestHandler):
     _web_dir_getter = None
 
     def _peer_ip(self):
-        addr = getattr(self, "client_address", None)
-        if isinstance(addr, (tuple, list)) and addr:
-            return str(addr[0] or "").split("%", 1)[0].strip().lower()
-        return ""
+        return http_security.peer_ip_from_address(getattr(self, "client_address", None))
 
     def _is_remote_request(self):
         """Return True if the request came from a non-loopback peer, through a reverse proxy, or with a non-loopback Host."""
-        peer = self._peer_ip()
-        if peer not in self._LOOPBACK_PEERS:
-            return True
-        for hdr in self._PROXY_HEADERS:
-            if (self.headers.get(hdr) or "").strip():
-                return True
-        raw_host = (self.headers.get("Host") or "").strip()
-        if raw_host:
-            host_name = _parse_host_header(raw_host)
-            if not host_name or host_name not in self._LOOPBACK_HOSTS:
-                return True
-        return False
+        return http_security.is_remote_request(getattr(self, "client_address", None), self.headers)
 
     def _is_direct_loopback(self):
         """Return True iff peer is loopback, no proxy headers exist, and Host header is loopback."""
-        if self._is_remote_request():
-            return False
-        raw_host = (self.headers.get("Host") or "").strip()
-        if not raw_host:
-            return False
-        host_name = _parse_host_header(raw_host)
-        return bool(host_name and host_name in self._LOOPBACK_HOSTS)
+        return http_security.is_direct_loopback(getattr(self, "client_address", None), self.headers)
 
     def _require_direct_loopback(self):
         """Enforce direct localhost access: loopback peer, no proxy headers, and loopback Host header."""
@@ -554,112 +118,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def _check_host(self, *, head_only=False):
         """Enforce Host header allowlist on every request to block DNS rebinding attacks."""
-        def _deny():
-            if head_only:
-                self.send_response(403)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            else:
-                self._send_json(403, {"ok": False, "error": "forbidden host"})
-            return False
-
-        raw_host = (self.headers.get("Host") or "").strip()
-        if not raw_host:
-            if str(getattr(self, "request_version", "HTTP/1.1")).upper() == "HTTP/1.0":
-                return True
-            return _deny()
-
-        host_name = _parse_host_header(raw_host)
-        if not host_name:
-            return _deny()
-        if host_name in self._LOOPBACK_HOSTS:
-            return True
-        if host_name in _env_allowed_hosts():
-            return True
         try:
             hub = self._hub()
             bind_host = getattr(hub, "bind_host", "127.0.0.1")
         except RuntimeError:
             bind_host = "127.0.0.1"
-        if bind_host == "0.0.0.0" and host_name in _get_lan_allowed_hosts():
+        ok = http_security.check_host_header(
+            self.headers,
+            request_version=getattr(self, "request_version", "HTTP/1.1"),
+            bind_host=bind_host,
+            lan_hosts_fn=_get_lan_allowed_hosts,
+        )
+        if ok:
             return True
-        return _deny()
+        if head_only:
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self._send_json(403, {"ok": False, "error": "forbidden host"})
+        return False
 
     def _check_origin(self):
         """Reject cross-site and cross-origin (scheme/host/port) requests while keeping same-origin, loopback, and CLI calls working."""
-        sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_site == "cross-site":
-            self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
+        ok, err = http_security.check_origin_headers(getattr(self, "client_address", None), self.headers)
+        if not ok:
+            self._send_json(403, {"ok": False, "error": err or "forbidden cross-origin request"})
             return False
-
-        origin = self.headers.get("Origin")
-        if origin is None or not str(origin).strip():
-            return True
-        raw_origin = str(origin).strip()
-        if raw_origin.lower() == "null":
-            self._send_json(403, {"ok": False, "error": "forbidden origin"})
-            return False
-        try:
-            parsed = urllib.parse.urlsplit(raw_origin)
-            origin_scheme = (parsed.scheme or "").strip().lower()
-            origin_host = (parsed.hostname or "").strip().lower()
-            origin_port = parsed.port
-        except ValueError:
-            self._send_json(403, {"ok": False, "error": "forbidden origin"})
-            return False
-        if origin_scheme not in ("http", "https") or not origin_host:
-            self._send_json(403, {"ok": False, "error": "forbidden origin"})
-            return False
-        origin_eff_port = origin_port if origin_port is not None else (443 if origin_scheme == "https" else 80)
-
-        peer_is_loopback = self._peer_ip() in self._LOOPBACK_PEERS
-        if peer_is_loopback:
-            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-            if xfp and xfp not in ("http", "https"):
-                self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
-                return False
-            expected_scheme = xfp or "http"
-        else:
-            # Never honor spoofed X-Forwarded-Proto from non-loopback peers
-            expected_scheme = "http"
-        if origin_scheme != expected_scheme:
-            self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
-            return False
-
-        def _matches_target_host(raw_h):
-            if not raw_h:
-                return False
-            try:
-                hp = urllib.parse.urlsplit("//" + raw_h)
-                req_host = (hp.hostname or "").strip().lower()
-                req_port = hp.port
-            except ValueError:
-                return False
-            if not req_host:
-                return False
-            host_ok = (origin_host == req_host) or (
-                origin_host in self._LOOPBACK_HOSTS and req_host in self._LOOPBACK_HOSTS
-            )
-            if not host_ok:
-                return False
-            if req_port is not None:
-                return origin_eff_port == req_port
-            return origin_eff_port == (443 if expected_scheme == "https" else 80)
-
-        raw_host = (self.headers.get("Host") or "").strip()
-        if _matches_target_host(raw_host):
-            return True
-
-        # Allow reverse-proxy / Tailscale Serve forwarding when TCP peer & backend Host are loopback
-        if raw_host and peer_is_loopback:
-            base_host = _parse_host_header(raw_host) or ""
-            if base_host in self._LOOPBACK_HOSTS:
-                xfh = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
-                if xfh and _matches_target_host(xfh):
-                    return True
-
-        self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
-        return False
+        return True
 
     def _hub(self):
         if self.hub is not None:
@@ -993,119 +479,24 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/desktop/network":
             if not self._check_origin():
                 return
-            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_site == "cross-site":
-                self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
-                return
-            cfg = platform_paths.load_desktop_settings()
-            live_host = getattr(hub, "bind_host", cfg["bind_host"])
-            live_port = int(getattr(hub, "bind_port", cfg["port"]) or platform_paths.DEFAULT_WORKSPACE_PORT)
-            managed_by = getattr(hub, "managed_by", "external")
-            direct_local = self._is_direct_loopback()
-            lan_urls = (
-                ["http://%s:%d" % (ip, live_port) for ip in _detect_lan_ipv4s()]
-                if direct_local
-                else []
+            desktop_routes.handle_get_desktop_network(
+                self, hub, detect_lan_ipv4s_fn=_detect_lan_ipv4s
             )
-            self._send_json(200, {
-                "ok": True,
-                "bind_host": live_host,
-                "configured_bind_host": cfg["bind_host"],
-                "port": live_port,
-                "lan_warning_acknowledged": bool(cfg["lan_warning_acknowledged"]),
-                "managed_by": managed_by,
-                "lan_urls": lan_urls,
-                "local_url": "http://127.0.0.1:%d" % live_port,
-                "tailscale_cmd": "tailscale serve --bg %d" % live_port,
-                "can_edit": direct_local,
-                "is_remote": not direct_local,
-                "active_print_job": bool(hub.orchestrator.has_active_job()),
-                "restart_required": bool(cfg["bind_host"] != live_host),
-            })
             return
         if p == "/api/cloud/status":
             if not self._check_origin():
                 return
             if not self._require_direct_loopback():
                 return
-            auth_st = bambu_cloud.cloud_auth_status()
-            pending = _get_pending_cloud_login(hub)
-            self._send_json(200, {
-                "ok": True,
-                "signed_in": bool(auth_st.get("signed_in")),
-                "email": auth_st.get("email"),
-                "has_token": bool(auth_st.get("has_token")),
-                "pending_verification": pending is not None,
-                "verification_type": pending.get("verification_type") if pending else None,
-            })
+            desktop_routes.handle_get_cloud_status(self, hub)
             return
         if p == "/api/desktop/capabilities":
             if not self._check_origin():
                 return
-            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_site == "cross-site":
-                self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
-                return
-            ff_path = platform_paths.find_ffmpeg()
-            method, _argv = platform_paths.detect_ffmpeg_install_method()
-            direct_local = self._is_direct_loopback()
-            os_name = (
-                "windows"
-                if str(sys.platform).lower().startswith("win")
-                else ("macos" if sys.platform == "darwin" else "linux")
-            )
-            self._send_json(200, {
-                "ok": True,
-                "os": os_name,
-                "platform": sys.platform,
-                "ffmpeg_installed": bool(ff_path),
-                "ffmpeg_path": ff_path if direct_local else None,
-                "install_method": method,
-                "manual_hint": platform_paths.ffmpeg_manual_install_hint(),
-                "can_install_ffmpeg": bool(direct_local and method in ("brew", "winget")),
-                "is_remote": not direct_local,
-            })
+            desktop_routes.handle_get_desktop_capabilities(self, hub)
             return
         if p.startswith("/api/desktop/handoff/"):
-            raw_seg = p[len("/api/desktop/handoff/"):]
-            fname = urllib.parse.unquote(raw_seg)
-            if (
-                not raw_seg
-                or not fname
-                or "/" in raw_seg
-                or "\\" in raw_seg
-                or "/" in fname
-                or "\\" in fname
-                or ".." in fname
-                or "\x00" in fname
-                or os.path.basename(fname) != fname
-                or platform_paths.is_unc_or_device_path(fname)
-            ):
-                self._send_json(403, {"ok": False, "error": "invalid handoff filename"})
-                return
-            if not fname.lower().endswith(".3mf"):
-                self._send_json(400, {"ok": False, "error": "handoff file must end with .3mf"})
-                return
-            handoff_root = os.path.realpath(platform_paths.bambuild_handoff_dir())
-            target_fp = os.path.realpath(os.path.join(handoff_root, fname))
-            is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
-            if not _is_within_root(target_fp, handoff_root, case_insensitive=is_win) or target_fp == handoff_root:
-                self._send_json(403, {"ok": False, "error": "handoff file outside allowed directory"})
-                return
-            if not os.path.isfile(target_fp):
-                self._send_json(404, {"ok": False, "error": "handoff file not found"})
-                return
-            with open(target_fp, "rb") as fh:
-                blob = fh.read()
-            safe_fn = fname.replace('"', "").replace("\r", "").replace("\n", "")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(blob)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(blob)
+            desktop_routes.handle_get_desktop_handoff(self, p)
             return
         if p == "/api/state":
             self._send_json(200, hub.snapshot_state())
@@ -1528,7 +919,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             media_real = os.path.realpath(media_path)
             if not any(
-                _is_within_root(media_real, tr) and media_real != tr
+                http_security.is_within_root(media_real, tr) and media_real != tr
                 for tr in allowed_tooltip_roots
             ):
                 self._send_json(403, {"ok": False, "error": "help media outside tooltip directory"})
@@ -1797,278 +1188,46 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/desktop/network":
                 if not self._require_direct_loopback():
                     return
-                body = self._read_json()
-                raw_host = str((body or {}).get("bind_host") or "").strip()
-                if raw_host not in ("127.0.0.1", "0.0.0.0"):
-                    self._send_json(400, {"ok": False, "error": "bind_host must be '127.0.0.1' or '0.0.0.0'"})
-                    return
-                ack = (body or {}).get("lan_warning_acknowledged") is True
-                if raw_host == "0.0.0.0" and not ack:
-                    self._send_json(400, {"ok": False, "error": "lan_warning_acknowledged must be true to enable LAN access"})
-                    return
-                cur_cfg = platform_paths.load_desktop_settings()
-                raw_port = (body or {}).get("port")
-                if raw_port is None:
-                    port = int(getattr(hub, "bind_port", cur_cfg["port"]) or platform_paths.DEFAULT_WORKSPACE_PORT)
-                else:
-                    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
-                        self._send_json(400, {"ok": False, "error": "port must be an integer between 1024 and 65535"})
-                        return
-                    port = raw_port
-                    if not (1024 <= port <= 65535):
-                        self._send_json(400, {"ok": False, "error": "port must be between 1024 and 65535"})
-                        return
-                new_cfg = {
-                    "bind_host": raw_host,
-                    "port": port,
-                    "lan_warning_acknowledged": ack if raw_host == "0.0.0.0" else bool(cur_cfg.get("lan_warning_acknowledged", False)),
-                }
-                managed_tauri = getattr(hub, "managed_by", "external") == "tauri"
-                if managed_tauri:
-                    if not hub.orchestrator.begin_restart_gate():
-                        err_code = "print_job_active" if hub.orchestrator.has_active_job() else "server_restarting"
-                        self._send_json(409, {"ok": False, "error": err_code})
-                        return
-                    try:
-                        saved = platform_paths.save_desktop_settings(new_cfg)
-                    except Exception:
-                        hub.orchestrator.release_restart_gate()
-                        raise
-                    try:
-                        self._send_json(200, {
-                            "ok": True,
-                            "restarting": True,
-                            "managed_externally": False,
-                            "restart_required": False,
-                            "bind_host": saved["bind_host"],
-                            "port": saved["port"],
-                            "lan_warning_acknowledged": saved["lan_warning_acknowledged"],
-                        })
-                    finally:
-                        req_restart = getattr(hub, "request_restart", None)
-                        if callable(req_restart):
-                            req_restart(exit_code=75)
-                    return
-                # Externally managed (e.g. launchd): write settings WITHOUT holding restart gate
-                # so subsequent print admissions continue working until the service restarts.
-                saved = platform_paths.save_desktop_settings(new_cfg)
-                live_host = getattr(hub, "bind_host", "127.0.0.1")
-                self._send_json(200, {
-                    "ok": True,
-                    "restarting": False,
-                    "managed_externally": True,
-                    "restart_required": bool(saved["bind_host"] != live_host),
-                    "bind_host": saved["bind_host"],
-                    "port": saved["port"],
-                    "lan_warning_acknowledged": saved["lan_warning_acknowledged"],
-                })
+                desktop_routes.handle_post_desktop_network(self, hub)
                 return
             if p == "/api/cloud/login":
                 if not self._require_direct_loopback():
                     return
-                body = self._read_json()
-                email = str((body or {}).get("email") or "").strip()
-                password = str((body or {}).get("password") or "")
-                if not email or not password:
-                    self._send_json(400, {"ok": False, "error": "email and password are required"})
-                    return
-                res = bambu_cloud.start_login(email, password)
-                password = None
-                if not res.get("ok"):
-                    _clear_pending_cloud_login(hub)
-                    self._send_json(401, {"ok": False, "error": res.get("error") or "Bambu Cloud login failed"})
-                    return
-                if res.get("needs_verification"):
-                    vtype = res.get("verification_type") or "email_code"
-                    _set_pending_cloud_login(hub, email=email, verification_type=vtype, tfa_key=res.get("tfa_key"))
-                    self._send_json(200, {
-                        "ok": True,
-                        "signed_in": False,
-                        "needs_verification": True,
-                        "verification_type": vtype,
-                        "message": res.get("message") or "Verification code required.",
-                    })
-                    return
-                _clear_pending_cloud_login(hub)
-                hub.cloud_sync_enabled = True
-                synced_count = 0
-                try:
-                    sync_res = hub.sync_cloud_printers(force=True)
-                    synced_count = int((sync_res or {}).get("cloud_count") or 0)
-                except Exception:
-                    synced_count = 0
-                self._send_json(200, {
-                    "ok": True,
-                    "signed_in": True,
-                    "email": res.get("email") or email,
-                    "synced_count": synced_count,
-                    "printers": hub.printer_mgr.list_public(),
-                })
+                desktop_routes.handle_post_cloud_login(self, hub)
                 return
             if p == "/api/cloud/verify":
                 if not self._require_direct_loopback():
                     return
-                body = self._read_json()
-                code = str((body or {}).get("code") or "").strip()
-                if not code:
-                    self._send_json(400, {"ok": False, "error": "verification code is required"})
-                    return
-                pending = _get_pending_cloud_login(hub)
-                if pending is None:
-                    self._send_json(400, {"ok": False, "error": "No pending verification session — please sign in again"})
-                    return
-                email = str(pending.get("email") or (body or {}).get("email") or "").strip()
-                vtype = pending.get("verification_type") or "email_code"
-                tfa_key = pending.get("tfa_key")
-                res = bambu_cloud.complete_login_verification(
-                    email,
-                    code,
-                    tfa_key=tfa_key,
-                    verification_type=vtype,
-                )
-                code = None
-                if not res.get("ok"):
-                    self._send_json(401, {"ok": False, "error": res.get("error") or "Verification failed"})
-                    return
-                _clear_pending_cloud_login(hub)
-                hub.cloud_sync_enabled = True
-                synced_count = 0
-                try:
-                    sync_res = hub.sync_cloud_printers(force=True)
-                    synced_count = int((sync_res or {}).get("cloud_count") or 0)
-                except Exception:
-                    synced_count = 0
-                self._send_json(200, {
-                    "ok": True,
-                    "signed_in": True,
-                    "email": res.get("email") or email,
-                    "synced_count": synced_count,
-                    "printers": hub.printer_mgr.list_public(),
-                })
+                desktop_routes.handle_post_cloud_verify(self, hub)
                 return
             if p == "/api/cloud/logout":
                 if not self._require_direct_loopback():
                     return
-                self._read_json()
-                _clear_pending_cloud_login(hub)
-                bambu_cloud.logout()
-                if hasattr(hub, "printer_mgr") and hasattr(hub.printer_mgr, "close_cloud_hub"):
-                    hub.printer_mgr.close_cloud_hub()
-                self._send_json(200, {"ok": True, "signed_in": False})
+                desktop_routes.handle_post_cloud_logout(self, hub)
                 return
             if p == "/api/desktop/install-ffmpeg":
                 if not self._require_direct_loopback():
                     return
-                self._read_json()
-                method, argv = platform_paths.detect_ffmpeg_install_method()
-                if method not in ("brew", "winget") or not argv:
-                    self._send_json(400, {
-                        "ok": False,
-                        "error": "automatic_install_unavailable",
-                        "install_method": method,
-                        "manual_hint": platform_paths.ffmpeg_manual_install_hint(),
-                    })
-                    return
-                if not _FFMPEG_INSTALL_LOCK.acquire(blocking=False):
-                    self._send_json(409, {"ok": False, "error": "ffmpeg_install_in_progress"})
-                    return
-                try:
-                    proc = subprocess.run(
-                        list(argv),
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=300,
-                        **platform_paths.popen_hidden_kwargs(),
-                    )
-                    ff_path = platform_paths.find_ffmpeg()
-                    if ff_path and hasattr(hub, "video_mgr"):
-                        if hasattr(hub.video_mgr, "on_ffmpeg_installed"):
-                            hub.video_mgr.on_ffmpeg_installed(ff_path)
-                        else:
-                            hub.video_mgr.ffmpeg = ff_path
-                    ok = proc.returncode == 0 and bool(ff_path)
-                    out_tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
-                    payload = {
-                        "ok": ok,
-                        "install_method": method,
-                        "ffmpeg_installed": bool(ff_path),
-                        "ffmpeg_path": ff_path,
-                        "returncode": proc.returncode,
-                        "output": out_tail,
-                    }
-                    if not ok:
-                        if proc.returncode != 0:
-                            payload["error"] = (
-                                f"ffmpeg install failed (exit {proc.returncode}): {out_tail}"
-                                if out_tail
-                                else f"ffmpeg install failed (exit {proc.returncode})"
-                            )
-                        else:
-                            payload["error"] = (
-                                "ffmpeg install finished, but ffmpeg binary was not found on this system"
-                            )
-                    self._send_json(200 if ok else 500, payload)
-                finally:
-                    _FFMPEG_INSTALL_LOCK.release()
+                desktop_routes.handle_post_desktop_install_ffmpeg(
+                    self, hub, install_lock=_FFMPEG_INSTALL_LOCK
+                )
                 return
             if p == "/api/desktop/firewall":
                 if not self._require_direct_loopback():
                     return
-                self._read_json()
-                if not str(sys.platform).lower().startswith("win"):
-                    self._send_json(400, {
-                        "ok": False,
-                        "error": "Windows Defender Firewall helper is only available on Windows.",
-                    })
-                    return
-                if not _FIREWALL_LOCK.acquire(blocking=False):
-                    self._send_json(409, {"ok": False, "error": "firewall_update_in_progress"})
-                    return
-                try:
-                    ok, msg = _add_windows_firewall_rule(sys.executable)
-                    if ok:
-                        self._send_json(200, {
-                            "ok": True,
-                            "rule_name": WINDOWS_FIREWALL_RULE_NAME,
-                            "program": sys.executable,
-                            "message": msg or "Windows Defender Firewall rule added.",
-                        })
-                    else:
-                        self._send_json(500, {
-                            "ok": False,
-                            "error": msg or "Failed to add Windows Defender Firewall rule.",
-                        })
-                finally:
-                    _FIREWALL_LOCK.release()
+                desktop_routes.handle_post_desktop_firewall(
+                    self,
+                    hub,
+                    add_firewall_rule_fn=_add_windows_firewall_rule,
+                    firewall_lock=_FIREWALL_LOCK,
+                )
                 return
             if p == "/api/desktop/reveal-handoff":
                 if not self._require_direct_loopback():
                     return
-                body = self._read_json()
-                raw_fp = str((body or {}).get("path") or "").strip()
-                if not raw_fp:
-                    self._send_json(400, {"ok": False, "error": "path is required"})
-                    return
-                if platform_paths.is_unc_or_device_path(raw_fp):
-                    self._send_json(403, {"ok": False, "error": "UNC and device paths are denied"})
-                    return
-                handoff_root = os.path.realpath(platform_paths.bambuild_handoff_dir())
-                target_fp = os.path.realpath(os.path.abspath(os.path.expanduser(raw_fp)))
-                is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
-                if not _is_within_root(target_fp, handoff_root, case_insensitive=is_win) or not os.path.isfile(target_fp):
-                    self._send_json(403, {"ok": False, "error": "file must be inside ~/.bambuild/handoff"})
-                    return
-                opened = _reveal_file_in_os(target_fp)
-                if not opened:
-                    self._send_json(500, {
-                        "ok": False,
-                        "error": "Could not open file manager on this system",
-                        "path": target_fp,
-                    })
-                    return
-                self._send_json(200, {"ok": True, "path": target_fp})
+                desktop_routes.handle_post_desktop_reveal_handoff(
+                    self, hub, reveal_file_fn=_reveal_file_in_os
+                )
                 return
             if p == "/api/telemetry":
                 self._send_json(200, hub.record_telemetry(self._read_json()))

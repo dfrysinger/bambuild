@@ -42,6 +42,7 @@ from workspace import (
     auto_power,
     filaments,
     http_routes,
+    http_security,
     layout,
     nav_controller,
     plate_edit_service,
@@ -50,6 +51,7 @@ from workspace import (
     print_pipeline,
     printers,
     project_meta,
+    server_lifecycle,
     session_store,
     slice_service,
     slicer_catalog,
@@ -62,15 +64,16 @@ from bambu_core import platform_paths, slicer_engines
 from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
-RESTART_EXIT_CODE = 75
+RESTART_EXIT_CODE = server_lifecycle.RESTART_EXIT_CODE
 DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or platform_paths.DEFAULT_WORKSPACE_PORT)
 DEFAULT_SESSION_PATH = os.path.expanduser(
     os.environ.get("BAM_WORKSPACE_SESSION") or os.path.join(platform_paths.bambuild_state_dir(), "workspace_session.json")
 )
 
-
-class ServerLockError(RuntimeError):
-    """Raised when another BamBuild server instance already owns the state directory lock."""
+ServerLockError = server_lifecycle.ServerLockError
+_acquire_server_lock = server_lifecycle.acquire_server_lock
+_release_server_lock = server_lifecycle.release_server_lock
+_detach_stdin_for_eof_watch = server_lifecycle.detach_stdin_for_eof_watch
 
 # Backwards-compatible aliases to extracted modules
 FEAT_LIST = slice_stream.FEAT_LIST
@@ -84,8 +87,9 @@ _has_open_shell_config = slice_stream._has_open_shell_config
 _simplify_layer_segs = slice_stream._simplify_layer_segs
 _read_gcode_bed_type = threemf.read_gcode_bed_type
 _PayloadTooLargeError = http_routes._PayloadTooLargeError
-HostPathDeniedError = http_routes.HostPathDeniedError
-validate_host_path = http_routes.validate_host_path
+HostPathDeniedError = http_security.HostPathDeniedError
+validate_host_path = http_security.validate_host_path
+is_within_root = http_security.is_within_root
 
 
 class WorkspaceHub:
@@ -1613,6 +1617,16 @@ class WorkspaceHub:
 
     def fs_remove_favorite(self, raw_path):
         return session_store.fs_remove_favorite(self, raw_path)
+
+    @property
+    def exit_code(self):
+        return int(self._exit_code or 0)
+
+    def reset_exit_code(self):
+        self._exit_code = 0
+
+    def attach_http_server(self, srv):
+        self._http_server = srv
 
     def request_restart(self, exit_code=RESTART_EXIT_CODE, delay_s=0.12):
         """Schedule a clean HTTP server shutdown and exit with `exit_code` (75 for Tauri respawn)."""
@@ -4128,75 +4142,6 @@ class WorkspaceHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def _acquire_server_lock(state_dir=None):
-    """Acquire non-blocking exclusive advisory lock on `<state_dir>/server.lock`."""
-    sdir = os.path.abspath(os.path.expanduser(state_dir or platform_paths.bambuild_state_dir()))
-    os.makedirs(sdir, exist_ok=True)
-    lock_path = os.path.join(sdir, "server.lock")
-    fh = open(lock_path, "a+", encoding="utf-8")
-    try:
-        if os.name == "nt":
-            import msvcrt
-            fh.seek(0)
-            try:
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise ServerLockError("another BamBuild server already owns %s" % lock_path) from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ServerLockError("another BamBuild server already owns %s" % lock_path) from exc
-        fh.seek(0)
-        fh.truncate()
-        fh.write(str(os.getpid()))
-        fh.flush()
-        return fh
-    except Exception:
-        try:
-            fh.close()
-        except OSError:
-            pass
-        raise
-
-
-def _release_server_lock(fh):
-    if fh is None:
-        return
-    try:
-        if os.name == "nt":
-            import msvcrt
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        fh.close()
-    except OSError:
-        pass
-
-
-def _detach_stdin_for_eof_watch():
-    """Move fd 0 to a private non-inheritable fd and repoint fd 0 to os.devnull.
-
-    Prevents Windows child processes (`slicer`, `ffmpeg`) from deadlocking on an
-    inherited synchronous stdin pipe and avoids CPython BufferedReader aborts on
-    dedicated restart exit code 75.
-    """
-    priv_fd = os.dup(0)
-    os.set_inheritable(priv_fd, False)
-    devnull_fd = os.open(os.devnull, os.O_RDONLY)
-    try:
-        os.dup2(devnull_fd, 0)
-    finally:
-        os.close(devnull_fd)
-    return priv_fd
-
-
 def run_server(
     port=DEFAULT_PORT,
     initial_file=None,
@@ -4224,8 +4169,8 @@ def run_server(
     HUB.bind_host = host
     HUB.bind_port = int(srv.server_address[1])
     HUB.managed_by = "tauri" if os.environ.get("BAM_MANAGED_BY") == "tauri" else "external"
-    HUB._exit_code = 0
-    HUB._http_server = srv
+    HUB.reset_exit_code()
+    HUB.attach_http_server(srv)
 
     if initial_file:
         if persist_path:
@@ -4242,7 +4187,7 @@ def run_server(
             finally:
                 with HUB.lock:
                     HUB.state["restoring"] = False
-                    HUB._bump_state_rev_locked()
+                    HUB.bump_state_rev_locked()
                 HUB.broadcast("loaded", HUB.snapshot_state())
 
         threading.Thread(target=_bg_restore, daemon=True).start()
@@ -4252,66 +4197,11 @@ def run_server(
     HUB.video_mgr.start()
     HUB.auto_power.start()
 
-    if priv_stdin_fd is not None:
-        def _stdin_eof_watcher(fd):
-            try:
-                while True:
-                    chunk = os.read(fd, 1)
-                    if not chunk:
-                        break
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                try:
-                    srv.shutdown()
-                except Exception:
-                    pass
-
-        threading.Thread(target=_stdin_eof_watcher, args=(priv_stdin_fd,), name="stdin-eof-watcher", daemon=True).start()
-
+    server_lifecycle.start_stdin_eof_watcher(priv_stdin_fd, srv)
     # Graceful SIGTERM/SIGHUP/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly.
-    # Uses an async-signal-safe 1-byte pipe write + pre-started daemon watcher (no locks/Event/Thread in handler).
-    _sig_pipe = None
-    if threading.current_thread() is threading.main_thread():
-        _r_fd, _w_fd = os.pipe()
-        if hasattr(os, "set_blocking"):
-            os.set_blocking(_w_fd, False)
-        _sig_pipe = (_r_fd, _w_fd)
-        _sig_sent = [False]
-
-        def _shutdown_watcher():
-            try:
-                if os.read(_r_fd, 1) == b"1":
-                    srv.shutdown()
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(_r_fd)
-                except OSError:
-                    pass
-
-        threading.Thread(target=_shutdown_watcher, name="sig-shutdown-watcher", daemon=True).start()
-
-        def _handle_term(signum, _frame):
-            if not _sig_sent[0]:
-                _sig_sent[0] = True
-                try:
-                    os.write(_w_fd, b"1")
-                except OSError:
-                    pass
-
-        for _sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-            if _sig is None:
-                continue
-            try:
-                signal.signal(_sig, _handle_term)
-            except Exception:
-                pass
+    _sig_pipe = server_lifecycle.install_signal_shutdown_pipe(
+        srv, signals=(signal.SIGTERM, getattr(signal, "SIGHUP", None))
+    )
 
     print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, HUB.bind_port), "pid": os.getpid()}), flush=True)
     try:
@@ -4319,23 +4209,15 @@ def run_server(
     except KeyboardInterrupt:
         pass
     finally:
-        HUB._http_server = None
-        if _sig_pipe is not None:
-            try:
-                os.write(_sig_pipe[1], b"0")
-            except OSError:
-                pass
-            try:
-                os.close(_sig_pipe[1])
-            except OSError:
-                pass
+        HUB.attach_http_server(None)
+        server_lifecycle.cleanup_signal_shutdown_pipe(_sig_pipe)
         HUB.flush_all_sessions()
         HUB.auto_power.stop()
         HUB.video_mgr.stop()
         HUB.printer_mgr.close()
         srv.server_close()
         _release_server_lock(lock_fh)
-    return int(getattr(HUB, "_exit_code", 0) or 0)
+    return HUB.exit_code
 
 
 def main():

@@ -3581,6 +3581,555 @@ class ArchGuardsTest(unittest.TestCase):
             f"cloud/bambu_cloud.py:_finalize_login_token must not hardcode P1S preference (lines {p1s_lits})",
         )
 
+    # ==================== GUARD 35 (R7): DESKTOP & MUTATING ROUTE SECURITY AST GUARD ====================
+
+    def test_guard35_desktop_and_mutating_route_security_ast(self):
+        """Guard 35: AST-verify Handler.do_GET/do_POST/do_DELETE enforce _check_host(),
+        do_POST/do_DELETE enforce _check_origin(), and every mutating /api/desktop/*,
+        /api/cloud/*, /api/slicer/engines, and /api/printers route enforces _require_direct_loopback()."""
+
+        def _is_self_call(node, method_name):
+            return (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "self"
+                and node.func.attr == method_name
+            )
+
+        def _has_self_call(node, method_name):
+            return any(_is_self_call(sub, method_name) for sub in ast.walk(node))
+
+        def _extract_route_matches(test_node):
+            """Extract `(kind, literal)` route checks from an `if` condition testing path `p` or `u.path`."""
+            matches = []
+            for sub in ast.walk(test_node):
+                if isinstance(sub, ast.Compare) and len(sub.ops) == 1 and isinstance(sub.ops[0], ast.Eq):
+                    if len(sub.comparators) == 1 and isinstance(sub.comparators[0], ast.Constant):
+                        val = sub.comparators[0].value
+                        if isinstance(val, str) and val.startswith("/api/"):
+                            matches.append(("eq", val))
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "startswith"
+                    and len(sub.args) == 1
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                    and sub.args[0].value.startswith("/api/")
+                ):
+                    matches.append(("startswith", sub.args[0].value))
+            return matches
+
+        def _requires_loopback(method_name, kind, route_val):
+            if method_name not in ("do_POST", "do_DELETE"):
+                return False
+            if route_val.startswith("/api/desktop/"):
+                return True
+            if route_val.startswith("/api/cloud/"):
+                return True
+            if route_val in ("/api/slicer/engines", "/api/slicer/engines/"):
+                return True
+            if method_name == "do_POST" and kind == "eq" and route_val == "/api/printers":
+                return True
+            if method_name == "do_DELETE" and route_val in ("/api/printers", "/api/printers/"):
+                return True
+            return False
+
+        def _audit_handler(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            handler_cls = next(
+                (n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Handler"),
+                None,
+            )
+            if handler_cls is None:
+                return [f"{rel_label}: missing class Handler"], {}
+            methods = {
+                n.name: n for n in handler_cls.body if isinstance(n, ast.FunctionDef)
+            }
+            violations = []
+            checked_counts = {"desktop": 0, "cloud": 0, "slicer_engines": 0, "printers": 0}
+
+            for mname in ("do_GET", "do_POST", "do_DELETE"):
+                fn = methods.get(mname)
+                if fn is None:
+                    violations.append(f"{rel_label}: Handler missing {mname}")
+                    continue
+                if not _has_self_call(fn, "_check_host"):
+                    violations.append(f"{rel_label}:{fn.lineno}: Handler.{mname} must call self._check_host()")
+                if mname in ("do_POST", "do_DELETE") and not _has_self_call(fn, "_check_origin"):
+                    violations.append(f"{rel_label}:{fn.lineno}: Handler.{mname} must call self._check_origin()")
+
+                if mname in ("do_POST", "do_DELETE"):
+                    for node in ast.walk(fn):
+                        if not isinstance(node, ast.If):
+                            continue
+                        for kind, rval in _extract_route_matches(node.test):
+                            if not _requires_loopback(mname, kind, rval):
+                                continue
+                            if rval.startswith("/api/desktop/"):
+                                checked_counts["desktop"] += 1
+                            elif rval.startswith("/api/cloud/"):
+                                checked_counts["cloud"] += 1
+                            elif rval.startswith("/api/slicer/engines"):
+                                checked_counts["slicer_engines"] += 1
+                            elif rval.startswith("/api/printers"):
+                                checked_counts["printers"] += 1
+                            first_stmt = node.body[0] if node.body else None
+                            if first_stmt is None or not _has_self_call(first_stmt, "_require_direct_loopback"):
+                                violations.append(
+                                    f"{rel_label}:{node.lineno}: {mname} route {rval!r} must enforce "
+                                    f"self._require_direct_loopback() as its first statement"
+                                )
+            return violations, checked_counts
+
+        # Self-checks so Guard 35 can never silently go blind
+        bad_missing_loopback = (
+            "class Handler:\n"
+            "    def do_GET(self):\n"
+            "        if not self._check_host(): return\n"
+            "    def do_POST(self):\n"
+            "        if not self._check_host(): return\n"
+            "        if not self._check_origin(): return\n"
+            "        if p == '/api/desktop/network':\n"
+            "            do_it()\n"
+            "    def do_DELETE(self):\n"
+            "        if not self._check_host(): return\n"
+            "        if not self._check_origin(): return\n"
+        )
+        bad_missing_origin = (
+            "class Handler:\n"
+            "    def do_GET(self):\n"
+            "        if not self._check_host(): return\n"
+            "    def do_POST(self):\n"
+            "        if not self._check_host(): return\n"
+            "    def do_DELETE(self):\n"
+            "        if not self._check_host(): return\n"
+            "        if not self._check_origin(): return\n"
+        )
+        self.assertTrue(_audit_handler(bad_missing_loopback, "<self-test>")[0])
+        self.assertTrue(_audit_handler(bad_missing_origin, "<self-test>")[0])
+
+        routes_path = os.path.join(REPO_ROOT, "workspace", "http_routes.py")
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            violations, counts = _audit_handler(fh.read(), "workspace/http_routes.py")
+        self.assertEqual(
+            violations,
+            [],
+            "Desktop/mutating route security AST guard failed:\n" + "\n".join(violations),
+        )
+        for cat, cnt in counts.items():
+            self.assertGreater(cnt, 0, f"Guard 35 expected >= 1 checked route for category {cat!r}")
+
+    # ==================== GUARD 36: RUST<->PYTHON DESKTOP CONTRACT SSOT GUARD ====================
+
+    def test_guard36_rust_python_desktop_contract_ssot(self):
+        """Guard 36: Verify Rust desktop settings constants match Python SSOT (RESTART_EXIT_CODE=75,
+        DEFAULT_PORT=8012) and bin/run-tests invokes `cargo test --locked`."""
+        from bambu_core import platform_paths
+        from workspace import server as ws_server, server_lifecycle
+
+        def _parse_rust_const_int(src_text, const_name):
+            m = re.search(
+                rf"\bpub\s+const\s+{re.escape(const_name)}\s*:\s*[iu]\d+\s*=\s*(\d+)\s*;",
+                src_text,
+            )
+            return int(m.group(1)) if m else None
+
+        # Self-check so Guard 36 parser can never silently go blind
+        self.assertEqual(_parse_rust_const_int("pub const FOO: i32 = 42;", "FOO"), 42)
+        self.assertIsNone(_parse_rust_const_int("const FOO: i32 = 42;", "FOO"))
+
+        settings_rs = os.path.join(REPO_ROOT, "desktop", "src-tauri", "src", "settings.rs")
+        lib_rs = os.path.join(REPO_ROOT, "desktop", "src-tauri", "src", "lib.rs")
+        with open(settings_rs, "r", encoding="utf-8") as fh:
+            settings_src = fh.read()
+        with open(lib_rs, "r", encoding="utf-8") as fh:
+            lib_src = fh.read()
+
+        rust_restart = _parse_rust_const_int(settings_src, "RESTART_EXIT_CODE")
+        rust_port = _parse_rust_const_int(settings_src, "DEFAULT_PORT")
+
+        self.assertEqual(rust_restart, 75, "settings.rs RESTART_EXIT_CODE must be 75")
+        self.assertEqual(rust_restart, ws_server.RESTART_EXIT_CODE)
+        self.assertEqual(rust_restart, server_lifecycle.RESTART_EXIT_CODE)
+        self.assertEqual(rust_port, 8012, "settings.rs DEFAULT_PORT must be 8012")
+        self.assertEqual(rust_port, platform_paths.DEFAULT_WORKSPACE_PORT)
+        self.assertIn("pub mod settings;", lib_src)
+        self.assertIn("pub mod supervisor;", lib_src)
+        self.assertIn("pub mod tray;", lib_src)
+
+        run_tests_path = os.path.join(REPO_ROOT, "bin", "run-tests")
+        with open(run_tests_path, "r", encoding="utf-8") as fh:
+            rt_src = fh.read()
+        self.assertIn('"test", "--locked"', rt_src, "bin/run-tests must run `cargo test --locked`")
+
+    # ==================== GUARD 37: FRONTEND ES-MODULE ACYCLICITY & SHARED/ LEAF BOUNDARY ====================
+
+    def test_guard37_frontend_esm_acyclicity_and_shared_leaf_boundary(self):
+        """Guard 37: DFS-verify 0 import cycles across all non-vendor workspace/web/**/*.js
+        and assert no file in workspace/web/shared/*.js imports outside shared/."""
+        import posixpath
+
+        esm_import_re = re.compile(
+            r"""(?:^|[;\n])\s*(?:import|export)\s+(?:[^;'"\n]*?\s+from\s+)?['"](\.[^'"\n]+)['"]""",
+            re.M,
+        )
+
+        def _extract_relative_edges(rel_path, src_text):
+            cleaned = _strip_js_comments(src_text)
+            edges = []
+            for m in esm_import_re.finditer(cleaned):
+                spec = m.group(1).split("?", 1)[0].split("#", 1)[0]
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel_path), spec))
+                edges.append(resolved)
+            return edges
+
+        def _find_cycles_and_shared_escapes(graph):
+            white, gray, black = 0, 1, 2
+            color = {node: white for node in graph}
+            cycles = []
+            stack = []
+
+            def _dfs(u):
+                color[u] = gray
+                stack.append(u)
+                for v in graph.get(u, ()):
+                    if v not in color:
+                        continue
+                    if color[v] == gray:
+                        idx = stack.index(v)
+                        cycles.append(stack[idx:] + [v])
+                    elif color[v] == white:
+                        _dfs(v)
+                stack.pop()
+                color[u] = black
+
+            for node in sorted(graph):
+                if color[node] == white:
+                    _dfs(node)
+
+            shared_escapes = [
+                f"{src} -> {dst}"
+                for src, dsts in sorted(graph.items())
+                if src.startswith("shared/")
+                for dst in dsts
+                if not dst.startswith("shared/")
+            ]
+            return cycles, shared_escapes
+
+        # Self-checks so Guard 37 can never silently go blind
+        cyc_test, esc_test = _find_cycles_and_shared_escapes({
+            "a.js": ["b.js"],
+            "b.js": ["a.js"],
+            "shared/util.js": ["app.js"],
+            "app.js": [],
+        })
+        self.assertTrue(cyc_test, "Guard 37 must detect 2-node JS cycle")
+        self.assertEqual(esc_test, ["shared/util.js -> app.js"])
+
+        graph = {}
+        for root, dirs, files in os.walk(WEB_DIR):
+            dirs[:] = sorted(d for d in dirs if d != "vendor")
+            for fn in sorted(files):
+                if not fn.endswith(".js"):
+                    continue
+                fp = os.path.join(root, fn)
+                rel = os.path.relpath(fp, WEB_DIR).replace(os.sep, "/")
+                with open(fp, "r", encoding="utf-8") as fh:
+                    graph[rel] = _extract_relative_edges(rel, fh.read())
+
+        self.assertGreater(len(graph), 20, "Expected non-vendor JS modules under workspace/web/")
+        cycles, shared_escapes = _find_cycles_and_shared_escapes(graph)
+        self.assertEqual(
+            cycles,
+            [],
+            "Frontend ES-module import cycle(s) detected:\n"
+            + "\n".join(" -> ".join(c) for c in cycles),
+        )
+        self.assertEqual(
+            shared_escapes,
+            [],
+            "workspace/web/shared/*.js must remain a leaf boundary (no imports outside shared/):\n"
+            + "\n".join(shared_escapes),
+        )
+
+    # ==================== GUARD 38: CROSS-PLATFORM FRAMEWORK & PLATFORM_PATHS SSOT GUARD ====================
+
+    def test_guard38_cross_platform_frameworks_and_platform_paths_ssot(self):
+        """Guard 38: Scan bambu_core/, cloud/, gcode_inspect/, and workspace/ (including function bodies!)
+        for macOS-only frameworks and unguarded ~/Library/ strings."""
+        forbidden_macos = frozenset({
+            "Quartz",
+            "Vision",
+            "AppKit",
+            "objc",
+            "CoreGraphics",
+            "Foundation",
+            "ApplicationServices",
+        })
+
+        def _is_darwin_guard_test(test_node):
+            for sub in ast.walk(test_node):
+                if isinstance(sub, ast.Constant) and sub.value == "darwin":
+                    return True
+            return False
+
+        def _docstring_expr_ids(tree):
+            ids = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if (
+                        node.body
+                        and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)
+                    ):
+                        ids.add(id(node.body[0].value))
+            return ids
+
+        def _scan_python_src(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            doc_ids = _docstring_expr_ids(tree)
+            framework_hits = []
+            library_hits = []
+
+            def _visit(node, in_darwin_guard=False):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = (alias.name or "").split(".", 1)[0]
+                        if top in forbidden_macos:
+                            framework_hits.append(f"{rel_label}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    top = (node.module or "").split(".", 1)[0]
+                    if top in forbidden_macos:
+                        framework_hits.append(f"{rel_label}:{node.lineno}: from {node.module} import ...")
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and id(node) not in doc_ids
+                    and "~/Library/" in node.value
+                    and not in_darwin_guard
+                ):
+                    library_hits.append(f"{rel_label}:{node.lineno}: unguarded ~/Library/ literal")
+
+                if isinstance(node, ast.If):
+                    _visit(node.test, in_darwin_guard)
+                    body_guarded = in_darwin_guard or _is_darwin_guard_test(node.test)
+                    for child in node.body:
+                        _visit(child, body_guarded)
+                    for child in node.orelse:
+                        _visit(child, in_darwin_guard)
+                    return
+                if isinstance(node, ast.IfExp):
+                    _visit(node.test, in_darwin_guard)
+                    _visit(node.body, in_darwin_guard or _is_darwin_guard_test(node.test))
+                    _visit(node.orelse, in_darwin_guard)
+                    return
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, in_darwin_guard)
+
+            _visit(tree, False)
+            return framework_hits, library_hits
+
+        # Self-checks so Guard 38 can never silently go blind
+        fw_bad, lib_bad = _scan_python_src(
+            "def f():\n    import Quartz\n    return '~/Library/Application Support/foo'\n",
+            "<self-test>",
+        )
+        self.assertEqual(len(fw_bad), 1)
+        self.assertEqual(len(lib_bad), 1)
+        fw_ok, lib_ok = _scan_python_src(
+            "def f():\n    '''Docstring mentioning ~/Library/foo'''\n"
+            "    if sys.platform == 'darwin':\n        return '~/Library/Application Support/foo'\n",
+            "<self-test>",
+        )
+        self.assertEqual(fw_ok, [])
+        self.assertEqual(lib_ok, [])
+
+        all_fw = []
+        all_lib = []
+        for pkg in ("bambu_core", "cloud", "gcode_inspect", "workspace"):
+            pkg_dir = os.path.join(REPO_ROOT, pkg)
+            for root, dirs, files in os.walk(pkg_dir):
+                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "web"))
+                for fn in sorted(files):
+                    if not fn.endswith(".py"):
+                        continue
+                    fp = os.path.join(root, fn)
+                    rel = os.path.relpath(fp, REPO_ROOT).replace(os.sep, "/")
+                    with open(fp, "r", encoding="utf-8") as fh:
+                        fw_h, lib_h = _scan_python_src(fh.read(), rel)
+                    all_fw.extend(fw_h)
+                    all_lib.extend(lib_h)
+
+        self.assertEqual(
+            all_fw,
+            [],
+            "macOS-only frameworks must never be imported in cross-platform packages:\n" + "\n".join(all_fw),
+        )
+        self.assertEqual(
+            all_lib,
+            [],
+            "Unguarded ~/Library/ path literals found (use bambu_core.platform_paths or darwin guard):\n"
+            + "\n".join(all_lib),
+        )
+
+    # ==================== GUARD 39: STAGED PYTHON RUNTIME & PACKAGING COMPLETENESS GUARD ====================
+
+    def test_guard39_staged_python_runtime_and_packaging_completeness(self):
+        """Guard 39: Assert scripts/stage_python_runtime.py never uses symlinks=True when copying
+        managed Python, includes gui/server.py / full gui/ on darwin, and calls verify_staged_runtime()."""
+
+        def _audit_stage_script(src_text, rel_label):
+            tree = ast.parse(src_text, filename=rel_label)
+            violations = []
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if (
+                            kw.arg == "symlinks"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                        ):
+                            violations.append(
+                                f"{rel_label}:{node.lineno}: symlinks=True is forbidden when staging Python"
+                            )
+
+            funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+            stage_app = funcs.get("stage_app_code")
+            if stage_app is None:
+                violations.append(f"{rel_label}: missing stage_app_code()")
+            else:
+                has_darwin_gui_tree = False
+                for node in ast.walk(stage_app):
+                    if isinstance(node, ast.If) and any(
+                        isinstance(sub, ast.Constant) and sub.value == "darwin"
+                        for sub in ast.walk(node.test)
+                    ):
+                        if any(
+                            isinstance(sub, ast.Attribute) and sub.attr == "copytree"
+                            for sub in ast.walk(ast.Module(body=node.body, type_ignores=[]))
+                        ):
+                            has_darwin_gui_tree = True
+                if not has_darwin_gui_tree:
+                    violations.append(f"{rel_label}: stage_app_code() must copy full gui/ tree on darwin")
+
+            has_gui_server_rel = any(
+                isinstance(n, ast.Constant) and n.value == "app/gui/server.py"
+                for n in ast.walk(tree)
+            )
+            if not has_gui_server_rel:
+                violations.append(f"{rel_label}: must reference 'app/gui/server.py' for darwin bsgui_relpath")
+
+            calls_verify = False
+            for fname in ("stage_all", "main"):
+                fn = funcs.get(fname)
+                if fn is None:
+                    continue
+                for sub in ast.walk(fn):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "verify_staged_runtime":
+                        calls_verify = True
+            if not calls_verify:
+                violations.append(f"{rel_label}: stage_all()/main() must call verify_staged_runtime()")
+            return violations
+
+        # Self-checks so Guard 39 can never silently go blind
+        bad_stage = (
+            "def stage_standalone_python(a, b):\n"
+            "    shutil.copytree(a, b, symlinks=True)\n"
+            "def stage_app_code(d):\n"
+            "    pass\n"
+            "def stage_all():\n"
+            "    pass\n"
+        )
+        bad_hits = _audit_stage_script(bad_stage, "<self-test>")
+        self.assertGreaterEqual(len(bad_hits), 3)
+
+        stage_path = os.path.join(REPO_ROOT, "scripts", "stage_python_runtime.py")
+        with open(stage_path, "r", encoding="utf-8") as fh:
+            hits = _audit_stage_script(fh.read(), "scripts/stage_python_runtime.py")
+        self.assertEqual(
+            hits,
+            [],
+            "Staged Python runtime & packaging completeness guard failed:\n" + "\n".join(hits),
+        )
+
+    # ==================== GUARD 40: OS PACKAGING & PRIVACY MANIFEST GUARD ====================
+
+    def test_guard40_os_packaging_and_privacy_manifest(self):
+        """Guard 40: Verify macOS Info.plist privacy keys, Windows NSIS preinstall/preuninstall hooks
+        with qualified executable paths only, and release.yml heredoc $GITHUB_ENV + contents: read."""
+        import plistlib
+
+        # 40a. macOS Info.plist privacy usage descriptions
+        plist_path = os.path.join(REPO_ROOT, "desktop", "src-tauri", "Info.plist")
+        with open(plist_path, "rb") as fh:
+            plist_data = plistlib.load(fh)
+        for key in ("NSLocalNetworkUsageDescription", "NSAppleEventsUsageDescription"):
+            val = plist_data.get(key)
+            self.assertIsInstance(val, str, f"Info.plist missing string key {key}")
+            self.assertTrue(val.strip(), f"Info.plist key {key} must be non-empty")
+
+        # 40b. Windows NSIS hooks.nsh macros & qualified executable invocations
+        def _audit_nsis_hooks(src_text):
+            violations = []
+            for macro in ("NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"):
+                if not re.search(rf"(?m)^\s*!macro\s+{macro}\b", src_text):
+                    violations.append(f"hooks.nsh missing !macro {macro}")
+            exec_line_re = re.compile(r"^\s*(?:nsExec::Exec\w*|Exec(?:Wait|Shell|ShellWait)?)\b", re.I)
+            for lineno, line in enumerate(src_text.splitlines(), 1):
+                code = line.split(";", 1)[0]
+                if not exec_line_re.search(code):
+                    continue
+                if re.search(r"(?i)(?<![\\$])\bcmd\.exe\b", code):
+                    violations.append(f"hooks.nsh:{lineno}: unqualified cmd.exe invocation")
+                if re.search(r"(?i)(?<![\\$])\bwinget(?:\.exe)?\b", code):
+                    violations.append(f"hooks.nsh:{lineno}: unqualified winget invocation")
+            return violations
+
+        # Self-checks for NSIS audit
+        self.assertTrue(_audit_nsis_hooks("!macro NSIS_HOOK_PREINSTALL\n  nsExec::ExecToStack 'cmd.exe /C dir'\n!macroend\n"))
+        self.assertTrue(_audit_nsis_hooks(
+            "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
+            "  nsExec::ExecToLog 'winget install Gyan.FFmpeg'\n"
+        ))
+
+        hooks_path = os.path.join(REPO_ROOT, "desktop", "src-tauri", "nsis", "hooks.nsh")
+        with open(hooks_path, "r", encoding="utf-8") as fh:
+            nsis_hits = _audit_nsis_hooks(fh.read())
+        self.assertEqual(nsis_hits, [], "NSIS hooks guard failed:\n" + "\n".join(nsis_hits))
+
+        # 40c. .github/workflows/release.yml top-level contents: read and heredoc $GITHUB_ENV writes
+        def _audit_release_workflow(src_text):
+            violations = []
+            # Top-level permissions block before `jobs:`
+            top_section = src_text.split("\njobs:", 1)[0]
+            if not re.search(r"(?m)^permissions:\s*\n(?:\s+#.*\n)*\s+contents:\s*read\b", top_section):
+                violations.append("release.yml must declare top-level `permissions:\\n  contents: read`")
+
+            lines = src_text.splitlines()
+            gh_env_lines = [i for i, ln in enumerate(lines) if "GITHUB_ENV" in ln]
+            if not gh_env_lines:
+                violations.append("release.yml expected $GITHUB_ENV secret propagation block")
+            for idx in gh_env_lines:
+                window = "\n".join(lines[max(0, idx - 6): idx + 1])
+                if "<<" not in window:
+                    violations.append(
+                        f"release.yml:{idx + 1}: write to $GITHUB_ENV must use heredoc syntax (`<<`)"
+                    )
+            return violations
+
+        # Self-checks for release workflow audit
+        self.assertTrue(_audit_release_workflow(
+            "permissions:\n  contents: write\njobs:\n  b:\n    run: echo FOO=$BAR >> \"$GITHUB_ENV\"\n"
+        ))
+
+        rel_wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "release.yml")
+        with open(rel_wf_path, "r", encoding="utf-8") as fh:
+            wf_hits = _audit_release_workflow(fh.read())
+        self.assertEqual(wf_hits, [], "release.yml security guard failed:\n" + "\n".join(wf_hits))
 
 if __name__ == "__main__":
     unittest.main()
