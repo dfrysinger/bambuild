@@ -1626,7 +1626,7 @@ class TestOcrUiRobustness(unittest.TestCase):
 
     def test_multi_printer_device_tab_switches_before_offline_check_and_scopes_cloud(self):
         """Regression: when Studio is left on offline P1S and user targets online P3C,
-        show_device_tab() must switch to P3C BEFORE checking printer_offline(), and cloud.matches_printer()
+        show_device_tab() must switch to P3C BEFORE checking printer_offline(), and cloud.read_for_printer()
         must scope legacy P1S cloud-status.json away from P3C."""
         # 1. Sidebar icon/chevron noise stripping + row matching
         self.assertEqual(device._strip_sidebar_printer_prefix("І > P3C"), "P3C")
@@ -1689,8 +1689,9 @@ class TestOcrUiRobustness(unittest.TestCase):
             d.show_device_tab(need_printer=True, printer_name="P3C", printer_model="P3C")
             self.assertEqual(d.selected_printer_name(), "P3C")
 
-        # 3. cloud.matches_printer() scopes single-printer cloud-status.json by serial -> printers.json
+        # 3. cloud.read_for_printer() scopes cloud-status.json by serial -> printers.json (matches_printer deleted)
         from gui import cloud as gui_cloud
+        self.assertFalse(hasattr(gui_cloud, "matches_printer"))
         with tempfile.TemporaryDirectory() as td:
             printers_cfg = os.path.join(td, "printers.json")
             with open(printers_cfg, "w", encoding="utf-8") as fh:
@@ -1704,9 +1705,9 @@ class TestOcrUiRobustness(unittest.TestCase):
             with mock.patch.object(gui_cloud, "_printers_config_path", return_value=printers_cfg), \
                  mock.patch.object(gui_cloud.status_store, "read_status_json", return_value=fake_raw), \
                  mock.patch.object(gui_cloud.status_store, "read_raw_status", return_value=fake_raw):
-                self.assertTrue(gui_cloud.matches_printer(None, None))
-                self.assertTrue(gui_cloud.matches_printer("P1S", "P1S"))
-                self.assertFalse(gui_cloud.matches_printer("P3C", "P3C"))
+                self.assertIsNotNone(gui_cloud.read_for_printer(None, None, now=9999999999.0))
+                self.assertIsNotNone(gui_cloud.read_for_printer("P1S", "P1S", now=9999999999.0))
+                self.assertIsNone(gui_cloud.read_for_printer("P3C", "P3C", now=9999999999.0))
 
     def test_vortek_popup_slot_grid_7slot_p3c_and_9slot_h3c(self):
         """M7 killer: _find_vortek_popup_slot maps even slots to top row L->R and odd slots to bottom row L->R."""

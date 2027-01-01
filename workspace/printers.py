@@ -77,7 +77,7 @@ from cloud import camera as cloud_camera
 from cloud import lan_printer as cloud_lan
 from cloud import status_store as cloud_status_store
 
-_DEFAULT_CONFIG_PATH = os.path.join(platform_paths.bambuild_state_dir(), "printers.json")
+_DEFAULT_CONFIG_PATH = platform_paths.printers_config_path()
 DEFAULT_CONFIG_PATH = _DEFAULT_CONFIG_PATH
 _DEFAULT_AMS_CACHE_PATH = os.path.join(platform_paths.bambuild_state_dir(), "ams_cache.json")
 DEFAULT_AMS_CACHE_PATH = _DEFAULT_AMS_CACHE_PATH
@@ -86,7 +86,7 @@ DEFAULT_AMS_CACHE_PATH = _DEFAULT_AMS_CACHE_PATH
 def _default_config_path():
     if DEFAULT_CONFIG_PATH != _DEFAULT_CONFIG_PATH:
         return os.path.expanduser(DEFAULT_CONFIG_PATH)
-    return os.path.join(platform_paths.bambuild_state_dir(), "printers.json")
+    return platform_paths.printers_config_path()
 
 
 def _default_ams_cache_path():
@@ -1722,17 +1722,19 @@ class PrinterManager:
         ams_units_raw = (live or {}).get("ams") or []
         if printer.get("gateway_url") and ams_units_raw and any(u.get("info") is None for u in ams_units_raw if isinstance(u, dict)):
             try:
-                raw_cloud = cloud_status_store.read_raw_status()
-                cloud_dev = str((raw_cloud or {}).get("device_id") or "").strip()
                 pr_serial = str(printer.get("serial") or "").strip()
-                with self._config_lock:
-                    n_printers = len(self.printers)
-                # Only enrich from local cloud-status.json when device_id matches serial,
-                # or (when serial is omitted) on a single-printer / explicit primary config.
-                same_dev = (
-                    bool(cloud_dev and pr_serial and cloud_dev == pr_serial)
-                    or (not pr_serial and (n_printers == 1 or bool(printer.get("primary") or printer.get("is_primary"))))
-                )
+                if pr_serial:
+                    raw_cloud = cloud_status_store.read_raw_status_for_device(pr_serial)
+                    same_dev = raw_cloud is not None
+                else:
+                    raw_cloud = cloud_status_store.read_raw_status()
+                    with self._config_lock:
+                        n_printers = len(self.printers)
+                    # When serial is omitted, only enrich on a single-printer / explicit primary config.
+                    same_dev = (
+                        raw_cloud is not None
+                        and (n_printers == 1 or bool(printer.get("primary") or printer.get("is_primary")))
+                    )
                 raw_ams = ((((raw_cloud or {}).get("print") or {}).get("ams") or {}).get("ams") or []) if same_dev else []
                 info_by_id = {}
                 for ru in raw_ams:

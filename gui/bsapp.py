@@ -856,8 +856,9 @@ def _bundle_path_for_pid(pid):
 def activate(pid, timeout=4.0):
     """Bring the app forward. NSRunningApplication.activate is refused unless the caller is frontmost
     (cooperative activation, macOS 14+), so fall back to Accessibility: AXFrontmost + AXRaise, and finally
-    LaunchServices `open -a <bundle>` (needed for cold-started Electron apps in no-runloop daemons)."""
-    ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    LaunchServices `open -a <bundle>` (needed for cold-started Electron apps in no-runloop daemons).
+    Under Bambu Studio isolation (`BSGUI_PID` / `BSGUI_DATADIR`), never falls back to `/usr/bin/open -a`."""
+    ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid) if NSRunningApplication is not None else None
     if ra is not None:       # None while the app is quitting or when NSRunLoop hasn't refreshed
         ra.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
     end = time.time() + (timeout / 2 if ra is not None else 0)
@@ -865,20 +866,22 @@ def activate(pid, timeout=4.0):
         if is_front(pid):
             return True
         time.sleep(0.025)
-    app = AXUIElementCreateApplication(pid)
-    AXUIElementSetAttributeValue(app, "AXFrontmost", True)
-    err, wins = AXUIElementCopyAttributeValue(app, "AXWindows", None)
-    for w in wins or []:
-        AXUIElementPerformAction(w, "AXRaise")
-    end = time.time() + timeout / 2
-    while time.time() < end:
-        if is_front(pid):
-            return True
-        time.sleep(0.025)
+    if AXUIElementCreateApplication is not None:
+        app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, "AXFrontmost", True)
+        err, wins = AXUIElementCopyAttributeValue(app, "AXWindows", None)
+        for w in wins or []:
+            AXUIElementPerformAction(w, "AXRaise")
+        end = time.time() + timeout / 2
+        while time.time() < end:
+            if is_front(pid):
+                return True
+            time.sleep(0.025)
     bundle_path = _bundle_path_for_pid(pid)
     if not bundle_path and ra is not None and ra.bundleURL() is not None:
         bundle_path = str(ra.bundleURL().path() or "")
-    if bundle_path:
+    pinned_pid, datadir = _studio_isolation_pins(bundle_path)
+    if bundle_path and pinned_pid is None and datadir is None:
         try:
             subprocess.run(["/usr/bin/open", "-a", bundle_path], check=False, timeout=5)
             end2 = time.time() + 2.0

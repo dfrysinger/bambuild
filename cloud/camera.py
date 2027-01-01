@@ -87,9 +87,10 @@ CONF = os.path.join(
     _platform_paths.bambuild_config_dir() if _platform_paths is not None else _fallback_config_dir(),
     "printer",
 )
-_DEFAULT_PRINTERS_CONFIG = os.path.join(
-    _platform_paths.bambuild_state_dir() if _platform_paths is not None else _fallback_state_dir(),
-    "printers.json",
+_DEFAULT_PRINTERS_CONFIG = (
+    _platform_paths.printers_config_path()
+    if _platform_paths is not None
+    else os.path.join(_fallback_state_dir(), "printers.json")
 )
 DEFAULT_PRINTERS_CONFIG = _DEFAULT_PRINTERS_CONFIG
 _DEFAULT_TOKEN_FILE = status_store.token_file()
@@ -109,7 +110,13 @@ def _printers_config_path(config_path=None):
     if DEFAULT_PRINTERS_CONFIG != _DEFAULT_PRINTERS_CONFIG:
         return os.path.expanduser(DEFAULT_PRINTERS_CONFIG)
     if _platform_paths is not None:
-        return os.path.join(_platform_paths.bambuild_state_dir(), "printers.json")
+        return _platform_paths.printers_config_path()
+    env_state = str(os.environ.get("BAM_STATE_DIR") or "").strip()
+    if env_state:
+        return os.path.join(os.path.abspath(os.path.expanduser(env_state)), "printers.json")
+    env_home = str(os.environ.get("BAMBUILD_HOME") or "").strip()
+    if env_home:
+        return os.path.join(os.path.abspath(os.path.expanduser(env_home)), "printers.json")
     return os.path.join(_fallback_state_dir(), "printers.json")
 
 

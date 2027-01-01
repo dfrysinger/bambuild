@@ -35,10 +35,8 @@ def _status_path():
 
 
 def _printers_config_path():
-    env_home = os.environ.get("BAMBUILD_HOME")
-    if env_home:
-        return os.path.join(os.path.abspath(os.path.expanduser(env_home)), "printers.json")
-    return os.path.expanduser("~/.bambuild/printers.json")
+    from bambu_core import platform_paths
+    return platform_paths.printers_config_path()
 
 
 def _load_printer_entries():
@@ -72,33 +70,6 @@ def _resolve_device_serial(printer_name=None, printer_model=None, serial=None):
     if not entries:
         return None
 
-    req_n = str(printer_name or "").strip().lower()
-    if req_n:
-        exact = [
-            p for p in entries
-            if str(p.get("serial") or "").strip()
-            and req_n in (
-                str(p.get("name") or "").strip().lower(),
-                str(p.get("id") or "").strip().lower(),
-            )
-        ]
-        if len(exact) == 1:
-            cand = exact[0]
-            # Fail closed if caller supplied a conflicting recognized model alongside the exact name
-            if printer_model:
-                try:
-                    from bambu_core import printer_specs as _ps_chk
-                    req_m_chk = _ps_chk.canonical_bambu_model(printer_model)
-                    cfg_m_chk = _ps_chk.canonical_bambu_model(cand.get("model"))
-                    if req_m_chk and cfg_m_chk and req_m_chk != cfg_m_chk:
-                        return None
-                except Exception:
-                    pass
-            return str(cand.get("serial")).strip()
-        if len(exact) > 1:
-            return None
-
-    # Canonical model fallback — allowed ONLY when exactly one configured printer has that model
     try:
         from bambu_core import printer_specs as _ps
     except Exception:
@@ -106,31 +77,57 @@ def _resolve_device_serial(printer_name=None, printer_model=None, serial=None):
     if _ps is None:
         return None
 
-    req_m = _ps.normalize_printer_model(printer_model) if printer_model else None
+    req_n = _ps.norm_printer_label(printer_name) if printer_name else ""
+    req_raw = str(printer_name or "").strip().lower()
+    if req_n or req_raw:
+        exact = []
+        for p in entries:
+            name_raw = str(p.get("name") or "").strip().lower()
+            id_raw = str(p.get("id") or "").strip().lower()
+            name_norm = _ps.norm_printer_label(p.get("name"))
+            id_norm = _ps.norm_printer_label(p.get("id"))
+            if req_n:
+                matched = req_n in (name_norm, id_norm) or (req_raw and req_raw in (name_raw, id_raw))
+            else:
+                matched = bool(req_raw) and req_raw in (name_raw, id_raw)
+            if matched:
+                exact.append(p)
+        if len(exact) == 1:
+            cand = exact[0]
+            # Fail closed if caller supplied a conflicting recognized model alongside the exact name
+            if printer_model:
+                req_m_chk = _ps.canonical_bambu_model(printer_model)
+                cfg_m_chk = _ps.canonical_bambu_model(cand.get("model"))
+                if req_m_chk and cfg_m_chk and req_m_chk != cfg_m_chk:
+                    return None
+            return str(cand.get("serial") or "").strip() or None
+        if len(exact) > 1:
+            return None
+
+    # Canonical model fallback — allowed ONLY when exactly one configured printer has that model
+    req_m = _ps.canonical_bambu_model(printer_model) if printer_model else None
     if not req_m and printer_name:
         # Only infer model from canonical model-like name (e.g. "Bambu Lab P3C" or "P3C")
-        req_m = _ps.normalize_printer_model(printer_name)
+        req_m = _ps.canonical_bambu_model(printer_name)
     if not req_m:
         return None
 
+    # Check uniqueness across ALL configured printers BEFORE inspecting serial presence!
     model_matches = [
         p for p in entries
-        if str(p.get("serial") or "").strip()
-        and _ps.normalize_printer_model(p.get("model")) == req_m
+        if _ps.canonical_bambu_model(p.get("model")) == req_m
     ]
     if len(model_matches) != 1:
         return None
     # If the caller supplied a distinct custom name (not matching the unique entry's name/model),
-    # verify printer_names_match so an unrelated custom name doesn't match a different printer.
+    # verify strict custom match so an unrelated custom name never matches a different printer.
     cand = model_matches[0]
     if printer_name:
-        # If caller supplied a distinct custom name (not a canonical model label like "H2D"),
-        # require it to match the unique entry so an unrelated custom name never cross-matches.
         if _ps.canonical_bambu_model(printer_name) is None and not _ps.printer_names_match(
-            printer_name, cand.get("name"), expected_model=req_m
+            printer_name, cand.get("name"), expected_model=req_m, strict_custom=True
         ):
             return None
-    return str(cand.get("serial")).strip()
+    return str(cand.get("serial") or "").strip() or None
 
 
 def resolve_unique_printer_name_for_model(printer_model):
@@ -176,20 +173,6 @@ def is_printer_explicitly_offline(printer_name=None, printer_model=None, serial=
         return False
     t = now if now is not None else time.time()
     return status_store.is_device_explicitly_offline(dev_id, path=_status_path(), max_age_s=FRESH_S, now=t)
-
-
-def matches_printer(printer_name=None, printer_model=None, serial=None):
-    """True if cloud-status.json holds a fresh report matching `(printer_name, printer_model, serial)`.
-
-    Returns True when no printer identity is given (legacy single-printer callers).
-    Never logs or exposes device serials/dev_ids.
-    """
-    if not printer_name and not printer_model and not serial:
-        return True
-    dev_id = _resolve_device_serial(printer_name=printer_name, printer_model=printer_model, serial=serial)
-    if not dev_id:
-        return False
-    return status_store.read_raw_status_for_device(dev_id, path=_status_path(), max_age_s=FRESH_S) is not None
 
 
 def _normalize_report(c, now=None):

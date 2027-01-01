@@ -128,7 +128,7 @@ def _unique_tmp(path):
 
 def save_token(d):
     path = _token_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = _unique_tmp(path)
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -688,14 +688,14 @@ def consume_pushall_trigger(now, last_push, trigger_file=None, min_gap=PUSHALL_M
         return False
     try:
         os.unlink(path)
+        return True
     except OSError:
-        pass
-    return True
+        return False
 
 
 def write_status(state):
     path = _status_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = _unique_tmp(path)
     try:
         with open(tmp, "w") as f:
@@ -710,25 +710,58 @@ def write_status(state):
         raise
 
 
-def _watch_bound_serials(tok_doc):
-    """Resolve all bound cloud serials to monitor (primary first, deduplicated, zero model favoritism)."""
+_DEFAULT_BIND_REFRESH_S = 120.0
+
+
+def _bind_refresh_interval_s():
+    raw = str(os.environ.get("BAMBU_CLOUD_BIND_REFRESH_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _DEFAULT_BIND_REFRESH_S
+
+
+def _watch_bound_devices(tok_doc):
+    """Resolve bound cloud serials and their `/user/bind` online status map.
+
+    Returns `(primary, serials, online_by_serial, fetched_ok)`.
+    """
     primary = str((tok_doc or {}).get("dev_id") or "").strip()
     serials = [primary] if primary else []
+    online_by_serial = {}
+    fetched_ok = False
     try:
         _uid, devs = fetch_bound_devices()
+        fetched_ok = True
         for d in devs or []:
-            did = str((d or {}).get("dev_id") or "").strip()
-            if did and did not in serials:
+            if not isinstance(d, dict):
+                continue
+            did = str(d.get("dev_id") or "").strip()
+            if not did:
+                continue
+            if did not in serials:
                 serials.append(did)
+            if "online" in d and d.get("online") is not None:
+                online_by_serial[did] = bool(d.get("online"))
     except Exception:
         pass
+    return primary, serials, online_by_serial, fetched_ok
+
+
+def _watch_bound_serials(tok_doc):
+    """Resolve all bound cloud serials to monitor (primary first, deduplicated, zero model favoritism)."""
+    primary, serials, _online_map, _ok = _watch_bound_devices(tok_doc)
     return primary, serials
 
 
 def _extract_topic_serial(topic):
     parts = str(topic or "").split("/")
-    if len(parts) >= 3 and parts[0] == "device" and parts[1]:
-        return parts[1]
+    if len(parts) >= 3 and parts[0] == "device" and parts[1].strip() and parts[2] == "report":
+        return parts[1].strip()
     return ""
 
 
@@ -736,12 +769,14 @@ def watch(stop_event=None, max_runtime_s=None):
     """Single-writer multi-device Bambu Cloud MQTT watcher.
 
     Subscribes to every bound cloud serial on one MQTT socket, sends initial/periodic/trigger-driven
-    `pushall` requests to every subscribed serial, and persists per-serial snapshots under
-    `state["devices"][dev_id]` while keeping the legacy top-level projection strictly pinned to the
-    token's primary `dev_id` (never rotating top-level fields on secondary device traffic).
+    `pushall` requests to every subscribed serial, refreshes `/user/bind` periodically to detect
+    newly bound or offline printers, and persists per-serial snapshots under `state["devices"][dev_id]`
+    while keeping the legacy top-level projection strictly pinned to the token's primary `dev_id`
+    (never rotating top-level fields on secondary device traffic).
     """
     backoff = 5
     started_at = time.monotonic()
+    bind_refresh_s = _bind_refresh_interval_s()
     while True:
         if stop_event is not None and stop_event.is_set():
             return
@@ -756,20 +791,21 @@ def watch(stop_event=None, max_runtime_s=None):
                 return
             time.sleep(300)
             continue
-        primary_dev, serials = _watch_bound_serials(t)
+        primary_dev, serials, online_by_serial, _ = _watch_bound_devices(t)
         dev = primary_dev or (serials[0] if serials else None)
+        now_init = time.time()
         state = {
             "connected": False,
             "device_id": dev,
-            "print": {},
-            "at": time.time(),
+            "print": {"dev_id": dev, "gcode_state": "OFFLINE"} if (dev and online_by_serial.get(dev) is False) else {},
+            "at": now_init,
             "token_expires_at": t.get("expires_at"),
             "devices": {
                 sid: {
                     "connected": False,
                     "device_id": sid,
-                    "print": {},
-                    "at": time.time(),
+                    "print": {"dev_id": sid, "gcode_state": "OFFLINE"} if online_by_serial.get(sid) is False else {},
+                    "at": now_init,
                     "token_expires_at": t.get("expires_at"),
                 }
                 for sid in serials
@@ -801,17 +837,37 @@ def watch(stop_event=None, max_runtime_s=None):
                 continue
             pushall = json.dumps({"pushing": {"sequence_id": "0", "command": "pushall", "version": 1,
                                               "push_target": 1}}).encode()
-            for idx, sid in enumerate(serials, start=1):
-                sock.sendall(pkt_subscribe(idx, "device/%s/report" % sid))
+            sub_pid = 0
+            for sid in serials:
+                sub_pid = (sub_pid % 60000) + 1
+                sock.sendall(pkt_subscribe(sub_pid, "device/%s/report" % sid))
                 sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
             log("connected; subscribed to %d device(s); full reports requested" % len(serials))
-            state["connected"], backoff = True, 5
+            backoff = 5
+            now_conn = time.time()
+            has_offline = False
             for sid in serials:
-                state["devices"][sid]["connected"] = True
-            last_push = last_ping = time.monotonic()
+                d_entry = state["devices"][sid]
+                if online_by_serial.get(sid) is False:
+                    d_entry["connected"] = False
+                    d_entry["print"]["gcode_state"] = "OFFLINE"
+                    d_entry["print"].setdefault("dev_id", sid)
+                    d_entry["at"] = now_conn
+                    has_offline = True
+                else:
+                    d_entry["connected"] = True
+            if dev and online_by_serial.get(dev) is False:
+                state["connected"] = False
+                state["print"]["gcode_state"] = "OFFLINE"
+                state["print"].setdefault("dev_id", dev)
+                state["at"] = now_conn
+                has_offline = True
+            else:
+                state["connected"] = True
+            last_push = last_ping = last_bind_refresh = time.monotonic()
             ping_sent_at = None
             last_write = None
-            dirty = False
+            dirty = has_offline
             sock.settimeout(0.5 if (stop_event is not None or max_runtime_s is not None) else 1.0)
             while True:
                 if stop_event is not None and stop_event.is_set():
@@ -825,6 +881,45 @@ def watch(stop_event=None, max_runtime_s=None):
                     return
                 if ping_sent_at is not None and (now_mono - ping_sent_at) >= PING_TIMEOUT_S:
                     raise ConnectionError("MQTT PINGRESP timeout")
+                if (now_mono - last_bind_refresh) >= bind_refresh_s:
+                    last_bind_refresh = now_mono
+                    _, new_serials, new_online, fetched_ok = _watch_bound_devices(t)
+                    if fetched_ok:
+                        now_wall = time.time()
+                        for sid in new_serials:
+                            is_off = new_online.get(sid) is False
+                            if sid not in serials:
+                                serials.append(sid)
+                                sub_pid = (sub_pid % 60000) + 1
+                                sock.sendall(pkt_subscribe(sub_pid, "device/%s/report" % sid))
+                                sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
+                            if sid not in state["devices"]:
+                                state["devices"][sid] = {
+                                    "connected": not is_off,
+                                    "device_id": sid,
+                                    "print": {"dev_id": sid, "gcode_state": "OFFLINE"} if is_off else {},
+                                    "at": now_wall,
+                                    "token_expires_at": t.get("expires_at"),
+                                }
+                                dirty = True
+                            elif is_off:
+                                d_entry = state["devices"][sid]
+                                d_entry["connected"] = False
+                                d_entry["print"]["gcode_state"] = "OFFLINE"
+                                d_entry["print"].setdefault("dev_id", sid)
+                                d_entry["at"] = now_wall
+                                if sid == dev:
+                                    state["connected"] = False
+                                    state["print"]["gcode_state"] = "OFFLINE"
+                                    state["print"].setdefault("dev_id", dev)
+                                    state["at"] = now_wall
+                                dirty = True
+                            elif new_online.get(sid) is True and state["devices"][sid].get("connected") is False:
+                                sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
+                        if dirty:
+                            write_status(state)
+                            last_write = now_mono
+                            dirty = False
                 if now_mono - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now_mono, last_push):
                     for sid in serials:
                         sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
@@ -847,30 +942,36 @@ def watch(stop_event=None, max_runtime_s=None):
                 if typ != 3:
                     continue
                 topic, payload = parse_publish(flags, body)
+                msg_dev = _extract_topic_serial(topic)
+                if not msg_dev:
+                    continue
                 try:
                     msg = json.loads(payload)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 if isinstance(msg.get("print"), dict):
                     p = msg["print"]
-                    msg_dev = _extract_topic_serial(topic) or str(p.get("dev_id") or "").strip() or dev
+                    cmd = str(p.get("command") or "")
+                    if cmd != "push_status" and str(p.get("result") or "").upper() == "FAILED":
+                        continue
                     now_wall = time.time()
-                    if msg_dev:
-                        d_entry = state["devices"].setdefault(
-                            msg_dev,
-                            {
-                                "connected": True,
-                                "device_id": msg_dev,
-                                "print": {},
-                                "at": now_wall,
-                                "token_expires_at": t.get("expires_at"),
-                            },
-                        )
-                        merge(d_entry["print"], p)
-                        if "dev_id" not in d_entry["print"]:
-                            d_entry["print"]["dev_id"] = msg_dev
-                        d_entry["at"] = now_wall
-                        d_entry["connected"] = str(d_entry["print"].get("gcode_state") or "").upper() != "OFFLINE"
+                    d_entry = state["devices"].setdefault(
+                        msg_dev,
+                        {
+                            "connected": True,
+                            "device_id": msg_dev,
+                            "print": {},
+                            "at": now_wall,
+                            "token_expires_at": t.get("expires_at"),
+                        },
+                    )
+                    merge(d_entry["print"], p)
+                    if "dev_id" not in d_entry["print"]:
+                        d_entry["print"]["dev_id"] = msg_dev
+                    d_entry["at"] = now_wall
+                    d_entry["connected"] = str(d_entry["print"].get("gcode_state") or "").upper() != "OFFLINE"
                     # Pin legacy top-level projection strictly to primary `dev` — never rotate on secondary reports.
                     if msg_dev == dev:
                         merge(state["print"], p)

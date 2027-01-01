@@ -192,9 +192,9 @@ def notify_clear():
 
 
 def _load_bound_printers():
-    """Load configured printers from BAMBUILD_HOME/printers.json or ~/.bambuild/printers.json."""
-    env_home = os.environ.get("BAMBUILD_HOME")
-    cfg = os.path.join(os.path.abspath(os.path.expanduser(env_home)), "printers.json") if env_home else os.path.expanduser("~/.bambuild/printers.json")
+    """Load configured printers via platform_paths.printers_config_path()."""
+    from bambu_core import platform_paths
+    cfg = platform_paths.printers_config_path()
     if not os.path.isfile(cfg):
         return []
     try:

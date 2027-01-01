@@ -193,10 +193,13 @@ def _read_send_dialog_printer_info(im, words, cat):
     pr_text = " ".join(t.strip() for t, _ in pr_words).strip()
     if not pr_text:
         return None, click_xy
-    pm = _PRINTER_MODEL_RE.search(pr_text)
-    if pm:
-        return pm.group(1), click_xy
-    cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
+    # Preserve the full selected printer label (stripping only trailing dropdown chevrons and
+    # status suffixes, NOT collapsing custom names like "Workshop P3C" down to "P3C") so
+    # same-model printers stay distinguishable.
+    cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text).strip()
+    if cleaned:
+        cleaned = device._strip_row_status(cleaned)
+        cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", cleaned).strip()
     return (cleaned or None), click_xy
 
 
@@ -412,6 +415,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     out = {"file": path}
     d.show_device_tab(printer_name=printer_name, printer_model=printer_model)  # switch first, then verify online
     d.verify_selected_printer(printer_name, expected_model=printer_model)
+    if cloud.is_printer_explicitly_offline(printer_name, printer_model):
+        raise bsapp.GuiError("Target printer %r is offline" % (printer_name or printer_model), exit_code=4)
     c_pre = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
     use_cloud = c_pre is not None
     if not dry_run:
@@ -495,7 +500,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             time.sleep(2.5)                     # it fetches printer state before the controls settle
             state = read_send_dialog(w, catalog=cat)
             if printer_name and not device.printer_names_match(
-                printer_name, state.get("printer"), expected_model=printer_model
+                printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 pxy = state.get("printer_xy")
                 if pxy:
@@ -508,21 +513,20 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                         if pim is None:
                             continue
                         pwords = ocr_ui.call_ocr(pim, scale=2, languages=cat.vision_languages)
-                        for row_txt, rbox in device._group_ocr_rows(pwords):
-                            if device._printer_row_matches(printer_name, row_txt, expected_model=printer_model):
-                                picked_xy, picked_origin = ocr_ui.box_center(rbox), (pop["x"], pop["y"])
-                                break
-                        if picked_xy:
+                        rows = device._group_ocr_rows(pwords)
+                        hit = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
+                        if hit is not None:
+                            picked_xy, picked_origin = hit, (pop["x"], pop["y"])
                             break
                     if picked_xy is None:
                         dlg_im = bsapp.capture(w["id"])
                         if dlg_im is not None:
                             dd_reg = (0, max(0, pxy[1] + 8), dlg_im.width, min(dlg_im.height, pxy[1] + 320))
                             dd_words = ocr_ui.ocr_crop(dlg_im, dd_reg, scale=2, languages=cat.vision_languages)
-                            for row_txt, rbox in device._group_ocr_rows(dd_words):
-                                if device._printer_row_matches(printer_name, row_txt, expected_model=printer_model):
-                                    picked_xy, picked_origin = ocr_ui.box_center(rbox), (w["x"], w["y"])
-                                    break
+                            rows = device._group_ocr_rows(dd_words)
+                            hit = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
+                            if hit is not None:
+                                picked_xy, picked_origin = hit, (w["x"], w["y"])
                     if picked_xy:
                         bsapp.click(*picked_xy, origin=picked_origin)
                         time.sleep(2.5)
@@ -531,7 +535,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                         bsapp.key("escape")
                         time.sleep(0.3)
             if printer_name and not device.printer_names_match(
-                printer_name, state.get("printer"), expected_model=printer_model
+                printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "printer-mismatch")
                 bsapp.key("escape")

@@ -722,14 +722,16 @@ def printer_names_match(expected_name, observed_name, expected_model=None, stric
     Bambu model label), requires exact normalized name equality so two same-model printers (e.g.
     "Workshop P3C" vs "Garage P3C") cannot falsely match a bare model label "P3C".
     """
-    if not expected_name:
+    exp_raw = str(expected_name or "").strip()
+    if not exp_raw:
         return True
-    exp_norm = norm_printer_label(expected_name)
-    if not exp_norm:
-        return True
-    if not observed_name:
+    obs_raw = str(observed_name or "").strip()
+    if not obs_raw:
         return False
-    obs_norm = norm_printer_label(observed_name)
+    exp_norm = norm_printer_label(exp_raw)
+    if not exp_norm:
+        return obs_raw.lower() == exp_raw.lower()
+    obs_norm = norm_printer_label(obs_raw)
     if not obs_norm:
         return False
     if exp_norm == obs_norm:

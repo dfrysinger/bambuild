@@ -1028,6 +1028,419 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             self.assertIsNone(res_rest)
             self.assertEqual(restore_runs, [], "restore_window must NEVER invoke `open -a` under Studio isolation")
 
+            # 9. P1-6: activate(pid) under BSGUI_PID or BSGUI_DATADIR MUST NEVER invoke `/usr/bin/open -a`
+            for env_pin in (
+                {"BSGUI_APP": clone_app, "BSGUI_PID": "202"},
+                {"BSGUI_APP": clone_app, "BSGUI_DATADIR": dd_target},
+                {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target},
+            ):
+                act_runs = []
+                clean_env = dict(os.environ)
+                clean_env.pop("BSGUI_PID", None)
+                clean_env.pop("BSGUI_DATADIR", None)
+                clean_env.update(env_pin)
+                with mock.patch.dict(os.environ, clean_env, clear=True), \
+                     mock.patch.object(bsapp, "NSRunningApplication", None), \
+                     mock.patch.object(bsapp, "AXUIElementCreateApplication", None), \
+                     mock.patch.object(bsapp, "is_front", return_value=False), \
+                     mock.patch.object(bsapp, "_bundle_path_for_pid", return_value=clone_app), \
+                     mock.patch.object(bsapp.subprocess, "run", side_effect=lambda cmd, **kw: act_runs.append(cmd)):
+                    ok_act = bsapp.activate(202, timeout=0.05)
+                self.assertFalse(ok_act)
+                self.assertEqual(
+                    act_runs, [],
+                    f"bsapp.activate() must NEVER invoke `/usr/bin/open -a` under {env_pin!r} (got {act_runs!r})",
+                )
+
+    def test_r8_p0_1_same_model_custom_name_printjob_send_and_explicit_offline(self):
+        """P0-1: Same-model custom names ('Workshop P3C' vs 'Garage P3C') never cross-match in Send dialog;
+        dropdown uses _pick_printer_row; explicit OFFLINE fails closed with GuiError(exit_code=4)."""
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "p3c_part.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=False)
+            dlg_im = Image.new("RGB", (700, 692), (34, 36, 40))
+            pop_im = Image.new("RGB", (260, 140), (34, 36, 40))
+
+            # 1. _read_send_dialog_printer_info preserves full custom name (strips chevron & status, NEVER collapses to "P3C")
+            cat_en = i18n.studio("en")
+            words_gar = [
+                ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                ("Garage P3C Idle ▾", (130.0, 208.0, 290.0, 232.0)),
+            ]
+            pr_lbl, _ = printjob._read_send_dialog_printer_info(dlg_im, words_gar, cat_en)
+            self.assertEqual(pr_lbl, "Garage P3C")
+
+            def _run_same_model_send(switch_works, explicit_offline=False):
+                dlg_state = {"printer": "Garage P3C Idle ▾", "dropdown_open": False, "clicks": []}
+                dlg_win = {"id": 333, "x": 100, "y": 50, "w": 700, "h": 692, "layer": 0}
+                pop_win = {"id": 444, "x": 230, "y": 282, "w": 260, "h": 140, "layer": 101}
+
+                fake_dev = mock.MagicMock()
+                fake_dev.pid = 111
+                fake_dev.wid = 222
+                fake_dev.im = dlg_im
+                fake_dev.words = [("Total time: 10m", (500, 90, 640, 110))]
+                fake_dev._cat.return_value = cat_en
+                fake_dev.find.return_value = {"x": 500, "y": 50, "box": (460, 35, 540, 65)}
+                fake_dev.dialog.side_effect = [dlg_win, None]
+                fake_dev.all_windows.side_effect = lambda: [pop_win] if dlg_state["dropdown_open"] else []
+
+                def _fake_ocr_window(_w, **_kw):
+                    return (
+                        dlg_im,
+                        [
+                            ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                            ("p3c_part.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+                            ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                            (dlg_state["printer"], (130.0, 208.0, 290.0, 232.0)),
+                        ],
+                    )
+
+                def _fake_capture(wid):
+                    return pop_im if wid == pop_win["id"] else dlg_im
+
+                def _fake_call_ocr(im, **_kw):
+                    if im is pop_im:
+                        # Put bare "P3C" and "Garage P3C" BEFORE "Workshop P3C" so naive first-match would pick wrong!
+                        return [
+                            ("P3C Idle", (16.0, 10.0, 120.0, 30.0)),
+                            ("Garage P3C Idle", (16.0, 46.0, 180.0, 66.0)),
+                            ("Workshop P3C Idle", (16.0, 82.0, 195.0, 102.0)),
+                        ]
+                    return []
+
+                def _fake_click(x, y, origin=None, pid=None):
+                    dlg_state["clicks"].append((x, y, origin))
+                    if origin == (dlg_win["x"], dlg_win["y"]) and 120 <= x <= 300 and 200 <= y <= 240:
+                        dlg_state["dropdown_open"] = True
+                    elif origin == (pop_win["x"], pop_win["y"]) and 76 <= y <= 108:
+                        dlg_state["dropdown_open"] = False
+                        if switch_works:
+                            dlg_state["printer"] = "Workshop P3C Idle ▾"
+
+                with mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                     mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=explicit_offline), \
+                     mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
+                     mock.patch.object(printjob, "open_file", return_value={"opened": f3mf}), \
+                     mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                     mock.patch.object(printjob, "_ocr_window", side_effect=_fake_ocr_window), \
+                     mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+                     mock.patch.object(ocr_ui, "ocr_crop", return_value=[]), \
+                     mock.patch.object(ocr_ui, "call_ocr", side_effect=_fake_call_ocr), \
+                     mock.patch.object(ocr_ui, "find_binary_toggle", return_value={"state": "off", "on": (200, 520), "off": (240, 520)}), \
+                     mock.patch.object(printjob.bsapp, "Foreground"), \
+                     mock.patch.object(printjob.bsapp, "click", side_effect=_fake_click), \
+                     mock.patch.object(printjob.bsapp, "key"), \
+                     mock.patch.object(printjob.bsapp, "capture", side_effect=_fake_capture), \
+                     mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/s.png"), \
+                     mock.patch.object(printjob.time, "sleep"):
+                    return printjob.send(
+                        f3mf, plate=1, mapping=[], timelapse=False, bed_leveling=False,
+                        dry_run=True, pre_sliced=True, printer_name="Workshop P3C", printer_model="P3C",
+                    ), dlg_state
+
+            # 2. Dialog shows "Garage P3C", must switch to "Workshop P3C" (row y~92, NOT P3C/Garage P3C)
+            res_ok, st_ok = _run_same_model_send(switch_works=True)
+            self.assertTrue(res_ok["dry_run"])
+            self.assertEqual(res_ok["dialog"]["printer"], "Workshop P3C")
+            self.assertTrue(
+                any(orig == (230, 282) and 76 <= cy <= 108 for _, cy, orig in st_ok["clicks"]),
+                f"Expected click on Workshop P3C row in {st_ok['clicks']!r}",
+            )
+
+            # 3. Stalled dropdown still showing "Garage P3C" MUST fail closed with GuiError(exit_code=4)
+            with self.assertRaises(bsapp.GuiError) as cm_mm:
+                _run_same_model_send(switch_works=False)
+            self.assertEqual(cm_mm.exception.exit_code, 4)
+
+            # 4. Explicit OFFLINE fails closed with GuiError(exit_code=4) BEFORE opening Send dialog
+            with self.assertRaises(bsapp.GuiError) as cm_off:
+                _run_same_model_send(switch_works=True, explicit_offline=True)
+            self.assertEqual(cm_off.exception.exit_code, 4)
+            self.assertIn("offline", str(cm_off.exception).lower())
+
+    def test_r8_p1_2_p1_3_p1_4_telemetry_bleed_symbol_bypass_and_printers_config_ssot(self):
+        """P1-2/P1-3/P1-4: strict_custom & pre-serial uniqueness in gui/cloud.py, symbol/emoji fail-closed in
+        printer_specs.printer_names_match, _pick_printer_row strict_custom, and platform_paths.printers_config_path()."""
+        from bambu_core import platform_paths
+
+        # P1-3: Symbol/emoji identity names MUST fail closed (never match arbitrary printers)
+        self.assertFalse(printer_specs.printer_names_match(".", "P1S"))
+        self.assertFalse(printer_specs.printer_names_match("---", "P1S"))
+        self.assertFalse(printer_specs.printer_names_match("🔥", "P3C"))
+        self.assertTrue(printer_specs.printer_names_match("🔥", "🔥"))
+        self.assertTrue(printer_specs.printer_names_match("", "P3C"))
+        self.assertTrue(printer_specs.printer_names_match("   ", "P3C"))
+        self.assertFalse(printer_specs.printer_names_match("🔥", None))
+
+        # P1-3: _pick_printer_row passes strict_custom=True so bare "P3C" never matches "Workshop P3C"
+        rows_bare = [("P3C Idle", (10.0, 10.0, 110.0, 30.0))]
+        self.assertIsNone(device._pick_printer_row(rows_bare, "Workshop P3C", expected_model="P3C"))
+        self.assertIsNotNone(device._pick_printer_row(rows_bare, "P3C", expected_model="P3C"))
+
+        # P1-2 & P1-4: gui/cloud.py isolation + platform_paths.printers_config_path() precedence
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            dir_cfg = os.path.join(td, "explicit")
+            dir_state = os.path.join(td, "state")
+            dir_home = os.path.join(td, "home")
+            os.makedirs(dir_cfg, exist_ok=True)
+            os.makedirs(dir_state, exist_ok=True)
+            os.makedirs(dir_home, exist_ok=True)
+            explicit_cfg = os.path.join(dir_cfg, "custom-printers.json")
+            state_cfg = os.path.join(dir_state, "printers.json")
+            home_cfg = os.path.join(dir_home, "printers.json")
+            status_path = os.path.join(td, "cloud-status.json")
+
+            # Precedence: BAM_PRINTERS_CONFIG -> BAM_STATE_DIR -> BAMBUILD_HOME -> ~/.bambuild
+            base_env = dict(os.environ)
+            for k in ("BAM_PRINTERS_CONFIG", "BAM_STATE_DIR", "BAMBUILD_HOME"):
+                base_env.pop(k, None)
+            with mock.patch.dict(os.environ, dict(base_env, BAM_PRINTERS_CONFIG=explicit_cfg, BAM_STATE_DIR=dir_state, BAMBUILD_HOME=dir_home), clear=True):
+                self.assertEqual(platform_paths.printers_config_path(), os.path.abspath(explicit_cfg))
+                self.assertEqual(gui_cloud._printers_config_path(), os.path.abspath(explicit_cfg))
+            with mock.patch.dict(os.environ, dict(base_env, BAM_STATE_DIR=dir_state, BAMBUILD_HOME=dir_home), clear=True):
+                self.assertEqual(platform_paths.printers_config_path(), os.path.abspath(state_cfg))
+                self.assertEqual(gui_cloud._printers_config_path(), os.path.abspath(state_cfg))
+            with mock.patch.dict(os.environ, dict(base_env, BAMBUILD_HOME=dir_home), clear=True):
+                self.assertEqual(platform_paths.printers_config_path(), os.path.abspath(home_cfg))
+
+            # Single default-named P3C in BAM_STATE_DIR: "Garage P3C" MUST NOT bleed "P3C" serial!
+            with open(state_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"printers": [{"id": "p3c-1", "name": "P3C", "model": "P3C", "serial": "SER_P3C_1"}]}, fh)
+            with open(status_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "connected": True,
+                    "device_id": "SER_P3C_1",
+                    "at": now,
+                    "print": {"dev_id": "SER_P3C_1", "gcode_state": "IDLE"},
+                    "devices": {
+                        "SER_P3C_1": {
+                            "connected": True,
+                            "device_id": "SER_P3C_1",
+                            "at": now,
+                            "print": {"dev_id": "SER_P3C_1", "gcode_state": "IDLE"},
+                        }
+                    },
+                }, fh)
+            with mock.patch.dict(os.environ, dict(base_env, BAM_STATE_DIR=dir_state, BAMBU_CLOUD_STATUS=status_path), clear=True):
+                self.assertIsNone(gui_cloud._resolve_device_serial("Garage P3C", "P3C"))
+                self.assertIsNone(gui_cloud.read_for_printer("Garage P3C", "P3C", now=now))
+                self.assertEqual(gui_cloud._resolve_device_serial("P3C", "P3C"), "SER_P3C_1")
+
+            # Two P3Cs where one lacks a serial in BAM_PRINTERS_CONFIG -> MUST fail closed (None)!
+            with open(explicit_cfg, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "p3c-a", "name": "Workshop P3C", "model": "P3C", "serial": "SER_P3C_1"},
+                        {"id": "p3c-b", "name": "Garage P3C", "model": "P3C", "serial": ""},
+                    ]
+                }, fh)
+            with mock.patch.dict(os.environ, dict(base_env, BAM_PRINTERS_CONFIG=explicit_cfg, BAMBU_CLOUD_STATUS=status_path), clear=True):
+                self.assertIsNone(gui_cloud._resolve_device_serial(None, "P3C"))
+                self.assertIsNone(gui_cloud._resolve_device_serial("P3C", "P3C"))
+                self.assertIsNone(gui_cloud._resolve_device_serial("Garage P3C", "P3C"))
+                self.assertEqual(gui_cloud._resolve_device_serial("Workshop P3C", "P3C"), "SER_P3C_1")
+
+            # P1-4: status_store._fallback_token_file honors BAM_CONFIG_DIR on Windows
+            win_cfg_dir = os.path.join(td, "win-cfg")
+            with mock.patch.object(status_store.sys, "platform", "win32"), \
+                 mock.patch.dict(os.environ, dict(base_env, BAM_CONFIG_DIR=win_cfg_dir), clear=True):
+                os.environ.pop("BAMBU_CLOUD_TOKEN_FILE", None)
+                os.environ.pop("BAMBU_CLOUD_TOKEN", None)
+                self.assertEqual(
+                    status_store._fallback_token_file(),
+                    os.path.join(os.path.abspath(win_cfg_dir), "cloud-token.json"),
+                )
+
+    def test_r8_p1_7_status_store_validation_pushall_and_watch_offline_refresh_acks(self):
+        """P1-7 & P2: _validate_raw_entry rejects OFFLINE & non-numeric at; consume_pushall_trigger handles
+        unlink failure; watch() preserves online=False, refreshes /user/bind, and ignores FAILED acks."""
+        now = time.time()
+        # 1. status_store._validate_raw_entry rejects gcode_state="OFFLINE" even with inherited connected=True
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "nested", "cloud-status.json")
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            doc = {
+                "connected": True,
+                "device_id": "SER_A",
+                "at": now,
+                "print": {"dev_id": "SER_A", "gcode_state": "IDLE"},
+                "devices": {
+                    "SER_OFF": {
+                        "device_id": "SER_OFF",
+                        "at": now,
+                        "print": {"dev_id": "SER_OFF", "gcode_state": "OFFLINE"},
+                    },
+                    "SER_BAD_AT": {
+                        "connected": True,
+                        "device_id": "SER_BAD_AT",
+                        "at": "bad",
+                        "print": {"dev_id": "SER_BAD_AT", "gcode_state": "IDLE"},
+                    },
+                    "SER_BOOL_AT": {
+                        "connected": True,
+                        "device_id": "SER_BOOL_AT",
+                        "at": True,
+                        "print": {"dev_id": "SER_BOOL_AT", "gcode_state": "IDLE"},
+                    },
+                },
+            }
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            self.assertIsNone(status_store.read_raw_status_for_device("SER_OFF", path=sp, now=now))
+            self.assertTrue(status_store.is_device_explicitly_offline("SER_OFF", path=sp, now=now))
+            self.assertIsNone(status_store.read_raw_status_for_device("SER_BAD_AT", path=sp, now=now))
+            self.assertIsNone(status_store.read_raw_status_for_device("SER_BOOL_AT", path=sp, now=now))
+            self.assertFalse(status_store.is_device_explicitly_offline("SER_BAD_AT", path=sp, now=now))
+
+            # 2. request_pushall creates missing parent dir; consume_pushall_trigger returns False when unlink fails
+            fresh_sp = os.path.join(td, "brand-new-dir", "cloud-status.json")
+            status_store.request_pushall(fresh_sp)
+            trig = status_store.pushall_trigger_file(fresh_sp)
+            self.assertTrue(os.path.isfile(trig))
+            with mock.patch.object(bambu_cloud.os, "unlink", side_effect=PermissionError("sharing violation")):
+                self.assertFalse(bambu_cloud.consume_pushall_trigger(100.0, 0.0, trigger_file=trig))
+            self.assertTrue(os.path.isfile(trig))
+            self.assertTrue(bambu_cloud.consume_pushall_trigger(100.0, 0.0, trigger_file=trig))
+            self.assertFalse(os.path.exists(trig))
+
+        # 3. Real bambu_cloud.watch() preserves online=False as OFFLINE/connected=False, refreshes /user/bind,
+        # and ignores {"result": "FAILED"} command-rejection acks!
+        with tempfile.TemporaryDirectory() as td:
+            vcloud = vc.VirtualBambuCloud(uid="900022233", access_token="sim_watch_r8_tok", cert_dir=os.path.join(td, "certs"))
+            dev_on = vcloud.add_printer(model="H2D", name="Online H2D", serial="09400R800000001", online=True)
+            dev_off = vcloud.add_printer(model="P3C", name="Offline P3C", serial="33100R800000002", online=False)
+            dev_on.state.gcode_state = "IDLE"
+            vcloud.start()
+            try:
+                tok_path = vcloud.write_token_file(os.path.join(td, "cloud-token.json"))
+                status_path = os.path.join(td, "cloud-status.json")
+                stop_ev = threading.Event()
+                env_patch = dict(
+                    vcloud.env_vars(token_path=tok_path),
+                    BAMBU_CLOUD_STATUS=status_path,
+                    BAMBU_CLOUD_BIND_REFRESH_S="0.3",
+                )
+                with mock.patch.dict(os.environ, env_patch):
+                    t = threading.Thread(target=bambu_cloud.watch, kwargs={"stop_event": stop_ev, "max_runtime_s": 8.0}, daemon=True)
+                    t.start()
+                    # Wait until initial online H2D IDLE and offline P3C OFFLINE are persisted
+                    deadline = time.time() + 5.0
+                    doc = None
+                    while time.time() < deadline:
+                        doc = status_store.read_status_json(status_path)
+                        devs = (doc or {}).get("devices") or {}
+                        on_st = ((devs.get(dev_on.serial) or {}).get("print") or {}).get("gcode_state")
+                        off_e = devs.get(dev_off.serial) or {}
+                        if on_st == "IDLE" and off_e.get("connected") is False and (off_e.get("print") or {}).get("gcode_state") == "OFFLINE":
+                            break
+                        time.sleep(0.1)
+
+                    self.assertIsNotNone(doc)
+                    off_entry = (doc.get("devices") or {}).get(dev_off.serial) or {}
+                    self.assertFalse(off_entry.get("connected"), "online=False bound device must record connected=False")
+                    self.assertEqual((off_entry.get("print") or {}).get("gcode_state"), "OFFLINE")
+
+                    # Verify _extract_topic_serial strictly enforces parts[2] == "report"
+                    self.assertEqual(bambu_cloud._extract_topic_serial(f"device/{dev_on.serial}/report"), dev_on.serial)
+                    self.assertEqual(bambu_cloud._extract_topic_serial(f"device/{dev_on.serial}/request"), "")
+
+                    # Inject a command-rejection FAILED ack on report topic -> must NOT overwrite/corrupt state!
+                    vcloud.inject_raw_mqtt_delta(
+                        dev_on.serial,
+                        {"command": "pause", "result": "FAILED", "gcode_state": "FAILED"},
+                    )
+                    # Follow with a valid urgent delta so we prove watch processed past the FAILED ack
+                    vcloud.inject_raw_mqtt_delta(
+                        dev_on.serial,
+                        {"spd_lvl": 3},
+                    )
+                    deadline_ack = time.time() + 4.0
+                    doc_ack = None
+                    while time.time() < deadline_ack:
+                        doc_ack = status_store.read_status_json(status_path)
+                        p_on = (((doc_ack or {}).get("devices") or {}).get(dev_on.serial) or {}).get("print") or {}
+                        if p_on.get("spd_lvl") == 3:
+                            break
+                        time.sleep(0.08)
+                    p_after_ack = (((doc_ack or {}).get("devices") or {}).get(dev_on.serial) or {}).get("print") or {}
+                    self.assertEqual(p_after_ack.get("spd_lvl"), 3)
+                    self.assertEqual(p_after_ack.get("gcode_state"), "IDLE", "FAILED command ack must not clobber gcode_state")
+                    self.assertNotEqual(p_after_ack.get("result"), "FAILED")
+
+                    # Add a newly bound device and silently toggle dev_on offline (broadcast=False)
+                    # -> periodic /user/bind refresh MUST detect BOTH!
+                    dev_new = vcloud.add_printer(model="X1C", name="New X1C", serial="00M00R800000003", online=True)
+                    dev_new.state.gcode_state = "RUNNING"
+                    vcloud.set_online(dev_on.serial, False, broadcast=False)
+
+                    deadline2 = time.time() + 5.0
+                    doc2 = None
+                    while time.time() < deadline2:
+                        doc2 = status_store.read_status_json(status_path)
+                        devs2 = (doc2 or {}).get("devices") or {}
+                        new_st = ((devs2.get(dev_new.serial) or {}).get("print") or {}).get("gcode_state")
+                        on_now = devs2.get(dev_on.serial) or {}
+                        if new_st == "RUNNING" and on_now.get("connected") is False and (on_now.get("print") or {}).get("gcode_state") == "OFFLINE":
+                            break
+                        time.sleep(0.1)
+                    stop_ev.set()
+                    t.join(timeout=4.0)
+
+                devs2 = (doc2 or {}).get("devices") or {}
+                self.assertEqual(((devs2.get(dev_new.serial) or {}).get("print") or {}).get("gcode_state"), "RUNNING")
+                self.assertFalse((devs2.get(dev_on.serial) or {}).get("connected"))
+                self.assertEqual(((devs2.get(dev_on.serial) or {}).get("print") or {}).get("gcode_state"), "OFFLINE")
+                self.assertNotEqual(((devs2.get(dev_on.serial) or {}).get("print") or {}).get("result"), "FAILED")
+            finally:
+                vcloud.stop()
+
+        # 4. P2: workspace/printers.py enriches secondary printer AMS hardware type via read_raw_status_for_device(pr_serial)
+        from workspace import printers as ws_printers
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.join(td, "printers.json")
+            sp = os.path.join(td, "cloud-status.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "p1", "name": "Primary P1S", "model": "P1S", "serial": "SER_PRIMARY", "gateway_url": "http://127.0.0.1:1", "printer_num": 1},
+                        {"id": "p2", "name": "Secondary P3C", "model": "P3C", "serial": "SER_SECONDARY", "gateway_url": "http://127.0.0.1:1", "printer_num": 2},
+                    ]
+                }, fh)
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "connected": True,
+                    "device_id": "SER_PRIMARY",
+                    "at": now,
+                    "print": {"dev_id": "SER_PRIMARY", "gcode_state": "IDLE", "ams": {"ams": [{"id": "0", "info": "1"}]}},
+                    "devices": {
+                        "SER_PRIMARY": {
+                            "connected": True, "device_id": "SER_PRIMARY", "at": now,
+                            "print": {"dev_id": "SER_PRIMARY", "gcode_state": "IDLE", "ams": {"ams": [{"id": "0", "info": "1"}]}},
+                        },
+                        "SER_SECONDARY": {
+                            "connected": True, "device_id": "SER_SECONDARY", "at": now,
+                            "print": {"dev_id": "SER_SECONDARY", "gcode_state": "IDLE", "ams": {"ams": [{"id": "0", "info": "3"}]}},
+                        },
+                    },
+                }, fh)
+            fake_http = mock.Mock()
+            fake_http.request_json.return_value = (
+                200,
+                {
+                    "connected": True, "state": "IDLE", "status_age_s": 1.0,
+                    "temperatures": {}, "ams": [{"id": 0, "trays": []}],
+                },
+            )
+            with mock.patch.dict(os.environ, {"BAMBU_CLOUD_STATUS": sp}):
+                pm = ws_printers.PrinterManager(config_path=cfg, ams_cache_path=os.path.join(td, "ams.json"), http_client=fake_http)
+                st_sec = pm.get_status(pm.get("p2"), include_plug=False)
+            self.assertEqual(len(st_sec["ams_units"]), 1)
+            # info="3" -> AMS 2 Pro (ams_type == 3) from SER_SECONDARY, NOT type 1 from SER_PRIMARY!
+            self.assertEqual(st_sec["ams_units"][0]["ams_type"], 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

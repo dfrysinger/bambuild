@@ -4,6 +4,7 @@ Zero-dependency stdlib module shared by cloud/, gui/, workspace/, agentctl, and
 bin/daily-selftest. Never logs or returns tokens or secrets.
 """
 import json
+import math
 import os
 import sys
 import time
@@ -36,8 +37,12 @@ def _fallback_token_file():
             return os.path.abspath(os.path.expanduser(env))
     legacy = os.path.expanduser("~/.config/bambu-printer/cloud-token.json")
     if sys.platform.startswith("win"):
-        appdata = str(os.environ.get("APPDATA") or "").strip()
-        base = os.path.abspath(os.path.join(appdata, "BamBuild")) if appdata else os.path.expanduser("~/AppData/Roaming/BamBuild")
+        cfg_dir = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()
+        if cfg_dir:
+            base = os.path.abspath(os.path.expanduser(cfg_dir))
+        else:
+            appdata = str(os.environ.get("APPDATA") or "").strip()
+            base = os.path.abspath(os.path.join(appdata, "BamBuild")) if appdata else os.path.expanduser("~/AppData/Roaming/BamBuild")
         primary = os.path.join(base, "cloud-token.json")
         if not os.path.isfile(primary) and os.path.isfile(legacy):
             return legacy
@@ -115,14 +120,21 @@ def read_status_json(path=None):
 
 
 def _validate_raw_entry(entry, max_age_s=DEFAULT_FRESH_S, now=None):
-    """Return `entry` if connected, fresh, and carrying print.gcode_state; otherwise None."""
+    """Return `entry` if connected, fresh, and carrying non-OFFLINE print.gcode_state; otherwise None."""
     if not isinstance(entry, dict):
         return None
     p = entry.get("print")
-    if not isinstance(p, dict) or not entry.get("connected") or not p.get("gcode_state"):
+    if not isinstance(p, dict) or not entry.get("connected"):
+        return None
+    gcode_state = str(p.get("gcode_state") or "").strip()
+    if not gcode_state or gcode_state.upper() == "OFFLINE":
+        return None
+    at = entry.get("at")
+    if at is None:
+        at = 0
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
         return None
     t = now if now is not None else time.time()
-    at = entry.get("at") or 0
     if max_age_s is not None and (t - at) > max_age_s:
         return None
     return entry
@@ -192,7 +204,11 @@ def is_device_explicitly_offline(dev_id, path=None, max_age_s=DEFAULT_FRESH_S, n
             entry = c
     if not isinstance(entry, dict):
         return False
-    at = entry.get("at") or 0
+    at = entry.get("at")
+    if at is None:
+        at = 0
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not math.isfinite(at):
+        return False
     if max_age_s is not None and (t - at) > max_age_s:
         return False
     p = entry.get("print")
@@ -237,6 +253,7 @@ def request_pushall(status_path=None):
     """Touch want-pushall next to status_path so bambu_cloud.py watch sends an immediate pushall."""
     trigger = pushall_trigger_file(status_path)
     try:
+        os.makedirs(os.path.dirname(trigger) or ".", exist_ok=True)
         with open(trigger, "w", encoding="utf-8") as f:
             f.write(str(time.time()))
     except OSError:

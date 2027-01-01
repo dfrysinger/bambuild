@@ -76,6 +76,27 @@ def bambuild_state_dir():
     return _expand(os.path.join("~", ".bambuild"))
 
 
+def printers_config_path():
+    """Return BamBuild's `printers.json` config path with unified precedence.
+
+    Precedence:
+      1. `BAM_PRINTERS_CONFIG`
+      2. `BAM_STATE_DIR/printers.json`
+      3. `BAMBUILD_HOME/printers.json`
+      4. `~/.bambuild/printers.json`
+    """
+    env_cfg = str(os.environ.get("BAM_PRINTERS_CONFIG") or "").strip()
+    if env_cfg:
+        return _expand(env_cfg)
+    env_state = str(os.environ.get("BAM_STATE_DIR") or "").strip()
+    if env_state:
+        return os.path.join(_expand(env_state), "printers.json")
+    env_home = str(os.environ.get("BAMBUILD_HOME") or "").strip()
+    if env_home:
+        return os.path.join(_expand(env_home), "printers.json")
+    return _expand(os.path.join("~", ".bambuild", "printers.json"))
+
+
 def bambuild_config_dir(platform=None):
     """Return BamBuild's user config directory (`~/.config/bambuild` on POSIX, `%APPDATA%/BamBuild` on Windows)."""
     env = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()

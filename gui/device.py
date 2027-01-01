@@ -154,16 +154,23 @@ def _pick_printer_row(rows, expected_name, expected_model=None, exclude_fn=None)
     """
     if not rows or not expected_name:
         return None
-    exp_norm = _norm_printer_label(expected_name)
+    exp_raw = str(expected_name).strip()
+    if not exp_raw:
+        return None
+    exp_norm = _norm_printer_label(exp_raw)
     exact_hits = []
     fuzzy_hits = []
     for row_text, rbox in rows:
         if exclude_fn and exclude_fn(row_text, rbox):
             continue
         cleaned = _strip_row_status(row_text)
-        if exp_norm and _norm_printer_label(cleaned) == exp_norm:
+        if exp_norm:
+            is_exact = _norm_printer_label(cleaned) == exp_norm
+        else:
+            is_exact = cleaned.strip().lower() == exp_raw.lower()
+        if is_exact:
             exact_hits.append(rbox)
-        elif _printer_row_matches(expected_name, row_text, expected_model=expected_model):
+        elif _printer_row_matches(expected_name, row_text, expected_model=expected_model, strict_custom=True):
             fuzzy_hits.append(rbox)
     if len(exact_hits) == 1:
         return ocr_ui.box_center(exact_hits[0])
