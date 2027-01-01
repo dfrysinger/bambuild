@@ -47,8 +47,22 @@ export function createPrintUI(ctx) {
   const {
     $, getState, getEffectiveNav, onNavigate, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    onPrintersChanged, isPlateLoading, canvasProgress, progMgr: sharedProgMgr,
+    onPrintersChanged, isPlateLoading, canvasProgress, progMgr: sharedProgMgr, isRemoteClient,
   } = ctx;
+
+  let cachedIsRemote = null;
+  function isRemoteClientSession() {
+    const ext = typeof isRemoteClient === 'function' ? isRemoteClient() : null;
+    if (typeof ext === 'boolean') return ext;
+    if (typeof cachedIsRemote === 'boolean') return cachedIsRemote;
+    if (activeJob?.remote === true) return true;
+    if (!activeJob?.handoff_file && activeJob?.handoff_download_url) return true;
+    try {
+      const h = String(window?.location?.hostname || '').trim().toLowerCase();
+      if (h && !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return true;
+    } catch (_) {}
+    return false;
+  }
 
   function currentNav() {
     if (getEffectiveNav) return getEffectiveNav();
@@ -1307,7 +1321,8 @@ export function createPrintUI(ctx) {
         <div class="pd-inline-strip ok">
           <span><strong>${esc(activeJob.handoff_opened === false ? 'Handoff file ready' : `Ready in ${activeJob.handoff_app || 'your slicer'}`)}:</strong> ${esc(activeJob.detail || 'Click Send there to start printing')}</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
-            ${activeJob.handoff_file ? `<button class="pd-strip-btn" id="pd-reveal-handoff" type="button">Reveal File</button>` : ''}
+            ${activeJob.handoff_download_url ? `<a class="pd-strip-btn" id="pd-download-handoff" href="${esc(activeJob.handoff_download_url)}" download="${esc(activeJob.handoff_filename || 'plate.gcode.3mf')}" style="text-decoration:none;display:inline-flex;align-items:center">Download .gcode.3mf</a>` : ''}
+            ${(!isRemoteClientSession() && activeJob.handoff_file) ? `<button class="pd-strip-btn" id="pd-reveal-handoff" type="button">Reveal File</button>` : ''}
             <button class="pd-strip-btn" id="pd-dismiss-err" title="Dismiss" aria-label="Dismiss">✕</button>
           </div>
         </div>
@@ -1942,6 +1957,7 @@ export function createPrintUI(ctx) {
       b.onclick = () => { opts.preheat.touched = true; opts.preheat.chamber_temp_c = Number(b.dataset.chmtemp); renderDrawer(); };
     });
     el.querySelector('#pd-reveal-handoff')?.addEventListener('click', async () => {
+      if (isRemoteClientSession()) return;
       const fp = activeJob?.handoff_file;
       if (!fp) return;
       try {

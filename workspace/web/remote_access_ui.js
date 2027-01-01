@@ -305,5 +305,11 @@ export function createRemoteAccessUI({ $, toast }) {
     });
   }
 
-  return { init, open, close, refresh, isOpen: () => isOpen };
+  function isRemote() {
+    if (netState) return !netState.can_edit;
+    if (capState && typeof capState.is_remote === 'boolean') return capState.is_remote;
+    return null;
+  }
+
+  return { init, open, close, refresh, isOpen: () => isOpen, isRemote };
 }

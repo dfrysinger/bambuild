@@ -264,10 +264,15 @@ class TestHostPathAndRemoteContainment(unittest.TestCase):
                 # ...while local caller can still read ~/notes.txt
                 self.assertEqual(hub.validate_host_path(home_notes, purpose="read", remote=False), os.path.realpath(home_notes))
 
-                # Project in a subdirectory deeper than $HOME admits its parent dir remotely
+                # Project in a subdirectory deeper than $HOME admits ONLY the exact loaded file remotely,
+                # NEVER its parent directory (so opening ~/Documents/bracket.3mf cannot expose ~/Documents/taxes.pdf!)
                 with hub.lock:
                     hub.plates.append({"id": "p2", "file": sub_proj, "source_file": sub_proj, "plate_num": 1})
-                self.assertEqual(hub.validate_host_path(sub_guide, purpose="read", remote=True), os.path.realpath(sub_guide))
+                self.assertEqual(hub.validate_host_path(sub_proj, purpose="read", remote=True), os.path.realpath(sub_proj))
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    hub.validate_host_path(sub_guide, purpose="read", remote=True)
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    hub.validate_host_path(sub_proj, purpose="write", remote=True)
 
                 # Project in an ancestor of $HOME admits exact file only, NEVER the ancestor directory (which contains $HOME!)
                 anc_proj = os.path.join(td, "ancestor_part.3mf")

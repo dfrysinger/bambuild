@@ -191,18 +191,26 @@ class SecurityAndSafetyTest(unittest.TestCase):
         code, _ = self._req("PUT", "/api/state", body={}, headers={"Origin": "https://evil.example"})
         self.assertEqual(code, 403)
 
-        # Same-origin (host+port), same-port loopback alias, HTTPS reverse proxy (with X-Forwarded-Proto: https), and CLI (no Origin) succeed
+        # Same-origin (host+port), same-port loopback alias, HTTPS reverse proxy (with X-Forwarded-Proto: https), and CLI (no Origin) succeed.
+        # Non-loopback Host headers require explicit BAM_ALLOWED_HOSTS (or 0.0.0.0 + local LAN IP/hostname).
         for hdrs in (
             {},
             {"Origin": f"http://127.0.0.1:{self.port}"},
             {"Origin": f"http://localhost:{self.port}"},
-            {"Origin": "http://myhost:8012", "Host": "myhost:8012"},
-            {"Origin": "https://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
             {"Origin": "https://proxy.example.test", "X-Forwarded-Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
         ):
             code, raw = self._req("POST", "/api/state", body={"show_seams": True}, headers=hdrs)
             self.assertEqual(code, 200, f"expected 200 for headers={hdrs!r}, got {code}")
             self.assertTrue(json.loads(raw)["ok"])
+
+        with mock.patch.dict(os.environ, {"BAM_ALLOWED_HOSTS": "myhost,proxy.example.test"}, clear=False):
+            for hdrs in (
+                {"Origin": "http://myhost:8012", "Host": "myhost:8012"},
+                {"Origin": "https://proxy.example.test", "Host": "proxy.example.test", "X-Forwarded-Proto": "https"},
+            ):
+                code, raw = self._req("POST", "/api/state", body={"show_seams": True}, headers=hdrs)
+                self.assertEqual(code, 200, f"expected 200 with BAM_ALLOWED_HOSTS for headers={hdrs!r}, got {code}")
+                self.assertTrue(json.loads(raw)["ok"])
 
     def test_assembly_features_http_route_forwards_skip_group(self):
         """R2-codex-6: GET /api/assembly/features parses skip_group query param and forwards it to hub.assembly_features."""
@@ -918,6 +926,274 @@ class SecurityAndSafetyTest(unittest.TestCase):
         # Orphaned GET /api/ha/sensors route has been removed
         code_ha, _ = self._req("GET", "/api/ha/sensors")
         self.assertEqual(code_ha, 404)
+
+    # ---------- 8. Round 7 Slice 1: DNS Rebinding, UNC Paths, Remote Scope, Slicer/Printer Guards & Sec-Fetch-Site ----------
+
+    def test_r7_dns_rebinding_blocked_on_get_post_delete_and_lan_host_treated_as_remote(self):
+        """P0-1: DNS rebinding Host rejected with 403 on GET/POST/DELETE (even when Origin matches Host);
+        LAN IP Host allowed in 0.0.0.0 mode and still treated as _is_remote_request() is True."""
+        import email.message
+
+        rebind_hdrs = {
+            "Host": f"rebind.evil.example:{self.port}",
+            "Origin": f"http://rebind.evil.example:{self.port}",
+        }
+        # In default 127.0.0.1 mode, GET, POST, and DELETE are all rejected with 403 forbidden host
+        for method, path, body in (
+            ("GET", "/api/state", None),
+            ("GET", "/health", None),
+            ("POST", "/api/state", {"show_seams": True}),
+            ("DELETE", "/api/pins/P999", None),
+        ):
+            code, raw = self._req(method, path, body=body, headers=rebind_hdrs)
+            self.assertEqual(code, 403, f"expected 403 on {method} {path} with rebind Host, got {code}: {raw!r}")
+            self.assertEqual(json.loads(raw)["error"], "forbidden host")
+
+        # In 0.0.0.0 LAN mode, detected LAN IP Host is allowed, evil Host is still 403,
+        # and LAN IP Host is treated as remote (cannot mutate localhost-only endpoints).
+        old_bind = getattr(self.hub, "bind_host", "127.0.0.1")
+        self.hub.bind_host = "0.0.0.0"
+        try:
+            with mock.patch.object(http_routes, "_detect_lan_ipv4s", return_value=["192.168.50.10"]):
+                c_ok, raw_ok = self._req(
+                    "GET", "/api/state",
+                    headers={"Host": f"192.168.50.10:{self.port}"},
+                )
+                self.assertEqual(c_ok, 200, raw_ok.decode("utf-8", "replace"))
+
+                # Even in 0.0.0.0 mode, non-matching DNS-rebinding Host is still 403
+                c_evil, _ = self._req("GET", "/api/state", headers=rebind_hdrs)
+                self.assertEqual(c_evil, 403)
+
+                # LAN IP Host is treated as _is_remote_request() is True -> /api/printers POST is 403
+                c_rem, _ = self._req(
+                    "POST", "/api/printers",
+                    body={"name": "LanP", "model": "P1S"},
+                    headers={"Host": f"192.168.50.10:{self.port}"},
+                )
+                self.assertEqual(c_rem, 403)
+
+                # Direct Handler check: loopback peer with non-loopback LAN Host -> _is_remote_request() is True
+                h = http_routes.Handler.__new__(http_routes.Handler)
+                h.client_address = ("127.0.0.1", 55555)
+                h.headers = email.message.Message()
+                h.headers["Host"] = f"192.168.50.10:{self.port}"
+                self.assertTrue(h._is_remote_request())
+                self.assertFalse(h._is_direct_loopback())
+        finally:
+            self.hub.bind_host = old_bind
+
+    def test_r7_unc_and_win32_device_paths_rejected_without_calling_realpath(self):
+        """P0-2: Windows UNC & Win32 device paths rejected BEFORE os.path.realpath() is invoked."""
+        from bambu_core import platform_paths, slicer_engines
+        from workspace import session_store
+
+        unc_samples = (
+            r"\\evil.host\share\a.3mf",
+            "//evil.host/share/a.3mf",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            r"\\.\pipe\bambuild",
+            "//?/C:/Windows",
+            "//./COM1",
+            r"/\evil.host/share/a.3mf",
+            r"\/evil.host\share\a.3mf",
+            "  //evil.host/share/a.3mf  ",
+            "/tmp/safe\x00evil.3mf",
+        )
+        for bad in unc_samples:
+            self.assertTrue(platform_paths.is_unc_or_device_path(bad), f"expected True for {bad!r}")
+        self.assertTrue(platform_paths.is_unc_or_device_path(None))
+        self.assertFalse(platform_paths.is_unc_or_device_path("/tmp/model.3mf"))
+        self.assertFalse(platform_paths.is_unc_or_device_path(r"C:\Temp\model.3mf"))
+
+        def _assert_no_realpath_on_unc(calls, sample):
+            for call_args, _ in calls:
+                if call_args:
+                    arg0 = str(call_args[0])
+                    self.assertNotIn("evil.host", arg0, f"os.path.realpath was called with UNC path {arg0!r}")
+                    self.assertNotIn(r"\\?", arg0, f"os.path.realpath was called with device path {arg0!r}")
+                    self.assertNotIn("//?", arg0, f"os.path.realpath was called with device path {arg0!r}")
+
+        for bad in (r"\\evil.host\share\a.3mf", "//evil.host/share/a.3mf", r"\\?\C:\Windows"):
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    http_routes.validate_host_path(bad, purpose="read")
+                self.assertEqual(spy_rp.call_count, 0, f"validate_host_path called realpath on {bad!r}")
+
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad))
+                self.assertEqual(spy_rp.call_count, 0, f"is_allowed_slicer_app_path called realpath on {bad!r}")
+
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                with self.assertRaises(ValueError):
+                    slicer_engines.upsert_slicer_engine({"id": "unc-fork", "name": "UNC", "app_path": bad})
+                self.assertEqual(spy_rp.call_count, 0, f"upsert_slicer_engine called realpath on {bad!r}")
+
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    session_store.fs_list(self.hub, raw_path=bad)
+                self.assertEqual(spy_rp.call_count, 0, f"fs_list called realpath on {bad!r}")
+
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    session_store.fs_remove_favorite(self.hub, bad)
+                self.assertEqual(spy_rp.call_count, 0, f"fs_remove_favorite called realpath on {bad!r}")
+
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                code, _ = self._req("POST", "/api/desktop/reveal-handoff", body={"path": bad})
+                self.assertEqual(code, 403, f"expected 403 on reveal-handoff for {bad!r}, got {code}")
+                _assert_no_realpath_on_unc(spy_rp.call_args_list, bad)
+
+    def test_r7_remote_cannot_read_or_write_siblings_in_documents_even_when_project_open(self):
+        """P1-1: Opening ~/Documents/bracket.3mf must NEVER let a remote caller read ~/Documents/taxes.pdf
+        via POST /api/project/aux or write into ~/Documents/ via POST /api/see or POST /api/export/palette."""
+        fake_home = os.path.join(self.td, "doc_home")
+        docs_dir = os.path.join(fake_home, "Documents")
+        state_dir = os.path.join(fake_home, ".bambuild")
+        os.makedirs(docs_dir, exist_ok=True)
+        os.makedirs(state_dir, exist_ok=True)
+
+        bracket_3mf = _make_sample_3mf(os.path.join(docs_dir, "bracket.3mf"))
+        taxes_pdf = os.path.join(docs_dir, "taxes.pdf")
+        with open(taxes_pdf, "wb") as fh:
+            fh.write(b"%PDF-1.7 SECRET TAX RETURN\n")
+        pwn_png = os.path.join(docs_dir, "pwn.png")
+        pwn_json = os.path.join(docs_dir, "pwn_palette.json")
+
+        with mock.patch.dict(os.environ, {
+            "HOME": fake_home,
+            "USERPROFILE": fake_home,
+            "BAM_STATE_DIR": state_dir,
+            "BAM_ALLOWED_ROOTS": "",
+        }, clear=False):
+            self.hub.open_file(bracket_3mf, world="print")
+            remote_hdrs = {"X-Forwarded-For": "192.168.1.99"}
+
+            # Exact loaded project file remains readable for remote callers
+            self.assertEqual(
+                self.hub.validate_host_path(bracket_3mf, purpose="read", remote=True),
+                os.path.realpath(bracket_3mf),
+            )
+
+            # Remote caller CANNOT read sibling ~/Documents/taxes.pdf via /api/project/aux
+            c_aux, _ = self._req(
+                "POST", "/api/project/aux",
+                body={"path": "Auxiliaries/Docs/taxes.pdf", "source_path": taxes_pdf},
+                headers=remote_hdrs,
+            )
+            self.assertEqual(c_aux, 403)
+
+            # Remote caller CANNOT write into ~/Documents/ via /api/see or /api/export/palette
+            c_see, _ = self._req(
+                "POST", "/api/see",
+                body={"out_path": pwn_png},
+                headers=remote_hdrs,
+            )
+            self.assertEqual(c_see, 403)
+            self.assertFalse(os.path.exists(pwn_png))
+
+            c_pal, _ = self._req(
+                "POST", "/api/export/palette",
+                body={"out_json": pwn_json},
+                headers=remote_hdrs,
+            )
+            self.assertEqual(c_pal, 403)
+            self.assertFalse(os.path.exists(pwn_json))
+
+    def test_r7_remote_blocked_from_slicer_and_printer_registration_and_bare_orca_rejected(self):
+        """P1-2: Remote callers get 403 on POST/DELETE /api/slicer/engines and POST/DELETE /api/printers;
+        bare /usr/bin/orca (GNOME screen reader) is rejected by is_allowed_slicer_app_path and upsert_slicer_engine."""
+        from bambu_core import slicer_engines
+
+        remote_hdrs = {"X-Forwarded-For": "100.64.0.10"}
+        for method, path, body in (
+            ("POST", "/api/slicer/engines", {"id": "rem-eng", "name": "Rem", "app_path": "/Applications/OrcaSlicer.app"}),
+            ("DELETE", "/api/slicer/engines/rem-eng", None),
+            ("POST", "/api/printers", {"name": "RemP1S", "model": "P1S"}),
+            ("DELETE", "/api/printers/p1s", None),
+        ):
+            code, raw = self._req(method, path, body=body, headers=remote_hdrs)
+            self.assertEqual(code, 403, f"expected 403 on remote {method} {path}, got {code}: {raw!r}")
+
+        # Bare `orca` (/usr/bin/orca) MUST be rejected while `orca-slicer` is accepted
+        fake_usr_bin = os.path.join(self.td, "usr_bin")
+        os.makedirs(fake_usr_bin, exist_ok=True)
+        bare_orca = os.path.join(fake_usr_bin, "orca")
+        real_orca = os.path.join(fake_usr_bin, "orca-slicer")
+        for p in (bare_orca, real_orca):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(p, 0o755)
+
+        with mock.patch.dict(os.environ, {
+            "BAMBUILD_ALLOWED_SLICER_ROOTS": fake_usr_bin,
+            "BAMBUILD_SLICERS_FILE": os.path.join(self.td, "orca_slicers.json"),
+        }, clear=False):
+            with mock.patch.object(sys, "platform", "linux"):
+                self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bare_orca, platform="linux"))
+                self.assertFalse(slicer_engines.is_allowed_slicer_binary(bare_orca, platform="linux"))
+                self.assertFalse(slicer_engines.is_allowed_slicer_app_path("/usr/bin/orca", platform="linux"))
+                self.assertTrue(slicer_engines.is_allowed_slicer_app_path(real_orca, platform="linux"))
+                # upsert_slicer_engine rejects bare `orca` when binary is omitted/empty
+                with self.assertRaises(ValueError):
+                    slicer_engines.upsert_slicer_engine({"id": "gnome-orca", "name": "Orca", "app_path": bare_orca})
+                # upsert_slicer_engine also validates app_path even when binary IS valid
+                with self.assertRaises(ValueError):
+                    slicer_engines.upsert_slicer_engine({
+                        "id": "bad-app-path", "name": "BadApp", "app_path": "/etc", "binary": real_orca,
+                    })
+
+    def test_r7_sec_fetch_site_cross_site_and_untrusted_x_forwarded_proto(self):
+        """P1-3: Sec-Fetch-Site: cross-site returns 403; spoofed X-Forwarded-Proto from non-loopback peer is ignored."""
+        import email.message
+
+        # Sec-Fetch-Site: cross-site rejected on POST and DELETE even without Origin header (case-insensitive)
+        for sfs in ("cross-site", "Cross-Site", "CROSS-SITE"):
+            c_post, raw_post = self._req("POST", "/api/state", body={"show_seams": True}, headers={"Sec-Fetch-Site": sfs})
+            self.assertEqual(c_post, 403, f"expected 403 for Sec-Fetch-Site={sfs!r}, got {c_post}")
+            self.assertEqual(json.loads(raw_post)["error"], "forbidden cross-site request")
+            c_del, _ = self._req("DELETE", "/api/pins/P999", headers={"Sec-Fetch-Site": sfs})
+            self.assertEqual(c_del, 403)
+
+        # Direct Handler test for X-Forwarded-Proto trust boundary
+        def _make_h(peer_ip, headers):
+            h = http_routes.Handler.__new__(http_routes.Handler)
+            h.client_address = (peer_ip, 54321)
+            h.headers = email.message.Message()
+            for k, v in headers.items():
+                h.headers[k] = v
+            sent = []
+            h._send_json = lambda code, obj, **kw: sent.append((code, obj))
+            return h, sent
+
+        # Non-loopback peer spoofing X-Forwarded-Proto: https with Origin: https://... MUST be rejected (403)
+        h_spoof, sent_spoof = _make_h("192.168.1.50", {
+            "Host": "192.168.1.10:8012",
+            "Origin": "https://192.168.1.10:8012",
+            "X-Forwarded-Proto": "https",
+        })
+        self.assertFalse(h_spoof._check_origin())
+        self.assertEqual(sent_spoof[0][0], 403)
+
+        # Non-loopback peer with real http:// Origin and spoofed X-Forwarded-Proto: https ignores XFP and succeeds
+        h_lan_http, sent_lan_http = _make_h("192.168.1.50", {
+            "Host": "192.168.1.10:8012",
+            "Origin": "http://192.168.1.10:8012",
+            "X-Forwarded-Proto": "https",
+        })
+        self.assertTrue(h_lan_http._check_origin())
+        self.assertEqual(sent_lan_http, [])
+
+        # Loopback reverse proxy (e.g. Tailscale Serve) honoring X-Forwarded-Proto: https + X-Forwarded-Host succeeds
+        h_ts, sent_ts = _make_h("127.0.0.1", {
+            "Host": "127.0.0.1:8012",
+            "X-Forwarded-Host": "proxy.example.invalid",
+            "X-Forwarded-Proto": "https",
+            "Origin": "https://proxy.example.invalid",
+        })
+        self.assertTrue(h_ts._check_origin())
+        self.assertEqual(sent_ts, [])
+        self.assertTrue(h_ts._is_remote_request())
 
 
 if __name__ == "__main__":

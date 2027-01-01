@@ -30,6 +30,35 @@ def _norm_platform(platform=None):
     return str(platform or sys.platform).strip().lower()
 
 
+def is_unc_or_device_path(raw_path):
+    """Return True if raw_path is None, contains NUL bytes, or begins with a UNC / Win32 device prefix.
+
+    Call BEFORE os.path.expanduser / os.path.abspath / os.path.realpath so Windows
+    never triggers outbound SMB authentication or opens Win32 device namespaces.
+    """
+    if raw_path is None:
+        return True
+    try:
+        s = os.fspath(raw_path)
+    except TypeError:
+        s = str(raw_path)
+    if isinstance(s, bytes):
+        if b"\x00" in s:
+            return True
+        try:
+            s = s.decode("utf-8", errors="surrogateescape")
+        except Exception:
+            return True
+    if "\x00" in s:
+        return True
+    stripped = s.strip()
+    if len(stripped) >= 2 and stripped[0] in ("\\", "/") and stripped[1] in ("\\", "/"):
+        return True
+    if len(stripped) >= 4 and stripped[0] in ("\\", "/") and stripped[1:3] == "??" and stripped[3] in ("\\", "/"):
+        return True
+    return False
+
+
 def _expand(path):
     return os.path.abspath(os.path.expanduser(str(path)))
 

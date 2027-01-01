@@ -535,6 +535,166 @@ class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
                 with mock.patch.object(sys, "platform", plat):
                     self.assertEqual(printers._effective_bsgui_url(legacy_pr), "http://127.0.0.1:8011")
 
+    def test_remote_manual_handoff_skips_host_app_launch_and_serves_safe_download(self):
+        """P1-2: Remote manual_handoff skips _open_handoff_file(), attaches handoff_download_url,
+        redacts host path for remote HTTP callers, and GET /api/desktop/handoff/<name> serves .3mf
+        while rejecting path traversal."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "state")
+            handoff_dir = os.path.join(state_dir, "handoff")
+            os.makedirs(handoff_dir, exist_ok=True)
+            cfg_path = os.path.join(td, "printers.json")
+            sliced_fp = self._make_fake_sliced_file(td, "remote_plate.gcode.3mf")
+            secret_outside = os.path.join(td, "secret.3mf")
+            with open(secret_outside, "wb") as fh:
+                fh.write(b"TOP_SECRET_OUTSIDE")
+
+            env = {
+                "BAM_STATE_DIR": state_dir,
+                "BAM_PRINTERS_CONFIG": cfg_path,
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("BSGUI_URL", None)
+                with mock.patch.object(sys, "platform", "win32"):
+                    fake_http = _FakeHttp()
+                    pm = printers.PrinterManager(config_path=cfg_path, http_client=fake_http)
+                    with pm._config_lock:
+                        cloud_pr = pm._build_cloud_printer_entry_locked({
+                            "dev_id": "01P00A000000099",
+                            "name": "Remote Cloud P1S",
+                            "model": "P1S",
+                        })
+                        pm.printers = [cloud_pr]
+                        pm.by_id = {cloud_pr["id"]: cloud_pr}
+                    pm._persist_printers_config()
+
+                    pm.get_status = lambda pr, include_plug=True: {
+                        "connected": True,
+                        "state": "IDLE",
+                        "busy": False,
+                        "drying": False,
+                        "ams_online": True,
+                        "ams_status_main": 0,
+                        "plug_state": "ON",
+                        "temperatures": {"bed": 25.0, "nozzle": 25.0},
+                        "trays": [{"slot": "A1", "material": "PLA", "raw_live_material": "PLA"}],
+                    }
+
+                    orch = print_pipeline.PrintOrchestrator(
+                        pm,
+                        slice_runner=lambda req, cb=None: {"ok": True, "file": sliced_fp, "summary": {"blocking_errors": []}},
+                        poll_interval_s=0.05,
+                        sleeper=lambda _s: None,
+                    )
+                    opened_calls = []
+                    with mock.patch.object(
+                        printers,
+                        "_open_handoff_file",
+                        side_effect=lambda fp, target_app=None: opened_calls.append((fp, target_app)) or True,
+                    ):
+                        orch.start_print({
+                            "printer_id": cloud_pr["id"],
+                            "plate_num": 1,
+                            "plate_label": "RemoteBracket",
+                            "source_3mf": sliced_fp,
+                            "mapping": [{"slot": "A1", "expected_material": "PLA"}],
+                            "remote": True,
+                        })
+                        job = orch.wait_for_job(cloud_pr["id"], timeout=10.0)
+
+                    self.assertEqual(opened_calls, [], "remote manual_handoff must NEVER launch host app")
+                    self.assertEqual(job["state"], "handoff_ready")
+                    self.assertFalse(job["handoff_opened"])
+                    self.assertTrue(job.get("handoff_filename", "").endswith(".3mf"))
+                    dl_url = job.get("handoff_download_url") or ""
+                    self.assertTrue(dl_url.startswith("/api/desktop/handoff/"))
+
+                # Spin up HTTP handler (outside sys.platform="win32" patch) to test remote sanitization & GET /api/desktop/handoff/<name>
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                hub.printer_mgr = pm
+                hub.orchestrator = orch
+                handler_cls = http_routes.make_handler(hub=hub)
+                srv = ws_server.WorkspaceHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    # POST /api/print/start forwards remote=True from proxied HTTP requests to hub.start_print_job
+                    seen_remote = []
+                    orig_start_pj = hub.start_print_job
+
+                    def _spy_start_pj(body, remote=False):
+                        seen_remote.append(remote)
+                        return {"ok": True, "job": {"state": "handoff_ready", "handoff_file": job["handoff_file"], "handoff_download_url": dl_url}}
+
+                    hub.start_print_job = _spy_start_pj
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request(
+                            "POST",
+                            "/api/print/start",
+                            body=json.dumps({"printer_id": cloud_pr["id"], "mapping": [{"slot": "A1"}]}).encode("utf-8"),
+                            headers={"Content-Type": "application/json", "X-Forwarded-For": "192.168.1.77"},
+                        )
+                        r_sp = conn.getresponse()
+                        d_sp = json.loads(r_sp.read().decode("utf-8"))
+                        self.assertEqual(r_sp.status, 200)
+                        self.assertEqual(seen_remote, [True])
+                        self.assertIsNone(d_sp["job"]["handoff_file"])
+                        self.assertEqual(d_sp["job"]["handoff_download_url"], dl_url)
+                        conn.close()
+                    finally:
+                        hub.start_print_job = orig_start_pj
+
+                    # Remote GET /api/print/job redacts handoff_file host path while keeping handoff_download_url
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", f"/api/print/job?printer_id={cloud_pr['id']}", headers={"X-Forwarded-For": "192.168.1.77"})
+                    resp_j = conn.getresponse()
+                    job_rem = json.loads(resp_j.read().decode("utf-8"))["job"]
+                    self.assertEqual(resp_j.status, 200)
+                    self.assertIsNone(job_rem["handoff_file"])
+                    self.assertEqual(job_rem["handoff_download_url"], dl_url)
+                    conn.close()
+
+                    # GET /api/desktop/handoff/<name> serves the staged .3mf with attachment disposition
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", dl_url, headers={"X-Forwarded-For": "192.168.1.77"})
+                    resp_dl = conn.getresponse()
+                    blob = resp_dl.read()
+                    self.assertEqual(resp_dl.status, 200)
+                    self.assertEqual(resp_dl.getheader("Content-Type"), "application/octet-stream")
+                    self.assertIn("attachment;", resp_dl.getheader("Content-Disposition") or "")
+                    self.assertEqual(blob, b"PK\x03\x04fake-gcode-3mf")
+                    conn.close()
+
+                    # Traversal, backslash, non-.3mf, and symlink escapes are rejected
+                    sym_escape = os.path.join(handoff_dir, "escape_link.3mf")
+                    try:
+                        os.symlink(secret_outside, sym_escape)
+                    except OSError:
+                        sym_escape = None
+
+                    bad_urls = [
+                        "/api/desktop/handoff/..%2F..%2Fsecret.3mf",
+                        "/api/desktop/handoff/../secret.3mf",
+                        "/api/desktop/handoff/sub%2Ffile.3mf",
+                        "/api/desktop/handoff/sub%5Cfile.3mf",
+                        "/api/desktop/handoff/notes.txt",
+                    ]
+                    if sym_escape is not None:
+                        bad_urls.append("/api/desktop/handoff/escape_link.3mf")
+
+                    for bad_u in bad_urls:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("GET", bad_u)
+                        r_bad = conn.getresponse()
+                        r_bad.read()
+                        self.assertIn(r_bad.status, (400, 403), f"expected 400/403 for {bad_u}, got {r_bad.status}")
+                        conn.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

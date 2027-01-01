@@ -30,7 +30,21 @@ _DENIED_SHELL_STEMS = frozenset({
     "rundll32", "regsvr32", "msiexec", "env", "sudo", "su", "doas", "exec",
     "curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "rsync",
 })
-_SLICER_IDENTITY_TOKENS = ("bambu", "orca", "slicer")
+_SLICER_IDENTITY_TOKENS = (
+    "bambu-studio",
+    "bambustudio",
+    "bambu_studio",
+    "orca-slicer",
+    "orcaslicer",
+    "orca_slicer",
+    "prusa-slicer",
+    "prusaslicer",
+    "prusa_slicer",
+    "super-slicer",
+    "superslicer",
+    "super_slicer",
+    "slicer",
+)
 
 _LOCK = threading.Lock()
 
@@ -168,7 +182,9 @@ def _find_enclosing_app_bundle(path_str, allowed_roots=None):
 
 def _is_valid_custom_bundle_binary(app_path, binary_path, platform=None):
     """Return True iff the custom slicer binary satisfies OS-specific allowed-root & identity policy."""
-    if not binary_path:
+    if not binary_path or platform_paths.is_unc_or_device_path(binary_path):
+        return False
+    if app_path and platform_paths.is_unc_or_device_path(app_path):
         return False
     plat = str(platform or sys.platform).strip().lower()
     real_bin = os.path.realpath(os.path.abspath(os.path.expanduser(str(binary_path).strip())))
@@ -218,6 +234,8 @@ def is_allowed_slicer_app_path(app_path, platform=None):
     """Return True if app_path resolves to a valid slicer bundle/dir/executable inside an allowed root."""
     if not app_path or not isinstance(app_path, str):
         return False
+    if platform_paths.is_unc_or_device_path(app_path):
+        return False
     plat = str(platform or sys.platform).strip().lower()
     real_ap = os.path.realpath(os.path.abspath(os.path.expanduser(app_path.strip())))
     roots = _allowed_slicer_roots(platform=plat)
@@ -233,6 +251,8 @@ def is_allowed_slicer_app_path(app_path, platform=None):
 def is_allowed_slicer_binary(binary_path, platform=None):
     """Return True if binary_path resolves to an allowed slicer executable for the target OS."""
     if not binary_path or not isinstance(binary_path, str):
+        return False
+    if platform_paths.is_unc_or_device_path(binary_path):
         return False
     plat = str(platform or sys.platform).strip().lower()
     real_bin = os.path.realpath(os.path.abspath(os.path.expanduser(binary_path.strip())))
@@ -659,6 +679,14 @@ def upsert_slicer_engine(spec):
     binary = str(spec.get("binary") or "").strip()
     if not app_path and not binary:
         raise ValueError("provide either app_path (e.g. /Applications/OrcaSlicer-Fork.app) or binary path")
+    if app_path and platform_paths.is_unc_or_device_path(app_path):
+        raise ValueError("UNC and device paths are not allowed for slicer app_path")
+    if binary and platform_paths.is_unc_or_device_path(binary):
+        raise ValueError("UNC and device paths are not allowed for slicer binary")
+
+    raw_profiles = str(spec.get("profiles_dir") or "").strip()
+    if raw_profiles and platform_paths.is_unc_or_device_path(raw_profiles):
+        raise ValueError("UNC and device paths are not allowed for slicer profiles_dir")
 
     allowed_roots = _allowed_slicer_roots()
     resolved_app = None
@@ -667,12 +695,9 @@ def upsert_slicer_engine(spec):
 
     if is_mac:
         if app_path:
-            app_real = os.path.realpath(os.path.abspath(os.path.expanduser(app_path)))
-            if not app_real.lower().endswith(".app") or not any(
-                _is_within_root(app_real, r) and app_real != r for r in allowed_roots
-            ):
+            if not is_allowed_slicer_app_path(app_path, platform="darwin"):
                 raise ValueError("slicer path must be a valid .app bundle inside an allowed Applications directory")
-            resolved_app = app_real
+            resolved_app = os.path.realpath(os.path.abspath(os.path.expanduser(app_path)))
 
         if binary:
             bin_real = os.path.realpath(os.path.abspath(os.path.expanduser(binary)))
@@ -681,26 +706,41 @@ def upsert_slicer_engine(spec):
                 raise ValueError("slicer path must be a valid .app bundle inside an allowed Applications directory")
             if resolved_app is not None and enc_app != resolved_app:
                 raise ValueError("slicer binary must reside inside the specified .app bundle")
+            if not _is_allowed_slicer_binary_name(bin_real):
+                raise ValueError("disallowed executable name: only Bambu/Orca slicer binaries may be registered")
             resolved_app = enc_app
             resolved_bin = bin_real
     else:
-        cand_path = binary or app_path
-        cand_real = os.path.realpath(os.path.abspath(os.path.expanduser(cand_path)))
-        if not any(_is_within_root(cand_real, r) and cand_real != r for r in allowed_roots):
-            raise ValueError("slicer binary must reside inside an allowed application directory")
-        if os.path.isdir(cand_real):
-            resolved_app = cand_real
-            inferred = _infer_binary(app_path=cand_real, family=_infer_family(spec.get("family"), eid=eid, app_path=cand_real))
-            resolved_bin = os.path.realpath(inferred) if inferred else ""
-        else:
-            resolved_bin = cand_real
-            resolved_app = os.path.realpath(os.path.abspath(os.path.expanduser(app_path))) if app_path else os.path.dirname(cand_real)
-        if not resolved_bin or not any(_is_within_root(resolved_bin, r) and resolved_bin != r for r in allowed_roots):
-            raise ValueError("slicer binary must reside inside an allowed application directory")
-        if not _is_allowed_slicer_binary_name(resolved_bin):
-            raise ValueError("disallowed executable name: only Bambu/Orca slicer binaries may be registered")
+        if app_path:
+            if not is_allowed_slicer_app_path(app_path):
+                raise ValueError("slicer app_path must be an allowed slicer directory or binary inside an allowed application directory")
+            resolved_app = os.path.realpath(os.path.abspath(os.path.expanduser(app_path)))
 
-    raw_profiles = str(spec.get("profiles_dir") or "").strip()
+        if binary:
+            bin_real = os.path.realpath(os.path.abspath(os.path.expanduser(binary)))
+            if not any(_is_within_root(bin_real, r) and bin_real != r for r in allowed_roots):
+                raise ValueError("slicer binary must reside inside an allowed application directory")
+            if not _is_allowed_slicer_binary_name(bin_real):
+                raise ValueError("disallowed executable name: only Bambu/Orca slicer binaries may be registered")
+            if resolved_app is not None and os.path.isdir(resolved_app) and not _path_strictly_inside_dir(bin_real, resolved_app):
+                raise ValueError("slicer binary must reside inside the specified app_path directory")
+            resolved_bin = bin_real
+            if resolved_app is None:
+                resolved_app = os.path.dirname(bin_real)
+        else:
+            if os.path.isdir(resolved_app):
+                inferred = _infer_binary(
+                    app_path=resolved_app,
+                    family=_infer_family(spec.get("family"), eid=eid, app_path=resolved_app),
+                )
+                resolved_bin = os.path.realpath(inferred) if inferred else ""
+            else:
+                resolved_bin = resolved_app
+            if not resolved_bin or not any(_is_within_root(resolved_bin, r) and resolved_bin != r for r in allowed_roots):
+                raise ValueError("slicer binary must reside inside an allowed application directory")
+            if not _is_allowed_slicer_binary_name(resolved_bin):
+                raise ValueError("disallowed executable name: only Bambu/Orca slicer binaries may be registered")
+
     resolved_profiles = None
     if raw_profiles:
         prof_real = os.path.realpath(os.path.abspath(os.path.expanduser(raw_profiles)))

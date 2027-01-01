@@ -2736,8 +2736,11 @@ class PrinterManager:
             return "bsgui"
         return "manual_handoff"
 
-    def _dispatch_manual_handoff(self, printer, file_path, plate_num, slicer_engine=None, dry_run=False):
-        """Stage a durable `.gcode.3mf` copy in `~/.bambuild/handoff/` and open it for manual Send."""
+    def _dispatch_manual_handoff(self, printer, file_path, plate_num, slicer_engine=None, dry_run=False, remote=False):
+        """Stage a durable `.gcode.3mf` copy in `~/.bambuild/handoff/` and open it for manual Send.
+
+        When `remote=True`, never launches a host desktop application — returns a download URL instead.
+        """
         src = os.path.abspath(str(file_path))
         if not os.path.isfile(src):
             raise AdapterError("sliced print artifact missing: %s" % src)
@@ -2756,6 +2759,9 @@ class PrinterManager:
         shutil.copyfile(src, dest)
         _prune_handoff_dir(handoff_dir, max_files=MAX_HANDOFF_FILES, keep_path=dest)
 
+        handoff_filename = os.path.basename(dest)
+        handoff_download_url = "/api/desktop/handoff/" + urllib.parse.quote(handoff_filename, safe="")
+
         is_orca = "orca" in str(slicer_engine or "").strip().lower()
         bc = _find_bambu_connect_binary() if is_orca else None
         bs = _find_bambu_studio_opener()
@@ -2770,30 +2776,38 @@ class PrinterManager:
             app_label = "your slicer"
 
         opened = False
-        if not dry_run:
+        if not dry_run and not remote:
             opened = _open_handoff_file(dest, target_app=target_app)
 
         if opened:
             detail_msg = "Opened in %s — click Send there to start printing" % app_label
+        elif remote:
+            detail_msg = (
+                "Saved %s — download it and open in Bambu Studio or Bambu Connect to print"
+                % handoff_filename
+            )
         else:
             detail_msg = (
                 "Saved %s (could not launch %s automatically) — click Reveal File and open it in Bambu Studio or Bambu Connect to print"
-                % (os.path.basename(dest), app_label)
+                % (handoff_filename, app_label)
             )
 
         return {
             "ok": True,
             "transport": "manual_handoff",
             "handoff_file": dest,
+            "handoff_filename": handoff_filename,
+            "handoff_download_url": handoff_download_url,
             "handoff_app": app_label,
             "opened": opened,
+            "remote": bool(remote),
             "dry_run": bool(dry_run),
             "job": detail_msg,
         }
 
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
                    timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False,
-                   slicer_engine=None):
+                   slicer_engine=None, remote=False):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
         eff_bsgui = _effective_bsgui_url(printer)
         if self._is_direct_lan(printer) and not eff_bsgui:
@@ -2821,6 +2835,7 @@ class PrinterManager:
                 plate_num=plate_num,
                 slicer_engine=slicer_engine,
                 dry_run=dry_run,
+                remote=remote,
             )
         args = {
             "file": os.path.abspath(file_path),
@@ -2859,6 +2874,7 @@ class PrinterManager:
                     plate_num=plate_num,
                     slicer_engine=slicer_engine,
                     dry_run=dry_run,
+                    remote=remote,
                 )
             raise
         if not (200 <= code < 300) or not isinstance(data, dict) or not data.get("ok"):

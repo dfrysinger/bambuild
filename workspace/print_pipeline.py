@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 
 from workspace import filaments, printers, slice_summary
@@ -1130,9 +1131,11 @@ class PrintOrchestrator:
         job_id = "job_" + uuid.uuid4().hex[:10]
         cancel_ev = threading.Event()
         is_dry = bool(req.get("dry_run", False))
+        is_remote = bool(req.get("remote", False))
         resume_req = None if is_dry else {
             "source_3mf": slice_req.get("source_3mf"),
             "live_source_3mf": slice_req.get("live_source_3mf"),
+            "remote": is_remote,
             "slice_req": {
                 **slice_req,
                 "slice_key": [
@@ -1147,6 +1150,7 @@ class PrintOrchestrator:
             "printer_id": pr["id"],
             "printer_name": pr["name"],
             "plate_num": plate_num,
+            "remote": is_remote,
             "state": "booting",
             "verb": "Booting…",
             "detail": "",
@@ -1577,6 +1581,8 @@ class PrintOrchestrator:
                         )
                         if slice_req.get("slicer_engine"):
                             send_kwargs["slicer_engine"] = slice_req.get("slicer_engine")
+                        if cur_job.get("remote"):
+                            send_kwargs["remote"] = True
                         send_res = self.pm.send_print(pr, **send_kwargs)
                         break
                     except Exception as e:
@@ -1611,6 +1617,11 @@ class PrintOrchestrator:
 
             if dry_run:
                 transport = (send_res or {}).get("transport")
+                hf = (send_res or {}).get("handoff_file")
+                hfn = (send_res or {}).get("handoff_filename") or (os.path.basename(hf) if hf else None)
+                hurl = (send_res or {}).get("handoff_download_url") or (
+                    ("/api/desktop/handoff/" + urllib.parse.quote(hfn, safe="")) if hfn else None
+                )
                 self._set_job_state(
                     pid, state="dry_run_ok", verb="Dry Run OK",
                     detail=(
@@ -1623,7 +1634,9 @@ class PrintOrchestrator:
                         )
                     ),
                     transport=transport,
-                    handoff_file=(send_res or {}).get("handoff_file"),
+                    handoff_file=hf,
+                    handoff_filename=hfn,
+                    handoff_download_url=hurl,
                     handoff_app=(send_res or {}).get("handoff_app"),
                     heater_commanded=False, queue_hold_id=None, resume_req=None,
                 )
@@ -1638,9 +1651,20 @@ class PrintOrchestrator:
                 handoff_opened = bool((send_res or {}).get("opened", False))
                 handoff_app = str((send_res or {}).get("handoff_app") or "your slicer")
                 handoff_file = (send_res or {}).get("handoff_file")
+                handoff_filename = (send_res or {}).get("handoff_filename") or (
+                    os.path.basename(handoff_file) if handoff_file else None
+                )
+                handoff_download_url = (send_res or {}).get("handoff_download_url") or (
+                    ("/api/desktop/handoff/" + urllib.parse.quote(handoff_filename, safe=""))
+                    if handoff_filename
+                    else None
+                )
                 if handoff_opened:
                     verb = "Ready in %s" % handoff_app
                     default_detail = "Opened in %s — click Send there to start printing" % handoff_app
+                elif cur_job.get("remote"):
+                    verb = "Handoff file ready"
+                    default_detail = "Download the sliced .gcode.3mf file and open it in Bambu Studio or Bambu Connect to print"
                 else:
                     verb = "Handoff file ready"
                     default_detail = "Saved sliced file — click Reveal File and open it in Bambu Studio or Bambu Connect to print"
@@ -1651,6 +1675,8 @@ class PrintOrchestrator:
                     detail=str((send_res or {}).get("job") or default_detail),
                     transport="manual_handoff",
                     handoff_file=handoff_file,
+                    handoff_filename=handoff_filename,
+                    handoff_download_url=handoff_download_url,
                     handoff_app=handoff_app,
                     handoff_opened=handoff_opened,
                     heater_commanded=False,

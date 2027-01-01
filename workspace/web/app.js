@@ -4372,12 +4372,14 @@ setInterval(() => {
   if (!document.hidden) refreshSidebarPrinters();
 }, 20000);
 
+let remoteAccessUI = null;
 printUI = createPrintUI({
   $,
   progMgr: loadProgMgr,
   canvasProgress,
   getState: () => state,
   getEffectiveNav: () => navStore.effectiveTarget(),
+  isRemoteClient: () => remoteAccessUI?.isRemote?.() ?? null,
   onNavigate: (partial, opts) => navigateTo(partial, opts),
   isPlateLoading: () => Boolean(navStore.isPending() || !loadedPlateKey || (inFlightPrintLoad && !inFlightPrintLoad.samePlate)),
   toast,
@@ -4435,7 +4437,7 @@ printUI = createPrintUI({
 });
 
 // Boot
-const remoteAccessUI = createRemoteAccessUI({ $, toast });
+remoteAccessUI = createRemoteAccessUI({ $, toast });
 remoteAccessUI.init();
 initTelemetry();
 if ('serviceWorker' in navigator) {

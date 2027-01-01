@@ -334,9 +334,15 @@ def list_recent_projects(hub):
 
 
 def remove_recent_project(hub, path):
+    if path and platform_paths.is_unc_or_device_path(path):
+        raise HostPathDeniedError("UNC and device paths are denied")
     ap = os.path.abspath(os.path.expanduser(path or ""))
     with hub.lock:
-        hub.recent_projects = [r for r in hub.recent_projects if os.path.abspath(os.path.expanduser(r.get("path") or "")) != ap]
+        hub.recent_projects = [
+            r for r in hub.recent_projects
+            if not platform_paths.is_unc_or_device_path(r.get("path") or "")
+            and os.path.abspath(os.path.expanduser(r.get("path") or "")) != ap
+        ]
     hub.schedule_save_session(immediate=True)
     return hub.list_recent_projects()
 
@@ -381,6 +387,8 @@ def _filter_remote_favorites(hub, favs):
 
 
 def fs_list(hub, raw_path=None, remote=False):
+    if raw_path is not None and str(raw_path).strip() and platform_paths.is_unc_or_device_path(raw_path):
+        raise HostPathDeniedError("UNC and device paths are denied")
     home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
     if remote:
         default_dir = os.path.realpath(os.path.join(platform_paths.bambuild_state_dir(), "uploads"))
@@ -394,7 +402,7 @@ def fs_list(hub, raw_path=None, remote=False):
         with hub.lock:
             cand = hub.last_browse_dir
         target = default_dir
-        if cand and os.path.isdir(cand):
+        if cand and not platform_paths.is_unc_or_device_path(cand) and os.path.isdir(cand):
             try:
                 target = hub.validate_host_path(cand, purpose="list", remote=remote)
             except HostPathDeniedError:
@@ -465,7 +473,11 @@ def fs_list(hub, raw_path=None, remote=False):
             hub.validate_host_path(parent, purpose="list", remote=True)
         except (HostPathDeniedError, ValueError):
             parent = None
-    fav_paths = {os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) for f in favs}
+    fav_paths = {
+        os.path.realpath(os.path.abspath(os.path.expanduser(f["path"])))
+        for f in favs
+        if f.get("path") and not platform_paths.is_unc_or_device_path(f["path"])
+    }
     return {
         "ok": True,
         "path": target,
@@ -490,13 +502,20 @@ def fs_list_favorites(hub, remote=False):
 
 
 def fs_add_favorite(hub, raw_path, label=None, remote=False):
+    if raw_path is not None and str(raw_path).strip() and platform_paths.is_unc_or_device_path(raw_path):
+        raise HostPathDeniedError("UNC and device paths are denied")
     ap = hub.validate_host_path(raw_path, purpose="list", remote=remote)
     if not ap or not os.path.isdir(ap):
         raise FileNotFoundError("folder not found: %s" % (raw_path or ""))
     lbl = str(label or "").strip() or os.path.basename(ap) or ap
     with hub.lock:
         existing = next(
-            (f for f in hub.favorite_folders if os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) == ap),
+            (
+                f for f in hub.favorite_folders
+                if f.get("path")
+                and not platform_paths.is_unc_or_device_path(f["path"])
+                and os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) == ap
+            ),
             None,
         )
         if existing is not None:
@@ -511,11 +530,17 @@ def fs_add_favorite(hub, raw_path, label=None, remote=False):
 
 
 def fs_remove_favorite(hub, raw_path):
-    ap = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_path or "").strip())))
+    if raw_path is None or not str(raw_path).strip():
+        raise ValueError("path is required")
+    if platform_paths.is_unc_or_device_path(raw_path):
+        raise HostPathDeniedError("UNC and device paths are denied")
+    ap = os.path.realpath(os.path.abspath(os.path.expanduser(str(raw_path).strip())))
     with hub.lock:
         hub.favorite_folders = [
             f for f in hub.favorite_folders
-            if os.path.realpath(os.path.abspath(os.path.expanduser(f.get("path") or ""))) != ap
+            if not f.get("path")
+            or platform_paths.is_unc_or_device_path(f.get("path"))
+            or os.path.realpath(os.path.abspath(os.path.expanduser(f.get("path") or ""))) != ap
         ]
         favs = [dict(f) for f in hub.favorite_folders]
     hub.schedule_save_session(immediate=True)

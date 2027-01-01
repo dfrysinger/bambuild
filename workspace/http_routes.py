@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -27,6 +28,133 @@ from workspace import assembly, filaments, print_pipeline, printers, slicer_cata
 
 DEFAULT_WEB_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web")
 _FFMPEG_INSTALL_LOCK = threading.Lock()
+_LAN_HOSTS_CACHE_LOCK = threading.Lock()
+_LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": 0, "hosts": frozenset()}
+_LAN_HOSTS_TTL_S = 15.0
+
+
+def _canonicalize_host_token(raw):
+    """Normalize a hostname or IP literal (stripping IPv6 brackets and %zone)."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    if "%" in s:
+        s = s.split("%", 1)[0].strip()
+    if not s:
+        return None
+    if ":" in s:
+        try:
+            return str(ipaddress.IPv6Address(s))
+        except ValueError:
+            return None
+    return s
+
+
+def _parse_host_header(raw_host):
+    """Parse an HTTP Host header into a normalized hostname (without port), or None if malformed."""
+    if not raw_host:
+        return None
+    s = str(raw_host).strip()
+    if not s or any(ch in s for ch in ("/", "\\", "?", "#", "@", " ", "\t", "\r", "\n")):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit("//" + s)
+        _ = parsed.port  # validate optional port syntax/range
+        host = parsed.hostname
+    except ValueError:
+        return None
+    return _canonicalize_host_token(host)
+
+
+def _env_allowed_hosts():
+    """Return set of explicitly allowlisted hostnames from comma-separated BAM_ALLOWED_HOSTS."""
+    raw = str(os.environ.get("BAM_ALLOWED_HOSTS") or "").strip()
+    if not raw:
+        return frozenset()
+    out = set()
+    for item in raw.split(","):
+        tok = _canonicalize_host_token(item)
+        if tok:
+            out.add(tok)
+    return frozenset(out)
+
+
+def _detect_lan_ipv6s():
+    """Return sorted local non-unspecified, non-multicast IPv6 addresses for Host allowlisting."""
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET6):
+            raw = str(info[4][0] or "").split("%", 1)[0].strip()
+            if not raw:
+                continue
+            try:
+                addr = ipaddress.IPv6Address(raw)
+            except ValueError:
+                continue
+            if addr.is_unspecified or addr.is_multicast:
+                continue
+            ips.add(str(addr))
+    except OSError:
+        pass
+    return sorted(ips)
+
+
+def _get_lan_allowed_hosts():
+    """Return cached (15s TTL) set of LAN IPv4/IPv6 addresses and local hostnames for 0.0.0.0 mode."""
+    now = time.monotonic()
+    fn_id = id(_detect_lan_ipv4s)
+    with _LAN_HOSTS_CACHE_LOCK:
+        if (
+            _LAN_HOSTS_CACHE["fn_id"] == fn_id
+            and (now - _LAN_HOSTS_CACHE["ts"]) < _LAN_HOSTS_TTL_S
+            and _LAN_HOSTS_CACHE["hosts"]
+        ):
+            return _LAN_HOSTS_CACHE["hosts"]
+    hosts = set()
+    for ip in _detect_lan_ipv4s():
+        tok = _canonicalize_host_token(ip)
+        if tok:
+            hosts.add(tok)
+    for ip6 in _detect_lan_ipv6s():
+        tok = _canonicalize_host_token(ip6)
+        if tok:
+            hosts.add(tok)
+    try:
+        hn = (socket.gethostname() or "").strip().lower()
+    except OSError:
+        hn = ""
+    if hn:
+        hosts.add(hn)
+        short = hn.split(".", 1)[0]
+        if short:
+            hosts.add(short)
+            hosts.add(short + ".local")
+        if not hn.endswith(".local"):
+            hosts.add(hn + ".local")
+    frozen = frozenset(hosts)
+    with _LAN_HOSTS_CACHE_LOCK:
+        _LAN_HOSTS_CACHE["ts"] = now
+        _LAN_HOSTS_CACHE["fn_id"] = fn_id
+        _LAN_HOSTS_CACHE["hosts"] = frozen
+    return frozen
+
+
+def _sanitize_job_for_caller(job, remote=False):
+    """Redact host filesystem handoff_file paths for remote callers while preserving download URL."""
+    if not remote or not isinstance(job, dict):
+        return job
+    out = dict(job)
+    if out.get("handoff_file"):
+        if not out.get("handoff_filename"):
+            out["handoff_filename"] = os.path.basename(str(out["handoff_file"]))
+        if not out.get("handoff_download_url") and out.get("handoff_filename"):
+            out["handoff_download_url"] = "/api/desktop/handoff/" + urllib.parse.quote(
+                str(out["handoff_filename"]), safe=""
+            )
+        out["handoff_file"] = None
+    return out
 
 
 def _detect_lan_ipv4s():
@@ -140,6 +268,8 @@ def validate_host_path(path, *, purpose="read", allowed_roots=None, remote=False
     """Canonicalize and enforce fail-closed host path policy for HTTP filesystem routes."""
     if path is None or not str(path).strip():
         raise ValueError("path is required")
+    if platform_paths.is_unc_or_device_path(path):
+        raise HostPathDeniedError("UNC and device paths are denied")
     canon = os.path.realpath(os.path.abspath(os.path.expanduser(str(path).strip())))
     home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
     is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
@@ -307,16 +437,24 @@ class Handler(BaseHTTPRequestHandler):
     _hub_getter = None
     _web_dir_getter = None
 
-    def _is_remote_request(self):
-        """Return True if the request came from a non-loopback peer or through a reverse proxy."""
+    def _peer_ip(self):
         addr = getattr(self, "client_address", None)
-        peer = ""
         if isinstance(addr, (tuple, list)) and addr:
-            peer = str(addr[0] or "").split("%", 1)[0].strip().lower()
+            return str(addr[0] or "").split("%", 1)[0].strip().lower()
+        return ""
+
+    def _is_remote_request(self):
+        """Return True if the request came from a non-loopback peer, through a reverse proxy, or with a non-loopback Host."""
+        peer = self._peer_ip()
         if peer not in self._LOOPBACK_PEERS:
             return True
         for hdr in self._PROXY_HEADERS:
             if (self.headers.get(hdr) or "").strip():
+                return True
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host:
+            host_name = _parse_host_header(raw_host)
+            if not host_name or host_name not in self._LOOPBACK_HOSTS:
                 return True
         return False
 
@@ -327,12 +465,8 @@ class Handler(BaseHTTPRequestHandler):
         raw_host = (self.headers.get("Host") or "").strip()
         if not raw_host:
             return False
-        try:
-            parsed = urllib.parse.urlsplit("//" + raw_host)
-            host_name = (parsed.hostname or "").strip().lower()
-        except ValueError:
-            host_name = ""
-        return host_name in self._LOOPBACK_HOSTS
+        host_name = _parse_host_header(raw_host)
+        return bool(host_name and host_name in self._LOOPBACK_HOSTS)
 
     def _require_direct_loopback(self):
         """Enforce direct localhost access: loopback peer, no proxy headers, and loopback Host header."""
@@ -341,8 +475,46 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _check_host(self, *, head_only=False):
+        """Enforce Host header allowlist on every request to block DNS rebinding attacks."""
+        def _deny():
+            if head_only:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json(403, {"ok": False, "error": "forbidden host"})
+            return False
+
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            if str(getattr(self, "request_version", "HTTP/1.1")).upper() == "HTTP/1.0":
+                return True
+            return _deny()
+
+        host_name = _parse_host_header(raw_host)
+        if not host_name:
+            return _deny()
+        if host_name in self._LOOPBACK_HOSTS:
+            return True
+        if host_name in _env_allowed_hosts():
+            return True
+        try:
+            hub = self._hub()
+            bind_host = getattr(hub, "bind_host", "127.0.0.1")
+        except RuntimeError:
+            bind_host = "127.0.0.1"
+        if bind_host == "0.0.0.0" and host_name in _get_lan_allowed_hosts():
+            return True
+        return _deny()
+
     def _check_origin(self):
-        """Reject cross-origin (scheme/host/port) mutating requests while keeping same-origin, loopback, and CLI calls working."""
+        """Reject cross-site and cross-origin (scheme/host/port) requests while keeping same-origin, loopback, and CLI calls working."""
+        sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_site == "cross-site":
+            self._send_json(403, {"ok": False, "error": "forbidden cross-site request"})
+            return False
+
         origin = self.headers.get("Origin")
         if origin is None or not str(origin).strip():
             return True
@@ -363,11 +535,16 @@ class Handler(BaseHTTPRequestHandler):
             return False
         origin_eff_port = origin_port if origin_port is not None else (443 if origin_scheme == "https" else 80)
 
-        xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-        if xfp and xfp not in ("http", "https"):
-            self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
-            return False
-        expected_scheme = xfp or "http"
+        peer_is_loopback = self._peer_ip() in self._LOOPBACK_PEERS
+        if peer_is_loopback:
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if xfp and xfp not in ("http", "https"):
+                self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
+                return False
+            expected_scheme = xfp or "http"
+        else:
+            # Never honor spoofed X-Forwarded-Proto from non-loopback peers
+            expected_scheme = "http"
         if origin_scheme != expected_scheme:
             self._send_json(403, {"ok": False, "error": "forbidden cross-origin request"})
             return False
@@ -396,12 +573,9 @@ class Handler(BaseHTTPRequestHandler):
         if _matches_target_host(raw_host):
             return True
 
-        # Allow reverse-proxy / Tailscale Serve forwarding when backend Host is loopback
-        if raw_host:
-            try:
-                base_host = (urllib.parse.urlsplit("//" + raw_host).hostname or "").strip().lower()
-            except ValueError:
-                base_host = ""
+        # Allow reverse-proxy / Tailscale Serve forwarding when TCP peer & backend Host are loopback
+        if raw_host and peer_is_loopback:
+            base_host = _parse_host_header(raw_host) or ""
             if base_host in self._LOOPBACK_HOSTS:
                 xfh = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
                 if xfh and _matches_target_host(xfh):
@@ -570,6 +744,8 @@ class Handler(BaseHTTPRequestHandler):
                 rem -= len(chunk)
 
     def do_HEAD(self):
+        if not self._check_host(head_only=True):
+            return
         hub = self._hub()
         u = urllib.parse.urlsplit(self.path)
         p = u.path
@@ -715,6 +891,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(200, data, ctype or "application/octet-stream", cache_control=cache_control, etag=etag)
 
     def do_GET(self):
+        if not self._check_host():
+            return
         hub = self._hub()
         u = urllib.parse.urlsplit(self.path)
         p = u.path
@@ -763,6 +941,7 @@ class Handler(BaseHTTPRequestHandler):
                 "local_url": "http://127.0.0.1:%d" % live_port,
                 "tailscale_cmd": "tailscale serve --bg %d" % live_port,
                 "can_edit": direct_local,
+                "is_remote": not direct_local,
                 "active_print_job": bool(hub.orchestrator.has_active_job()),
                 "restart_required": bool(cfg["bind_host"] != live_host),
             })
@@ -785,12 +964,55 @@ class Handler(BaseHTTPRequestHandler):
                 "install_method": method,
                 "manual_hint": platform_paths.ffmpeg_manual_install_hint(),
                 "can_install_ffmpeg": bool(direct_local and method in ("brew", "winget")),
+                "is_remote": not direct_local,
             })
+            return
+        if p.startswith("/api/desktop/handoff/"):
+            raw_seg = p[len("/api/desktop/handoff/"):]
+            fname = urllib.parse.unquote(raw_seg)
+            if (
+                not raw_seg
+                or not fname
+                or "/" in raw_seg
+                or "\\" in raw_seg
+                or "/" in fname
+                or "\\" in fname
+                or ".." in fname
+                or "\x00" in fname
+                or os.path.basename(fname) != fname
+                or platform_paths.is_unc_or_device_path(fname)
+            ):
+                self._send_json(403, {"ok": False, "error": "invalid handoff filename"})
+                return
+            if not fname.lower().endswith(".3mf"):
+                self._send_json(400, {"ok": False, "error": "handoff file must end with .3mf"})
+                return
+            handoff_root = os.path.realpath(platform_paths.bambuild_handoff_dir())
+            target_fp = os.path.realpath(os.path.join(handoff_root, fname))
+            is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
+            if not _is_within_root(target_fp, handoff_root, case_insensitive=is_win) or target_fp == handoff_root:
+                self._send_json(403, {"ok": False, "error": "handoff file outside allowed directory"})
+                return
+            if not os.path.isfile(target_fp):
+                self._send_json(404, {"ok": False, "error": "handoff file not found"})
+                return
+            with open(target_fp, "rb") as fh:
+                blob = fh.read()
+            safe_fn = fname.replace('"', "").replace("\r", "").replace("\n", "")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_fn}"')
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(blob)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(blob)
             return
         if p == "/api/state":
             self._send_json(200, hub.snapshot_state())
             return
         if p == "/api/events":
+            is_rem = self._is_remote_request()
             q = hub.subscribe()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -804,6 +1026,15 @@ class Handler(BaseHTTPRequestHandler):
                 while True:
                     try:
                         msg = q.get(timeout=15)
+                        if is_rem and isinstance(msg, str) and msg.startswith("event: print_job\ndata: "):
+                            try:
+                                raw_json = msg.split("data: ", 1)[1].strip()
+                                parsed_j = json.loads(raw_json)
+                                if isinstance(parsed_j, dict):
+                                    parsed_j = _sanitize_job_for_caller(parsed_j, remote=True)
+                                    msg = "event: print_job\ndata: %s\n\n" % json.dumps(parsed_j, separators=(",", ":"))
+                            except Exception:
+                                pass
                         self.wfile.write(msg.encode("utf-8"))
                     except queue.Empty:
                         self.wfile.write(b": keepalive\n\n")
@@ -1259,6 +1490,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             st = hub.printer_mgr.get_status(pr, include_plug=True)
             job = hub.orchestrator.reconcile_job_with_status(pr["id"], st)
+            job = _sanitize_job_for_caller(job, remote=self._is_remote_request())
             self._send_json(200, {"ok": True, "status": st, "job": job})
             return
         if p.startswith("/api/printers/") and p.endswith("/dashboard"):
@@ -1435,13 +1667,18 @@ class Handler(BaseHTTPRequestHandler):
             pr_id = (qs.get("printer_id", [""])[0] or None)
             fresh = (qs.get("fresh", ["0"])[0] == "1")
             try:
-                self._send_json(200, hub.get_print_context(plate_id=pl_id, printer_id=pr_id, fresh=fresh))
+                ctx = hub.get_print_context(plate_id=pl_id, printer_id=pr_id, fresh=fresh)
+                if self._is_remote_request() and isinstance(ctx, dict) and isinstance(ctx.get("job"), dict):
+                    ctx = dict(ctx)
+                    ctx["job"] = _sanitize_job_for_caller(ctx["job"], remote=True)
+                self._send_json(200, ctx)
             except KeyError as e:
                 self._send_json(404, {"ok": False, "error": str(e)})
             return
         if p == "/api/print/job":
             pr_id = (qs.get("printer_id", [""])[0] or None)
-            self._send_json(200, {"ok": True, "job": hub.orchestrator.get_job(pr_id)})
+            job = _sanitize_job_for_caller(hub.orchestrator.get_job(pr_id), remote=self._is_remote_request())
+            self._send_json(200, {"ok": True, "job": job})
             return
         self._serve_static(p)
 
@@ -1452,6 +1689,8 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         qs = urllib.parse.parse_qs(u.query)
         try:
+            if not self._check_host():
+                return
             if not self._check_origin():
                 return
             if p == "/api/desktop/network":
@@ -1571,6 +1810,9 @@ class Handler(BaseHTTPRequestHandler):
                 raw_fp = str((body or {}).get("path") or "").strip()
                 if not raw_fp:
                     self._send_json(400, {"ok": False, "error": "path is required"})
+                    return
+                if platform_paths.is_unc_or_device_path(raw_fp):
+                    self._send_json(403, {"ok": False, "error": "UNC and device paths are denied"})
                     return
                 handoff_root = os.path.realpath(platform_paths.bambuild_handoff_dir())
                 target_fp = os.path.realpath(os.path.abspath(os.path.expanduser(raw_fp)))
@@ -1711,6 +1953,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.set_slicer_engine((body or {}).get("engine_id") or (body or {}).get("slicer_engine")))
                 return
             if p == "/api/slicer/engines":
+                if not self._require_direct_loopback():
+                    return
                 body = self._read_json()
                 if isinstance(body, dict) and body.get("dry_run"):
                     raise ValueError("dry_run is not supported for /api/slicer/engines")
@@ -1790,7 +2034,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.orchestrator.prioritize_slice(body.get("plate_id")))
                 return
             if p == "/api/print/start":
-                self._send_json(200, hub.start_print_job(self._read_json()))
+                body = self._read_json()
+                is_rem = self._is_remote_request()
+                fn = hub.start_print_job
+                try:
+                    fn_params = inspect.signature(fn).parameters
+                except (TypeError, ValueError):
+                    fn_params = {}
+                res = fn(body, remote=is_rem) if "remote" in fn_params else fn(body)
+                if is_rem and isinstance(res, dict) and isinstance(res.get("job"), dict):
+                    res = dict(res)
+                    res["job"] = _sanitize_job_for_caller(res["job"], remote=True)
+                self._send_json(200, res)
                 return
             if p == "/api/print/cancel":
                 body = self._read_json()
@@ -1820,6 +2075,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, ctx)
                 return
             if p == "/api/printers":
+                if not self._require_direct_loopback():
+                    return
                 body = self._read_json()
                 if isinstance(body, dict) and body.get("dry_run"):
                     raise ValueError("dry_run is not supported for /api/printers")
@@ -2078,6 +2335,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         self._body_read = False
         try:
+            if not self._check_host():
+                return
             if not self._check_origin():
                 return
             self._send_json(405, {"ok": False, "error": "method not allowed"})
@@ -2088,6 +2347,8 @@ class Handler(BaseHTTPRequestHandler):
         hub = self._hub()
         self._body_read = False
         try:
+            if not self._check_host():
+                return
             if not self._check_origin():
                 return
             u = urllib.parse.urlsplit(self.path)
@@ -2100,6 +2361,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.remove_recent_project(body.get("path")))
                 return
             if u.path.startswith("/api/slicer/engines/"):
+                if not self._require_direct_loopback():
+                    return
                 eng_id = urllib.parse.unquote(u.path[len("/api/slicer/engines/"):]).strip()
                 self._send_json(200, hub.remove_slicer_engine(eng_id))
                 return
@@ -2108,6 +2371,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, hub.delete_project_aux(body.get("path"), project_id=body.get("project_id")))
                 return
             if u.path.startswith("/api/printers/"):
+                if not self._require_direct_loopback():
+                    return
                 pr_id = urllib.parse.unquote(u.path[len("/api/printers/"):])
                 if not pr_id or "/" in pr_id:
                     self._send_json(404, {"ok": False, "error": "unknown endpoint"})

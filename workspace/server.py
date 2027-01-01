@@ -1547,19 +1547,14 @@ class WorkspaceHub:
     def _remote_project_scope(self):
         """Return `(allowed_roots, allowed_files)` for currently loaded projects/plates.
 
-        A loaded project's parent directory is admitted ONLY when it is strictly deeper
-        than `$HOME`, temp root, and filesystem root (never `$HOME` itself, so opening
-        `~/part.3mf` never exposes sibling files in `$HOME`).
+        Parent directories of loaded projects (e.g. `~/Documents`, `~/Downloads`,
+        `~/Desktop`) are NEVER admitted into remote `allowed_roots`; remote callers
+        receive read-only access strictly to exact currently-loaded files in
+        `allowed_files` (in addition to safe `~/.bambuild/{work,uploads,downloads,handoff}`
+        and explicit `BAM_ALLOWED_ROOTS` configured by the host owner).
         """
-        home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
-        tmp_roots = {
-            os.path.realpath(os.path.abspath(p))
-            for p in (tempfile.gettempdir(), "/tmp", "/private/tmp")
-            if p
-        }
         is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
         norm = (lambda s: s.casefold()) if is_win else (lambda s: s)
-        excluded_parents = {norm(home)} | {norm(t) for t in tmp_roots}
 
         raw_files = []
         with self.lock:
@@ -1575,10 +1570,10 @@ class WorkspaceHub:
                     raw_files.append(src)
 
         allowed_files = []
-        allowed_roots = []
         seen_files = set()
-        seen_roots = set()
         for rf in raw_files:
+            if platform_paths.is_unc_or_device_path(rf):
+                continue
             try:
                 canon_f = os.path.realpath(os.path.abspath(os.path.expanduser(str(rf))))
             except OSError:
@@ -1587,21 +1582,7 @@ class WorkspaceHub:
             if nf not in seen_files:
                 seen_files.add(nf)
                 allowed_files.append(canon_f)
-            parent = os.path.dirname(canon_f)
-            if not parent or os.path.dirname(parent) == parent:
-                continue
-            # Reject $HOME, any ancestor of $HOME (e.g. /Users), and temp roots or their ancestors
-            if http_routes._is_within_root(home, parent, case_insensitive=is_win):
-                continue
-            if any(http_routes._is_within_root(tr, parent, case_insensitive=is_win) for tr in tmp_roots):
-                continue
-            np_ = norm(parent)
-            if np_ in excluded_parents:
-                continue
-            if np_ not in seen_roots:
-                seen_roots.add(np_)
-                allowed_roots.append(parent)
-        return allowed_roots, allowed_files
+        return [], allowed_files
 
     def validate_host_path(self, path, purpose="read", remote=False):
         """Validate a host filesystem path against the strict allow/deny policy."""
@@ -3948,7 +3929,7 @@ class WorkspaceHub:
             raise ValueError("unsupported control action: %r" % action)
         return {"ok": True, "action": action, "result": res, "status": self.printer_mgr.get_status(pr, include_plug=True)}
 
-    def start_print_job(self, body):
+    def start_print_job(self, body, remote=False):
         req = None
         pr = None
         printer_id = None
@@ -4020,6 +4001,7 @@ class WorkspaceHub:
                         "resolved_filament_profiles": [],
                         "blocking_errors": known_blocking,
                         "dry_run": bool(body.get("dry_run", False)),
+                        "remote": bool(remote),
                     }
             if sess_to_flush is not None:
                 sess_to_flush.flush_to_disk(wait=True)
