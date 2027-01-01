@@ -1622,6 +1622,89 @@ class TestOcrUiRobustness(unittest.TestCase):
             bx0, by0, bx1, by1 = exp_boxes[slot]
             self.assertTrue(bx0 <= xy[0] <= bx1 and by0 <= xy[1] <= by1)
 
+    def test_multi_printer_device_tab_switches_before_offline_check_and_scopes_cloud(self):
+        """Regression: when Studio is left on offline P1S and user targets online P3C,
+        show_device_tab() must switch to P3C BEFORE checking printer_offline(), and cloud.matches_printer()
+        must scope legacy P1S cloud-status.json away from P3C."""
+        # 1. Sidebar icon/chevron noise stripping + row matching
+        self.assertEqual(device._strip_sidebar_printer_prefix("І > P3C"), "P3C")
+        self.assertEqual(device._strip_sidebar_printer_prefix("EІ > P3C"), "P3C")
+        self.assertEqual(device._strip_sidebar_printer_prefix("- > Bambu Labs P1S"), "Bambu Labs P1S")
+        self.assertEqual(device._strip_sidebar_printer_prefix("Workshop P1S"), "Workshop P1S")
+        self.assertTrue(device._printer_row_matches("P3C", "P3C Idle", expected_model="P3C"))
+        self.assertTrue(device._printer_row_matches("P3C", "Bambu Lab P3C (Online)", expected_model="P3C"))
+        self.assertFalse(device._printer_row_matches("P3C", "Bambu Labs P1S Offline", expected_model="P3C"))
+
+        # 1b. Short printer name ("P3C") still finds the right-aligned green Wi-Fi icon at the sidebar's right edge
+        short_d = object.__new__(device.Device)
+        short_d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+        short_im = Image.new("RGB", (1400, 900), (30, 32, 36))
+        for gx in range(195, 203):
+            for gy in range(114, 118):
+                short_im.putpixel((gx, gy), (0, 174, 66))
+        short_d.im = short_im
+        short_d.words = [
+            ("І > P3C", (15.0, 108.0, 75.0, 124.0)),
+            ("Camera", (250.0, 108.0, 305.0, 124.0)),
+        ]
+        self.assertEqual(short_d.selected_printer_name(), "P3C")
+        short_ico = short_d.connection_icon()
+        self.assertIsNotNone(short_ico)
+        self.assertTrue(short_ico["green"])
+        self.assertFalse(short_ico["orange"])
+
+        # 2. show_device_tab switches from offline P1S -> online P3C before checking printer_offline()
+        d = object.__new__(device.Device)
+        d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+        d.pid = 111
+        d.wid = 222
+        d.im = Image.new("RGB", (1400, 900), (30, 32, 36))
+        d.words = [
+            ("Failed to connect to the printer", (10.0, 68.0, 210.0, 84.0)),
+            ("Bambu Labs P1S", (38.0, 110.0, 180.0, 128.0)),
+            ("Control", (1020.0, 88.0, 1090.0, 108.0)),
+        ]
+        state = {"selected": "Bambu Labs P1S"}
+
+        def _fake_refresh():
+            if state["selected"] == "P3C":
+                d.words = [
+                    ("P3C", (38.0, 110.0, 95.0, 128.0)),
+                    ("Control", (1020.0, 88.0, 1090.0, 108.0)),
+                ]
+
+        def _fake_click(x, y, origin=None):
+            if origin == (240, 100):
+                state["selected"] = "P3C"
+
+        with mock.patch.object(device.tabs, "ensure"), \
+             mock.patch.object(d, "refresh", side_effect=_fake_refresh), \
+             mock.patch.object(d, "_find_printer_in_list", return_value=((90.0, 45.0), (240, 100))), \
+             mock.patch.object(d, "connection_icon", side_effect=lambda: {"green": state["selected"] == "P3C", "orange": state["selected"] != "P3C", "green_px": 15 if state["selected"] == "P3C" else 0, "orange_px": 0 if state["selected"] == "P3C" else 13, "box": (185, 111, 225, 127)}), \
+             mock.patch.object(device.bsapp, "Foreground"), \
+             mock.patch.object(device.bsapp, "click", side_effect=_fake_click), \
+             mock.patch.object(device.time, "sleep"):
+            d.show_device_tab(need_printer=True, printer_name="P3C", printer_model="P3C")
+            self.assertEqual(d.selected_printer_name(), "P3C")
+
+        # 3. cloud.matches_printer() scopes single-printer cloud-status.json by serial -> printers.json
+        from gui import cloud as gui_cloud
+        with tempfile.TemporaryDirectory() as td:
+            printers_cfg = os.path.join(td, "printers.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {"id": "p1s-default", "name": "P1S", "model": "P1S", "serial": "SER_P1S"},
+                        {"id": "p3c", "name": "P3C", "model": "P3C", "serial": "SER_P3C"},
+                    ]
+                }, fh)
+            fake_raw = {"connected": True, "at": 9999999999.0, "print": {"dev_id": "SER_P1S", "gcode_state": "IDLE"}}
+            with mock.patch.object(gui_cloud, "_printers_config_path", return_value=printers_cfg), \
+                 mock.patch.object(gui_cloud.status_store, "read_raw_status", return_value=fake_raw):
+                self.assertTrue(gui_cloud.matches_printer(None, None))
+                self.assertTrue(gui_cloud.matches_printer("P1S", "P1S"))
+                self.assertFalse(gui_cloud.matches_printer("P3C", "P3C"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -33,6 +33,65 @@ def _status_path():
     return STATUS_FILE if STATUS_FILE != _DEFAULT_STATUS_FILE else status_store.status_file()
 
 
+def _printers_config_path():
+    env_home = os.environ.get("BAMBUILD_HOME")
+    if env_home:
+        return os.path.join(os.path.abspath(os.path.expanduser(env_home)), "printers.json")
+    return os.path.expanduser("~/.bambuild/printers.json")
+
+
+def matches_printer(printer_name=None, printer_model=None):
+    """True if the legacy single-printer cloud-status.json belongs to `(printer_name, printer_model)`.
+
+    Returns True when neither `printer_name` nor `printer_model` is given (single-printer legacy callers).
+    Never logs or exposes device serials/dev_ids.
+    """
+    if not printer_name and not printer_model:
+        return True
+    raw = status_store.read_raw_status(path=_status_path(), max_age_s=FRESH_S)
+    if not isinstance(raw, dict):
+        return False
+    dev_id = str((raw.get("print") or {}).get("dev_id") or "").strip()
+    if not dev_id:
+        return False
+    try:
+        import json
+        cfg_path = _printers_config_path()
+        if not os.path.isfile(cfg_path):
+            return False
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        entries = data.get("printers") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            return False
+        matched = next((p for p in entries if isinstance(p, dict) and str(p.get("serial") or "").strip() == dev_id), None)
+        if not matched:
+            return False
+        try:
+            from bambu_core import printer_specs as _ps
+            req_m = _ps.normalize_printer_model(printer_model) if printer_model else None
+            cfg_m = _ps.normalize_printer_model(matched.get("model")) if matched.get("model") else None
+            if req_m and cfg_m and req_m != cfg_m:
+                return False
+        except Exception:
+            pass
+        if printer_name:
+            req_n = str(printer_name).strip().lower()
+            cfg_n = str(matched.get("name") or "").strip().lower()
+            cfg_id = str(matched.get("id") or "").strip().lower()
+            if req_n and cfg_n and req_n not in (cfg_n, cfg_id):
+                # Allow canonical model equality when user passed model as name (e.g. "P1S" vs "Bambu Labs P1S")
+                try:
+                    from . import device as _dev
+                except ImportError:
+                    import device as _dev
+                if not _dev.printer_names_match(printer_name, matched.get("name"), expected_model=printer_model):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
 def read(now=None):
     """Normalized cloud report dict, or None when missing, disconnected or stale."""
     t = now if now is not None else time.time()

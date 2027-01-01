@@ -55,6 +55,20 @@ def _device_chrome_re(cat=None):
     return re.compile(r"^(?:" + "|".join(parts) + r")$", re.I)
 
 
+_SIDEBAR_CHEVRON_PREFIX_RE = re.compile(r"^.{0,6}[>›»▸►]\s*")
+
+
+def _strip_sidebar_printer_prefix(text):
+    """Strip Bambu Studio's Device-sidebar printer icon + chevron OCR noise (e.g. 'І > P3C', '- > Bambu Labs P1S')."""
+    s = str(text or "").strip()
+    m = _SIDEBAR_CHEVRON_PREFIX_RE.match(s)
+    if m and len(s) > m.end():
+        rest = s[m.end():].strip()
+        if rest:
+            return rest
+    return s
+
+
 def _selected_printer_box(words, cat=None):
     """Locate the currently selected printer's header OCR hit in the Device tab sidebar, or None."""
     if not words:
@@ -65,7 +79,7 @@ def _selected_printer_box(words, cat=None):
         cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
         if not (0 <= cx <= 245 and 55 <= cy <= 165):
             continue
-        s = str(t or "").strip()
+        s = _strip_sidebar_printer_prefix(t)
         if not s or len(s) < 2 or chrome_re.fullmatch(s) or chrome_re.fullmatch(i18n._strip_accents(s)):
             continue
         is_bambu = 0 if re.search(r"bambu\s+labs?", s, re.I) else 1
@@ -126,6 +140,56 @@ def printer_names_match(expected_name, observed_name, expected_model=None):
 
     # Observed is a custom user-assigned printer name (e.g. "P1S Right"): do not blindly match a different custom name.
     return False
+
+
+_ROW_STATUS_SUFFIX_RE = re.compile(
+    r"(?:\s*[\(\[（【][^)\]）】]*[\)\]）】]|\s+(?:idle|printing|offline|online|busy|paused|pause|finish|finished|ready|connected|disconnected|preparing|running|failed))+$",
+    re.I,
+)
+
+
+def _printer_row_matches(expected_name, row_text, expected_model=None):
+    """True when an OCR printer-list row matches `(expected_name, expected_model)`.
+
+    Tolerates trailing status words (e.g. 'P3C Idle', 'P3C (Online)') while preserving
+    `printer_names_match`'s fail-closed distinction across models and custom names.
+    """
+    if not row_text:
+        return False
+    s = str(row_text).strip()
+    if printer_names_match(expected_name, s, expected_model=expected_model):
+        return True
+    cleaned = _ROW_STATUS_SUFFIX_RE.sub("", s).strip(" :-–—|•·")
+    if cleaned and cleaned != s:
+        return printer_names_match(expected_name, cleaned, expected_model=expected_model)
+    return False
+
+
+def _group_ocr_rows(words, row_tol=12.0):
+    """Group OCR `(text, box)` hits into left-to-right horizontal rows: `[(row_text, merged_box), ...]`."""
+    items = sorted(words or [], key=lambda e: (ocr_ui.box_center(e[1])[1], e[1][0]))
+    rows = []
+    for t, b in items:
+        s = str(t or "").strip()
+        if not s:
+            continue
+        cy = ocr_ui.box_center(b)[1]
+        if rows and abs(cy - rows[-1]["cy"]) <= row_tol:
+            rows[-1]["parts"].append((b[0], s, b))
+            ys = [ocr_ui.box_center(x[2])[1] for x in rows[-1]["parts"]]
+            rows[-1]["cy"] = sum(ys) / len(ys)
+        else:
+            rows.append({"cy": cy, "parts": [(b[0], s, b)]})
+    out = []
+    for r in rows:
+        parts = sorted(r["parts"], key=lambda x: x[0])
+        txt = " ".join(p[1] for p in parts)
+        x0 = min(p[2][0] for p in parts)
+        y0 = min(p[2][1] for p in parts)
+        x1 = max(p[2][2] for p in parts)
+        y1 = max(p[2][3] for p in parts)
+        out.append((txt, (x0, y0, x1, y1)))
+    return out
 
 
 class Device:
@@ -313,9 +377,11 @@ class Device:
             time.sleep(0.1)
         return None
 
-    def show_device_tab(self, need_printer=True):
+    def show_device_tab(self, need_printer=True, printer_name=None, printer_model=None):
         """Device tab, Status page, control panel located. Idempotent. Grounds on the tab bar (tabs.ensure), then on
         the Status page's own section header; a human may have left the app anywhere.
+        When `printer_name` is provided, switches Bambu Studio's Device tab to that printer BEFORE checking
+        online status so an offline previously-selected printer never blocks sending to an online target printer.
         need_printer (default): refuse with exit 4 while the app shows the printer offline. With the printer off
         the whole panel still renders, so without this every action "worked" against nothing (13:31, 2026-12-17:
         light/temp/unload/load dry runs passed, ams-get returned data, camera saved a stale frame). Only pure
@@ -323,6 +389,8 @@ class Device:
         cat = self._cat()
         cat.require_vision_support()
         tabs.ensure(self, "Device")
+        if printer_name:
+            self.select_printer(printer_name, expected_model=printer_model)
         if not self.control_header():
             status = self.find(cat.exact_re("Status"), (0, 100, 220, 300))
             evidence.expect(status is not None, "the Device tab's left menu shows Status", expected=cat.text("Status"),
@@ -333,7 +401,7 @@ class Device:
             time.sleep(1.5)
             self.refresh()
         if self.printer_offline():
-            c_live = cloud.read()
+            c_live = cloud.read() if cloud.matches_printer(printer_name, printer_model) else None
             if need_printer and c_live is not None and c_live["age_s"] < 30:
                 evidence.step("app showed offline while cloud report is fresh; re-checking once",
                               cloud_age_s=c_live["age_s"])
@@ -497,6 +565,87 @@ class Device:
         hit = _selected_printer_box(self.words, cat=cat)
         return hit["text"] if hit else None
 
+    def _find_printer_in_list(self, expected_name, expected_model=None, anchor_box=None):
+        """Search popup windows first, then the main window's left dropdown area, for a printer matching
+        `(expected_name, expected_model)`. Returns `(click_xy, origin_xy)` or `(None, None)`."""
+        cat = self._cat()
+        vlangs = cat.vision_languages
+        wins = sorted(
+            [w for w in self.all_windows() if w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40],
+            key=lambda w: (-w["layer"], w["y"], w["x"]),
+        )
+        for pop in wins:
+            pim = bsapp.capture(pop["id"])
+            if pim is None:
+                continue
+            pwords = ocr_ui.call_ocr(pim, scale=2, languages=vlangs)
+            for row_text, rbox in _group_ocr_rows(pwords):
+                if _printer_row_matches(expected_name, row_text, expected_model=expected_model):
+                    return ocr_ui.box_center(rbox), (pop["x"], pop["y"])
+            for tok, tbox in pwords:
+                if _printer_row_matches(expected_name, tok, expected_model=expected_model):
+                    return ocr_ui.box_center(tbox), (pop["x"], pop["y"])
+
+        im = bsapp.capture(self.wid)
+        if im is None:
+            return None, None
+        y_top = max(0, int(anchor_box[1]) - 35) if anchor_box else 70
+        y_bot = min(im.height, (int(anchor_box[3]) if anchor_box else 140) + 480)
+        reg = (0, y_top, min(im.width, 620), y_bot)
+        dwords = ocr_ui.ocr_crop(im, reg, scale=2, languages=vlangs)
+        for row_text, rbox in _group_ocr_rows(dwords):
+            if anchor_box and abs(ocr_ui.box_center(rbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and rbox[0] < anchor_box[2]:
+                continue
+            if _printer_row_matches(expected_name, row_text, expected_model=expected_model):
+                return ocr_ui.box_center(rbox), None
+        for tok, tbox in dwords:
+            if anchor_box and abs(ocr_ui.box_center(tbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and tbox[0] < anchor_box[2]:
+                continue
+            if _printer_row_matches(expected_name, tok, expected_model=expected_model):
+                return ocr_ui.box_center(tbox), None
+        return None, None
+
+    def select_printer(self, expected_name, expected_model=None, settle_s=8.0):
+        """Ensure Bambu Studio's Device tab has `(expected_name, expected_model)` selected.
+
+        If already selected, returns immediately with no clicks. Otherwise clicks the Device sidebar's
+        printer selector, chooses the matching printer from the popup/dropdown, waits for the new
+        printer selection and online state to settle, and verifies fail-closed.
+        """
+        if not expected_name:
+            return None
+        observed = self.selected_printer_name()
+        if printer_names_match(expected_name, observed, expected_model=expected_model):
+            return observed
+        box = self.selected_printer_box()
+        if not box:
+            return self.verify_selected_printer(expected_name, expected_model=expected_model)
+        evidence.step("switching Bambu Studio Device tab printer", want=expected_name, observed=observed)
+        switched_click = False
+        with bsapp.Foreground(self.pid):
+            time.sleep(0.2)
+            bsapp.click(box["x"], box["y"])
+            time.sleep(0.8)
+            xy, origin = self._find_printer_in_list(
+                expected_name, expected_model=expected_model, anchor_box=box["box"],
+            )
+            if xy is not None:
+                bsapp.click(xy[0], xy[1], origin=origin)
+                switched_click = True
+            else:
+                bsapp.key("escape")
+        if switched_click:
+            end = time.time() + max(1.0, float(settle_s))
+            while True:
+                time.sleep(1.0)
+                self.refresh()
+                now_obs = self.selected_printer_name()
+                if printer_names_match(expected_name, now_obs, expected_model=expected_model) and not self.printer_offline():
+                    break
+                if time.time() >= end:
+                    break
+        return self.verify_selected_printer(expected_name, expected_model=expected_model)
+
     def verify_selected_printer(self, expected_name, expected_model=None):
         """Fail closed if `expected_name` is given and Bambu Studio's selected printer is unreadable or mismatches."""
         if not expected_name:
@@ -519,8 +668,16 @@ class Device:
             return None
         x0, y0, x1, y1 = [int(v) for v in name["box"]]
         y = (y0 + y1) // 2
+        # The Wi-Fi status icon is right-aligned in the Device sidebar (~x=195..225 at 1x) regardless of
+        # printer name length, so short names like "P3C" or "A1" end far left of the icon. Extend bx1 across
+        # the sidebar up to just left of the Camera panel header (or 235px fallback) so short names still hit it.
+        sidebar_right = 235
+        cat = self._cat() if hasattr(self, "_cat") else i18n.studio()
+        cam = self.find(cat.exact_re("Camera"), (140, max(0, y - 40), min(self.im.width, 400), min(self.im.height, y + 40)))
+        if cam and cam["box"][0] > x1 + 20:
+            sidebar_right = int(cam["box"][0]) - 8
         bx0 = max(0, min(self.im.width, x1 + 5))
-        bx1 = max(bx0, min(self.im.width, x1 + 45))
+        bx1 = max(bx0, min(self.im.width, max(x1 + 45, sidebar_right)))
         by0 = max(0, min(self.im.height, y - 8))
         by1 = max(by0, min(self.im.height, y + 8))
         box = (bx0, by0, bx1, by1)

@@ -115,10 +115,10 @@ def _read_filament_chips(im, fallback_words=()):
     return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
 
 
-def _read_send_dialog_printer(im, words, cat):
-    """Locate the Send dialog's printer selector and extract its printer name (custom or stock).
+def _read_send_dialog_printer_info(im, words, cat):
+    """Locate the Send dialog's printer selector and return `(printer_name, click_xy)`.
 
-    Fails closed (returns None) if the printer selector region is empty or unreadable.
+    Fails closed (`(None, None)`) if the printer selector region is empty or unreadable.
     """
     vlangs = cat.vision_languages
     hdr_re = re.compile(
@@ -128,6 +128,7 @@ def _read_send_dialog_printer(im, words, cat):
     printer_lbl_re = re.compile(r"^(?:%s)\s*[:：]?$" % cat.pattern("Printer"), re.I)
 
     pr_words = []
+    fallback_xy = None
     # 1. Anchor to localized "Printer" label in the upper half of the dialog
     lbl_boxes = [
         b for t, b in words
@@ -136,6 +137,7 @@ def _read_send_dialog_printer(im, words, cat):
     if lbl_boxes:
         lx0, ly0, lx1, ly1 = sorted(lbl_boxes, key=lambda b: (b[1], b[0]))[0]
         lcy = (ly0 + ly1) / 2.0
+        fallback_xy = (min(im.width * 0.75, lx1 + 90.0), lcy)
         row_tol = max(24.0, (ly1 - ly0) * 1.8)
         pr_words = sorted(
             [
@@ -180,14 +182,31 @@ def _read_send_dialog_printer(im, words, cat):
                 if not hdr_re.search(t.strip())
             ]
 
+    click_xy = fallback_xy
+    if pr_words:
+        x0 = min(b[0] for _, b in pr_words)
+        y0 = min(b[1] for _, b in pr_words)
+        x1 = max(b[2] for _, b in pr_words)
+        y1 = max(b[3] for _, b in pr_words)
+        click_xy = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+
     pr_text = " ".join(t.strip() for t, _ in pr_words).strip()
     if not pr_text:
-        return None
+        return None, click_xy
     pm = _PRINTER_MODEL_RE.search(pr_text)
     if pm:
-        return pm.group(1)
+        return pm.group(1), click_xy
     cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
-    return cleaned or None
+    return (cleaned or None), click_xy
+
+
+def _read_send_dialog_printer(im, words, cat):
+    """Locate the Send dialog's printer selector and extract its printer name (custom or stock).
+
+    Fails closed (returns None) if the printer selector region is empty or unreadable.
+    """
+    name, _ = _read_send_dialog_printer_info(im, words, cat)
+    return name
 
 
 def read_send_dialog(w, catalog=None):
@@ -213,10 +232,11 @@ def read_send_dialog(w, catalog=None):
         ((b[1], b[0], t) for t, b in words if (im.height * 0.12) < b[1] < (im.height * 0.18) and b[0] > (im.width * 0.25)),
     )
     job = title_cands[0][2] if title_cands else None
-    printer_name = _read_send_dialog_printer(im, words, cat)
+    printer_name, printer_xy = _read_send_dialog_printer_info(im, words, cat)
     return {"job": job, "time": (re.search(r"(\d+h)?\d+m\d+s|\d+h\d+m", text) or [None])[0],
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
             "printer": printer_name,
+            "printer_xy": printer_xy,
             "mapping": [c[1] for c in chips],
             "chip_xy": [c[2] for c in chips],
             "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
@@ -280,7 +300,8 @@ def _job_matches(job, stem, plate_name):
     return False
 
 
-def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
+def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=None,
+                 printer_name=None, printer_model=None):
     """After clicking Send: prove THIS job reached the printer, not just that something is printing.
       1. the send dialog closes without an error message (it shows upload progress first);
       2. Printing Progress names this file and plate;
@@ -306,10 +327,13 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
     evidence.expect(not still_open, "the send dialog closes after Send", expected="closed",
                     observed=("still open after %ds" % timeout) if still_open else "closed", exit_code=6)
     r = None
-    c = cloud.read()
-    use_cloud = c is not None
+    if use_cloud is None:
+        use_cloud = cloud.matches_printer(printer_name, printer_model) and (cloud.read() is not None)
+    else:
+        use_cloud = bool(use_cloud) and (cloud.read() is not None)
+    c = cloud.read() if use_cloud else None
     while time.time() < end:
-        c = cloud.read()
+        c = cloud.read() if use_cloud else None
         c_ready = (not use_cloud) or (
             c is not None
             and c["state"] in ("RUNNING", "PREPARE")
@@ -317,17 +341,17 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150):
             and (not layers or c["total_layers"] == layers)
         )
         if use_cloud and c_ready:
-            d.show_device_tab()
+            d.show_device_tab(printer_name=printer_name, printer_model=printer_model)
             r = d.read()
             break
         if not use_cloud:
-            d.show_device_tab()
+            d.show_device_tab(printer_name=printer_name, printer_model=printer_model)
             r = d.read()
             if r["state"] in ("RUNNING", "PREPARE") and _job_matches(r["subtask_name"], stem, plate_name):
                 break
         time.sleep(2)
     if r is None:
-        d.show_device_tab()
+        d.show_device_tab(printer_name=printer_name, printer_model=printer_model)
         r = d.read()
     r = r or {}
     g = d.geom() if d.control_header() else None
@@ -385,10 +409,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         raise bsapp.GuiError("no such file: %s" % path, exit_code=64)
     d = device.Device()
     out = {"file": path}
-    d.show_device_tab()          # exit 4 when offline — dry runs too: offline, Print plate never enables (13:36)
+    d.show_device_tab(printer_name=printer_name, printer_model=printer_model)  # switch first, then verify online
     d.verify_selected_printer(printer_name, expected_model=printer_model)
+    use_cloud = cloud.matches_printer(printer_name, printer_model)
     if not dry_run:
-        c = cloud.read()
+        c = cloud.read() if use_cloud else None
         if d.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
             raise bsapp.GuiError("printer is busy (%s)" % (c["state"] if c and c["state"] in cloud.BUSY_STATES
                                                            else d.icon_state()), exit_code=4)
@@ -470,6 +495,42 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             if printer_name and not device.printer_names_match(
                 printer_name, state.get("printer"), expected_model=printer_model
             ):
+                pxy = state.get("printer_xy")
+                if pxy:
+                    bsapp.click(*pxy, origin=(w["x"], w["y"]))
+                    time.sleep(0.8)
+                    picked_xy, picked_origin = None, None
+                    pops = [x for x in d.all_windows() if x["id"] not in (d.wid, w["id"]) and x["w"] >= 120 and x["h"] >= 40]
+                    for pop in sorted(pops, key=lambda x: -x["layer"]):
+                        pim = bsapp.capture(pop["id"])
+                        if pim is None:
+                            continue
+                        pwords = ocr_ui.call_ocr(pim, scale=2, languages=cat.vision_languages)
+                        for row_txt, rbox in device._group_ocr_rows(pwords):
+                            if device._printer_row_matches(printer_name, row_txt, expected_model=printer_model):
+                                picked_xy, picked_origin = ocr_ui.box_center(rbox), (pop["x"], pop["y"])
+                                break
+                        if picked_xy:
+                            break
+                    if picked_xy is None:
+                        dlg_im = bsapp.capture(w["id"])
+                        if dlg_im is not None:
+                            dd_reg = (0, max(0, pxy[1] + 8), dlg_im.width, min(dlg_im.height, pxy[1] + 320))
+                            dd_words = ocr_ui.ocr_crop(dlg_im, dd_reg, scale=2, languages=cat.vision_languages)
+                            for row_txt, rbox in device._group_ocr_rows(dd_words):
+                                if device._printer_row_matches(printer_name, row_txt, expected_model=printer_model):
+                                    picked_xy, picked_origin = ocr_ui.box_center(rbox), (w["x"], w["y"])
+                                    break
+                    if picked_xy:
+                        bsapp.click(*picked_xy, origin=picked_origin)
+                        time.sleep(2.5)
+                        state = read_send_dialog(w, catalog=cat)
+                    else:
+                        bsapp.key("escape")
+                        time.sleep(0.3)
+            if printer_name and not device.printer_names_match(
+                printer_name, state.get("printer"), expected_model=printer_model
+            ):
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "printer-mismatch")
                 bsapp.key("escape")
                 raise bsapp.GuiError(
@@ -504,8 +565,28 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     bsapp.key("escape")
                     raise bsapp.GuiError("AMS slot %r not found in filament mapping popup" % slot,
                                          exit_code=3, shot=shot)
+                evidence.shot(
+                    "filament mapping popup (%s)" % slot,
+                    pop_im,
+                    boxes=[(slot_xy[0] - 12, slot_xy[1] - 12, slot_xy[0] + 12, slot_xy[1] + 12)],
+                )
                 bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
-                time.sleep(0.8)
+                time.sleep(0.6)
+                # P3C/H3C Vortek popups (layer-101 non-key panel) may require a second click / double-click
+                # to commit the selection after the first click activates the popup.
+                if any(x["id"] == pop[0]["id"] for x in d.all_windows()):
+                    bsapp.click(*slot_xy, origin=(pop[0]["x"], pop[0]["y"]))
+                    time.sleep(0.6)
+                if any(x["id"] == pop[0]["id"] for x in d.all_windows()):
+                    sx = pop[0]["x"] + slot_xy[0]
+                    sy = pop[0]["y"] + slot_xy[1]
+                    for click_state in (1, 2):
+                        for kind in (bsapp.Quartz.kCGEventLeftMouseDown, bsapp.Quartz.kCGEventLeftMouseUp):
+                            ev = bsapp.Quartz.CGEventCreateMouseEvent(None, kind, (sx, sy), bsapp.Quartz.kCGMouseButtonLeft)
+                            bsapp.Quartz.CGEventSetIntegerValueField(ev, bsapp.Quartz.kCGMouseEventClickState, click_state)
+                            bsapp.Quartz.CGEventPost(bsapp.Quartz.kCGHIDEventTap, ev)
+                            time.sleep(0.05)
+                    time.sleep(0.8)
             want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
             state = read_send_dialog(w, catalog=cat)
             for opt, v in want.items():
@@ -522,7 +603,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     bsapp.click(*coords[v], origin=(w["x"], w["y"]))
                     time.sleep(0.5)
             state = read_send_dialog(w, catalog=cat)
-            out["dialog"] = {k: v for k, v in state.items() if k not in ("chip_xy", "toggle_xy")}
+            out["dialog"] = {k: v for k, v in state.items() if k not in ("chip_xy", "toggle_xy", "printer_xy")}
             bad = [o for o, v in want.items() if state[o] != v]
             eff_plate = cli_info["plate"] if cli_info else plate
             want_name = names.get(eff_plate or 1) if names else None
@@ -557,7 +638,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                         what="Send print job Send", allow_fallback=False)
             bsapp.click(*send_xy, origin=(w["x"], w["y"]))
         pname = names.get(plate) if plate is not None else (list(names.values())[0] if len(names) == 1 else "")
-        r = confirm_sent(d, w, open_path, cli_info["plate"] if cli_info else plate, pname, out.get("before"))
+        r = confirm_sent(
+            d, w, open_path, cli_info["plate"] if cli_info else plate, pname, out.get("before"),
+            use_cloud=use_cloud, printer_name=printer_name, printer_model=printer_model,
+        )
         out.update({"sent": True, "state": r["state"], "job": r["subtask_name"], "layers": r.get("total_layers"),
                     "cloud_verified": r.get("cloud_verified")})
         return out

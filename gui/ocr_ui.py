@@ -252,7 +252,68 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     return {"on": coords["on"], "off": coords["off"], "state": binary_toggle_state(im, coords)}
 
 
-def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0):
+_BARE_RACK_SLOT_RE = re.compile(r"^(?:[|¦\[\](){}<>•·\-–—_]\s*)?([1-9])(?:\s*[v∨>▾▼\)\]])?$")
+_VORTEK_NOZZLE_RE = re.compile(r"\b0\.[2468]\s*(?:Std|HF|Obsidian|HT)?\b", re.I)
+_VORTEK_MAT_RE = re.compile(r"^(?:PLA|PETG|ABS|ASA|TPU|PA|PC|PVA|HIPS|BVOH|Support|Generic)\b", re.I)
+
+
+def _vortek_card_chips(im, word_list, region):
+    """Fallback for P3C/H3C Vortek filament cards (`PLA` header / `[spool] <1..9> v` / `0.4 Std` footer).
+
+    Anchors on each card's nozzle footer + material header and runs a padded dark-border crop
+    strictly on the middle slot row (excluding the spool icon and dashed divider) so isolated
+    single digits (`1..9`) read reliably at both 1x and native 2x Retina resolutions.
+    """
+    from PIL import ImageOps
+    x0, y0, x1, y1 = region
+    in_reg = [
+        (t.strip(), b) for t, b in (word_list or ())
+        if x0 <= box_center(b)[0] <= x1 and y0 <= box_center(b)[1] <= y1
+    ]
+    nozzles = [(t, b) for t, b in in_reg if _VORTEK_NOZZLE_RE.search(t)]
+    mats = [(t, b) for t, b in in_reg if _VORTEK_MAT_RE.match(t)]
+    if not nozzles or not mats:
+        return []
+    out = []
+    used = []
+    for _, nb in sorted(nozzles, key=lambda e: (e[1][1], e[1][0])):
+        ncx, ncy = box_center(nb)
+        # Match nearest material header directly above this nozzle label
+        best_mat = None
+        for _, mb in mats:
+            mcx, mcy = box_center(mb)
+            dy = nb[1] - mb[3]
+            if 22.0 <= dy <= 85.0 and abs(mcx - ncx) <= 55.0:
+                if best_mat is None or abs(mcx - ncx) < abs(box_center(best_mat)[0] - ncx):
+                    best_mat = mb
+        if best_mat is None:
+            continue
+        click_xy = (best_mat[0] + 12.0, (best_mat[3] + nb[1]) / 2.0 - 4.0)
+        if any(abs(click_xy[0] - ux) < 28.0 and abs(click_xy[1] - uy) < 28.0 for ux, uy in used):
+            continue
+        used.append(click_xy)
+        cx0 = max(0, int(best_mat[0] - 4))
+        cy0 = max(0, int(best_mat[3] + 5))
+        cx1 = min(im.width, int(best_mat[0] + 42))
+        cy1 = min(im.height, int(nb[1] - 16))
+        lbl = None
+        if cx1 > cx0 + 4 and cy1 > cy0 + 4:
+            crop = im.crop((cx0, cy0, cx1, cy1))
+            bg = crop.getpixel((crop.width - 1, 0))[:3]
+            padded = ImageOps.expand(crop, border=24, fill=bg)
+            for sc in (2, 3):
+                for pt, _ in call_ocr(padded, scale=sc, languages=("en-US",)):
+                    dm = _BARE_RACK_SLOT_RE.fullmatch(pt.strip())
+                    if dm:
+                        lbl = "A" + dm.group(1)
+                        break
+                if lbl:
+                    break
+        out.append((lbl or "?", click_xy))
+    return out
+
+
+def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0, allow_bare_digits=False):
     x0, y0, x1, y1 = region
     raw = []
     seen = []
@@ -260,12 +321,19 @@ def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0):
         cx, cy = box_center(b)
         if not (x0 <= cx <= x1 and y0 <= cy <= y1):
             continue
-        cleaned = re.sub(r"^[^A-Za-z]+", "", t.strip())
+        ts = t.strip()
+        cleaned = re.sub(r"^[^A-Za-z]+", "", ts)
         m = SLOT_CHIP_RE.match(cleaned)
-        if not m:
+        if m:
+            raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
+            lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
+        elif allow_bare_digits:
+            dm = _BARE_RACK_SLOT_RE.fullmatch(ts)
+            if not dm:
+                continue
+            lbl = "A" + dm.group(1)
+        else:
             continue
-        raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
-        lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
         if any(abs(cx - px) < dedup_px and abs(cy - py) < dedup_px for px, py in seen):
             continue
         seen.append((cx, cy))
@@ -288,12 +356,15 @@ def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0):
     return out
 
 
-def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_px=30.0, full_words=None):
+def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_px=30.0, full_words=None,
+                       allow_bare_digits=True):
     """Extract ordered `[(slot_label, (cx, cy)), ...]` from a filament strip region.
 
     Prioritizes `en-US` cropped single-pass OCR hits (most accurate for ASCII slot tags
     `A1..D4`/`HT1..HT8`/`Ext`, especially when `full_words` came from a CJK/non-English
     full-window Vision pass), then merges `full_words` to fill in any missed chip positions.
+    When no prefixed slot tags (`A1..D4`/`HT1..HT8`/`Ext`) are present and `allow_bare_digits`
+    is True, falls back to bare rack slot numbers (`1..9` -> `A1..A9`, used by P3C/H3C Vortek).
     """
     crop_words = []
     best = []
@@ -314,23 +385,95 @@ def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_p
         )
         if len(union_all) > len(best):
             best = union_all
+    if not best and allow_bare_digits:
+        all_words = crop_words + list(full_words or ())
+        best = _chips_from_words(
+            all_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px, allow_bare_digits=True,
+        )
+        if not best:
+            best = _vortek_card_chips(im, all_words, region)
     return best
 
 
+_VORTEK_POPUP_FOOTER_RE = re.compile(r"(?:0\.[2468]\s*mm|cutter)", re.I)
+
+
+def _find_vortek_popup_slot(im, want, words):
+    """Locate a P3C (7-slot) or H3C (9-slot) Vortek popup card from the 2-row staggered card grid.
+
+    Vision OCR frequently drops the tiny dark-circle slot numbers (`1`, `2`, `3`, `6`, `7`),
+    but reliably reads every card's footer (`0.4 mm` / `Cutter`). Top row left-to-right is
+    even slots (`A2, A4, A6[, A8]`); bottom row left-to-right is odd slots (`A1, A3, A5, A7[, A9]`).
+    """
+    m = re.fullmatch(r"[AR]([1-9])", want)
+    if not m or im.height < 260 or im.width < 300:
+        return None
+    slot_num = int(m.group(1))
+    footers = []
+    for t, b in words or ():
+        if _VORTEK_POPUP_FOOTER_RE.search(t.strip()):
+            cx, cy = box_center(b)
+            if not any(abs(cx - fx) < 40.0 and abs(cy - fy) < 40.0 for fx, fy in footers):
+                footers.append((cx, cy))
+    if len(footers) < 5:
+        return None
+    mid_y = im.height * 0.52
+    top_row = sorted([pt for pt in footers if pt[1] < mid_y], key=lambda p: p[0])
+    bot_row = sorted([pt for pt in footers if pt[1] >= mid_y], key=lambda p: p[0])
+    if not top_row or not bot_row:
+        return None
+    if slot_num % 2 == 0:
+        idx = (slot_num // 2) - 1
+        row = top_row
+    else:
+        idx = slot_num // 2
+        row = bot_row
+    if idx < 0 or idx >= len(row):
+        return None
+    fx, fy = row[idx]
+    # Spool center sits ~15px left and ~68px above the "0.4 mm" / "Cutter" footer label
+    return (max(8.0, fx - 15.0), max(8.0, fy - 68.0))
+
+
 def find_popup_slot(im, slot, region=None, scales=(2, 1, 3), a1_step_x=None):
-    """Locate `slot` (A1..D4, HT1..HT8, Ext) inside a popup image or sub-region via single-pass OCR."""
+    """Locate `slot` (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext) inside a popup image or sub-region via single-pass OCR.
+
+    Supports both prefixed AMS tags (`A1..D4`) and P3C/H3C Vortek 2-row rack popups (`1..9`).
+    """
     want = normalize_slot_label(slot)
     if want.startswith("HT"):
         pat = re.compile(r"^\s*HT[\s-]?%s\s*$" % re.escape(want[2:]), re.I)
     else:
         pat = re.compile(r"^\s*%s\s*$" % re.escape(want), re.I)
     box = region or (0, 0, im.width, im.height)
+    bare_digit = want[1:] if re.fullmatch(r"[AR][1-9]", want) else None
+    digit_pat = re.compile(r"^(?:[|¦\[\](){}<>•·\-–—_]\s*)?%s(?:\s*[\)\]])?$" % re.escape(bare_digit)) if bare_digit else None
+    seen_words = []
     for sc in scales:
-        for t, b in ocr_crop(im, box, scale=sc, languages=("en-US",)):
+        words = ocr_crop(im, box, scale=sc, languages=("en-US",))
+        seen_words.extend(words)
+        for t, b in words:
             raw = t.strip()
             cleaned = re.sub(r"^[^A-Za-z]+|[^A-Za-z0-9]+$", "", raw)
             if pat.fullmatch(raw) or pat.fullmatch(cleaned):
                 return box_center(b)
+    if digit_pat is not None:
+        has_prefixed = any(
+            SLOT_CHIP_RE.match(re.sub(r"^[^A-Za-z]+", "", t.strip()))
+            for t, _ in seen_words
+        )
+        if not has_prefixed:
+            vortek_xy = _find_vortek_popup_slot(im, want, seen_words)
+            if vortek_xy is not None:
+                return vortek_xy
+            for t, b in seen_words:
+                raw = t.strip()
+                if digit_pat.fullmatch(raw):
+                    cx, cy = box_center(b)
+                    if im.height >= 260 and im.width >= 300:
+                        cx = min(im.width - 8.0, cx + 32.0)
+                        cy = min(im.height - 8.0, cy + 35.0)
+                    return (cx, cy)
     if want == "A1" and a1_step_x:
         a2 = find_popup_slot(im, "A2", region=region, scales=scales, a1_step_x=None)
         if a2:
