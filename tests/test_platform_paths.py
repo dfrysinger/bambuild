@@ -182,6 +182,135 @@ class TestPlatformPaths(unittest.TestCase):
                     fh.write(bad_raw)
                 self.assertEqual(platform_paths.load_desktop_settings(p)["port"], 8012)
 
+    def test_atomic_replace_retries_transient_permission_error_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src.tmp")
+            dst = os.path.join(td, "dst.json")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write('{"v": 2}\n')
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write('{"v": 1}\n')
+
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(s, d):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise PermissionError(13, "transient sharing lock")
+                return real_replace(s, d)
+
+            with mock.patch.object(platform_paths.os, "replace", side_effect=flaky_replace), \
+                 mock.patch.object(platform_paths.time, "sleep") as m_sleep:
+                platform_paths.atomic_replace(src, dst, retries=4, delay_s=0.001)
+
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(m_sleep.call_count, 2)
+            with open(dst, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"v": 2})
+
+            # Exhausted retries re-raise PermissionError
+            with mock.patch.object(platform_paths.os, "replace", side_effect=PermissionError("locked")), \
+                 mock.patch.object(platform_paths.time, "sleep"):
+                with self.assertRaises(PermissionError):
+                    platform_paths.atomic_replace(src, dst, retries=2, delay_s=0.001)
+
+    def test_popen_hidden_kwargs_windows_and_posix(self):
+        self.assertEqual(platform_paths.popen_hidden_kwargs("win32"), {"creationflags": 0x08000000})
+        self.assertEqual(platform_paths.popen_hidden_kwargs("darwin"), {})
+        self.assertEqual(platform_paths.popen_hidden_kwargs("linux"), {})
+
+    def test_slicer_tooltip_images_dir_across_platforms(self):
+        # macOS bundle layout
+        self.assertEqual(
+            platform_paths.slicer_tooltip_images_dir("/Applications/BambuStudio.app", platform="darwin"),
+            os.path.join("/Applications/BambuStudio.app", "Contents", "Resources", "tooltip"),
+        )
+        # Windows executable layout (backslash string and POSIX-style temp path)
+        self.assertEqual(
+            platform_paths.slicer_tooltip_images_dir(r"C:\Program Files\Bambu Studio\bambu-studio.exe", platform="win32"),
+            r"C:\Program Files\Bambu Studio\resources\tooltip",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            win_exe = os.path.join(td, "Bambu Studio", "bambu-studio.exe")
+            os.makedirs(os.path.dirname(win_exe), exist_ok=True)
+            with open(win_exe, "wb") as fh:
+                fh.write(b"MZ")
+            self.assertEqual(
+                platform_paths.slicer_tooltip_images_dir(win_exe, platform="win32"),
+                os.path.join(td, "Bambu Studio", "resources", "tooltip"),
+            )
+
+            # Linux side-by-side resources/tooltip
+            lin_dir = os.path.join(td, "opt-bambu")
+            lin_tt = os.path.join(lin_dir, "resources", "tooltip")
+            os.makedirs(lin_tt, exist_ok=True)
+            lin_bin = os.path.join(lin_dir, "bambu-studio")
+            with open(lin_bin, "wb") as fh:
+                fh.write(b"#!/bin/sh\n")
+            self.assertEqual(
+                platform_paths.slicer_tooltip_images_dir(lin_bin, platform="linux"),
+                lin_tt,
+            )
+
+            # Linux /usr/bin -> ../share/BambuStudio/resources/tooltip
+            usr_bin = os.path.join(td, "usr", "bin", "bambu-studio")
+            share_tt = os.path.join(td, "usr", "share", "BambuStudio", "resources", "tooltip")
+            os.makedirs(os.path.dirname(usr_bin), exist_ok=True)
+            os.makedirs(share_tt, exist_ok=True)
+            with open(usr_bin, "wb") as fh:
+                fh.write(b"#!/bin/sh\n")
+            self.assertEqual(
+                platform_paths.slicer_tooltip_images_dir(usr_bin, platform="linux"),
+                share_tt,
+            )
+
+    def test_config_cache_work_and_cloud_token_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "HOME": td,
+                "APPDATA": os.path.join(td, "Roaming"),
+                "LOCALAPPDATA": os.path.join(td, "Local"),
+                "BAM_STATE_DIR": os.path.join(td, "state"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                for k in ("BAM_CONFIG_DIR", "BAM_CACHE_DIR", "BAM_WORK_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "BAMBU_CLOUD_TOKEN_FILE", "BAMBU_CLOUD_TOKEN"):
+                    os.environ.pop(k, None)
+                self.assertEqual(
+                    platform_paths.bambuild_config_dir("darwin"),
+                    os.path.join(td, ".config", "bambuild"),
+                )
+                self.assertEqual(
+                    platform_paths.bambuild_config_dir("win32"),
+                    os.path.join(td, "Roaming", "BamBuild"),
+                )
+                self.assertEqual(
+                    platform_paths.bambuild_cache_dir("linux"),
+                    os.path.join(td, ".cache", "bambuild"),
+                )
+                self.assertEqual(
+                    platform_paths.bambuild_cache_dir("win32"),
+                    os.path.join(td, "Local", "BamBuild", "cache"),
+                )
+                self.assertEqual(
+                    platform_paths.bambuild_work_dir(),
+                    os.path.join(td, "state", "work"),
+                )
+                self.assertEqual(
+                    platform_paths.bambu_cloud_token_path("darwin"),
+                    os.path.join(td, ".config", "bambu-printer", "cloud-token.json"),
+                )
+                self.assertEqual(
+                    platform_paths.bambu_cloud_token_path("win32"),
+                    os.path.join(td, "Roaming", "BamBuild", "cloud-token.json"),
+                )
+                # Windows falls back to legacy POSIX token path if present and Roaming token missing
+                legacy_tok = os.path.join(td, ".config", "bambu-printer", "cloud-token.json")
+                os.makedirs(os.path.dirname(legacy_tok), exist_ok=True)
+                with open(legacy_tok, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+                self.assertEqual(platform_paths.bambu_cloud_token_path("win32"), legacy_tok)
+
 
 class TestSlicerEngineSecurity(unittest.TestCase):
     def _touch_exec(self, path):

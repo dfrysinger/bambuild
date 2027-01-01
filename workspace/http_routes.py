@@ -1509,14 +1509,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not eff_ap or not _se.is_allowed_slicer_app_path(eff_ap):
                     self._send_json(403, {"ok": False, "error": "slicer engine path not allowed"})
                     return
-                allowed_tooltip_roots.append(
-                    os.path.realpath(os.path.join(eff_ap, "Contents", "Resources", "tooltip"))
-                )
+                eff_tt = platform_paths.slicer_tooltip_images_dir(eff_ap)
+                if eff_tt:
+                    allowed_tooltip_roots.append(os.path.realpath(eff_tt))
             default_ap = os.environ.get("BSGUI_APP") or _sc.DEFAULT_APP_PATH
             if default_ap and _se.is_allowed_slicer_app_path(default_ap):
-                tr = os.path.realpath(os.path.join(default_ap, "Contents", "Resources", "tooltip"))
-                if tr not in allowed_tooltip_roots:
-                    allowed_tooltip_roots.append(tr)
+                def_tt = platform_paths.slicer_tooltip_images_dir(default_ap)
+                if def_tt:
+                    tr = os.path.realpath(def_tt)
+                    if tr not in allowed_tooltip_roots:
+                        allowed_tooltip_roots.append(tr)
             if not allowed_tooltip_roots:
                 self._send_json(403, {"ok": False, "error": "slicer engine path not allowed"})
                 return
@@ -1978,6 +1980,7 @@ class Handler(BaseHTTPRequestHandler):
                         capture_output=True,
                         text=True,
                         timeout=300,
+                        **platform_paths.popen_hidden_kwargs(),
                     )
                     ff_path = platform_paths.find_ffmpeg()
                     if ff_path and hasattr(hub, "video_mgr"):
@@ -2427,8 +2430,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not data:
                     self._send_json(400, {"ok": False, "error": "empty upload"})
                     return
-                up_root = os.environ.get("BAM_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".bambuild")
-                up_dir = os.path.join(os.path.abspath(os.path.expanduser(up_root)), "uploads", uuid.uuid4().hex[:12])
+                up_root = platform_paths.bambuild_state_dir()
+                up_dir = os.path.join(up_root, "uploads", uuid.uuid4().hex[:12])
                 os.makedirs(up_dir, exist_ok=True)
                 dest = os.path.join(up_dir, safe_name)
                 tmp_dest = "%s.tmp.%s" % (dest, uuid.uuid4().hex[:8])
@@ -2437,7 +2440,7 @@ class Handler(BaseHTTPRequestHandler):
                         f.write(data)
                     if ext == ".3mf":
                         threemf.validate_3mf_zip(tmp_dest)
-                    os.replace(tmp_dest, dest)
+                    platform_paths.atomic_replace(tmp_dest, dest)
                 except Exception:
                     try:
                         if os.path.exists(tmp_dest):

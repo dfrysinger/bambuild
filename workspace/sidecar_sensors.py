@@ -35,12 +35,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from bambu_core import platform_paths
+
 DEFAULT_HA_URL = "http://127.0.0.1:8123"
-DEFAULT_SENSORS_CONFIG = os.path.expanduser("~/.bambuild/sensors.json")
-DEFAULT_CREDS_PATHS = (
-    os.path.expanduser("~/.bambuild/ha-creds.json"),
+_DEFAULT_SENSORS_CONFIG = os.path.join(platform_paths.bambuild_state_dir(), "sensors.json")
+DEFAULT_SENSORS_CONFIG = _DEFAULT_SENSORS_CONFIG
+_DEFAULT_CREDS_PATHS = (
+    os.path.join(platform_paths.bambuild_state_dir(), "ha-creds.json"),
     os.path.expanduser("~/.config/bambu-printer/ha-creds.json"),
 )
+DEFAULT_CREDS_PATHS = _DEFAULT_CREDS_PATHS
 DEFAULT_HA_DOMAINS = ("sensor", "binary_sensor")
 ALLOWED_HA_DOMAINS = frozenset(DEFAULT_HA_DOMAINS)
 VALID_PLACEMENTS = ("ribbon", "tile", "both")
@@ -191,7 +195,9 @@ def resolve_sensors_config_path(config_path=None):
     env_p = str(os.environ.get("BAM_SENSORS_CONFIG") or "").strip()
     if env_p:
         return os.path.expanduser(env_p)
-    return DEFAULT_SENSORS_CONFIG
+    if DEFAULT_SENSORS_CONFIG != _DEFAULT_SENSORS_CONFIG:
+        return os.path.expanduser(DEFAULT_SENSORS_CONFIG)
+    return os.path.join(platform_paths.bambuild_state_dir(), "sensors.json")
 
 
 def load_sensors_config(config_path=None):
@@ -252,7 +258,14 @@ def resolve_ha_config(creds_paths=None):
     if env_creds:
         paths.insert(0, os.path.expanduser(env_creds))
     if not paths:
-        paths = list(DEFAULT_CREDS_PATHS)
+        if tuple(DEFAULT_CREDS_PATHS) != _DEFAULT_CREDS_PATHS:
+            paths = list(DEFAULT_CREDS_PATHS)
+        else:
+            paths = [
+                os.path.join(platform_paths.bambuild_state_dir(), "ha-creds.json"),
+                os.path.join(platform_paths.bambuild_config_dir(), "ha-creds.json"),
+                os.path.expanduser("~/.config/bambu-printer/ha-creds.json"),
+            ]
 
     for p in paths:
         if not p or not os.path.isfile(p):

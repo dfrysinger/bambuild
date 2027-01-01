@@ -6,10 +6,12 @@ Windows (`win32`) and Linux (`linux`) cleanly.
 """
 import glob
 import json
+import ntpath
 import os
 import shutil
 import sys
 import tempfile
+import time
 
 DEFAULT_WORKSPACE_PORT = 8012
 _LOOPBACK_BIND = "127.0.0.1"
@@ -70,6 +72,115 @@ def bambuild_state_dir():
     if env:
         return _expand(env)
     return _expand(os.path.join("~", ".bambuild"))
+
+
+def bambuild_config_dir(platform=None):
+    """Return BamBuild's user config directory (`~/.config/bambuild` on POSIX, `%APPDATA%/BamBuild` on Windows)."""
+    env = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()
+    if env:
+        return _expand(env)
+    plat = _norm_platform(platform)
+    if plat.startswith("win"):
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            return os.path.abspath(os.path.join(appdata, "BamBuild"))
+        return _expand(os.path.join("~", "AppData", "Roaming", "BamBuild"))
+    xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg:
+        return os.path.join(_expand(xdg), "bambuild")
+    return _expand(os.path.join("~", ".config", "bambuild"))
+
+
+def bambuild_cache_dir(platform=None):
+    """Return BamBuild's cache directory (`~/.cache/bambuild` on POSIX, `%LOCALAPPDATA%/BamBuild/cache` on Windows)."""
+    env = str(os.environ.get("BAM_CACHE_DIR") or "").strip()
+    if env:
+        return _expand(env)
+    plat = _norm_platform(platform)
+    if plat.startswith("win"):
+        local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            return os.path.abspath(os.path.join(local_app, "BamBuild", "cache"))
+        return _expand(os.path.join("~", "AppData", "Local", "BamBuild", "cache"))
+    xdg = str(os.environ.get("XDG_CACHE_HOME") or "").strip()
+    if xdg:
+        return os.path.join(_expand(xdg), "bambuild")
+    return _expand(os.path.join("~", ".cache", "bambuild"))
+
+
+def bambuild_work_dir():
+    """Return BamBuild's working-copy directory (`$BAM_WORK_DIR` or `<state_dir>/work`)."""
+    env = str(os.environ.get("BAM_WORK_DIR") or "").strip()
+    if env:
+        return _expand(env)
+    return os.path.join(bambuild_state_dir(), "work")
+
+
+def bambu_cloud_token_path(platform=None):
+    """Return Bambu Cloud token file path across macOS, Windows, and Linux."""
+    for env_key in ("BAMBU_CLOUD_TOKEN_FILE", "BAMBU_CLOUD_TOKEN"):
+        env = str(os.environ.get(env_key) or "").strip()
+        if env:
+            return _expand(env)
+    plat = _norm_platform(platform)
+    legacy = _expand(os.path.join("~", ".config", "bambu-printer", "cloud-token.json"))
+    if plat.startswith("win"):
+        primary = os.path.join(bambuild_config_dir(plat), "cloud-token.json")
+        if not os.path.isfile(primary) and os.path.isfile(legacy):
+            return legacy
+        return primary
+    return legacy
+
+
+def slicer_tooltip_images_dir(app_path, platform=None):
+    """Return slicer tooltip root directory for macOS, Windows, or Linux.
+
+    - macOS: `<app>/Contents/Resources/tooltip`
+    - Windows: `<exe_dir>/resources/tooltip`
+    - Linux: `<dir>/resources/tooltip` or `<dir>/../share/BambuStudio/resources/tooltip`
+    """
+    ap = str(app_path or "").strip()
+    if not ap:
+        return None
+    plat = _norm_platform(platform)
+    if plat == "darwin":
+        return os.path.join(ap, "Contents", "Resources", "tooltip")
+    if plat.startswith("win"):
+        if "\\" in ap and "/" not in ap:
+            clean_ap = ap.rstrip("\\")
+            exe_dir = ntpath.dirname(clean_ap) if clean_ap.lower().endswith(".exe") else clean_ap
+            return ntpath.join(exe_dir, "resources", "tooltip")
+        clean_ap = ap.rstrip("/\\")
+        exe_dir = os.path.dirname(clean_ap) if (clean_ap.lower().endswith(".exe") or os.path.isfile(clean_ap)) else clean_ap
+        return os.path.join(exe_dir, "resources", "tooltip")
+    clean_ap = ap.rstrip("/")
+    if os.path.isdir(clean_ap):
+        base_dir = clean_ap
+    elif os.path.isfile(clean_ap):
+        base_dir = os.path.dirname(clean_ap)
+    else:
+        bn = os.path.basename(clean_ap).lower()
+        parent_bn = os.path.basename(os.path.dirname(clean_ap)).lower()
+        if (
+            bn.endswith(".appimage")
+            or bn in ("bambu-studio", "bambustudio", "orca-slicer", "orcaslicer")
+            or parent_bn == "bin"
+        ):
+            base_dir = os.path.dirname(clean_ap)
+        else:
+            base_dir = clean_ap
+    cands = (
+        os.path.join(base_dir, "resources", "tooltip"),
+        os.path.normpath(os.path.join(base_dir, "..", "share", "BambuStudio", "resources", "tooltip")),
+        os.path.normpath(os.path.join(base_dir, "..", "share", "bambu-studio", "resources", "tooltip")),
+        os.path.normpath(os.path.join(base_dir, "..", "share", "OrcaSlicer", "resources", "tooltip")),
+    )
+    for cand in cands:
+        if os.path.isdir(cand):
+            return cand
+    if os.path.basename(base_dir.rstrip("/")) == "bin":
+        return cands[1]
+    return cands[0]
 
 
 def bambuild_handoff_dir():
@@ -404,7 +515,7 @@ def save_desktop_settings(settings, path=None):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(clean, fh, indent=2)
             fh.write("\n")
-        os.replace(tmp, p)
+        atomic_replace(tmp, p)
     except Exception:
         try:
             os.unlink(tmp)
@@ -412,6 +523,30 @@ def save_desktop_settings(settings, path=None):
             pass
         raise
     return clean
+
+
+def atomic_replace(src, dst, retries=8, delay_s=0.025):
+    """Atomically replace `dst` with `src`, retrying transient Windows file-lock errors."""
+    attempts = max(0, int(retries))
+    base_delay = max(0.0, float(delay_s))
+    for attempt in range(attempts + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt >= attempts:
+                raise
+            time.sleep(min(0.25, base_delay * (attempt + 1)))
+
+
+def popen_hidden_kwargs(platform=None):
+    """Return cross-platform `subprocess.Popen`/`subprocess.run` kwargs that suppress Windows console flashes."""
+    plat = _norm_platform(platform)
+    if plat.startswith("win"):
+        # CREATE_NO_WINDOW (0x08000000)
+        return {"creationflags": 0x08000000}
+    return {}
 
 
 def popen_detached_kwargs(platform=None):

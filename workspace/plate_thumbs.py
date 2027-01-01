@@ -10,6 +10,7 @@ import threading
 import uuid
 import zipfile
 
+from bambu_core import platform_paths
 from workspace import assembly, layout
 
 EMBEDDED_PLATE_THUMB_TEMPLATES = (
@@ -21,8 +22,7 @@ EMBEDDED_PLATE_THUMB_TEMPLATES = (
 
 
 def _thumb_cache_dir():
-    base = os.environ.get("BAM_WORK_DIR") or os.path.expanduser("~/.bambuild/work")
-    return os.path.join(os.path.abspath(os.path.expanduser(base)), "_thumb_cache")
+    return os.path.join(platform_paths.bambuild_work_dir(), "_thumb_cache")
 
 
 def disk_thumb_get(cache_key):
@@ -57,7 +57,7 @@ def disk_thumb_put(cache_key, png_bytes, max_entries=200):
         tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "wb") as fh:
             fh.write(png_bytes)
-        os.replace(tmp, dst)
+        platform_paths.atomic_replace(tmp, dst)
         tmp = None
         if max_entries and max_entries > 0:
             pngs = []

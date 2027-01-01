@@ -18,7 +18,8 @@ from . import bambu_profiles, platform_paths
 
 DEFAULT_ENGINE_ID = "bambu_studio"
 DEFAULT_ORCA_APP_PATH = platform_paths.default_slicer_app_path("orca")
-DEFAULT_REGISTRY_PATH = os.path.expanduser("~/.config/bambuild/slicers.json")
+_DEFAULT_REGISTRY_PATH = os.path.join(platform_paths.bambuild_config_dir(), "slicers.json")
+DEFAULT_REGISTRY_PATH = _DEFAULT_REGISTRY_PATH
 _SAFE_ENGINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
 _VALID_FAMILIES = ("bambu", "orca")
@@ -271,7 +272,11 @@ def is_allowed_slicer_binary(binary_path, platform=None):
 def registry_path():
     """Return active custom slicer registry JSON path (env overrideable for tests)."""
     p = str(os.environ.get("BAMBUILD_SLICERS_FILE") or "").strip()
-    return os.path.abspath(os.path.expanduser(p)) if p else DEFAULT_REGISTRY_PATH
+    if p:
+        return os.path.abspath(os.path.expanduser(p))
+    if DEFAULT_REGISTRY_PATH != _DEFAULT_REGISTRY_PATH:
+        return os.path.abspath(os.path.expanduser(DEFAULT_REGISTRY_PATH))
+    return os.path.join(platform_paths.bambuild_config_dir(), "slicers.json")
 
 
 def normalize_engine_id(raw):
@@ -471,7 +476,7 @@ def _save_custom_specs(specs):
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")
-        os.replace(tmp, rp)
+        platform_paths.atomic_replace(tmp, rp)
     except Exception:
         try:
             if os.path.exists(tmp):

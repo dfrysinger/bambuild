@@ -18,6 +18,7 @@ import os
 import threading
 import time
 
+from bambu_core import platform_paths
 from bambu_core.printer_specs import BUSY_STATES
 from workspace.printers import DirectPlugAdapter, _http_json, is_ams_scanning_status, is_printer_thermally_safe  # noqa: F401 (re-exported for backwards compat)
 
@@ -25,12 +26,24 @@ OFFLINE_STATES = frozenset({"OFFLINE", "UNKNOWN", "", None})
 TERMINAL_QUEUE = frozenset({"completed", "cancelled", "failed", "skipped"})
 USER_CANCEL_HMS = "0500400E"
 
-DEFAULT_AUTOMATION_PATH = os.path.expanduser("~/.bambuild/automation.json")
+_DEFAULT_AUTOMATION_PATH = os.path.join(platform_paths.bambuild_state_dir(), "automation.json")
+DEFAULT_AUTOMATION_PATH = _DEFAULT_AUTOMATION_PATH
 _AUTOMATION_STORE_LOCK = threading.RLock()
 
 
+def _automation_config_path(path=None):
+    if path:
+        return os.path.expanduser(path)
+    env_p = str(os.environ.get("BAM_AUTOMATION_CONFIG") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    if DEFAULT_AUTOMATION_PATH != _DEFAULT_AUTOMATION_PATH:
+        return os.path.expanduser(DEFAULT_AUTOMATION_PATH)
+    return os.path.join(platform_paths.bambuild_state_dir(), "automation.json")
+
+
 def _load_automation_store(path=None):
-    p = os.path.expanduser(path or os.environ.get("BAM_AUTOMATION_CONFIG") or DEFAULT_AUTOMATION_PATH)
+    p = _automation_config_path(path)
     with _AUTOMATION_STORE_LOCK:
         try:
             with open(p, encoding="utf-8") as fh:
@@ -41,14 +54,14 @@ def _load_automation_store(path=None):
 
 
 def _save_automation_store(data, path=None):
-    p = os.path.expanduser(path or os.environ.get("BAM_AUTOMATION_CONFIG") or DEFAULT_AUTOMATION_PATH)
+    p = _automation_config_path(path)
     with _AUTOMATION_STORE_LOCK:
         os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
         tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.write("\n")
-        os.replace(tmp, p)
+        platform_paths.atomic_replace(tmp, p)
 
 
 def update_automation_store(key, value, path=None, subkey=None):

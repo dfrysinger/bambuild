@@ -98,10 +98,11 @@ pub fn parse_desktop_settings(raw: &str) -> DesktopSettings {
         .filter(|&p| p >= 1024)
         .unwrap_or(DEFAULT_PORT);
 
+    let lan_warning_acknowledged = ack && bind_host == "0.0.0.0";
     DesktopSettings {
         bind_host,
         port,
-        lan_warning_acknowledged: ack,
+        lan_warning_acknowledged,
     }
 }
 
@@ -1304,6 +1305,15 @@ mod tests {
         assert_eq!(
             parse_desktop_settings(r#"{"bind_host":"127.0.0.1","port":80,"lan_warning_acknowledged":false}"#).port,
             DEFAULT_PORT
+        );
+        // Normalize lan_warning_acknowledged to false when bind_host is loopback (matches Python SSOT)
+        assert_eq!(
+            parse_desktop_settings(r#"{"bind_host":"127.0.0.1","port":8012,"lan_warning_acknowledged":true}"#),
+            DesktopSettings {
+                bind_host: "127.0.0.1".to_string(),
+                port: 8012,
+                lan_warning_acknowledged: false,
+            }
         );
     }
 

@@ -19,7 +19,7 @@ import time
 import uuid
 import zipfile
 
-from bambu_core import bambu_profiles, printer_specs, slicer_engines
+from bambu_core import bambu_profiles, platform_paths, printer_specs, slicer_engines
 from bambu_core.bambu_profiles import (  # noqa: F401
     BED_TYPES,
     DEFAULT_APP_PATH,
@@ -72,10 +72,10 @@ _PRESET_INDEX_CACHE = bambu_profiles._PRESET_INDEX_CACHE
 
 
 def _engine_probe_cache_dir():
-    st_dir = os.environ.get("BAM_STATE_DIR")
+    st_dir = str(os.environ.get("BAM_STATE_DIR") or "").strip()
     if st_dir:
-        return os.path.join(st_dir, "slicer-keys")
-    return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "slicer-keys")
+        return os.path.join(platform_paths.bambuild_state_dir(), "slicer-keys")
+    return os.path.join(platform_paths.bambuild_cache_dir(), "slicer-keys")
 
 
 def _probe_engine_config_keys(engine, allow_subprocess=True):
@@ -369,7 +369,10 @@ def _tooltip_images_dir(app_path=None):
     if bs_ap and bs_ap != ap:
         cands.append(bs_ap)
     for base_ap in cands:
-        tooltip_root = os.path.realpath(os.path.join(base_ap, "Contents", "Resources", "tooltip"))
+        raw_tooltip = platform_paths.slicer_tooltip_images_dir(base_ap)
+        if not raw_tooltip:
+            continue
+        tooltip_root = os.path.realpath(raw_tooltip)
         img_dir = os.path.realpath(os.path.join(tooltip_root, "images"))
         if not os.path.isdir(img_dir):
             continue

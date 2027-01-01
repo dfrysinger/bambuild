@@ -3817,6 +3817,50 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     ui.close();
     assert.equal(replacedUrl, '/', 'close() must clear #remote-access hash and ?open=remote-access param');
     assert.equal(ui.isOpen(), false);
+
+    // waitForServerBack() must ignore old PID and mismatched bind_host until new PID + targetHost appear
+    const healthSeq = [
+      { ok: true, json: async () => ({ ok: true, pid: 1001, bind_host: '127.0.0.1' }) }, // old process still shutting down
+      { ok: false, json: async () => ({ ok: false }) }, // transient 503
+      { ok: true, json: async () => ({ ok: true, pid: 1001, bind_host: '0.0.0.0' }) }, // stale PID
+      { ok: true, json: async () => ({ ok: true, pid: 2002, bind_host: '127.0.0.1' }) }, // wrong bind_host
+      { ok: true, json: async () => ({ ok: true, pid: 2002, bind_host: '0.0.0.0' }) }, // new PID + targetHost!
+    ];
+    let pollCount = 0;
+    let readyData = null;
+    const okBack = await mod.waitForServerBack('0.0.0.0', 1001, {
+      pollIntervalMs: 1,
+      timeoutMs: 1000,
+      fetchFn: async () => {
+        const idx = Math.min(pollCount, healthSeq.length - 1);
+        pollCount += 1;
+        return healthSeq[idx];
+      },
+      onReady: async (d) => { readyData = d; },
+    });
+    assert.equal(okBack, true);
+    assert.equal(pollCount, 5, 'waitForServerBack must keep polling until BOTH new PID and target bind_host match');
+    assert.equal(readyData?.pid, 2002);
+    assert.equal(readyData?.bind_host, '0.0.0.0');
+
+    // print_ui.js resolvePrintCtaTitle() honors manual_handoff local vs remote labels
+    const printMod = await import('../workspace/web/print_ui.js');
+    assert.equal(
+      printMod.resolvePrintCtaTitle({ resolvedTransport: 'manual_handoff', isRemote: false, printerName: 'P1S' }),
+      'Slice & Open in Bambu Studio',
+    );
+    assert.equal(
+      printMod.resolvePrintCtaTitle({ resolvedTransport: 'manual_handoff', isRemote: true, printerName: 'P1S' }),
+      'Prepare Print File',
+    );
+    assert.equal(
+      printMod.resolvePrintCtaTitle({ resolvedTransport: 'bsgui', isRemote: false, printerName: 'P1S' }),
+      'Print on P1S',
+    );
+    assert.equal(
+      printMod.resolvePrintCtaTitle({ resolvedTransport: 'lan_ftps', isRemote: false, amsOffline: true, printerName: 'P1S' }),
+      'Print via External Spool',
+    );
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;

@@ -28,6 +28,24 @@ def _printer_specs():
     from bambu_core import printer_specs
     return printer_specs
 
+def _atomic_replace(src, dst):
+    try:
+        from bambu_core import platform_paths
+        platform_paths.atomic_replace(src, dst)
+        return
+    except ImportError:
+        pass
+    for attempt in range(9):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            is_retryable = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not is_retryable or attempt >= 8:
+                raise
+            time.sleep(min(0.25, 0.025 * (attempt + 1)))
+
+
 HOME = os.path.expanduser("~")
 _DEFAULT_TOKEN_FILE = status_store.token_file()
 _DEFAULT_STATUS_FILE = status_store.status_file()
@@ -120,7 +138,7 @@ def save_token(d):
             os.chmod(tmp, 0o600)
         except OSError:
             pass
-        os.replace(tmp, path)
+        _atomic_replace(tmp, path)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -660,7 +678,7 @@ def write_status(state):
     try:
         with open(tmp, "w") as f:
             json.dump(state, f)
-        os.replace(tmp, path)
+        _atomic_replace(tmp, path)
     except Exception:
         try:
             if os.path.exists(tmp):

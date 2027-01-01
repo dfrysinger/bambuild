@@ -28,7 +28,7 @@ import zipfile
 _ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from bambu_core import printer_specs
+from bambu_core import platform_paths, printer_specs
 from bambu_core.printer_specs import DEFAULT_BED_MM, DEFAULT_EXCLUDE_MM
 
 if __package__:
@@ -43,7 +43,14 @@ else:
 API_BASE = "https://api.bambulab.com/v1/design-service"
 PUBLIC_DESIGN_API = "https://makerworld.com/api/v1/design-service/design/%s"
 CLOUD_UA = "bambu_network_agent/01.09.05.01"
-DEFAULT_DOWNLOAD_DIR = os.path.expanduser("~/.bambuild/downloads")
+_DEFAULT_DOWNLOAD_DIR = os.path.join(platform_paths.bambuild_state_dir(), "downloads")
+DEFAULT_DOWNLOAD_DIR = _DEFAULT_DOWNLOAD_DIR
+
+
+def _default_download_dir():
+    if DEFAULT_DOWNLOAD_DIR != _DEFAULT_DOWNLOAD_DIR:
+        return os.path.abspath(os.path.expanduser(DEFAULT_DOWNLOAD_DIR))
+    return os.path.join(platform_paths.bambuild_state_dir(), "downloads")
 
 NS_M = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_P = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -309,7 +316,7 @@ def download_3mf(url_or_id, instance_id=None, out_path=None, out_dir=None, print
         dest = os.path.abspath(os.path.expanduser(out_path))
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     else:
-        dest_dir = os.path.abspath(os.path.expanduser(out_dir or DEFAULT_DOWNLOAD_DIR))
+        dest_dir = os.path.abspath(os.path.expanduser(out_dir)) if out_dir else _default_download_dir()
         os.makedirs(dest_dir, exist_ok=True)
         dest = os.path.join(dest_dir, "mw_%s_%s.3mf" % (mid, iid))
 

@@ -23,18 +23,25 @@ import urllib.error
 import urllib.request
 import uuid
 
+from bambu_core import platform_paths
 from bambu_core.printer_specs import BUSY_STATES
 from workspace.auto_power import _load_automation_store, update_automation_store
 
-DEFAULT_VIDEOS_DIR = os.path.expanduser("~/.bambuild/videos")
+_DEFAULT_VIDEOS_DIR = os.path.join(platform_paths.bambuild_state_dir(), "videos")
+DEFAULT_VIDEOS_DIR = _DEFAULT_VIDEOS_DIR
 # Intentionally excludes SLICING (no printable frames yet) while deriving from canonical BUSY_STATES.
 ACTIVE_STATES = BUSY_STATES - {"SLICING"}
 VALID_MODES = frozenset({"hifps", "hifps_fail", "off"})
 _FRAME_RE = re.compile(r"^f_(\d+)\.jpg$")
 
 
+def _default_videos_dir():
+    if DEFAULT_VIDEOS_DIR != _DEFAULT_VIDEOS_DIR:
+        return os.path.expanduser(DEFAULT_VIDEOS_DIR)
+    return os.path.join(platform_paths.bambuild_state_dir(), "videos")
+
+
 def _find_ffmpeg():
-    from bambu_core import platform_paths
     return platform_paths.find_ffmpeg()
 
 
@@ -76,7 +83,7 @@ class VideoRecorderManager:
 
     def __init__(self, printer_mgr, videos_dir=None, config_path=None, poll_s=5.0):
         self.printer_mgr = printer_mgr
-        self.videos_dir = os.path.expanduser(videos_dir or os.environ.get("BAM_VIDEOS_DIR") or DEFAULT_VIDEOS_DIR)
+        self.videos_dir = os.path.expanduser(videos_dir or os.environ.get("BAM_VIDEOS_DIR") or _default_videos_dir())
         self.config_path = config_path
         self.poll_s = float(poll_s)
         self.ffmpeg = _find_ffmpeg()
@@ -439,15 +446,17 @@ class VideoRecorderManager:
                     [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                      "-sseof", "-2", "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                    **platform_paths.popen_hidden_kwargs(),
                 )
                 if proc.returncode != 0 or not os.path.isfile(tmp_jpg):
                     proc = subprocess.run(
                         [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                          "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                        **platform_paths.popen_hidden_kwargs(),
                     )
                 if os.path.isfile(tmp_jpg) and os.path.getsize(tmp_jpg) > 0:
-                    os.replace(tmp_jpg, jpg)
+                    platform_paths.atomic_replace(tmp_jpg, jpg)
                     return jpg
         except Exception:
             try:
@@ -475,7 +484,7 @@ class VideoRecorderManager:
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, separators=(",", ":"))
-            os.replace(tmp, dst)
+            platform_paths.atomic_replace(tmp, dst)
         except OSError:
             pass
 
@@ -514,7 +523,7 @@ class VideoRecorderManager:
                 src = os.path.join(folder, fn)
                 dst = os.path.join(folder, "f_%06d.jpg" % new_idx)
                 try:
-                    os.replace(src, dst)
+                    platform_paths.atomic_replace(src, dst)
                 except OSError:
                     pass
         return len(found), earliest_mtime
@@ -654,7 +663,7 @@ class VideoRecorderManager:
         tmp_f = "%s.tmp.%d.%d" % (fname, os.getpid(), threading.get_ident())
         with open(tmp_f, "wb") as fh:
             fh.write(jpg)
-        os.replace(tmp_f, fname)
+        platform_paths.atomic_replace(tmp_f, fname)
         st["frame_count"] = idx + 1
         st["last_stamp"] = stamp or ("%.3f" % time.time())
         try:
@@ -835,21 +844,24 @@ class VideoRecorderManager:
                         "-maxrate", "1800k", "-bufsize", "3600k",
                         tmp_mp4,
                     ]
-                    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
+                    proc = subprocess.run(
+                        cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800,
+                        **platform_paths.popen_hidden_kwargs(),
+                    )
                     if proc.returncode != 0 or not os.path.isfile(tmp_mp4):
                         raise RuntimeError(proc.stderr.strip() or ("ffmpeg exit %d" % proc.returncode))
-                    os.replace(tmp_mp4, out_mp4)
+                    platform_paths.atomic_replace(tmp_mp4, out_mp4)
                     has_video = True
                     # Copy representative poster frame (~80% through print) atomically
                     p_idx = max(0, min(job["frame_count"] - 1, int(job["frame_count"] * 0.8)))
                     p_src = os.path.join(stage_dir, "f_%06d.jpg" % p_idx)
                     if os.path.isfile(p_src):
                         shutil.copy2(p_src, tmp_jpg)
-                        os.replace(tmp_jpg, out_jpg)
+                        platform_paths.atomic_replace(tmp_jpg, out_jpg)
                 if samples:
                     with open(tmp_tele, "w", encoding="utf-8") as fh:
                         json.dump({"fps": fps, "samples": samples}, fh, separators=(",", ":"))
-                    os.replace(tmp_tele, tele_path)
+                    platform_paths.atomic_replace(tmp_tele, tele_path)
                 now = time.time()
                 started_at = float(job.get("started_at") or now)
                 meta = {
@@ -872,7 +884,7 @@ class VideoRecorderManager:
                 }
                 with open(tmp_meta, "w", encoding="utf-8") as fh:
                     json.dump(meta, fh, indent=2)
-                os.replace(tmp_meta, meta_path)
+                platform_paths.atomic_replace(tmp_meta, meta_path)
                 self._prune_old(pid)
             with self._lock:
                 st = self._state.setdefault(pid, self._new_printer_state())

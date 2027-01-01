@@ -43,6 +43,13 @@ function fmtFinishClock(remainingMin) {
   return `Finishes ~${clock} (${fmtTime(mins * 60)} left)`;
 }
 
+export function resolvePrintCtaTitle({ resolvedTransport, isRemote = false, amsOffline = false, printerName = 'Printer' } = {}) {
+  if (resolvedTransport === 'manual_handoff') {
+    return isRemote ? 'Prepare Print File' : 'Slice & Open in Bambu Studio';
+  }
+  return amsOffline ? 'Print via External Spool' : `Print on ${printerName}`;
+}
+
 export function createPrintUI(ctx) {
   const {
     $, getState, getEffectiveNav, onNavigate, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
@@ -1352,17 +1359,28 @@ export function createPrintUI(ctx) {
     const busyStateLabel = st.drying ? 'Drying' : (st.state === 'PAUSE' || st.state === 'PAUSED' ? 'Paused' : 'Printing');
 
     // Build CTA state
+    const isManualHandoff = printCtx.resolved_transport === 'manual_handoff';
+    const isRemote = isRemoteClientSession();
     let ctaDisabled = false;
-    let ctaTitle = amsOffline ? 'Print via External Spool' : `Print on ${pr.name}`;
-    let ctaSub = opts.preheat.enabled
-      ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
-      : (isSlicing || isBooting
-        ? 'Starts automatically once ready'
-        : (isCheckingStatus
-          ? `Checking ${pr.name} — print still ready`
-          : (isOffline && st.plug_state === 'OFF'
-            ? `Turns on ${pr.name} automatically`
-            : `${pr.name} ${st.state || 'Ready'}`)));
+    let ctaTitle = resolvePrintCtaTitle({
+      resolvedTransport: printCtx.resolved_transport,
+      isRemote,
+      amsOffline,
+      printerName: pr.name,
+    });
+    let ctaSub = isManualHandoff
+      ? (isRemote
+        ? `Download .gcode.3mf to send to ${pr.name}`
+        : `Opens sliced file for ${pr.name} — click Send there`)
+      : (opts.preheat.enabled
+        ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
+        : (isSlicing || isBooting
+          ? 'Starts automatically once ready'
+          : (isCheckingStatus
+            ? `Checking ${pr.name} — print still ready`
+            : (isOffline && st.plug_state === 'OFF'
+              ? `Turns on ${pr.name} automatically`
+              : `${pr.name} ${st.state || 'Ready'}`))));
     if (!hasConfiguredPrinters) {
       ctaDisabled = true;
       ctaTitle = 'Connect a Printer to Print';

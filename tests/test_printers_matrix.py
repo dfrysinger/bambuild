@@ -2055,6 +2055,60 @@ console.log('SLICE4_JS_OK');
                 self.assertTrue(loaded_gw[0].get("_synthesized_default"))
                 self.assertEqual(loaded_gw[0]["gateway_url"], "http://127.0.0.1:8010")
 
+    def test_bed_dry_and_controls_suppress_legacy_bsgui_url_on_win32(self):
+        """Legacy http://127.0.0.1:8011 in printers.json must not be contacted or falsely start bed_dry on win32."""
+        from unittest import mock
+
+        class _SpyHttp:
+            def __init__(self):
+                self.calls = []
+
+            def request_json(self, method, url, body=None, timeout=10.0):
+                self.calls.append((method, url, body))
+                return 200, {"ok": True}
+
+        legacy_printer = {
+            "id": "p1s-cloud",
+            "name": "Workshop P1S",
+            "model": "P1S",
+            "connection_mode": "cloud",
+            "serial": "01P00A000000099",
+            "bsgui_url": "http://127.0.0.1:8011",
+            "gateway_url": "",
+        }
+        spy = _SpyHttp()
+        pm = printers.PrinterManager(printers=[legacy_printer], http_client=spy)
+        try:
+            with mock.patch.object(printers.sys, "platform", "win32"), \
+                 mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(pm, "_get_mqtt_client", return_value=None), \
+                 mock.patch.object(pm, "get_status", return_value={
+                     "connected": True,
+                     "online": True,
+                     "busy": False,
+                     "state": "IDLE",
+                     "subtask_name": "",
+                 }):
+                os.environ.pop("BSGUI_URL", None)
+
+                # bed_dry() must fail cleanly with AdapterError and never call :8011 or return drying=True
+                with self.assertRaises(printers.AdapterError):
+                    pm.bed_dry(legacy_printer, start=True, temp_c=55, duration_h=6)
+
+                # control_print() and set_speed() must also reject legacy :8011 on win32
+                with self.assertRaises(printers.AdapterError):
+                    pm.control_print(legacy_printer, "pause")
+                with self.assertRaises(printers.AdapterError):
+                    pm.set_speed(legacy_printer, 3)
+
+                # ams_set_best_effort() must return ok=False without calling :8011
+                ams_res = pm.ams_set_best_effort(legacy_printer, "A1", color_hex="#FFFFFF", vendor="Bambu", preset="PLA Basic")
+                self.assertFalse(ams_res.get("ok"))
+
+                self.assertEqual(spy.calls, [], "must never contact legacy :8011 on win32")
+        finally:
+            pm.close()
+
 
 
 

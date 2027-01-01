@@ -14,6 +14,30 @@ export function formatBindBadge(net) {
   return { kind: 'local', label: `Local Only (127.0.0.1:${port})` };
 }
 
+export async function waitForServerBack(
+  targetHost,
+  prevPid = null,
+  { fetchFn = (...args) => fetch(...args), onReady = null, pollIntervalMs = 450, timeoutMs = 25000 } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    try {
+      const res = await fetchFn('/health', { cache: 'no-store' });
+      if (!res || !res.ok) continue;
+      const data = await res.json();
+      if (!data || data.ok === false) continue;
+      const hostMatches = !targetHost || data.bind_host === targetHost;
+      const pidChanged = !prevPid || (data.pid != null && data.pid !== prevPid);
+      if (hostMatches && pidChanged) {
+        if (onReady) await onReady(data);
+        return true;
+      }
+    } catch (_) {}
+  }
+  return false;
+}
+
 export function createRemoteAccessUI({ $, toast }) {
   let isOpen = false;
   let netState = null;
@@ -65,19 +89,15 @@ export function createRemoteAccessUI({ $, toast }) {
     }
   }
 
-  async function waitForServerBack() {
-    const deadline = Date.now() + 25000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 450));
-      try {
-        const res = await fetch('/health', { cache: 'no-store' });
-        if (res.ok) {
-          await refresh();
-          return true;
-        }
-      } catch (_) {}
+  async function captureCurrentHealthPid() {
+    try {
+      const res = await fetch('/health', { cache: 'no-store' });
+      if (!res || !res.ok) return null;
+      const data = await res.json();
+      return data?.pid ?? null;
+    } catch (_) {
+      return null;
     }
-    return false;
   }
 
   async function applyBindHost(targetHost) {
@@ -92,6 +112,7 @@ export function createRemoteAccessUI({ $, toast }) {
     statusNotice = null;
     render();
     try {
+      const prevPid = await captureCurrentHealthPid();
       const res = await apiPost('/api/desktop/network', {
         bind_host: targetHost,
         lan_warning_acknowledged: wantsLan ? true : Boolean(netState.lan_warning_acknowledged),
@@ -99,7 +120,7 @@ export function createRemoteAccessUI({ $, toast }) {
       if (res.restarting) {
         statusNotice = { kind: 'info', text: 'Restarting BamBuild server on the new address…' };
         render();
-        const ok = await waitForServerBack();
+        const ok = await waitForServerBack(targetHost, prevPid, { onReady: refresh });
         statusNotice = ok
           ? { kind: 'info', text: `Now listening on ${targetHost}:${netState?.port || 8012}.` }
           : { kind: 'warn', text: 'Server is restarting — refresh if the page does not reconnect automatically.' };

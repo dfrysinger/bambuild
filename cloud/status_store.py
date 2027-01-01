@@ -5,6 +5,7 @@ bin/daily-selftest. Never logs or returns tokens or secrets.
 """
 import json
 import os
+import sys
 import time
 
 try:
@@ -12,19 +13,63 @@ try:
 except ImportError:
     _platform_paths = None
 
-DEFAULT_STATUS_FILE = (
+
+def _fallback_status_file():
+    env_dir = str(os.environ.get("PRINTER_GATEWAY_DATA_DIR") or "").strip()
+    if env_dir:
+        return os.path.join(os.path.abspath(os.path.expanduser(env_dir)), "cloud-status.json")
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/printer-gateway/cloud-status.json")
+    if sys.platform.startswith("win"):
+        local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            return os.path.abspath(os.path.join(local_app, "BamBuild", "gateway", "cloud-status.json"))
+    st_dir = str(os.environ.get("BAM_STATE_DIR") or "").strip()
+    base = os.path.abspath(os.path.expanduser(st_dir)) if st_dir else os.path.expanduser("~/.bambuild")
+    return os.path.join(base, "gateway", "cloud-status.json")
+
+
+def _fallback_token_file():
+    for env_key in ("BAMBU_CLOUD_TOKEN_FILE", "BAMBU_CLOUD_TOKEN"):
+        env = str(os.environ.get(env_key) or "").strip()
+        if env:
+            return os.path.abspath(os.path.expanduser(env))
+    legacy = os.path.expanduser("~/.config/bambu-printer/cloud-token.json")
+    if sys.platform.startswith("win"):
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        base = os.path.abspath(os.path.join(appdata, "BamBuild")) if appdata else os.path.expanduser("~/AppData/Roaming/BamBuild")
+        primary = os.path.join(base, "cloud-token.json")
+        if not os.path.isfile(primary) and os.path.isfile(legacy):
+            return legacy
+        return primary
+    return legacy
+
+
+_DEFAULT_STATUS_FILE = (
     _platform_paths.default_cloud_status_file()
     if _platform_paths is not None
-    else os.path.expanduser("~/Library/Application Support/printer-gateway/cloud-status.json")
+    else _fallback_status_file()
 )
-DEFAULT_TOKEN_FILE = os.path.expanduser("~/.config/bambu-printer/cloud-token.json")
+DEFAULT_STATUS_FILE = _DEFAULT_STATUS_FILE
+_DEFAULT_TOKEN_FILE = (
+    _platform_paths.bambu_cloud_token_path()
+    if _platform_paths is not None
+    else _fallback_token_file()
+)
+DEFAULT_TOKEN_FILE = _DEFAULT_TOKEN_FILE
 DEFAULT_FRESH_S = 400
 
 
 def status_file():
     """Return the active cloud-status.json path, honoring BAMBU_CLOUD_STATUS."""
     env = os.environ.get("BAMBU_CLOUD_STATUS")
-    return os.path.abspath(os.path.expanduser(env)) if env else DEFAULT_STATUS_FILE
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    if DEFAULT_STATUS_FILE != _DEFAULT_STATUS_FILE:
+        return os.path.abspath(os.path.expanduser(DEFAULT_STATUS_FILE))
+    if _platform_paths is not None:
+        return _platform_paths.default_cloud_status_file()
+    return _fallback_status_file()
 
 
 def pushall_trigger_file(status_path=None):
@@ -33,9 +78,16 @@ def pushall_trigger_file(status_path=None):
 
 
 def token_file():
-    """Return the active cloud-token.json path, honoring BAMBU_CLOUD_TOKEN."""
-    env = os.environ.get("BAMBU_CLOUD_TOKEN")
-    return os.path.abspath(os.path.expanduser(env)) if env else DEFAULT_TOKEN_FILE
+    """Return the active cloud-token.json path, honoring BAMBU_CLOUD_TOKEN_FILE / BAMBU_CLOUD_TOKEN."""
+    for env_key in ("BAMBU_CLOUD_TOKEN_FILE", "BAMBU_CLOUD_TOKEN"):
+        env = str(os.environ.get(env_key) or "").strip()
+        if env:
+            return os.path.abspath(os.path.expanduser(env))
+    if DEFAULT_TOKEN_FILE != _DEFAULT_TOKEN_FILE:
+        return os.path.abspath(os.path.expanduser(DEFAULT_TOKEN_FILE))
+    if _platform_paths is not None:
+        return _platform_paths.bambu_cloud_token_path()
+    return _fallback_token_file()
 
 
 # Import-time path snapshots for backwards-compatible module attributes

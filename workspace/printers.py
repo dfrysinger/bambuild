@@ -76,8 +76,22 @@ from cloud import camera as cloud_camera
 from cloud import lan_printer as cloud_lan
 from cloud import status_store as cloud_status_store
 
-DEFAULT_CONFIG_PATH = os.path.expanduser("~/.bambuild/printers.json")
-DEFAULT_AMS_CACHE_PATH = os.path.expanduser("~/.bambuild/ams_cache.json")
+_DEFAULT_CONFIG_PATH = os.path.join(platform_paths.bambuild_state_dir(), "printers.json")
+DEFAULT_CONFIG_PATH = _DEFAULT_CONFIG_PATH
+_DEFAULT_AMS_CACHE_PATH = os.path.join(platform_paths.bambuild_state_dir(), "ams_cache.json")
+DEFAULT_AMS_CACHE_PATH = _DEFAULT_AMS_CACHE_PATH
+
+
+def _default_config_path():
+    if DEFAULT_CONFIG_PATH != _DEFAULT_CONFIG_PATH:
+        return os.path.expanduser(DEFAULT_CONFIG_PATH)
+    return os.path.join(platform_paths.bambuild_state_dir(), "printers.json")
+
+
+def _default_ams_cache_path():
+    if DEFAULT_AMS_CACHE_PATH != _DEFAULT_AMS_CACHE_PATH:
+        return os.path.expanduser(DEFAULT_AMS_CACHE_PATH)
+    return os.path.join(platform_paths.bambuild_state_dir(), "ams_cache.json")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -497,7 +511,7 @@ def load_printers(config_path=None):
     Explicitly persisted `{"printers": []}` always returns `[]`.
     Only inherits `BAM_VIDEO_MODE_FILE` on `p1s-default` or when explicitly specified.
     """
-    path = config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_CONFIG_PATH
+    path = config_path or os.environ.get("BAM_PRINTERS_CONFIG") or _default_config_path()
     path = os.path.expanduser(path)
     raw_list = None
     if os.path.isfile(path):
@@ -760,14 +774,14 @@ class PrinterManager:
 
     def __init__(self, printers=None, config_path=None, ams_cache_path=None, http_client=None):
         self.config_path = os.path.expanduser(
-            config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_CONFIG_PATH
+            config_path or os.environ.get("BAM_PRINTERS_CONFIG") or _default_config_path()
         )
         self._config_lock = threading.Lock()
         self._config_io_lock = threading.Lock()
         self.printers = list(printers) if printers is not None else load_printers(self.config_path)
         self.by_id = {p["id"]: p for p in self.printers}
         self.ams_cache_path = os.path.expanduser(
-            ams_cache_path or os.environ.get("BAM_AMS_CACHE") or DEFAULT_AMS_CACHE_PATH
+            ams_cache_path or os.environ.get("BAM_AMS_CACHE") or _default_ams_cache_path()
         )
         self._ams_cache_lock = threading.Lock()
         self._ams_cache_io_lock = threading.Lock()
@@ -1412,7 +1426,7 @@ class PrinterManager:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.chmod(tmp, 0o600)
-            os.replace(tmp, cfg_path)
+            platform_paths.atomic_replace(tmp, cfg_path)
             os.chmod(cfg_path, 0o600)
         except Exception:
             try:
@@ -1594,7 +1608,7 @@ class PrinterManager:
             try:
                 with open(tmp, "w", encoding="utf-8") as fh:
                     fh.write(payload)
-                os.replace(tmp, self.ams_cache_path)
+                platform_paths.atomic_replace(tmp, self.ams_cache_path)
             except Exception:
                 try:
                     if os.path.exists(tmp):
@@ -1963,7 +1977,7 @@ class PrinterManager:
             ),
             "can_bed_dry": bool(
                 drying_gcode.supports_bed_drying(printer.get("model"))
-                and (self._is_direct_lan(printer) or printer.get("bsgui_url"))
+                and (self._is_direct_lan(printer) or _effective_bsgui_url(printer))
             ),
             "plug_state": plug_state,
             "plug_power_w": plug_power_w,
@@ -2111,6 +2125,7 @@ class PrinterManager:
         act = str(action or "").strip().lower()
         if act not in ("pause", "resume", "stop"):
             raise ValueError("invalid print action: %r" % action)
+        eff_bsgui = _effective_bsgui_url(printer)
         mqtt = self._get_mqtt_client(printer)
         if mqtt is not None:
             try:
@@ -2119,7 +2134,7 @@ class PrinterManager:
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("print %s failed: %s" % (act, e))
             except cloud_bambu.CloudPrinterError as e:
-                if not str((printer or {}).get("bsgui_url") or "").strip():
+                if not eff_bsgui:
                     raise AdapterError("print %s failed: %s" % (act, e))
         gw_url = str((printer or {}).get("gateway_url") or "").strip().rstrip("/")
         if gw_url:
@@ -2130,8 +2145,7 @@ class PrinterManager:
             if not (200 <= code < 300):
                 raise AdapterError("print %s failed (%s): %s" % (act, code, data))
             return {"ok": True, "action": act, "response": data}
-        bs_url = str((printer or {}).get("bsgui_url") or "").strip().rstrip("/")
-        if bs_url:
+        if eff_bsgui:
             bs_args = {}
             if printer.get("name"):
                 bs_args["printer_name"] = printer["name"]
@@ -2139,7 +2153,7 @@ class PrinterManager:
                 bs_args["printer_model"] = printer["model"]
             code, data = self.http.request_json(
                 "POST",
-                "%s/action" % bs_url,
+                "%s/action" % eff_bsgui,
                 body={"cmd": act, "args": bs_args},
                 timeout=30.0,
             )
@@ -2259,17 +2273,18 @@ class PrinterManager:
         if lvl not in (1, 2, 3, 4):
             raise ValueError("invalid speed level %r (expected 1..4)" % level)
         name = SPEED_LEVEL_LABELS[lvl][0].lower()
+        eff_bsgui = _effective_bsgui_url(printer)
         mqtt = self._get_mqtt_client(printer)
-        if mqtt is not None and (self._is_cloud_mqtt(printer) or not printer.get("bsgui_url")):
+        if mqtt is not None and (self._is_cloud_mqtt(printer) or not eff_bsgui):
             try:
                 data = mqtt.set_speed(lvl)
                 return {"ok": True, "level": lvl, "name": name, "response": data}
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("set_speed(%s) failed: %s" % (name, e))
             except cloud_bambu.CloudPrinterError as e:
-                if not printer.get("bsgui_url"):
+                if not eff_bsgui:
                     raise AdapterError("set_speed(%s) failed: %s" % (name, e))
-        if not printer.get("bsgui_url"):
+        if not eff_bsgui:
             raise AdapterError("bsgui_url not configured for speed control")
         bs_args = {"level": name}
         if printer.get("name"):
@@ -2278,7 +2293,7 @@ class PrinterManager:
             bs_args["printer_model"] = printer["model"]
         code, data = self.http.request_json(
             "POST",
-            "%s/action" % printer["bsgui_url"],
+            "%s/action" % eff_bsgui,
             body={"cmd": "speed", "args": bs_args},
             timeout=30.0,
         )
@@ -2514,7 +2529,8 @@ class PrinterManager:
         self._require_not_busy(printer, "Heatbed drying")
         if not drying_gcode.supports_bed_drying(printer.get("model")):
             raise ValueError("Printer model %r does not have an enclosed chamber for heatbed drying" % (printer.get("model"),))
-        if not self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+        eff_bsgui = _effective_bsgui_url(printer)
+        if not self._is_direct_lan(printer) and not eff_bsgui:
             raise AdapterError("Heatbed drying requires direct LAN connection or bsgui_url")
         pkg, resp = self._dispatch_drying_3mf(
             printer,
@@ -2525,6 +2541,8 @@ class PrinterManager:
             fan_pct=fan_pct,
             dry_run=dry_run,
         )
+        if isinstance(resp, dict) and resp.get("transport") == "manual_handoff":
+            raise AdapterError("Heatbed drying requires direct LAN connection or a running bsgui service")
         return {
             "ok": True,
             "method": "bed_dry",
@@ -2638,7 +2656,7 @@ class PrinterManager:
                             break
                         fh.write(chunk)
             if os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
-                os.replace(tmp, dest)
+                platform_paths.atomic_replace(tmp, dest)
                 return dest
         except Exception:
             pass
@@ -2728,7 +2746,7 @@ class PrinterManager:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2)
             fh.write("\n")
-        os.replace(tmp, vpath)
+        platform_paths.atomic_replace(tmp, vpath)
         return vpath
 
     def resolve_print_transport(self, printer):
@@ -2900,8 +2918,9 @@ class PrinterManager:
             norm = normalize_bsgui_slot(slot)
             if norm == "Ext":
                 return {"ok": False, "skipped": "external"}
+            eff_bsgui = _effective_bsgui_url(printer)
             mqtt = self._get_mqtt_client(printer)
-            if mqtt is not None and (self._is_cloud_mqtt(printer) or not printer.get("bsgui_url")):
+            if mqtt is not None and (self._is_cloud_mqtt(printer) or not eff_bsgui):
                 live = mqtt.get_status()
                 ams_units = (live or {}).get("ams") or []
                 uid, tid = parse_ams_slot(norm, ams_units=ams_units)
@@ -2919,8 +2938,10 @@ class PrinterManager:
                         uid, tid, color_hex=color_hex, tray_type=mat, tray_sub_brands=preset,
                     )
                 except cloud_bambu.CloudPrinterError:
-                    if not printer.get("bsgui_url"):
+                    if not eff_bsgui:
                         raise
+            if not eff_bsgui:
+                return {"ok": False, "error": "bsgui_url not configured for ams-set"}
             bs_args = {"slot": norm, "colour": color_hex, "vendor": vendor, "preset": preset}
             if printer.get("name"):
                 bs_args["printer_name"] = printer["name"]
@@ -2928,7 +2949,7 @@ class PrinterManager:
                 bs_args["printer_model"] = printer["model"]
             code, data = self.http.request_json(
                 "POST",
-                "%s/action" % printer["bsgui_url"],
+                "%s/action" % eff_bsgui,
                 body={"cmd": "ams-set", "args": bs_args},
                 timeout=30.0,
             )

@@ -974,6 +974,69 @@ class TestWindowsFirewallEndpoint(unittest.TestCase):
         self.assertIn("profile=private", ps_script)
         self.assertIn("-Verb RunAs", ps_script)
 
+    def test_client_honors_desktop_settings_custom_port_when_url_unset(self):
+        from workspace import client as ws_client
+
+        with tempfile.TemporaryDirectory() as td:
+            settings_p = os.path.join(td, "desktop_settings.json")
+            platform_paths.save_desktop_settings(
+                {"bind_host": "127.0.0.1", "port": 9123, "lan_warning_acknowledged": False},
+                path=settings_p,
+            )
+            with mock.patch.dict(os.environ, {"BAM_DESKTOP_SETTINGS": settings_p}, clear=False):
+                os.environ.pop("BAM_WORKSPACE_PORT", None)
+                os.environ.pop("BAM_WORKSPACE_URL", None)
+                self.assertEqual(ws_client._default_port(), 9123)
+                self.assertEqual(ws_client.base_url(), "http://127.0.0.1:9123")
+                self.assertEqual(ws_client.base_url(port=8765), "http://127.0.0.1:8765")
+
+                # BAM_WORKSPACE_URL overrides default discovery
+                os.environ["BAM_WORKSPACE_URL"] = "http://127.0.0.1:9999/"
+                self.assertEqual(ws_client.base_url(), "http://127.0.0.1:9999")
+
+    def test_print_context_exposes_resolved_transport(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = os.path.join(td, "printers.json")
+            with open(cfg_p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "printers": [
+                        {
+                            "id": "cloud-p1s",
+                            "name": "Cloud P1S",
+                            "model": "P1S",
+                            "connection_mode": "cloud",
+                            "serial": "01P00A000000001",
+                            "bsgui_url": "http://127.0.0.1:8011",
+                        },
+                        {
+                            "id": "lan-p1s",
+                            "name": "LAN P1S",
+                            "model": "P1S",
+                            "connection_mode": "lan",
+                            "ip": "192.168.1.44",
+                            "serial": "01P00A000000002",
+                            "access_code": "12345678",
+                            "bsgui_url": "",
+                        },
+                    ],
+                }, fh)
+            env = {
+                "BAM_STATE_DIR": td,
+                "BAM_PRINTERS_CONFIG": cfg_p,
+                "BAM_AMS_CACHE": os.path.join(td, "ams.json"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("BSGUI_URL", None)
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                try:
+                    with mock.patch.object(printers.sys, "platform", "win32"):
+                        ctx_cloud = hub.get_print_context(printer_id="cloud-p1s")
+                        self.assertEqual(ctx_cloud["resolved_transport"], "manual_handoff")
+                        ctx_lan = hub.get_print_context(printer_id="lan-p1s")
+                        self.assertEqual(ctx_lan["resolved_transport"], "lan_ftps")
+                finally:
+                    hub.printer_mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

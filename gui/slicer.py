@@ -228,7 +228,11 @@ def info(path, timeout=60, slicer_engine=None):
         "model": {},
     }
     if cli_bin and os.path.isfile(cli_bin):
-        p = subprocess.run([cli_bin, "--info", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(
+            [cli_bin, "--info", path],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+            **platform_paths.popen_hidden_kwargs(),
+        )
         if p.returncode == 0:
             for line in (p.stdout or "").splitlines():
                 m = re.match(r"\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", line)
@@ -2083,7 +2087,10 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
                 # Run slicer inside writable work_dir: OrcaSlicer writes relative log files (e.g. 00000.log)
                 # to cwd, which aborts with SIGABRT/EIO when hosted under launchd (cwd="/").
-                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f_out, stderr=f_err, cwd=work_dir)
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=f_out, stderr=f_err, cwd=work_dir,
+                    **platform_paths.popen_hidden_kwargs(),
+                )
                 deadline = time.monotonic() + float(timeout)
                 while True:
                     rc = proc.poll()
@@ -2214,7 +2221,10 @@ def arrange_file(path, out_path, timeout=120, slicer_engine=None):
     os.makedirs(out_dir, exist_ok=True)
     cmd = [cli_bin, "--arrange", "1", "--outputdir", out_dir, "--export-3mf", os.path.basename(out_abs), path]
     try:
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+            **platform_paths.popen_hidden_kwargs(),
+        )
     except subprocess.TimeoutExpired:
         raise SlicerError("%s CLI arrange timed out after %ds" % (eng.get("name") or "Slicer", timeout), exit_code=6)
     if p.returncode != 0 or not os.path.isfile(out_abs):

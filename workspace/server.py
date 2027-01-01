@@ -2174,10 +2174,10 @@ class WorkspaceHub:
         explicit = getattr(self, "telemetry_log_path", None)
         if explicit:
             return explicit
-        st_dir = os.environ.get("BAM_STATE_DIR")
+        st_dir = str(os.environ.get("BAM_STATE_DIR") or "").strip()
         if st_dir:
-            return os.path.join(st_dir, "client-telemetry.jsonl")
-        return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "client-telemetry.jsonl")
+            return os.path.join(platform_paths.bambuild_state_dir(), "client-telemetry.jsonl")
+        return os.path.join(platform_paths.bambuild_cache_dir(), "client-telemetry.jsonl")
 
     def record_telemetry(self, payload):
         """Append client crash / WebGL / perf event to local JSONL ring log."""
@@ -2190,7 +2190,7 @@ class WorkspaceHub:
         line = json.dumps(rec, separators=(",", ":"), default=str) + "\n"
         try:
             if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:
-                os.replace(log_path, log_path + ".prev")
+                platform_paths.atomic_replace(log_path, log_path + ".prev")
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
@@ -3564,6 +3564,12 @@ class WorkspaceHub:
         pl_id = pl["id"] if pl else None
         pr_id_val = pr["id"] if pr else None
         pub_printers = self.printer_mgr.list_public()
+        resolved_transport = None
+        if pr is not None:
+            rt_fn = getattr(self.printer_mgr, "resolve_print_transport", None)
+            if callable(rt_fn):
+                raw_t = rt_fn(pr)
+                resolved_transport = "lan_ftps" if raw_t == "lan" else raw_t
         return {
             "ok": True,
             "plate": {
@@ -3575,6 +3581,7 @@ class WorkspaceHub:
             },
             "printer": next((x for x in pub_printers if x["id"] == pr_id_val), None) if pr_id_val else None,
             "printers": pub_printers,
+            "resolved_transport": resolved_transport,
             "status": status,
             "owned_wake": bool(pr_id_val and pr_id_val in self.orchestrator.owned_wake_printers),
             "boot": self.orchestrator.get_boot_progress(pr_id_val, status) if pr_id_val else {"active": False, "elapsed_s": 0.0, "timeout_s": self.orchestrator.boot_timeout_s, "timed_out": False},
@@ -3664,7 +3671,7 @@ class WorkspaceHub:
         # 2. Gateway archive source (prints started outside BamBuild)
         aid = (status or {}).get("current_archive_id")
         if aid is not None:
-            cache_dir = os.path.expanduser("~/.bambuild/active_print_cache")
+            cache_dir = os.path.join(platform_paths.bambuild_state_dir(), "active_print_cache")
             arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
             if arch_path and os.path.isfile(arch_path):
                 try:

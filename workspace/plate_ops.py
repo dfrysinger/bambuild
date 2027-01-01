@@ -23,6 +23,7 @@ import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 
+from bambu_core import platform_paths
 from bambu_core.bambu_profiles import BED_TYPES  # noqa: F401
 from workspace import assembly, layout, plate_thumbs, slicer_settings_ops, threemf
 
@@ -208,7 +209,7 @@ def has_persisted_undo_history(working_path):
 def working_copy_path_for_source(source_path, work_root=None):
     """Return deterministic `(work_dir, working_path)` for `source_path`."""
     ap = os.path.abspath(os.path.expanduser(source_path))
-    root = os.path.abspath(os.path.expanduser(work_root or os.environ.get("BAM_WORK_DIR") or "~/.bambuild/work"))
+    root = os.path.abspath(os.path.expanduser(work_root)) if work_root else platform_paths.bambuild_work_dir()
     if os.path.basename(ap) == "working.3mf" and os.path.dirname(ap).startswith(root + os.sep):
         return os.path.dirname(ap), ap
     key = hashlib.sha256(ap.encode("utf-8")).hexdigest()[:12]
@@ -298,7 +299,7 @@ def recover_pending_journal(working_path):
             f.write(gzip.compress(raw_bytes, compresslevel=1))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(htmp, hpath)
+        platform_paths.atomic_replace(htmp, hpath)
     finally:
         if os.path.exists(htmp):
             try:
@@ -428,7 +429,7 @@ class PlateWorkingSession:
                 json.dump(payload, f, separators=(",", ":"))
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, self.journal_path)
+            platform_paths.atomic_replace(tmp_path, self.journal_path)
         finally:
             if os.path.exists(tmp_path):
                 try:
@@ -532,7 +533,7 @@ class PlateWorkingSession:
                 raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
                 with open(tmp, "wb") as f:
                     f.write(gzip.compress(raw_bytes, compresslevel=1))
-                os.replace(tmp, self.history_path)
+                platform_paths.atomic_replace(tmp, self.history_path)
             finally:
                 if os.path.exists(tmp):
                     try:
@@ -691,7 +692,7 @@ class PlateWorkingSession:
             with self._io_lock:
                 if self.revision == snap_rev:
                     try:
-                        os.replace(tmp_dst, self.working_path)
+                        platform_paths.atomic_replace(tmp_dst, self.working_path)
                     except Exception as exc:
                         try:
                             if os.path.isfile(tmp_dst):
@@ -814,7 +815,7 @@ class PlateWorkingSession:
         """Atomically replace working.3mf with an externally generated 3MF after saving an undo snapshot."""
         self._push_undo(label)
         with self._io_lock:
-            os.replace(src_path, self.working_path)
+            platform_paths.atomic_replace(src_path, self.working_path)
             self._xml_cache = None
             self._cfg_cache = None
             self._xml_sig_cache = None
@@ -910,7 +911,7 @@ class PlateWorkingSession:
                     cur_snap = os.path.join(self.work_dir, "snap_%04d.3mf" % self._snap_seq)
                     shutil.copy2(self.working_path, cur_snap)
                     snap_path = entry["snap"] if isinstance(entry, dict) else entry[0]
-                    os.replace(snap_path, self.working_path)
+                    platform_paths.atomic_replace(snap_path, self.working_path)
                     src_stack.pop()
                     dst_stack.append({
                         "kind": "file",
@@ -2918,7 +2919,7 @@ class PlateWorkingSession:
         try:
             _atomic_rewrite_3mf(self.working_path, tmp_dst, {norm: bytes(data_bytes)})
             with self._io_lock:
-                os.replace(tmp_dst, self.working_path)
+                platform_paths.atomic_replace(tmp_dst, self.working_path)
                 self._xml_cache = None
                 self.revision += 1
                 self._save_history_locked()
@@ -2944,7 +2945,7 @@ class PlateWorkingSession:
         try:
             _atomic_rewrite_3mf(self.working_path, tmp_dst, {}, drop_names={norm})
             with self._io_lock:
-                os.replace(tmp_dst, self.working_path)
+                platform_paths.atomic_replace(tmp_dst, self.working_path)
                 self._xml_cache = None
                 self.revision += 1
                 self._save_history_locked()

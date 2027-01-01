@@ -101,7 +101,7 @@ def save_session(hub, strict=False):
             tmp = "%s.tmp.%d.%d.%s" % (path, os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8])
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, separators=(",", ":"))
-            os.replace(tmp, path)
+            platform_paths.atomic_replace(tmp, path)
             tmp = None
             hub.last_saved_seq = save_seq
         except Exception:

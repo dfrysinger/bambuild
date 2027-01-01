@@ -38,8 +38,60 @@ except ImportError:
     import bambu_cloud  # noqa: E402
     import status_store  # noqa: E402
 
-CONF = os.path.expanduser("~/.config/bambuild/printer")
-DEFAULT_PRINTERS_CONFIG = os.path.expanduser("~/.bambuild/printers.json")
+try:
+    from bambu_core import platform_paths as _platform_paths
+except ImportError:
+    _platform_paths = None
+
+
+def _fallback_state_dir():
+    env = str(os.environ.get("BAM_STATE_DIR") or "").strip()
+    return os.path.abspath(os.path.expanduser(env)) if env else os.path.expanduser("~/.bambuild")
+
+
+def _fallback_config_dir():
+    env = str(os.environ.get("BAM_CONFIG_DIR") or "").strip()
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    if sys.platform.startswith("win"):
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            return os.path.abspath(os.path.join(appdata, "BamBuild"))
+        return os.path.expanduser("~/AppData/Roaming/BamBuild")
+    xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    if xdg:
+        return os.path.join(os.path.abspath(os.path.expanduser(xdg)), "bambuild")
+    return os.path.expanduser("~/.config/bambuild")
+
+
+def _fallback_camera_dir():
+    env = str(os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or "").strip()
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/printer-gateway/camera")
+    if sys.platform.startswith("win"):
+        local_app = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            return os.path.abspath(os.path.join(local_app, "BamBuild", "gateway", "camera"))
+    return os.path.join(_fallback_state_dir(), "gateway", "camera")
+
+
+def _popen_hidden_kwargs():
+    if _platform_paths is not None:
+        return _platform_paths.popen_hidden_kwargs()
+    return {"creationflags": 0x08000000} if sys.platform.startswith("win") else {}
+
+
+CONF = os.path.join(
+    _platform_paths.bambuild_config_dir() if _platform_paths is not None else _fallback_config_dir(),
+    "printer",
+)
+_DEFAULT_PRINTERS_CONFIG = os.path.join(
+    _platform_paths.bambuild_state_dir() if _platform_paths is not None else _fallback_state_dir(),
+    "printers.json",
+)
+DEFAULT_PRINTERS_CONFIG = _DEFAULT_PRINTERS_CONFIG
 _DEFAULT_TOKEN_FILE = status_store.token_file()
 TOKEN_FILE = _DEFAULT_TOKEN_FILE
 
@@ -48,15 +100,23 @@ def _token_path():
     return TOKEN_FILE if TOKEN_FILE != _DEFAULT_TOKEN_FILE else status_store.token_file()
 
 
-try:
-    from bambu_core import platform_paths as _platform_paths
-except ImportError:
-    _platform_paths = None
+def _printers_config_path(config_path=None):
+    if config_path:
+        return os.path.expanduser(config_path)
+    env_p = str(os.environ.get("BAM_PRINTERS_CONFIG") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    if DEFAULT_PRINTERS_CONFIG != _DEFAULT_PRINTERS_CONFIG:
+        return os.path.expanduser(DEFAULT_PRINTERS_CONFIG)
+    if _platform_paths is not None:
+        return os.path.join(_platform_paths.bambuild_state_dir(), "printers.json")
+    return os.path.join(_fallback_state_dir(), "printers.json")
+
 
 CAMERA_DIR = (
     _platform_paths.default_camera_dir()
     if _platform_paths is not None
-    else (os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or os.path.expanduser("~/Library/Application Support/printer-gateway/camera"))
+    else _fallback_camera_dir()
 )
 PORT = 6000
 RTSPS_PORT = 322
@@ -169,7 +229,13 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
         "-q:v", "5",
         "pipe:1",
     ])
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **_popen_hidden_kwargs(),
+    )
     if on_proc is not None:
         on_proc(proc)
     err_tail = bytearray()
@@ -717,7 +783,7 @@ def _normalize_gateway_url(url):
 
 
 def _load_printers_from_config(config_path=None):
-    path = os.path.expanduser(config_path or os.environ.get("BAM_PRINTERS_CONFIG") or DEFAULT_PRINTERS_CONFIG)
+    path = _printers_config_path(config_path)
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     items = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])

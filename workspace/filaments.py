@@ -15,9 +15,11 @@ import re
 import threading
 import time
 
+from bambu_core import platform_paths
 from cloud import status_store
 
-DEFAULT_SPOOLS_PATH = os.path.expanduser("~/.config/bambuild/my-spools.json")
+_DEFAULT_SPOOLS_PATH = os.path.join(platform_paths.bambuild_config_dir(), "my-spools.json")
+DEFAULT_SPOOLS_PATH = _DEFAULT_SPOOLS_PATH
 SHARED_CATALOG_DIR = os.path.expanduser("~/.local/share/filament-catalog")
 _DEFAULT_CLOUD_STATUS_PATH = status_store.status_file()
 CLOUD_STATUS_PATH = _DEFAULT_CLOUD_STATUS_PATH
@@ -235,7 +237,12 @@ def load_catalog(extra_dirs=None):
 
 
 def spools_path():
-    return os.path.expanduser(os.environ.get("BAMBUILD_SPOOLS") or DEFAULT_SPOOLS_PATH)
+    env_p = str(os.environ.get("BAMBUILD_SPOOLS") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    if DEFAULT_SPOOLS_PATH != _DEFAULT_SPOOLS_PATH:
+        return os.path.expanduser(DEFAULT_SPOOLS_PATH)
+    return os.path.join(platform_paths.bambuild_config_dir(), "my-spools.json")
 
 
 def load_my_spools(path=None):
@@ -276,7 +283,7 @@ def save_my_spools(spools, path=None):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"spools": spools, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2)
         f.write("\n")
-    os.replace(tmp, p)
+    platform_paths.atomic_replace(tmp, p)
     return p
 
 
@@ -341,7 +348,8 @@ def load_ams_spools(status_path=None):
 
 # --- Phase 1: BambuStudio Filament Profile Indexer, AMS Overrides & Auto-Matcher ---
 
-DEFAULT_OVERRIDES_PATH = os.path.expanduser("~/.bambuild/ams_overrides.json")
+_DEFAULT_OVERRIDES_PATH = os.path.join(platform_paths.bambuild_state_dir(), "ams_overrides.json")
+DEFAULT_OVERRIDES_PATH = _DEFAULT_OVERRIDES_PATH
 _PROFILE_CACHE = {"key": None, "profiles": [], "by_filament_id": {}}
 
 
@@ -592,7 +600,12 @@ def write_resolved_filament_json(profile, out_path, extra_overrides=None):
 
 
 def overrides_path():
-    return os.path.expanduser(os.environ.get("BAM_AMS_OVERRIDES") or DEFAULT_OVERRIDES_PATH)
+    env_p = str(os.environ.get("BAM_AMS_OVERRIDES") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    if DEFAULT_OVERRIDES_PATH != _DEFAULT_OVERRIDES_PATH:
+        return os.path.expanduser(DEFAULT_OVERRIDES_PATH)
+    return os.path.join(platform_paths.bambuild_state_dir(), "ams_overrides.json")
 
 
 def load_ams_overrides(path=None):
@@ -620,7 +633,7 @@ def save_ams_override(printer_id, slot, override_data, path=None):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(all_ov, f, indent=2)
         f.write("\n")
-    os.replace(tmp, p)
+    platform_paths.atomic_replace(tmp, p)
     return rec
 
 

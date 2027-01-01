@@ -15,13 +15,24 @@ DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
 
 
 def _default_port():
-    env_p = os.environ.get("BAM_WORKSPACE_PORT")
+    env_p = str(os.environ.get("BAM_WORKSPACE_PORT") or "").strip()
     if env_p:
-        return int(env_p)
-    return DEFAULT_PORT
+        try:
+            return int(env_p)
+        except ValueError:
+            pass
+    try:
+        from bambu_core import platform_paths
+        return int(platform_paths.load_desktop_settings().get("port") or 8012)
+    except Exception:
+        return DEFAULT_PORT
 
 
 def base_url(port=None):
+    if port is None:
+        env_url = str(os.environ.get("BAM_WORKSPACE_URL") or "").strip().rstrip("/")
+        if env_url:
+            return env_url
     return "http://127.0.0.1:%d" % (port or _default_port())
 
 
