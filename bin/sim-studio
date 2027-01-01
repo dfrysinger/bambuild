@@ -48,8 +48,52 @@ DEFAULT_CLONE_APP = DEFAULT_CLONE_DIR / "BambuStudioSim.app"
 CLONE_META_FILE = DEFAULT_CLONE_DIR / "clone-meta.json"
 CLONE_LOCK_FILE = DEFAULT_CLONE_DIR / ".lock"
 CLONE_BUNDLE_ID = "com.bambulab.bambu-studio.simtest"
+SIM_SLICER_UUID = "bambuild-sim-0000-0000-000000000001"
 REAL_STUDIO_PROFILE = Path(os.path.expanduser("~/Library/Application Support/BambuStudio"))
 DEFAULT_FTPS_PORT = 10990
+
+
+def _studio_dev_ip_keystream(length: int, slicer_uuid: str) -> bytes:
+    """Generate the FNV-1a + MT19937 byte stream used by BBLCrossTalk::Encode_DevIp/Decode_DevIp."""
+    h = 0x811C9DC5
+    for b in slicer_uuid.encode("utf-8"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    mt = [0] * 624
+    mt[0] = h
+    for i in range(1, 624):
+        mt[i] = (0x6C078965 * (mt[i - 1] ^ (mt[i - 1] >> 30)) + i) & 0xFFFFFFFF
+    stream = bytearray(length)
+    idx = 0
+    for pos in range(length):
+        nxt = idx + 1 if idx + 1 < 624 else 0
+        y = (mt[idx] & 0x80000000) | (mt[nxt] & 0x7FFFFFFF)
+        mt[idx] = mt[(idx + 397) % 624] ^ (y >> 1) ^ (0x9908B0DF if (y & 1) else 0)
+        z = mt[idx]
+        z ^= (z >> 11)
+        z ^= (z << 7) & 0x9D2C5680
+        z ^= (z << 15) & 0xEFC60000
+        z ^= (z >> 18)
+        stream[pos] = z & 0xFF
+        idx = nxt
+    return bytes(stream)
+
+
+def encode_studio_dev_ip(ip: str, slicer_uuid: str) -> str:
+    """Encode a LAN IP for BambuStudio.conf `user_access_dev_ip` (mirrors BBLCrossTalk::Encode_DevIp)."""
+    if not ip or not slicer_uuid:
+        return ip
+    raw = ip.encode("utf-8")
+    ks = _studio_dev_ip_keystream(len(raw), slicer_uuid)
+    return bytes(b ^ k for b, k in zip(raw, ks)).hex()
+
+
+def decode_studio_dev_ip(encoded_hex: str, slicer_uuid: str) -> str:
+    """Decode a `user_access_dev_ip` hex entry back to its LAN IP (mirrors BBLCrossTalk::Decode_DevIp)."""
+    if not encoded_hex or not slicer_uuid:
+        return encoded_hex
+    raw = bytes.fromhex(encoded_hex)
+    ks = _studio_dev_ip_keystream(len(raw), slicer_uuid)
+    return bytes(b ^ k for b, k in zip(raw, ks)).decode("utf-8")
 
 
 def _default_studio_app(clone_app: Path = None) -> Path:
@@ -397,6 +441,7 @@ def prepare_isolated_farm_datadir(
         "show_home_page": False,
         "dark_color_mode": True,
         "region": "North America",
+        "slicer_uuid": SIM_SLICER_UUID,
         "privacy_version": real_app.get("privacy_version") or "00.00.00.00",
         "version": real_app.get("version") or "02.09.02.65",
         "iot_environment": "3",
@@ -413,6 +458,7 @@ def prepare_isolated_farm_datadir(
     seen_models = set()
     access_codes = {}
     user_access_codes = {}
+    user_access_dev_ips = {}
     ip_addresses = {}
     for p in printers:
         spec = MODEL_SPECS[p["model"]]
@@ -423,6 +469,7 @@ def prepare_isolated_farm_datadir(
         ser = p["serial"]
         access_codes[ser] = p["access_code"]
         user_access_codes[ser] = p["access_code"]
+        user_access_dev_ips[ser] = encode_studio_dev_ip(p["ip"], SIM_SLICER_UUID)
         ip_addresses[ser] = p["ip"]
 
     conf = {
@@ -431,6 +478,7 @@ def prepare_isolated_farm_datadir(
         "models": models_list,
         "access_code": access_codes,
         "user_access_code": user_access_codes,
+        "user_access_dev_ip": user_access_dev_ips,
         "ip_address": ip_addresses,
         "header": real_conf.get("header") or "BambuStudio 02.09.02.65",
     }

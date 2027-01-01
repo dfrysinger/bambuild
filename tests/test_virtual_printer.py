@@ -313,10 +313,15 @@ def test_ac7_sim_studio_cow_clone_zero_symlinks_user_access_code_and_lock(tmp_pa
     sim_studio.prepare_isolated_farm_datadir(datadir, specs, real_profile=fake_real_profile, park_index=0)
     assert sim_studio.verify_no_profile_symlinks(datadir, real_profile=fake_real_profile) is True
     conf = json.loads((datadir / "BambuStudio.conf").read_text(encoding="utf-8"))
+    assert conf["app"]["slicer_uuid"] == sim_studio.SIM_SLICER_UUID
     for s in specs:
         assert conf["ip_address"][s["serial"]] == s["ip"]
         assert conf["access_code"][s["serial"]] == s["access_code"]
         assert conf["user_access_code"][s["serial"]] == s["access_code"]
+        enc_ip = conf["user_access_dev_ip"][s["serial"]]
+        assert enc_ip == sim_studio.encode_studio_dev_ip(s["ip"], sim_studio.SIM_SLICER_UUID)
+        assert enc_ip != s["ip"] and len(enc_ip) == len(s["ip"]) * 2
+        assert sim_studio.decode_studio_dev_ip(enc_ip, sim_studio.SIM_SLICER_UUID) == s["ip"]
 
     # Deliberate symlink into real profile MUST fail closed (POSIX hosts)
     import sys as _sys
@@ -405,8 +410,10 @@ def test_sim_studio_single_printer_cli_partial_farm_cleanup_and_clean_conf(tmp_p
     clean_dd = tmp_path / "clean_dd"
     sim_studio.prepare_isolated_farm_datadir(clean_dd, specs, real_profile=fake_real_profile, park_index=0)
     clean_conf = json.loads((clean_dd / "BambuStudio.conf").read_text(encoding="utf-8"))
-    for personal_key in ("preset_folder", "slicer_uuid", "last_export_path", "sync_user_preset", "user_bed_type"):
+    for personal_key in ("preset_folder", "last_export_path", "sync_user_preset", "user_bed_type"):
         assert personal_key not in clean_conf["app"], f"Personal key {personal_key!r} leaked into isolated BambuStudio.conf"
+    assert clean_conf["app"]["slicer_uuid"] == sim_studio.SIM_SLICER_UUID
+    assert clean_conf["app"]["slicer_uuid"] != "secret-uuid-abc"
     assert "presets" not in clean_conf
     assert clean_conf["app"]["single_instance"] is False
     assert clean_conf["app"]["show_home_page"] is False
