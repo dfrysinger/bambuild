@@ -169,6 +169,7 @@ print(sys.argv[1])
 ' "${VENV_PYTHON}")"
 
     log "Rendering macOS LaunchAgents into ${LAUNCH_DST_DIR}..."
+    CHANGED_SVCS=" "
     for tpl in "${LAUNCH_SRC_DIR}"/*.plist.in; do
       [[ -f "${tpl}" ]] || continue
       base="$(basename "${tpl}" .plist.in)"
@@ -263,6 +264,7 @@ PYEOF
             --bundle-id "${APP_BUNDLE_ID}" \
             --update-launchagent "${tmp_plist}"; then
             mv -f "${tmp_plist}" "${dest}"
+            CHANGED_SVCS="${CHANGED_SVCS}${base} "
             log "  [wrap]   ${dest} -> ${APP_DEST}"
           else
             if [[ -e "${dest}" ]] && grep -q '\.app/Contents/MacOS/' "${dest}" 2>/dev/null; then
@@ -270,6 +272,7 @@ PYEOF
               echo "Warning: failed to build/sign ${APP_DEST}; preserving existing wrapped ${dest}. Retry with: ${RETRY_CMD}" >&2
             else
               mv -f "${tmp_plist}" "${dest}"
+              CHANGED_SVCS="${CHANGED_SVCS}${base} "
               echo "Warning: failed to build/sign ${APP_DEST}; installed plain ${dest}. Retry with: ${RETRY_CMD}" >&2
             fi
           fi
@@ -279,25 +282,53 @@ PYEOF
             echo "Warning: clang/codesign unavailable; preserving existing wrapped ${dest}. Retry with: ${RETRY_CMD}" >&2
           else
             mv -f "${tmp_plist}" "${dest}"
+            CHANGED_SVCS="${CHANGED_SVCS}${base} "
             echo "Warning: clang/codesign unavailable; installed plain ${dest}. Retry with: ${RETRY_CMD}" >&2
           fi
         fi
       else
         mv -f "${tmp_plist}" "${dest}"
+        CHANGED_SVCS="${CHANGED_SVCS}${base} "
         log "  [write]  ${dest}"
       fi
     done
 
     for svc in workspace bsgui; do
       plist="${LAUNCH_DST_DIR}/com.bambuild.${svc}.plist"
+      label="gui/${UID}/com.bambuild.${svc}"
       if [[ "${DRY_RUN}" -eq 1 ]]; then
-        log "  [dry-run] launchctl bootout gui/${UID} ${plist} 2>/dev/null || true"
-        log "  [dry-run] launchctl bootstrap gui/${UID} ${plist}"
+        log "  [dry-run] ensure ${label} loaded (${plist})"
       elif [[ -f "${plist}" ]]; then
-        log "  [load]   ${plist}"
-        launchctl bootout "gui/${UID}" "${plist}" 2>/dev/null || true
-        if ! launchctl bootstrap "gui/${UID}" "${plist}"; then
-          echo "Warning: launchctl bootstrap failed for ${plist} (retry manually when logged into a GUI session)" >&2
+        svc_loaded=0
+        if launchctl print "${label}" >/dev/null 2>&1; then
+          svc_loaded=1
+        fi
+        if [[ "${svc_loaded}" -eq 1 && "${CHANGED_SVCS}" != *" ${svc} "* ]]; then
+          log "  [running] ${plist} (unchanged; leaving active agent running)"
+          continue
+        fi
+        if [[ "${svc_loaded}" -eq 1 ]]; then
+          log "  [reload] ${plist}"
+          launchctl bootout "${label}" 2>/dev/null || launchctl bootout "gui/${UID}" "${plist}" 2>/dev/null || true
+          # Wait up to 10s for graceful service teardown before re-bootstrapping
+          waited=0
+          while launchctl print "${label}" >/dev/null 2>&1 && [[ "${waited}" -lt 50 ]]; do
+            sleep 0.2
+            waited=$((waited + 1))
+          done
+        else
+          log "  [load]   ${plist}"
+        fi
+        bootstrapped=0
+        for attempt in 1 2 3 4 5; do
+          if launchctl bootstrap "gui/${UID}" "${plist}" 2>/dev/null; then
+            bootstrapped=1
+            break
+          fi
+          sleep 0.4
+        done
+        if [[ "${bootstrapped}" -ne 1 ]]; then
+          echo "Warning: launchctl bootstrap failed for ${plist} (retry manually: launchctl bootstrap gui/\${UID} ${plist})" >&2
         fi
       fi
     done

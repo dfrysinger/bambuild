@@ -69,15 +69,26 @@ pub fn run() {
             match setup_tray(app.handle(), state_for_setup.clone()) {
                 Ok(()) => {
                     #[cfg(target_os = "linux")]
-                    let active = tray::linux_tray_host_available();
-                    #[cfg(not(target_os = "linux"))]
-                    let active = true;
-                    if !active {
-                        eprintln!(
-                            "Warning: Linux StatusNotifierHost unavailable; window close will exit BamBuild"
-                        );
+                    {
+                        // Probe StatusNotifierHost off the setup thread with a bounded timeout so an
+                        // unresponsive D-Bus watcher never delays startup; default to exit-on-close
+                        // until a usable tray host is confirmed.
+                        state_for_setup.tray_active.store(false, Ordering::SeqCst);
+                        let st_probe = state_for_setup.clone();
+                        std::thread::spawn(move || {
+                            let active = tray::linux_tray_host_available();
+                            if !active {
+                                eprintln!(
+                                    "Warning: Linux StatusNotifierHost unavailable; window close will exit BamBuild"
+                                );
+                            }
+                            st_probe.tray_active.store(active, Ordering::SeqCst);
+                        });
                     }
-                    state_for_setup.tray_active.store(active, Ordering::SeqCst);
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        state_for_setup.tray_active.store(true, Ordering::SeqCst);
+                    }
                 }
                 Err(err) => {
                     eprintln!(

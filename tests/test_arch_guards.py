@@ -4073,15 +4073,36 @@ class ArchGuardsTest(unittest.TestCase):
             self.assertTrue(val.strip(), f"Info.plist key {key} must be non-empty")
 
         # 40b. Windows NSIS hooks.nsh macros & qualified executable invocations
+        def _strip_nsis_comment(raw_line):
+            """Strip NSIS `;` comments only outside quoted strings (respecting NSIS `$\\'` / `$\\"` escapes)."""
+            quote = None
+            i = 0
+            n = len(raw_line)
+            while i < n:
+                ch = raw_line[i]
+                if quote is not None:
+                    if ch == "$" and i + 2 < n and raw_line[i + 1] == "\\" and raw_line[i + 2] in ("'", '"', "`"):
+                        i += 3
+                        continue
+                    if ch == quote:
+                        quote = None
+                else:
+                    if ch in ("'", '"', "`"):
+                        quote = ch
+                    elif ch == ";":
+                        return raw_line[:i]
+                i += 1
+            return raw_line
+
         def _audit_nsis_hooks(src_text):
             violations = []
             for macro in ("NSIS_HOOK_PREINSTALL", "NSIS_HOOK_PREUNINSTALL"):
                 if not re.search(rf"(?m)^\s*!macro\s+{macro}\b", src_text):
                     violations.append(f"hooks.nsh missing !macro {macro}")
             exec_line_re = re.compile(r"^\s*(?:nsExec::Exec\w*|Exec(?:Wait|Shell|ShellWait)?)\b", re.I)
-            unescaped_ps_var_re = re.compile(r"(?<!\$)\$(?:root|_|p|procs|pids|id|deadline|alive)\b")
+            unescaped_ps_var_re = re.compile(r"(?<!\$)\$(?:root|_|p|py|env|procs|pids|id|deadline|alive)\b")
             for lineno, line in enumerate(src_text.splitlines(), 1):
-                code = line.split(";", 1)[0]
+                code = _strip_nsis_comment(line)
                 if not exec_line_re.search(code):
                     continue
                 if re.search(r"(?i)(?<![\\$])\bcmd\.exe\b", code):
@@ -4097,6 +4118,10 @@ class ArchGuardsTest(unittest.TestCase):
                         violations.append(
                             f"hooks.nsh:{lineno}: unescaped PowerShell $var inside nsExec:: line (use $$var)"
                         )
+                    if "powershell.exe" in code.lower() and "$INSTDIR" in code:
+                        violations.append(
+                            f"hooks.nsh:{lineno}: raw $INSTDIR interpolated inside PowerShell source (pass via env var)"
+                        )
             return violations
 
         # Self-checks for NSIS audit
@@ -4111,7 +4136,11 @@ class ArchGuardsTest(unittest.TestCase):
         ))
         self.assertTrue(_audit_nsis_hooks(
             "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
-            "  nsExec::ExecToStack '\"$SYSDIR\\powershell.exe\" -Command \"$root = 1; $_\"'\n"
+            "  nsExec::ExecToStack '\"$SYSDIR\\powershell.exe\" -Command \"$$root = 1; $_\"'\n"
+        ))
+        self.assertTrue(_audit_nsis_hooks(
+            "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
+            "  nsExec::ExecToStack '\"$SYSDIR\\powershell.exe\" -Command \"$$root = $INSTDIR\"'\n"
         ))
 
         hooks_path = os.path.join(REPO_ROOT, "desktop", "src-tauri", "nsis", "hooks.nsh")

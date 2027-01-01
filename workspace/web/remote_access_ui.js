@@ -25,14 +25,17 @@ export async function waitForServerBack(
     if (remainingBeforeSleep <= 0) break;
     await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remainingBeforeSleep)));
     if (Date.now() >= deadline) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const reqTimeoutMs = Math.min(4000, Math.max(250, deadline - Date.now()));
+    const reqTimeoutMs = Math.min(4000, remaining);
     const timer = ctrl ? setTimeout(() => ctrl.abort(), reqTimeoutMs) : null;
     try {
       const opts = ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' };
       const res = await fetchFn('/health', opts);
       if (!res || !res.ok) continue;
       const data = await res.json();
+      if (Date.now() > deadline) break;
       if (!data || data.ok === false) continue;
       const hostMatches = !targetHost || data.bind_host === targetHost;
       const pidChanged = !prevPid || (data.pid != null && data.pid !== prevPid);

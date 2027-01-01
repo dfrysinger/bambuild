@@ -235,6 +235,8 @@ pub(crate) struct ServerState {
     pub active_child: Mutex<Option<Arc<ManagedChild>>>,
     #[cfg(target_os = "macos")]
     pub active_bsgui: Mutex<Option<Arc<ManagedChild>>>,
+    #[cfg(target_os = "macos")]
+    pub bsgui_lifecycle_lock: Mutex<()>,
     pub tray_handles: Mutex<Option<TrayHandles>>,
 }
 
@@ -281,6 +283,8 @@ impl ServerState {
             active_child: Mutex::new(None),
             #[cfg(target_os = "macos")]
             active_bsgui: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            bsgui_lifecycle_lock: Mutex::new(()),
             tray_handles: Mutex::new(None),
         }
     }
@@ -571,6 +575,15 @@ pub(crate) fn publish_bsgui_if_current(
 
 #[cfg(target_os = "macos")]
 fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>, expected_gen: u64) {
+    if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
+    // Serialize bsgui health probing, spawning, and publication across supervisor generations
+    // so a replacement supervisor never attaches to a superseded unpublished child about to be killed.
+    let _bsgui_guard = state
+        .bsgui_lifecycle_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
         return;
     }

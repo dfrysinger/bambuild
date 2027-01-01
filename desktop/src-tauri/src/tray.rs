@@ -44,9 +44,53 @@ pub fn parse_status_notifier_host_registered(output: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn run_cmd_with_deadline(prog: &str, args: &[&str], deadline: std::time::Instant) -> Option<String> {
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.take(4096).read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn linux_tray_host_available() -> bool {
-    if let Ok(out) = Command::new("gdbus")
-        .args([
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    if let Some(out) = run_cmd_with_deadline(
+        "gdbus",
+        &[
             "call",
             "--session",
             "--dest",
@@ -57,29 +101,24 @@ pub(crate) fn linux_tray_host_available() -> bool {
             "org.freedesktop.DBus.Properties.Get",
             "org.kde.StatusNotifierWatcher",
             "IsStatusNotifierHostRegistered",
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            return parse_status_notifier_host_registered(&String::from_utf8_lossy(&out.stdout));
-        }
+        ],
+        deadline,
+    ) {
+        return parse_status_notifier_host_registered(&out);
     }
-    if let Ok(out) = Command::new("busctl")
-        .args([
+    if let Some(out) = run_cmd_with_deadline(
+        "busctl",
+        &[
             "--user",
             "get-property",
             "org.kde.StatusNotifierWatcher",
             "/StatusNotifierWatcher",
             "org.kde.StatusNotifierWatcher",
             "IsStatusNotifierHostRegistered",
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
-        if out.status.success() {
-            return parse_status_notifier_host_registered(&String::from_utf8_lossy(&out.stdout));
-        }
+        ],
+        deadline,
+    ) {
+        return parse_status_notifier_host_registered(&out);
     }
     false
 }
