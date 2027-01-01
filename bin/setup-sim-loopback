@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# One-time macOS/Linux loopback alias setup (127.0.0.2..127.0.0.17) + APFS CoW BambuStudioSim clone prep.
+# Prompts for your sudo password ONCE, then optionally runs the real-Studio --mode merge verification.
+#
+# Usage:
+#   ./bin/setup-sim-loopback           # add 127.0.0.2..17 + prepare clone + run --mode merge live check
+#   ./bin/setup-sim-loopback --no-run  # add 127.0.0.2..17 + prepare clone only
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+PY="${BAM_TEST_PYTHON:-$HOME/venvs/bsgui/bin/python}"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
+
+RUN_MERGE=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-run) RUN_MERGE=0 ;;
+    *) echo "Usage: $0 [--no-run]" >&2; exit 64 ;;
+  esac
+done
+
+echo "[1/3] Enabling host-local loopback aliases 127.0.0.2..127.0.0.17 (sudo password required once)..."
+if [ "$(uname -s)" = "Darwin" ]; then
+  sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ifconfig lo0 alias "127.0.0.$i" up; i=$((i + 1)); done'
+else
+  sudo sh -c 'i=2; while [ "$i" -le 17 ]; do ip addr replace "127.0.0.$i/8" dev lo; i=$((i + 1)); done'
+fi
+
+echo "[2/3] Verifying loopback aliases and preparing APFS CoW test clone (stock BambuStudio.app untouched)..."
+"$PY" "$REPO/bin/sim-studio" --check-loopback
+"$PY" "$REPO/bin/sim-studio" --prepare-clone
+
+if [ "$RUN_MERGE" -eq 1 ]; then
+  echo "[3/3] Running real Bambu Studio multi-virtual-printer merge check (--mode merge)..."
+  PYTHONPATH="$REPO" "$PY" "$REPO/tests/e2e_bsgui_real_studio.py" --mode merge
+fi
