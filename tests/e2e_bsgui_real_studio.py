@@ -224,6 +224,193 @@ def _seed_isolated_files(bambuild_home: Path, cloud_status_path: Path, farm_inst
     cloud_status_path.write_text(json.dumps(poison_doc, indent=2) + "\n", encoding="utf-8")
 
 
+@contextlib.contextmanager
+def boot_isolated_studio(
+    models,
+    *,
+    prefix="bam-real-studio-",
+    language=None,
+    dark_color_mode=None,
+    show_home_page=None,
+    park_index=0,
+    poison_idx=2,
+    running_indices=(),
+    connect_count=None,
+    connect_timeout_s=18.0,
+):
+    """Single-source-of-truth context manager that boots an isolated loopback virtual farm + cloned
+    `BambuStudioSim.app` (zero live-profile symlinks, pinned env vars, TCC preflight, orphan sweep,
+    and guaranteed teardown in `finally`). Caller must hold `acquire_clone_lock()`.
+
+    Yields `{"instances", "studio_proc", "clone_app", "tmp_root", "datadir", "wid", "connected"}`.
+    """
+    sim_studio = _load_sim_studio()
+    specs = sim_studio.build_farm_specs(list(models))
+    tmp_root = Path(tempfile.mkdtemp(prefix=prefix))
+    cert_dir = tmp_root / "certs"
+    datadir = tmp_root / "datadir"
+    bambuild_home = tmp_root / "bambuild-home"
+    cloud_status_path = bambuild_home / "cloud-status.json"
+    assert_isolated_telemetry_paths(bambuild_home, cloud_status_path)
+
+    loop = asyncio.new_event_loop()
+    farm_ready = threading.Event()
+    farm_box = {}
+
+    def _farm_thread():
+        asyncio.set_event_loop(loop)
+        try:
+            ca_crt, instances = loop.run_until_complete(
+                sim_studio.start_virtual_studio_farm(specs, cert_dir, datadir)
+            )
+            farm_box["ca"] = ca_crt
+            farm_box["instances"] = instances
+            farm_ready.set()
+            loop.run_forever()
+        except Exception as e:
+            farm_box["error"] = str(e)
+            farm_ready.set()
+        finally:
+            if farm_box.get("instances"):
+                loop.run_until_complete(sim_studio.stop_virtual_studio_farm(farm_box["instances"]))
+            loop.close()
+
+    t_farm = threading.Thread(target=_farm_thread, daemon=True)
+    t_farm.start()
+    farm_ready.wait(timeout=30.0)
+    if farm_box.get("error") or not farm_box.get("instances"):
+        loop.call_soon_threadsafe(loop.stop)
+        t_farm.join(timeout=10.0)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        raise RuntimeError(farm_box.get("error") or "Virtual farm failed to start")
+
+    instances = farm_box["instances"]
+    ca_crt = farm_box["ca"]
+    studio_proc = None
+    clone_app = None
+    saved_env = {
+        k: os.environ.get(k)
+        for k in (
+            "BSGUI_APP",
+            "BSGUI_DATADIR",
+            "BSGUI_PID",
+            "BSGUI_STUDIO_CONF",
+            "BSGUI_LANG",
+            "BAMBUILD_HOME",
+            "BAM_PRINTERS_CONFIG",
+            "BAM_STATE_DIR",
+            "BAMBU_CLOUD_STATUS",
+        )
+    }
+    try:
+        sim_studio.verify_no_profile_symlinks(datadir)
+
+        conf_path = datadir / "BambuStudio.conf"
+        if language is not None or dark_color_mode is not None or show_home_page is not None or park_index != 0:
+            conf = json.loads(conf_path.read_text(encoding="utf-8"))
+            conf.setdefault("app", {})
+            if language is not None:
+                conf["app"]["language"] = language
+            if dark_color_mode is not None:
+                conf["app"]["dark_color_mode"] = bool(dark_color_mode)
+            if show_home_page is not None:
+                conf["app"]["show_home_page"] = bool(show_home_page)
+            if 0 <= park_index < len(instances):
+                conf["app"]["user_last_selected_machine"] = instances[park_index]["serial"]
+            conf_path.write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+
+        _seed_isolated_files(bambuild_home, cloud_status_path, instances, poison_idx=min(poison_idx, len(instances) - 1))
+
+        clone_info = sim_studio.prepare_studio_clone(ca_crt)
+        clone_app = Path(clone_info["clone_app"])
+        clone_exe = clone_app / "Contents" / "MacOS" / "BambuStudio"
+        _terminate_clone_pids(clone_app)
+
+        # Keep all farm printers ONLINE during initial Studio boot so libbambu_networking discovers and
+        # registers every configured LAN printer (enable_ssdp=False has no multicast discovery).
+        running_set = set(running_indices)
+        for idx, inst in enumerate(instances):
+            if idx in running_set:
+                _fault_post(
+                    inst["ctl_url"],
+                    "/fault",
+                    {"offline": False, "gcode_state": "RUNNING", "layer_num": 5, "total_layer_num": 20},
+                )
+            else:
+                _fault_post(inst["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
+
+        studio_proc = subprocess.Popen(
+            [str(clone_exe), "--datadir", str(datadir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.environ["BSGUI_APP"] = str(clone_app)
+        os.environ["BSGUI_DATADIR"] = str(datadir)
+        os.environ["BSGUI_PID"] = str(studio_proc.pid)
+        os.environ["BSGUI_STUDIO_CONF"] = str(conf_path)
+        os.environ.pop("BSGUI_LANG", None)
+        os.environ["BAMBUILD_HOME"] = str(bambuild_home)
+        os.environ["BAM_PRINTERS_CONFIG"] = str(bambuild_home / "printers.json")
+        os.environ["BAM_STATE_DIR"] = str(bambuild_home)
+        os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
+
+        wid = None
+        deadline = time.time() + 45.0
+        while time.time() < deadline:
+            mw = bsapp.main_window(studio_proc.pid)
+            if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
+                time.sleep(5.0)
+                mw2 = bsapp.main_window(studio_proc.pid)
+                wid = mw2[0] if mw2 else mw[0]
+                break
+            time.sleep(1.0)
+        if wid is None:
+            raise RuntimeError("Cloned BambuStudioSim main window did not appear within 45s")
+
+        tcc_ok, tcc_err = check_macos_tcc(wid=wid)
+        if not tcc_ok:
+            raise PermissionError(tcc_err)
+
+        check_n = min(len(instances), connect_count if connect_count is not None else len(instances))
+        conn_deadline = time.time() + float(connect_timeout_s)
+        while time.time() < conn_deadline:
+            if all(len(inst["vp"]._clients) > 0 for inst in instances[:check_n]):
+                break
+            time.sleep(0.5)
+        connected = sum(1 for inst in instances if len(inst["vp"]._clients) > 0)
+
+        yield {
+            "instances": instances,
+            "studio_proc": studio_proc,
+            "clone_app": clone_app,
+            "tmp_root": tmp_root,
+            "datadir": datadir,
+            "wid": wid,
+            "connected": connected,
+        }
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        if studio_proc is not None and studio_proc.poll() is None:
+            studio_proc.terminate()
+            try:
+                studio_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                studio_proc.kill()
+                try:
+                    studio_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        if clone_app is not None:
+            _terminate_clone_pids(clone_app)
+        loop.call_soon_threadsafe(loop.stop)
+        t_farm.join(timeout=10.0)
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def run_real_studio_suite(mode="merge", preflight_only=False):
     if sys.platform != "darwin":
         return {"ok": False, "error": "Real Bambu Studio suite requires macOS", "exit_code": 2}
@@ -250,233 +437,111 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
     if preflight_only:
         return {"ok": True, "preflight": True, "mode": mode, "models": models}
 
+    results = []
     with acquire_clone_lock():
-        tmp_root = Path(tempfile.mkdtemp(prefix=f"bam-real-studio-{mode}-"))
-        cert_dir = tmp_root / "certs"
-        datadir = tmp_root / "datadir"
-        bambuild_home = tmp_root / "bambuild-home"
-        cloud_status_path = bambuild_home / "cloud-status.json"
-        assert_isolated_telemetry_paths(bambuild_home, cloud_status_path)
-
-        # Start virtual farm in background asyncio thread
-        loop = asyncio.new_event_loop()
-        farm_ready = threading.Event()
-        farm_box = {}
-
-        def _farm_thread():
-            asyncio.set_event_loop(loop)
-            try:
-                ca_crt, instances = loop.run_until_complete(
-                    sim_studio.start_virtual_studio_farm(specs, cert_dir, datadir)
-                )
-                farm_box["ca"] = ca_crt
-                farm_box["instances"] = instances
-                farm_ready.set()
-                loop.run_forever()
-            except Exception as e:
-                farm_box["error"] = str(e)
-                farm_ready.set()
-            finally:
-                if farm_box.get("instances"):
-                    loop.run_until_complete(sim_studio.stop_virtual_studio_farm(farm_box["instances"]))
-                loop.close()
-
-        t_farm = threading.Thread(target=_farm_thread, daemon=True)
-        t_farm.start()
-        farm_ready.wait(timeout=20.0)
-        if farm_box.get("error") or not farm_box.get("instances"):
-            shutil.rmtree(tmp_root, ignore_errors=True)
-            return {"ok": False, "error": farm_box.get("error") or "Virtual farm failed to start", "exit_code": 2}
-
-        instances = farm_box["instances"]
-        ca_crt = farm_box["ca"]
-        studio_proc = None
-        clone_app = None
-        saved_env = {
-            k: os.environ.get(k)
-            for k in (
-                "BSGUI_APP",
-                "BSGUI_DATADIR",
-                "BSGUI_PID",
-                "BSGUI_STUDIO_CONF",
-                "BAMBUILD_HOME",
-                "BAM_PRINTERS_CONFIG",
-                "BAM_STATE_DIR",
-                "BAMBU_CLOUD_STATUS",
-            )
-        }
-        results = []
         try:
-            sim_studio.verify_no_profile_symlinks(datadir)
-            _seed_isolated_files(bambuild_home, cloud_status_path, instances, poison_idx=2)
+            with boot_isolated_studio(
+                models,
+                prefix=f"bam-real-studio-{mode}-",
+                poison_idx=2,
+                running_indices=(2,) if len(models) > 2 else (),
+                connect_count=3,
+                connect_timeout_s=15.0,
+            ) as ctx:
+                instances = ctx["instances"]
+                tmp_root = ctx["tmp_root"]
+                _fault_post(instances[0]["ctl_url"], "/fault", {"offline": True})
+                time.sleep(2.5)
 
-            clone_info = sim_studio.prepare_studio_clone(ca_crt)
-            clone_app = Path(clone_info["clone_app"])
-            clone_exe = clone_app / "Contents" / "MacOS" / "BambuStudio"
-            # Sweep any orphan clone processes from prior interrupted runs before launching
-            _terminate_clone_pids(clone_app)
-
-            # Keep all farm printers ONLINE during initial Studio boot so libbambu_networking discovers and
-            # registers every configured LAN printer (enable_ssdp=False has no multicast discovery for
-            # never-seen printers), then fault Printer 0 offline before Scenario 1a.
-            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-            _fault_post(instances[1]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-            if len(instances) > 2:
-                _fault_post(
-                    instances[2]["ctl_url"],
-                    "/fault",
-                    {"offline": False, "gcode_state": "RUNNING", "layer_num": 5, "total_layer_num": 20},
+                # Scenario 1a: Parked on offline Printer 0 -> switch to online Printer 1 -> dry_run light
+                p1 = instances[1]
+                c1, r1 = gui_server._run_action(
+                    "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
                 )
+                results.append({"scenario": "offline_0_to_online_1_light_dry", "code": c1, "ok": c1 == 0, "res": r1})
+                if c1 != 0:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"Real clone failed to switch from offline {instances[0]['name']} to {p1['name']} "
+                            "(check SSDP-free dropdown population / Reframe Gate): " + str(r1.get("error"))
+                        ),
+                        "results": results,
+                        "exit_code": c1,
+                    }
 
-            studio_proc = subprocess.Popen(
-                [str(clone_exe), "--datadir", str(datadir)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            os.environ["BSGUI_APP"] = str(clone_app)
-            os.environ["BSGUI_DATADIR"] = str(datadir)
-            os.environ["BSGUI_PID"] = str(studio_proc.pid)
-            os.environ["BSGUI_STUDIO_CONF"] = str(datadir / "BambuStudio.conf")
-            os.environ["BAMBUILD_HOME"] = str(bambuild_home)
-            os.environ["BAM_PRINTERS_CONFIG"] = str(bambuild_home / "printers.json")
-            os.environ["BAM_STATE_DIR"] = str(bambuild_home)
-            os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
-
-            # Wait for cloned Studio main window (+ cold-start settle matching bsapp.ensure_running)
-            wid = None
-            deadline = time.time() + 45.0
-            while time.time() < deadline:
-                mw = bsapp.main_window(studio_proc.pid)
-                if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
-                    time.sleep(5.0)
-                    mw2 = bsapp.main_window(studio_proc.pid)
-                    wid = mw2[0] if mw2 else mw[0]
-                    break
-                time.sleep(1.0)
-            if wid is None:
-                return {"ok": False, "error": "Cloned BambuStudioSim main window did not appear within 45s", "exit_code": 6}
-
-            # Screen Recording + Accessibility TCC preflight on the real clone window
-            tcc_ok, tcc_err = check_macos_tcc(wid=wid)
-            if not tcc_ok:
-                return {"ok": False, "error": tcc_err, "exit_code": 2}
-
-            # Wait briefly for Studio's libbambu_networking to establish initial MQTT sessions to the farm
-            # printers before faulting Printer 0 offline (so Printer 0 is genuinely registered & parked).
-            conn_deadline = time.time() + 15.0
-            while time.time() < conn_deadline:
-                if all(len(inst["vp"]._clients) > 0 for inst in instances[:3]):
-                    break
-                time.sleep(0.5)
-            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": True})
-            time.sleep(2.5)
-
-            # Scenario 1a: Parked on offline Printer 0 -> switch to online Printer 1 -> dry_run light
-            p1 = instances[1]
-            c1, r1 = gui_server._run_action(
-                "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
-            )
-            results.append({"scenario": "offline_0_to_online_1_light_dry", "code": c1, "ok": c1 == 0, "res": r1})
-            if c1 != 0:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Real clone failed to switch from offline {instances[0]['name']} to {p1['name']} "
-                        "(check SSDP-free dropdown population / Reframe Gate): " + str(r1.get("error"))
-                    ),
-                    "results": results,
-                    "exit_code": c1,
-                }
-
-            # Scenario 1b: Real dry_run Studio print on Printer 1 (exercises open_studio_file + Send dialog!)
-            fixture_3mf = tmp_root / "sim_merge_gate.gcode.3mf"
-            _write_fixture_3mf(fixture_3mf, printer_model=p1["model"])
-            c1p, r1p = gui_server._run_action(
-                "print",
-                {"file": str(fixture_3mf), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
-                dry=True,
-            )
-            results.append({"scenario": "online_1_studio_print_dry", "code": c1p, "ok": c1p == 0, "res": r1p})
-            if c1p != 0:
-                return {"ok": False, "error": f"Real clone dry_run print on {p1['name']} failed: {r1p.get('error')}", "results": results, "exit_code": c1p}
-
-            # Scenario 1c: Switch Printer 1 -> Printer 2 (RUNNING at layer 5/20) and verify busy-state readback
-            if len(instances) > 2:
-                p2 = instances[2]
-                c2b, r2b = gui_server._run_action(
-                    "pause", {"printer_name": p2["name"], "printer_model": p2["model"]}, dry=True
+                # Scenario 1b: Real dry_run Studio print on Printer 1 (exercises open_studio_file + Send dialog!)
+                fixture_3mf = tmp_root / "sim_merge_gate.gcode.3mf"
+                _write_fixture_3mf(fixture_3mf, printer_model=p1["model"])
+                c1p, r1p = gui_server._run_action(
+                    "print",
+                    {"file": str(fixture_3mf), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
+                    dry=True,
                 )
-                busy_ok = (c2b == 0 and r2b.get("dry_run") is True)
-                results.append({"scenario": "online_1_to_busy_2_readback", "code": c2b, "ok": busy_ok, "res": r2b})
-                if not busy_ok:
-                    return {"ok": False, "error": f"Real clone failed switching to busy {p2['name']}: {r2b.get('error')}", "results": results, "exit_code": c2b or 6}
+                results.append({"scenario": "online_1_studio_print_dry", "code": c1p, "ok": c1p == 0, "res": r1p})
+                if c1p != 0:
+                    return {"ok": False, "error": f"Real clone dry_run print on {p1['name']} failed: {r1p.get('error')}", "results": results, "exit_code": c1p}
 
-            # Scenario 2: Flip Printer 1 OFFLINE via /fault -> verify fail-closed exit 4 even while Printer 2 is online
-            _fault_post(p1["ctl_url"], "/fault", {"offline": True})
-            time.sleep(2.0)
-            c2, r2 = gui_server._run_action(
-                "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
-            )
-            results.append({"scenario": "flipped_offline_1_fail_closed", "code": c2, "ok": c2 == 4, "res": r2})
-            if c2 != 4:
-                return {"ok": False, "error": f"Expected exit 4 for flipped-offline {p1['name']}, got {c2}", "results": results, "exit_code": 6}
-
-            # Scenario 3: Bring Printer 0 ONLINE and switch back -> symmetric switching proof
-            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-            rec_deadline = time.time() + 20.0
-            while time.time() < rec_deadline:
-                if len(instances[0]["vp"]._clients) > 0:
-                    time.sleep(2.0)
-                    break
-                time.sleep(0.5)
-            p0 = instances[0]
-            c3, r3 = gui_server._run_action(
-                "light", {"on": True, "printer_name": p0["name"], "printer_model": p0["model"]}, dry=True
-            )
-            results.append({
-                "scenario": "recovered_online_0_switch_back",
-                "code": c3,
-                "ok": c3 == 0,
-                "reconnected_clients": len(instances[0]["vp"]._clients),
-                "res": r3,
-            })
-            if c3 != 0:
-                return {"ok": False, "error": f"Failed switching back to recovered {p0['name']}: {r3}", "results": results, "exit_code": c3}
-
-            # Nightly mode: walk the remaining linear rotation chain M2 -> M3 -> ... -> M16 -> M0
-            if mode == "nightly" and len(instances) > 2:
-                for inst in instances[2:] + [instances[0]]:
-                    _fault_post(inst["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-                    time.sleep(0.5)
-                    cn, rn = gui_server._run_action(
-                        "light", {"on": True, "printer_name": inst["name"], "printer_model": inst["model"]}, dry=True
+                # Scenario 1c: Switch Printer 1 -> Printer 2 (RUNNING at layer 5/20) and verify busy-state readback
+                if len(instances) > 2:
+                    p2 = instances[2]
+                    c2b, r2b = gui_server._run_action(
+                        "pause", {"printer_name": p2["name"], "printer_model": p2["model"]}, dry=True
                     )
-                    results.append({"scenario": f"nightly_hop_{inst['model']}", "code": cn, "ok": cn == 0})
-                    if cn != 0:
-                        return {"ok": False, "error": f"Nightly rotation failed on {inst['name']}: {rn}", "results": results, "exit_code": cn}
+                    busy_ok = (c2b == 0 and r2b.get("dry_run") is True)
+                    results.append({"scenario": "online_1_to_busy_2_readback", "code": c2b, "ok": busy_ok, "res": r2b})
+                    if not busy_ok:
+                        return {"ok": False, "error": f"Real clone failed switching to busy {p2['name']}: {r2b.get('error')}", "results": results, "exit_code": c2b or 6}
 
-            return {"ok": True, "mode": mode, "models": models, "results": results, "exit_code": 0}
-        finally:
-            for k, v in saved_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-            if studio_proc is not None and studio_proc.poll() is None:
-                studio_proc.terminate()
-                try:
-                    studio_proc.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    studio_proc.kill()
-                    try:
-                        studio_proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
-            if clone_app is not None:
-                _terminate_clone_pids(clone_app)
-            loop.call_soon_threadsafe(loop.stop)
-            t_farm.join(timeout=10.0)
-            shutil.rmtree(tmp_root, ignore_errors=True)
+                # Scenario 2: Flip Printer 1 OFFLINE via /fault -> verify fail-closed exit 4 even while Printer 2 is online
+                _fault_post(p1["ctl_url"], "/fault", {"offline": True})
+                time.sleep(2.0)
+                c2, r2 = gui_server._run_action(
+                    "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
+                )
+                results.append({"scenario": "flipped_offline_1_fail_closed", "code": c2, "ok": c2 == 4, "res": r2})
+                if c2 != 4:
+                    return {"ok": False, "error": f"Expected exit 4 for flipped-offline {p1['name']}, got {c2}", "results": results, "exit_code": 6}
+
+                # Scenario 3: Bring Printer 0 ONLINE and switch back -> symmetric switching proof
+                _fault_post(instances[0]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
+                rec_deadline = time.time() + 20.0
+                while time.time() < rec_deadline:
+                    if len(instances[0]["vp"]._clients) > 0:
+                        time.sleep(2.0)
+                        break
+                    time.sleep(0.5)
+                p0 = instances[0]
+                c3, r3 = gui_server._run_action(
+                    "light", {"on": True, "printer_name": p0["name"], "printer_model": p0["model"]}, dry=True
+                )
+                results.append({
+                    "scenario": "recovered_online_0_switch_back",
+                    "code": c3,
+                    "ok": c3 == 0,
+                    "reconnected_clients": len(instances[0]["vp"]._clients),
+                    "res": r3,
+                })
+                if c3 != 0:
+                    return {"ok": False, "error": f"Failed switching back to recovered {p0['name']}: {r3}", "results": results, "exit_code": c3}
+
+                # Nightly mode: walk the remaining linear rotation chain M2 -> M3 -> ... -> M16 -> M0
+                if mode == "nightly" and len(instances) > 2:
+                    for inst in instances[2:] + [instances[0]]:
+                        _fault_post(inst["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
+                        time.sleep(0.5)
+                        cn, rn = gui_server._run_action(
+                            "light", {"on": True, "printer_name": inst["name"], "printer_model": inst["model"]}, dry=True
+                        )
+                        results.append({"scenario": f"nightly_hop_{inst['model']}", "code": cn, "ok": cn == 0})
+                        if cn != 0:
+                            return {"ok": False, "error": f"Nightly rotation failed on {inst['name']}: {rn}", "results": results, "exit_code": cn}
+
+                return {"ok": True, "mode": mode, "models": models, "results": results, "exit_code": 0}
+        except PermissionError as e:
+            return {"ok": False, "error": str(e), "results": results, "exit_code": 2}
+        except RuntimeError as e:
+            return {"ok": False, "error": str(e), "results": results, "exit_code": 6}
 
 
 def main():

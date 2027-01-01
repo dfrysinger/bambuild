@@ -20,7 +20,7 @@ if _REPO not in sys.path:
 from bambu_core import printer_specs
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, i18n, ocr_ui, screen_status, slicer
+    from . import bsapp, cloud, device, evidence, i18n, ocr_ui, printer_picker, screen_status, slicer
 else:
     import bsapp
     import cloud
@@ -29,6 +29,7 @@ else:
     import device
     import i18n
     import ocr_ui
+    import printer_picker
     import screen_status
     import slicer
     import evidence
@@ -628,7 +629,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                 time.sleep(0.2)
                                 break
                         for pop in sorted(pops, key=lambda x: -x["layer"]):
-                            hit, _, _ = device._find_printer_in_popup(
+                            hit, _, _ = printer_picker._find_printer_in_popup(
                                 pop, printer_name, expected_model=printer_model, vlangs=cat.vision_languages,
                             )
                             if hit is not None:
@@ -640,8 +641,8 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                         if dlg_im is not None:
                             dd_reg = (0, max(0, pxy[1] + 8), dlg_im.width, min(dlg_im.height, pxy[1] + 320))
                             dd_words = ocr_ui.ocr_crop(dlg_im, dd_reg, scale=2, languages=cat.vision_languages)
-                            rows = device._group_ocr_rows(dd_words)
-                            hit = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
+                            rows = printer_picker._group_ocr_rows(dd_words)
+                            hit = printer_picker._pick_printer_row(rows, printer_name, expected_model=printer_model)
                             if hit is not None:
                                 picked_xy, picked_origin = hit, (w["x"], w["y"])
                                 break

@@ -4459,12 +4459,12 @@ class ArchGuardsTest(unittest.TestCase):
                 has_offline_chk = False
                 for node in ast.walk(send_fn):
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                        if node.func.value.id == "device" and node.func.attr == "_pick_printer_row":
+                        if node.func.value.id in ("printer_picker", "device") and node.func.attr == "_pick_printer_row":
                             has_pick_row = True
                         elif node.func.value.id == "cloud" and node.func.attr == "is_printer_explicitly_offline":
                             has_offline_chk = True
                 if not has_pick_row:
-                    violations.append(f"{filename}: send() must call device._pick_printer_row(...)")
+                    violations.append(f"{filename}: send() must call printer_picker._pick_printer_row(...)")
                 if not has_offline_chk:
                     violations.append(f"{filename}: send() must call cloud.is_printer_explicitly_offline(...)")
             return violations

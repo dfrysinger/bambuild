@@ -28,16 +28,16 @@ import zipfile
 from PIL import Image
 
 if __package__:
-    from . import bsapp, cloud, device, evidence, i18n, ocr_ui, printjob, screen_status, slicer
+    from . import bsapp, cloud, evidence, i18n, ocr_ui, printer_picker, printjob, screen_status, slicer
 else:
     import bsapp
     import cloud
     if not hasattr(cloud, "read"):
         from gui import cloud
-    import device
     import evidence
     import i18n
     import ocr_ui
+    import printer_picker
     import printjob
     import screen_status
     import slicer
@@ -280,7 +280,7 @@ def read_send_modal(im, words=None, catalog=None):
     # Preserve the full selected printer label (stripping only chevron/status suffixes, NOT collapsing
     # custom names like "Workshop P3C" down to "P3C") so same-model printers stay distinguishable.
     cleaned_pr = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
-    cleaned_pr = device._strip_row_status(cleaned_pr, cat=cat).strip(" :-–—|•·v∨>▾▼")
+    cleaned_pr = printer_picker._strip_row_status(cleaned_pr, cat=cat).strip(" :-–—|•·v∨>▾▼")
     printer_name = cleaned_pr or (pm.group(1) if pm else None)
     if pr_words:
         px0 = min(b[0] for _, b in pr_words)
@@ -557,7 +557,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             state = read_send_modal(modal_im, modal_words, catalog=cat)
 
             # Verify target printer (open dropdown via OCR-anchored printer_xy if unreadable or mismatched)
-            if printer_name and not device.printer_names_match(
+            if printer_name and not printer_picker.printer_names_match(
                 printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 px, py = state["printer_xy"]
@@ -567,10 +567,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 mx0, my0, mx1, my1 = state["modal_box"]
                 mw = mx1 - mx0
                 dd_words = ocr_ui.ocr_crop(dd_im, (mx0, py + 15, mx0 + mw * 0.55, min(dd_im.height, py + 360)), scale=2, languages=vlangs)
-                rows = device._group_ocr_rows(dd_words)
-                picked = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
+                rows = printer_picker._group_ocr_rows(dd_words)
+                picked = printer_picker._pick_printer_row(rows, printer_name, expected_model=printer_model)
                 if picked is None:
-                    picked = device._pick_printer_row(dd_words, printer_name, expected_model=printer_model)
+                    picked = printer_picker._pick_printer_row(dd_words, printer_name, expected_model=printer_model)
                 if picked:
                     bsapp.click(picked[0], picked[1], pid=pid)
                     time.sleep(1.0)
@@ -580,7 +580,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 else:
                     bsapp.key("escape")
                     time.sleep(0.3)
-            if printer_name and not device.printer_names_match(
+            if printer_name and not printer_picker.printer_names_match(
                 printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 shot = bsapp.save_shot(modal_im, "connect-printer-mismatch")

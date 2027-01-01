@@ -17,23 +17,17 @@ Usage:
   python tests/e2e_bsgui_chaos_studio.py [--scenarios all|core|i18n|1,2,...]
 """
 import argparse
-import asyncio
 import json
-import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from gui import bsapp, device, i18n, printjob, server as gui_server, tabs
+from gui import bsapp, device, i18n, printer_picker, printjob, server as gui_server, tabs
 from tests import e2e_bsgui_real_studio as real_e2e
 
 
@@ -48,170 +42,37 @@ def _fault_post(ctl_url, path, payload=None):
     return real_e2e._fault_post(ctl_url, path, payload=payload)
 
 
-def _boot_isolated_studio(
-    models,
-    *,
-    language="en_GB",
-    dark_color_mode=False,
-    show_home_page=False,
-    park_index=0,
-):
-    """Start an isolated virtual farm + cloned `BambuStudioSim.app` with custom locale/theme settings.
-
-    Returns a context object with `instances`, `studio_proc`, `clone_app`, `tmp_root`, `wid`, `cleanup()`.
-    """
-    sim_studio = real_e2e._load_sim_studio()
-    specs = sim_studio.build_farm_specs(list(models))
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"bam-chaos-{language}-"))
-    cert_dir = tmp_root / "certs"
-    datadir = tmp_root / "datadir"
-    bambuild_home = tmp_root / "bambuild_home"
-    cloud_status_path = bambuild_home / "cloud-status.json"
-    real_e2e.assert_isolated_telemetry_paths(bambuild_home, cloud_status_path)
-
-    farm_box = {}
-    farm_ready = threading.Event()
-    loop = asyncio.new_event_loop()
-
-    def _farm_thread():
-        asyncio.set_event_loop(loop)
-        try:
-            ca_crt, instances = loop.run_until_complete(
-                sim_studio.start_virtual_studio_farm(specs, cert_dir, datadir)
-            )
-            farm_box["ca"] = ca_crt
-            farm_box["instances"] = instances
-            farm_ready.set()
-            loop.run_forever()
-        except Exception as e:
-            farm_box["error"] = str(e)
-            farm_ready.set()
-        finally:
-            if farm_box.get("instances"):
-                loop.run_until_complete(sim_studio.stop_virtual_studio_farm(farm_box["instances"]))
-            loop.close()
-
-    t_farm = threading.Thread(target=_farm_thread, daemon=True)
-    t_farm.start()
-    farm_ready.wait(timeout=30.0)
-    if farm_box.get("error") or not farm_box.get("instances"):
-        loop.call_soon_threadsafe(loop.stop)
-        t_farm.join(timeout=10.0)
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        raise RuntimeError(farm_box.get("error") or "Virtual farm failed to start")
-
-    instances = farm_box["instances"]
-    ca_crt = farm_box["ca"]
-    sim_studio.verify_no_profile_symlinks(datadir)
-
-    # Patch isolated BambuStudio.conf with requested locale, theme, home-page, and park printer
-    conf_path = datadir / "BambuStudio.conf"
-    conf = json.loads(conf_path.read_text(encoding="utf-8"))
-    conf.setdefault("app", {})
-    conf["app"]["language"] = language
-    conf["app"]["dark_color_mode"] = bool(dark_color_mode)
-    conf["app"]["show_home_page"] = bool(show_home_page)
-    if 0 <= park_index < len(instances):
-        conf["app"]["user_last_selected_machine"] = instances[park_index]["serial"]
-    conf_path.write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
-
-    real_e2e._seed_isolated_files(bambuild_home, cloud_status_path, instances, poison_idx=min(2, len(instances) - 1))
-
-    saved_env = {
-        k: os.environ.get(k)
-        for k in (
-            "BSGUI_APP",
-            "BSGUI_DATADIR",
-            "BSGUI_PID",
-            "BSGUI_STUDIO_CONF",
-            "BSGUI_LANG",
-            "BAMBUILD_HOME",
-            "BAM_PRINTERS_CONFIG",
-            "BAM_STATE_DIR",
-            "BAMBU_CLOUD_STATUS",
+def _run_locale_chaos(language, *, dark_color_mode, show_home_page, tag):
+    """Boot real BambuStudioSim in `language` + theme and exercise both `light` and `print` dry-run."""
+    with real_e2e.boot_isolated_studio(
+        I18N_FARM_MODELS,
+        prefix=f"bam-chaos-{language}-",
+        language=language,
+        dark_color_mode=dark_color_mode,
+        show_home_page=show_home_page,
+        park_index=0,
+    ) as ctx:
+        p1 = ctx["instances"][1]
+        fix = ctx["tmp_root"] / f"chaos_{tag}.gcode.3mf"
+        real_e2e._write_fixture_3mf(fix, printer_model=p1["model"])
+        detected_lang = i18n.studio().lang
+        c_l, r_l = gui_server._run_action(
+            "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
         )
-    }
-    clone_info = sim_studio.prepare_studio_clone(ca_crt)
-    clone_app = Path(clone_info["clone_app"])
-    clone_exe = clone_app / "Contents" / "MacOS" / "BambuStudio"
-    real_e2e._terminate_clone_pids(clone_app)
-
-    studio_proc = None
-    def _cleanup():
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        if studio_proc is not None and studio_proc.poll() is None:
-            studio_proc.terminate()
-            try:
-                studio_proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                studio_proc.kill()
-                try:
-                    studio_proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        real_e2e._terminate_clone_pids(clone_app)
-        loop.call_soon_threadsafe(loop.stop)
-        t_farm.join(timeout=10.0)
-        shutil.rmtree(tmp_root, ignore_errors=True)
-
-    try:
-        for inst in instances:
-            _fault_post(inst["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-        studio_proc = subprocess.Popen(
-            [str(clone_exe), "--datadir", str(datadir)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        if c_l != 0:
+            return {"ok": False, "sub": "light", "detected_lang": detected_lang, "code": c_l, "res": r_l}
+        c_p, r_p = gui_server._run_action(
+            "print",
+            {"file": str(fix), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
+            dry=True,
         )
-        os.environ["BSGUI_APP"] = str(clone_app)
-        os.environ["BSGUI_DATADIR"] = str(datadir)
-        os.environ["BSGUI_PID"] = str(studio_proc.pid)
-        os.environ["BSGUI_STUDIO_CONF"] = str(conf_path)
-        os.environ.pop("BSGUI_LANG", None)  # Force real auto-detection from BambuStudio.conf!
-        os.environ["BAMBUILD_HOME"] = str(bambuild_home)
-        os.environ["BAM_PRINTERS_CONFIG"] = str(bambuild_home / "printers.json")
-        os.environ["BAM_STATE_DIR"] = str(bambuild_home)
-        os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
-
-        wid = None
-        deadline = time.time() + 45.0
-        while time.time() < deadline:
-            mw = bsapp.main_window(studio_proc.pid)
-            if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
-                time.sleep(5.0)
-                mw2 = bsapp.main_window(studio_proc.pid)
-                wid = mw2[0] if mw2 else mw[0]
-                break
-            time.sleep(1.0)
-        if wid is None:
-            raise RuntimeError(f"Cloned BambuStudioSim ({language}) main window did not appear within 45s")
-
-        tcc_ok, tcc_err = real_e2e.check_macos_tcc(wid=wid)
-        if not tcc_ok:
-            raise RuntimeError(f"TCC preflight failed: {tcc_err}")
-
-        # Wait for libbambu_networking to connect to farm printers (up to 18s)
-        conn_deadline = time.time() + 18.0
-        while time.time() < conn_deadline:
-            if all(len(inst["vp"]._clients) > 0 for inst in instances):
-                break
-            time.sleep(0.5)
-        connected = sum(1 for inst in instances if len(inst["vp"]._clients) > 0)
         return {
-            "instances": instances,
-            "studio_proc": studio_proc,
-            "clone_app": clone_app,
-            "tmp_root": tmp_root,
-            "wid": wid,
-            "connected": connected,
-            "cleanup": _cleanup,
+            "ok": c_p == 0 and r_p.get("dry_run") is True,
+            "detected_lang": detected_lang,
+            "light_ok": True,
+            "print_code": c_p,
+            "print_res": r_p,
         }
-    except Exception:
-        _cleanup()
-        raise
 
 
 def _run_scenario(name, fn):
@@ -241,10 +102,15 @@ def run_chaos_suite(selected=None):
     results = []
 
     with real_e2e.acquire_clone_lock():
-        # -------------------- PART A: 8-PRINTER FARM CHAOS (Scenarios 1-5) --------------------
+        # -------------------- PART A: 14-PRINTER FARM CHAOS (Scenarios 1-5) --------------------
         if want & {"1", "2", "3", "4", "5"}:
-            ctx = _boot_isolated_studio(CHAOS_FARM_MODELS, language="en_GB", dark_color_mode=False, show_home_page=False)
-            try:
+            with real_e2e.boot_isolated_studio(
+                CHAOS_FARM_MODELS,
+                prefix="bam-chaos-en_GB-",
+                language="en_GB",
+                dark_color_mode=False,
+                show_home_page=False,
+            ) as ctx:
                 instances = ctx["instances"]
                 tmp_root = ctx["tmp_root"]
                 pid = ctx["studio_proc"].pid
@@ -426,72 +292,20 @@ def run_chaos_suite(selected=None):
                             "recovery_error": r_rec.get("error"),
                         }
                     results.append(_run_scenario("chaos_5_mid_flight_disconnect_and_recovery", _c5))
-            finally:
-                ctx["cleanup"]()
 
         # -------------------- PART B: REAL GERMAN DARK MODE + HOME PAGE (Scenario 6a) --------------------
         if "6a" in want:
-            def _c6a():
-                ctx = _boot_isolated_studio(
-                    I18N_FARM_MODELS, language="de_DE", dark_color_mode=True, show_home_page=True, park_index=0
-                )
-                try:
-                    p1 = ctx["instances"][1]
-                    fix = ctx["tmp_root"] / "chaos_de.gcode.3mf"
-                    real_e2e._write_fixture_3mf(fix, printer_model=p1["model"])
-                    detected_lang = i18n.studio().lang
-                    c_l, r_l = gui_server._run_action(
-                        "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
-                    )
-                    if c_l != 0:
-                        return {"ok": False, "sub": "light", "detected_lang": detected_lang, "code": c_l, "res": r_l}
-                    c_p, r_p = gui_server._run_action(
-                        "print",
-                        {"file": str(fix), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
-                        dry=True,
-                    )
-                    return {
-                        "ok": c_p == 0 and r_p.get("dry_run") is True,
-                        "detected_lang": detected_lang,
-                        "light_ok": True,
-                        "print_code": c_p,
-                        "print_res": r_p,
-                    }
-                finally:
-                    ctx["cleanup"]()
-            results.append(_run_scenario("chaos_6a_german_dark_mode_home_page", _c6a))
+            results.append(_run_scenario(
+                "chaos_6a_german_dark_mode_home_page",
+                lambda: _run_locale_chaos("de_DE", dark_color_mode=True, show_home_page=True, tag="de"),
+            ))
 
         # -------------------- PART C: REAL SIMPLIFIED CHINESE LIGHT MODE (Scenario 6b) --------------------
         if "6b" in want:
-            def _c6b():
-                ctx = _boot_isolated_studio(
-                    I18N_FARM_MODELS, language="zh_CN", dark_color_mode=False, show_home_page=False, park_index=0
-                )
-                try:
-                    p1 = ctx["instances"][1]
-                    fix = ctx["tmp_root"] / "chaos_zh.gcode.3mf"
-                    real_e2e._write_fixture_3mf(fix, printer_model=p1["model"])
-                    detected_lang = i18n.studio().lang
-                    c_l, r_l = gui_server._run_action(
-                        "light", {"on": True, "printer_name": p1["name"], "printer_model": p1["model"]}, dry=True
-                    )
-                    if c_l != 0:
-                        return {"ok": False, "sub": "light", "detected_lang": detected_lang, "code": c_l, "res": r_l}
-                    c_p, r_p = gui_server._run_action(
-                        "print",
-                        {"file": str(fix), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
-                        dry=True,
-                    )
-                    return {
-                        "ok": c_p == 0 and r_p.get("dry_run") is True,
-                        "detected_lang": detected_lang,
-                        "light_ok": True,
-                        "print_code": c_p,
-                        "print_res": r_p,
-                    }
-                finally:
-                    ctx["cleanup"]()
-            results.append(_run_scenario("chaos_6b_chinese_light_mode", _c6b))
+            results.append(_run_scenario(
+                "chaos_6b_chinese_light_mode",
+                lambda: _run_locale_chaos("zh_CN", dark_color_mode=False, show_home_page=False, tag="zh"),
+            ))
 
     all_ok = bool(results) and all(r["ok"] for r in results)
     return {"ok": all_ok, "passed": sum(1 for r in results if r["ok"]), "total": len(results), "results": results, "exit_code": 0 if all_ok else 1}

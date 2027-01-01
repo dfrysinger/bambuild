@@ -906,11 +906,13 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             with open(sample_file, "wb") as fh:
                 fh.write(b"PK")
 
+            connect_exe = bsapp._bundle_executable("/Applications/Bambu Connect.app")
+            studio_exe = bsapp._bundle_executable("/Applications/BambuStudio.app")
             ps_both = (
-                f" 101 /Applications/BambuStudio.app/Contents/MacOS/BambuStudio\n"
+                f" 101 {studio_exe}\n"
                 f" 202 {clone_exe} --datadir {dd_target}\n"
                 f" 303 {clone_exe} --datadir {dd_sibling}\n"
-                f" 404 /Applications/Bambu Connect.app/Contents/MacOS/Bambu Connect\n"
+                f" 404 {connect_exe}\n"
             )
             ps_only_target = f" 202 {clone_exe} --datadir {dd_target}\n"
             ps_only_sibling = f" 303 {clone_exe} --datadir {dd_sibling}\n"
@@ -2094,12 +2096,13 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                 page_idx["i"] = min(len(pages) - 1, page_idx["i"] + 1)
             return mock.Mock()
         fake_q.CGEventCreateScrollWheelEvent = _adv_scroll
-        with mock.patch.object(device, "Quartz", fake_q), \
-             mock.patch.object(device.bsapp, "capture", return_value=pop_im), \
-             mock.patch.object(device.bsapp, "_hover"), \
-             mock.patch.object(device.ocr_ui, "call_ocr", side_effect=_fake_scroll_ocr), \
-             mock.patch.object(device.time, "sleep"):
-            hit, _, _ = device._find_printer_in_popup(pop, "Sim X2D #14", expected_model="X2D", vlangs=("en-US",))
+        from gui import printer_picker
+        with mock.patch.object(printer_picker, "Quartz", fake_q), \
+             mock.patch.object(printer_picker.bsapp, "capture", return_value=pop_im), \
+             mock.patch.object(printer_picker.bsapp, "_hover"), \
+             mock.patch.object(printer_picker.ocr_ui, "call_ocr", side_effect=_fake_scroll_ocr), \
+             mock.patch.object(printer_picker.time, "sleep"):
+            hit, _, _ = printer_picker._find_printer_in_popup(pop, "Sim X2D #14", expected_model="X2D", vlangs=("en-US",))
         self.assertIsNotNone(hit)
         self.assertTrue(len(scroll_deltas) >= 1 and scroll_deltas[0] < 0)
 
