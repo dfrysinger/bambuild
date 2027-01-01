@@ -1208,7 +1208,7 @@ class TestOcrUiRobustness(unittest.TestCase):
                 shutil.rmtree(sdir, ignore_errors=True)
 
         # 3) _confirm_cloud_started rejects unrelated concurrent job when layers is None
-        with mock.patch.object(bambu_connect.cloud, "read", return_value={
+        with mock.patch.object(bambu_connect.cloud, "read_for_printer", return_value={
             "state": "PREPARE", "subtask_name": "totally_other_job", "layer_num": 0, "total_layers": 50,
         }), mock.patch.object(bambu_connect.time, "sleep"):
             with self.assertRaises(bsapp.GuiError):
@@ -1256,7 +1256,8 @@ class TestOcrUiRobustness(unittest.TestCase):
             }
             cat_en = i18n.Catalog("Bambu Connect", "en", {})
             with mock.patch.object(bambu_connect, "is_available", return_value=True), \
-                 mock.patch.object(bambu_connect.cloud, "read", return_value={"state": "IDLE", "subtask_name": "", "layer_num": 0, "total_layers": 0}), \
+                 mock.patch.object(bambu_connect.cloud, "read_for_printer", return_value={"state": "IDLE", "subtask_name": "", "layer_num": 0, "total_layers": 0}), \
+                 mock.patch.object(bambu_connect.cloud, "is_printer_explicitly_offline", return_value=False), \
                  mock.patch.object(bambu_connect.i18n, "connect", return_value=cat_en), \
                  mock.patch.object(bambu_connect.bsapp, "ensure_running", return_value=111), \
                  mock.patch.object(bambu_connect.bsapp, "check_frame", return_value=222), \
@@ -1334,6 +1335,7 @@ class TestOcrUiRobustness(unittest.TestCase):
                 fake_dev.dialog.side_effect = [{"id": 333, "x": 0, "y": 0, "w": 700, "h": 692}, None]
                 fake_dev._find_in_window.return_value = (600, 640)
                 with mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                     mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
                      mock.patch.object(printjob.slicer, "plate_names", return_value={1: "Plate 1"}), \
                      mock.patch.object(printjob.slicer, "sliced_plates", return_value={1: 10}), \
                      mock.patch.object(printjob.slicer, "is_min_save", return_value=True), \
@@ -1700,10 +1702,88 @@ class TestOcrUiRobustness(unittest.TestCase):
                 }, fh)
             fake_raw = {"connected": True, "at": 9999999999.0, "print": {"dev_id": "SER_P1S", "gcode_state": "IDLE"}}
             with mock.patch.object(gui_cloud, "_printers_config_path", return_value=printers_cfg), \
+                 mock.patch.object(gui_cloud.status_store, "read_status_json", return_value=fake_raw), \
                  mock.patch.object(gui_cloud.status_store, "read_raw_status", return_value=fake_raw):
                 self.assertTrue(gui_cloud.matches_printer(None, None))
                 self.assertTrue(gui_cloud.matches_printer("P1S", "P1S"))
                 self.assertFalse(gui_cloud.matches_printer("P3C", "P3C"))
+
+    def test_vortek_popup_slot_grid_7slot_p3c_and_9slot_h3c(self):
+        """M7 killer: _find_vortek_popup_slot maps even slots to top row L->R and odd slots to bottom row L->R."""
+        def _footer_box(cx, cy):
+            return (cx - 24.0, cy - 10.0, cx + 24.0, cy + 10.0)
+
+        # 1. P3C 7-slot Vortek popup (top row: A2, A4, A6; bottom row: A1, A3, A5, A7) — scrambled OCR word order
+        im_p3c = Image.new("RGB", (600, 360), (40, 40, 42))
+        words_p3c = [
+            ("0.4 mm", _footer_box(430.0, 140.0)),   # A6 (top row, right)
+            ("Cutter", _footer_box(520.0, 300.0)),   # A7 (bottom row, rightmost)
+            ("0.4 mm", _footer_box(150.0, 140.0)),   # A2 (top row, left)
+            ("0.4 mm", _footer_box(240.0, 300.0)),   # A3 (bottom row, 2nd)
+            ("0.4 mm", _footer_box(290.0, 140.0)),   # A4 (top row, mid)
+            ("0.4 mm", _footer_box(100.0, 300.0)),   # A1 (bottom row, leftmost)
+            ("0.4 mm", _footer_box(380.0, 300.0)),   # A5 (bottom row, 3rd)
+            ("PLA", (10.0, 10.0, 45.0, 28.0)),       # non-footer noise ignored
+        ]
+        expected_p3c = {
+            "A2": (135.0, 72.0),
+            "A4": (275.0, 72.0),
+            "A6": (415.0, 72.0),
+            "A1": (85.0, 232.0),
+            "A3": (225.0, 232.0),
+            "A5": (365.0, 232.0),
+            "A7": (505.0, 232.0),
+        }
+        for slot, exp_xy in expected_p3c.items():
+            got = ocr_ui._find_vortek_popup_slot(im_p3c, slot, words_p3c)
+            self.assertEqual(got, exp_xy, f"P3C slot {slot} resolved to {got}, expected {exp_xy}")
+        # Verify strict row separation and left-to-right ordering
+        even_p3c = [ocr_ui._find_vortek_popup_slot(im_p3c, s, words_p3c) for s in ("A2", "A4", "A6")]
+        odd_p3c = [ocr_ui._find_vortek_popup_slot(im_p3c, s, words_p3c) for s in ("A1", "A3", "A5", "A7")]
+        self.assertTrue(all(pt[1] < im_p3c.height * 0.52 for pt in even_p3c))
+        self.assertTrue(all(pt[1] > even_p3c[0][1] for pt in odd_p3c))
+        self.assertEqual([pt[0] for pt in even_p3c], sorted(pt[0] for pt in even_p3c))
+        self.assertEqual([pt[0] for pt in odd_p3c], sorted(pt[0] for pt in odd_p3c))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_p3c, "A8", words_p3c))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_p3c, "A9", words_p3c))
+
+        # 2. H3C 9-slot Vortek popup (top row: A2, A4, A6, A8; bottom row: A1, A3, A5, A7, A9)
+        im_h3c = Image.new("RGB", (760, 360), (40, 40, 42))
+        words_h3c = [
+            ("0.4 mm", _footer_box(570.0, 140.0)),   # A8
+            ("0.4 mm", _footer_box(380.0, 300.0)),   # A5
+            ("0.4 mm", _footer_box(290.0, 140.0)),   # A4
+            ("0.4 mm", _footer_box(660.0, 300.0)),   # A9
+            ("0.4 mm", _footer_box(150.0, 140.0)),   # A2
+            ("0.4 mm", _footer_box(100.0, 300.0)),   # A1
+            ("0.4 mm", _footer_box(430.0, 140.0)),   # A6
+            ("0.4 mm", _footer_box(520.0, 300.0)),   # A7
+            ("Cutter", _footer_box(240.0, 300.0)),   # A3
+        ]
+        expected_h3c = {
+            "A2": (135.0, 72.0),
+            "A4": (275.0, 72.0),
+            "A6": (415.0, 72.0),
+            "A8": (555.0, 72.0),
+            "A1": (85.0, 232.0),
+            "A3": (225.0, 232.0),
+            "A5": (365.0, 232.0),
+            "A7": (505.0, 232.0),
+            "A9": (645.0, 232.0),
+        }
+        for slot, exp_xy in expected_h3c.items():
+            self.assertEqual(ocr_ui._find_vortek_popup_slot(im_h3c, slot, words_h3c), exp_xy)
+            # R-prefixed Vortek slots follow identical grid mapping
+            self.assertEqual(ocr_ui._find_vortek_popup_slot(im_h3c, "R" + slot[1:], words_h3c), exp_xy)
+        even_h3c = [ocr_ui._find_vortek_popup_slot(im_h3c, s, words_h3c) for s in ("A2", "A4", "A6", "A8")]
+        odd_h3c = [ocr_ui._find_vortek_popup_slot(im_h3c, s, words_h3c) for s in ("A1", "A3", "A5", "A7", "A9")]
+        self.assertEqual([pt[0] for pt in even_h3c], sorted(pt[0] for pt in even_h3c))
+        self.assertEqual([pt[0] for pt in odd_h3c], sorted(pt[0] for pt in odd_h3c))
+        self.assertTrue(all(pt[1] < odd_h3c[0][1] for pt in even_h3c))
+
+        # 3. Guard rails: too few footers or small popup image returns None
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_p3c, "A1", words_p3c[:4]))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(Image.new("RGB", (200, 200)), "A1", words_p3c))
 
 
 if __name__ == "__main__":

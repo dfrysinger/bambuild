@@ -688,10 +688,11 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                 self.assertFalse(device.printer_names_match("Workshop P3C", "P3C", expected_model="P3C", strict_custom=True))
 
                 # 4. AC-4: Stateful Bambu Connect dropdown flow — valid click succeeds, stalled click fails closed,
+                #    bare model label fails closed for custom printer target (strict_custom=True),
                 #    and explicit OFFLINE in dry_run fails closed with exit 4 & zero Send clicks!
-                def _run_connect_flow(click_works=True, w_state="IDLE", dry_run=True):
+                def _run_connect_flow(click_works=True, w_state="IDLE", dry_run=True, initial_selected="Garage P3C"):
                     _write_cloud(w_state=w_state, g_state="RUNNING", h2d_state="RUNNING", include_w=True)
-                    ui = {"stage": "import", "selected": "Garage P3C", "send_clicks": 0, "cancel_clicks": 0}
+                    ui = {"stage": "import", "selected": initial_selected, "send_clicks": 0, "cancel_clicks": 0}
                     blank = Image.new("RGB", (1200, 800), (245, 245, 245))
 
                     def _fake_ocr(_im, languages=None):
@@ -705,15 +706,18 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                                 ("Weight: 12.5g", (860, 310, 970, 330)),
                             ]
                         if ui["stage"] == "modal":
-                            parts = ui["selected"].split()
-                            return [
-                                ("Send to print", (360, 140, 500, 165)),
-                                (parts[0], (355, 225, 430, 245)),
-                                (parts[1], (435, 225, 475, 245)),
-                                ("Idle", (480, 225, 510, 245)),
+                            words = [("Send to print", (360, 140, 500, 165))]
+                            x_cur = 355
+                            for tok in ui["selected"].split():
+                                w_tok = max(35, len(tok) * 9)
+                                words.append((tok, (x_cur, 225, x_cur + w_tok, 245)))
+                                x_cur += w_tok + 5
+                            words.extend([
+                                ("Idle", (x_cur, 225, x_cur + 30, 245)),
                                 ("Cancel", (720, 610, 775, 635)),
                                 ("Send", (800, 610, 855, 635)),
-                            ]
+                            ])
+                            return words
                         return []
 
                     def _fake_ocr_crop(_im, region, scale=2, languages=None):
@@ -775,10 +779,117 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                     _run_connect_flow(click_works=False, w_state="IDLE", dry_run=True)
                 self.assertEqual(cm_stall.exception.exit_code, 4)
 
+                # M8 killer: modal showing bare "P3C" after stalled click MUST fail closed for custom "Workshop P3C" (strict_custom=True!)
+                with self.assertRaises(bsapp.GuiError) as cm_bare:
+                    _run_connect_flow(click_works=False, w_state="IDLE", dry_run=True, initial_selected="P3C")
+                self.assertEqual(cm_bare.exception.exit_code, 4)
+                self.assertIn("mismatch", str(cm_bare.exception).lower())
+
+                # Modal initially showing bare "P3C" with working dropdown switches to "Workshop P3C" and succeeds
+                res_bare_ok, ui_bare_ok = _run_connect_flow(click_works=True, w_state="IDLE", dry_run=True, initial_selected="P3C")
+                self.assertTrue(res_bare_ok.get("dry_run"))
+                self.assertEqual(ui_bare_ok["selected"], "Workshop P3C")
+
                 # Explicit OFFLINE report (matching real watcher connected=False + OFFLINE!) in dry_run MUST fail closed (exit 4, zero Send clicks)
                 with self.assertRaises(bsapp.GuiError) as cm_off:
                     _run_connect_flow(click_works=True, w_state="OFFLINE", dry_run=True)
                 self.assertEqual(cm_off.exception.exit_code, 4)
+
+    def test_ac2_printjob_send_switches_dialog_printer_dropdown_and_fails_closed(self):
+        """M6 killer: real printjob.send() switches Send dialog printer dropdown from P1S -> H3C and fails closed on stall."""
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "studio_part.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=False)
+            dlg_im = Image.new("RGB", (700, 692), (34, 36, 40))
+            pop_im = Image.new("RGB", (240, 140), (34, 36, 40))
+
+            def _run_real_printjob_send(switch_works):
+                dlg_state = {"printer": "P1S", "dropdown_open": False, "clicks": []}
+                dlg_win = {"id": 333, "x": 100, "y": 50, "w": 700, "h": 692, "layer": 0}
+                pop_win = {"id": 444, "x": 230, "y": 282, "w": 240, "h": 140, "layer": 101}
+
+                fake_dev = mock.MagicMock()
+                fake_dev.pid = 111
+                fake_dev.wid = 222
+                fake_dev.im = dlg_im
+                fake_dev.words = [("Total time: 10m", (500, 90, 640, 110))]
+                fake_dev._cat.return_value = i18n.studio("en")
+                fake_dev.find.return_value = {"x": 500, "y": 50, "box": (460, 35, 540, 65)}
+                fake_dev.dialog.side_effect = [dlg_win, None]
+                fake_dev.all_windows.side_effect = lambda: [pop_win] if dlg_state["dropdown_open"] else []
+
+                def _fake_ocr_window(_w, **_kw):
+                    return (
+                        dlg_im,
+                        [
+                            ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                            ("studio_part.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+                            ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                            (dlg_state["printer"], (130.0, 208.0, 220.0, 232.0)),
+                        ],
+                    )
+
+                def _fake_capture(wid):
+                    return pop_im if wid == pop_win["id"] else dlg_im
+
+                def _fake_call_ocr(im, **_kw):
+                    if im is pop_im:
+                        return [
+                            ("P1S", (16.0, 14.0, 60.0, 34.0)),
+                            ("Idle", (70.0, 14.0, 110.0, 34.0)),
+                            ("H3C", (16.0, 56.0, 60.0, 76.0)),
+                            ("Idle", (70.0, 56.0, 110.0, 76.0)),
+                        ]
+                    return []
+
+                def _fake_click(x, y, origin=None, pid=None):
+                    dlg_state["clicks"].append((x, y, origin))
+                    if origin == (dlg_win["x"], dlg_win["y"]) and 120 <= x <= 230 and 200 <= y <= 240:
+                        dlg_state["dropdown_open"] = True
+                    elif origin == (pop_win["x"], pop_win["y"]) and 50 <= y <= 82:
+                        dlg_state["dropdown_open"] = False
+                        if switch_works:
+                            dlg_state["printer"] = "H3C"
+
+                with mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                     mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
+                     mock.patch.object(printjob, "open_file", return_value={"opened": f3mf}), \
+                     mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                     mock.patch.object(printjob, "_ocr_window", side_effect=_fake_ocr_window), \
+                     mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+                     mock.patch.object(ocr_ui, "ocr_crop", return_value=[]), \
+                     mock.patch.object(ocr_ui, "call_ocr", side_effect=_fake_call_ocr), \
+                     mock.patch.object(ocr_ui, "find_binary_toggle", return_value={"state": "off", "on": (200, 520), "off": (240, 520)}), \
+                     mock.patch.object(printjob.bsapp, "Foreground"), \
+                     mock.patch.object(printjob.bsapp, "click", side_effect=_fake_click), \
+                     mock.patch.object(printjob.bsapp, "key"), \
+                     mock.patch.object(printjob.bsapp, "capture", side_effect=_fake_capture), \
+                     mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/s.png"), \
+                     mock.patch.object(printjob.time, "sleep"):
+                    res = printjob.send(
+                        f3mf, plate=1, mapping=[], timelapse=False, bed_leveling=False,
+                        dry_run=True, pre_sliced=True, printer_name="H3C", printer_model="H3C",
+                    )
+                return res, dlg_state
+
+            # 1. Working dropdown: clicks selector, clicks H3C row, succeeds with dialog targeting H3C
+            res_ok, st_ok = _run_real_printjob_send(switch_works=True)
+            self.assertTrue(res_ok["dry_run"])
+            self.assertEqual(res_ok["dialog"]["printer"], "H3C")
+            self.assertTrue(
+                any(orig == (100, 50) and 120 <= cx <= 230 and 200 <= cy <= 240 for cx, cy, orig in st_ok["clicks"]),
+                f"Expected selector dropdown click in {st_ok['clicks']!r}",
+            )
+            self.assertTrue(
+                any(orig == (230, 282) and 50 <= cy <= 82 for cx, cy, orig in st_ok["clicks"]),
+                f"Expected H3C dropdown row click in {st_ok['clicks']!r}",
+            )
+
+            # 2. Stalled dropdown (does not switch from P1S): MUST fail closed with GuiError(exit_code=4)
+            with self.assertRaises(bsapp.GuiError) as cm_stall:
+                _run_real_printjob_send(switch_works=False)
+            self.assertEqual(cm_stall.exception.exit_code, 4)
+            self.assertIn("mismatch", str(cm_stall.exception).lower())
 
     def test_ac6_bsapp_studio_isolation_pins_no_nsworkspace_fallback_and_open_file_races(self):
         """AC-6: Studio-only BSGUI_PID/BSGUI_DATADIR pins, no NSWorkspace fallback, no open -n, and race refusal."""
@@ -814,8 +925,10 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                 def processIdentifier(self):
                     return self._pid
 
+            live_pid = os.getpid()
+            pinned_absent_pid = str(live_pid + 99999)
             fake_ws = mock.Mock()
-            fake_ws.runningApplications.return_value = [_FakeNSApp(clone_app, 303)]
+            fake_ws.runningApplications.return_value = [_FakeNSApp(clone_app, live_pid)]
             fake_nsws = mock.Mock(sharedWorkspace=mock.Mock(return_value=fake_ws))
 
             self.assertEqual(bsapp._bundle_identifier(clone_app), "com.bambulab.bambu-studio.simtest")
@@ -826,13 +939,26 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                 self.assertEqual(bsapp.app_pid(), 202)
                 self.assertEqual(bsapp.app_pid("/Applications/Bambu Connect.app"), 404)
 
-            # 2. Absent pinned PID with live sibling clone on another datadir MUST return None (NO NSWorkspace fallback!)
-            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
-                 mock.patch.object(bsapp.subprocess, "run", return_value=mock.Mock(stdout=ps_only_sibling)), \
+            # 2. M9 killer: Absent pinned PID with live NSWorkspace sibling (real live PID!) MUST return None (NO NSWorkspace fallback!)
+            # Verify all three isolation pin combinations: BSGUI_PID+BSGUI_DATADIR, BSGUI_PID-only, and BSGUI_DATADIR-only.
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": pinned_absent_pid, "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp, "process_pid", return_value=None), \
                  mock.patch.object(bsapp, "NSWorkspace", fake_nsws):
                 self.assertIsNone(bsapp.app_pid(), "Isolated app_pid must NEVER fall back to NSWorkspace sibling")
                 with self.assertRaises(bsapp.GuiError):
                     bsapp.ensure_running(timeout=1)
+
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": pinned_absent_pid}, clear=False):
+                os.environ.pop("BSGUI_DATADIR", None)
+                with mock.patch.object(bsapp, "process_pid", return_value=None), \
+                     mock.patch.object(bsapp, "NSWorkspace", fake_nsws):
+                    self.assertIsNone(bsapp.app_pid(), "BSGUI_PID-only pin must NEVER fall back to NSWorkspace")
+
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_DATADIR": dd_target}, clear=False):
+                os.environ.pop("BSGUI_PID", None)
+                with mock.patch.object(bsapp, "process_pid", return_value=None), \
+                     mock.patch.object(bsapp, "NSWorkspace", fake_nsws):
+                    self.assertIsNone(bsapp.app_pid(), "BSGUI_DATADIR-only pin must NEVER fall back to NSWorkspace")
 
             # 3. ensure_running with BSGUI_DATADIR (no BSGUI_PID) launches via Popen([exe, --datadir, dd]) (never open -g -a)
             popen_calls = []

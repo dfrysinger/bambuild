@@ -735,7 +735,13 @@ def test_arrange_file_and_orchestrator_lock_decoupling(tmp_path):
 
 def test_printer_dashboard_endpoint_returns_valid_urls(tmp_path):
     """Regression guard: GET /api/printers/<id>/dashboard must quote camera URLs without NameError."""
-    hub = ws_server.WorkspaceHub()
+    from unittest import mock
+    printers_cfg = tmp_path / "printers.json"
+    printers_cfg.write_text(json.dumps({
+        "printers": [{"id": "test-p1s", "name": "Test P1S", "model": "P1S", "serial": "SER_TEST_01"}]
+    }), encoding="utf-8")
+    with mock.patch.dict(os.environ, {"BAM_PRINTERS_CONFIG": str(printers_cfg)}):
+        hub = ws_server.WorkspaceHub()
     orig_get_status = hub.printer_mgr.get_status
     hub.printer_mgr.get_status = lambda pr, include_plug=True: {
         "ok": True, "online": True, "state": "IDLE", "plug": {"state": "ON"},
@@ -1083,7 +1089,12 @@ def test_printers_overview_cached_nonblocking_and_slice_timeout_ssot(tmp_path):
     from workspace import print_pipeline, printers
 
     model_3mf = _make_cube_3mf(tmp_path / "overview_test.3mf")
-    hub = ws_server.WorkspaceHub()
+    printers_cfg = tmp_path / "printers.json"
+    printers_cfg.write_text(json.dumps({
+        "printers": [{"id": "test-h2d", "name": "Test H2D", "model": "H2D", "serial": "SER_TEST_02"}]
+    }), encoding="utf-8")
+    with mock.patch.dict(os.environ, {"BAM_PRINTERS_CONFIG": str(printers_cfg)}):
+        hub = ws_server.WorkspaceHub()
     hub.open_file(model_3mf, world="print")
 
     # Seed cached status for all configured printers and assert /api/printers/overview NEVER calls

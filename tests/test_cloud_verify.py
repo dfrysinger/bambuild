@@ -131,6 +131,48 @@ def test_cloud_read_and_freshness():
     assert cloud.read() is None
 
 
+def test_read_raw_status_for_device_does_not_inherit_outer_connected_over_explicit_false():
+    """M5 killer: devices[SER_B] with explicit connected=False and non-OFFLINE state MUST return None."""
+    now = time.time()
+    doc = {
+        "connected": True,
+        "device_id": "SER_A",
+        "at": now,
+        "token_expires_at": now + 86400 * 10,
+        "print": {"dev_id": "SER_A", "gcode_state": "IDLE"},
+        "devices": {
+            "SER_A": {
+                "connected": True,
+                "device_id": "SER_A",
+                "at": now,
+                "print": {"dev_id": "SER_A", "gcode_state": "IDLE"},
+            },
+            "SER_B": {
+                "connected": False,
+                "device_id": "SER_B",
+                "at": now,
+                "print": {"dev_id": "SER_B", "gcode_state": "IDLE"},
+            },
+            "SER_C": {
+                "device_id": "SER_C",
+                "at": now,
+                "print": {"dev_id": "SER_C", "gcode_state": "IDLE"},
+            },
+        },
+    }
+    with open(cloud.STATUS_FILE, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+
+    res_a = cloud.status_store.read_raw_status_for_device("SER_A", path=cloud.STATUS_FILE, now=now)
+    res_b = cloud.status_store.read_raw_status_for_device("SER_B", path=cloud.STATUS_FILE, now=now)
+    res_c = cloud.status_store.read_raw_status_for_device("SER_C", path=cloud.STATUS_FILE, now=now)
+    assert res_a is not None and res_a["print"]["dev_id"] == "SER_A"
+    assert res_b is None, f"SER_B has explicit connected=False and must never inherit outer connected=True (got {res_b!r})"
+    assert res_c is not None and res_c["connected"] is True
+    fresh = cloud.status_store.list_fresh_devices(path=cloud.STATUS_FILE, now=now)
+    assert "SER_A" in fresh and "SER_C" in fresh and "SER_B" not in fresh
+
+
 def test_light_verified_by_screen_and_cloud():
     write_cloud({"gcode_state": "IDLE", "lights_report": [{"node": "chamber_light", "mode": "off"}]})
 

@@ -287,3 +287,69 @@ def test_ac9_daily_selftest_multi_printer_dry_run_canary_never_sends_live(monkey
     assert all(r["ok"] for r in res)
     assert all(p["dry_run"] is True for _, p in posted)
     assert hasattr(gui_server, "Handler")
+
+
+def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix(tmp_path, monkeypatch):
+    """M11 killer: run_all(skip_gui=False) invokes BOTH run_multi_printer_dry_run_canary() and nightly 16-model real-Studio matrix."""
+    import json
+    import sys
+    from cloud import status_store
+    from gui import cloud as gui_cloud
+
+    invocations = []
+    canary_calls = []
+    fresh_devs = {"SER_H2D": {"connected": True, "print": {"gcode_state": "IDLE"}}}
+
+    def fake_run_cmd(argv, timeout=180, env=None):
+        invocations.append(list(argv))
+        if len(argv) >= 3 and os.path.basename(argv[1]) == "agentctl" and argv[2] == "selftest":
+            return {
+                "ok": True,
+                "exit_code": 0,
+                "seconds": 0.5,
+                "stdout": json.dumps({"ok": True, "passed": 5, "failed": 0, "theme": "light"}),
+                "stderr": "",
+            }
+        if len(argv) >= 4 and os.path.basename(argv[1]) == "agentctl" and argv[2] == "camera":
+            with open(argv[3], "wb") as fh:
+                fh.write(b"\xff\xd8" + b"\x00" * 2048)
+            return {"ok": True, "exit_code": 0, "seconds": 0.2, "stdout": "ok", "stderr": ""}
+        return {"ok": True, "exit_code": 0, "seconds": 0.4, "stdout": "ok", "stderr": ""}
+
+    def fake_canary(bsgui_url=None, fresh_devices=None, **kw):
+        canary_calls.append({"bsgui_url": bsgui_url, "fresh_devices": fresh_devices})
+        return [
+            {"printer": "Desk H2D", "model": "H2D", "transport": "bambu_studio", "ok": True, "code": 200, "detail": "dry_run ok"},
+        ]
+
+    monkeypatch.setattr(ds, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ds, "GATEWAY", "")
+    monkeypatch.setattr(ds, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(ds, "http_json", lambda url, timeout=8: (200, {"ok": True, "pid": 1, "app_pid": 2}))
+    monkeypatch.setattr(ds, "studio_version", lambda *a, **kw: "02.09.02.65")
+    monkeypatch.setattr(ds, "mac_theme", lambda: "light")
+    monkeypatch.setattr(ds, "hid_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(ds, "run_multi_printer_dry_run_canary", fake_canary)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(gui_cloud, "read", lambda: {"state": "IDLE", "age_s": 1.0, "token_days_left": 45.0})
+    monkeypatch.setattr(status_store, "list_fresh_devices", lambda *a, **kw: fresh_devs)
+
+    rc = ds.run_all(skip_gui=False, no_notify=True)
+    assert rc == 0
+
+    latest = json.loads((tmp_path / "selftest-latest.json").read_text())
+    assert latest["ok"] is True
+    assert latest["gui_ran"] is True
+    check_names = [c["name"] for c in latest["checks"]]
+    assert "agentctl_selftest" in check_names
+    assert "canary:Desk H2D" in check_names
+    assert "real_studio_nightly_matrix" in check_names
+
+    # Assert multi-printer dry_run canary was actually invoked with fresh_devices
+    assert len(canary_calls) == 1
+    assert canary_calls[0]["fresh_devices"] == fresh_devs
+
+    # Assert both nightly preflight and full nightly real-Studio 16-model matrix commands were invoked
+    nightly_cmds = [a for a in invocations if len(a) >= 2 and os.path.basename(a[1]) == "e2e_bsgui_real_studio.py"]
+    assert any("--mode" in a and "nightly" in a and "--preflight-only" in a for a in nightly_cmds), f"missing preflight in {nightly_cmds!r}"
+    assert any("--mode" in a and "nightly" in a and "--preflight-only" not in a for a in nightly_cmds), f"missing nightly run in {nightly_cmds!r}"
