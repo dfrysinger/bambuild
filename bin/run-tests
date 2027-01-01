@@ -173,17 +173,120 @@ def _build_plan(py):
     return plan
 
 
+def _resolve_studio_cli():
+    """Resolve the local Bambu Studio CLI binary via bambu_core.platform_paths."""
+    env_cli = str(os.environ.get("BSGUI_CLI") or "").strip()
+    if env_cli:
+        return os.path.abspath(os.path.expanduser(env_cli))
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from bambu_core import platform_paths
+    app_path = str(os.environ.get("BSGUI_APP") or "").strip() or platform_paths.default_slicer_app_path("bambu")
+    if app_path.lower().endswith(".app"):
+        return os.path.join(app_path, "Contents", "MacOS", "BambuStudio")
+    return app_path
+
+
+def _resolve_playwright_candidate(path):
+    """Return entrypoint file path if `path` is a file or package directory containing index.js."""
+    if not path:
+        return None
+    cand = os.path.abspath(os.path.expanduser(str(path).strip()))
+    if os.path.isfile(cand):
+        return cand
+    idx = os.path.join(cand, "index.js")
+    if os.path.isdir(cand) and os.path.isfile(idx):
+        return idx
+    return None
+
+
+def _discover_playwright_module(node_bin):
+    """Discover a usable local Playwright module path in deterministic priority order, or None."""
+    # 1. Explicit PLAYWRIGHT_MODULE env var (file or package dir with index.js)
+    env_pw = str(os.environ.get("PLAYWRIGHT_MODULE") or "").strip()
+    if env_pw:
+        hit = _resolve_playwright_candidate(env_pw)
+        if hit:
+            return hit
+
+    # 2. Repo-local node_modules/playwright
+    hit = _resolve_playwright_candidate(os.path.join(REPO, "node_modules", "playwright"))
+    if hit:
+        return hit
+
+    # 3. User BamBuild playwright install (~/.bambuild/playwright/node_modules/playwright)
+    home = os.path.expanduser("~")
+    hit = _resolve_playwright_candidate(
+        os.path.join(home, ".bambuild", "playwright", "node_modules", "playwright")
+    )
+    if hit:
+        return hit
+
+    # 4. Global npm root (`npm root -g`/playwright)
+    npm_bin = shutil.which("npm")
+    if npm_bin:
+        try:
+            r_npm = subprocess.run([npm_bin, "root", "-g"], capture_output=True, text=True, timeout=5)
+            if r_npm.returncode == 0:
+                groot = (r_npm.stdout or "").strip()
+                if groot:
+                    hit = _resolve_playwright_candidate(os.path.join(groot, "playwright"))
+                    if hit:
+                        return hit
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # 5. Cached ~/.npm/_npx/*/node_modules/playwright (newest mtime first, verifying index.js exists)
+    npx_cands = []
+    for pkg_dir in glob.glob(os.path.join(home, ".npm", "_npx", "*", "node_modules", "playwright")):
+        idx = os.path.join(pkg_dir, "index.js")
+        if os.path.isfile(idx):
+            try:
+                mtime = os.path.getmtime(pkg_dir)
+            except OSError:
+                mtime = 0.0
+            npx_cands.append((mtime, idx))
+    if npx_cands:
+        npx_cands.sort(key=lambda pair: pair[0], reverse=True)
+        return npx_cands[0][1]
+
+    # 6. Node module resolution (`require.resolve('playwright')`)
+    if node_bin:
+        try:
+            r_pw = subprocess.run(
+                [node_bin, "-e", "console.log(require.resolve('playwright'))"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r_pw.returncode == 0:
+                lines = [ln.strip() for ln in (r_pw.stdout or "").splitlines() if ln.strip()]
+                if lines:
+                    hit = _resolve_playwright_candidate(lines[-1])
+                    if hit:
+                        return hit
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return None
+
+
 def _build_tier_plan(py, merge=False):
-    """Return `(steps_with_env, skipped)` where each step is `(label, argv, extra_env_or_None)`."""
+    """Return `(steps_with_env, skipped, optional_skipped)` where each step is `(label, argv, extra_env_or_None)`."""
     plan = [(rel, cmd, None) for rel, cmd in _build_plan(py)]
     skipped = []
-    if os.environ.get("BAM_SKIP_RUST_TESTS") == "1":
-        skipped.append("desktop/src-tauri (BAM_SKIP_RUST_TESTS=1)")
+    optional_skipped = []
+    cargo_manifest = os.path.join(REPO, "desktop", "src-tauri", "Cargo.toml")
+    if os.path.isfile(cargo_manifest):
+        if os.environ.get("BAM_SKIP_RUST_TESTS") == "1":
+            skipped.append("desktop/src-tauri (BAM_SKIP_RUST_TESTS=1)")
+        elif not shutil.which("cargo"):
+            skipped.append("desktop/src-tauri (cargo not installed)")
 
     if merge:
         # Tier 2 Merge-to-Production Gate additions:
         cli_test = os.path.join(TESTS_DIR, "test_filament_profiles.py")
-        studio_cli = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
+        studio_cli = _resolve_studio_cli()
         if os.path.isfile(cli_test) and (os.path.isfile(studio_cli) or os.environ.get("BAM_REQUIRE_LIVE_CLI") == "1"):
             plan.append((
                 "tests/test_filament_profiles.py (live CLI slice matrix)",
@@ -194,18 +297,23 @@ def _build_tier_plan(py, merge=False):
             skipped.append("live_cli_slice_matrix (slicer binary not installed)")
 
         node_bin = shutil.which("node")
-        pw_mod = os.environ.get("PLAYWRIGHT_MODULE")
-        has_pw = bool(pw_mod and os.path.isfile(pw_mod))
-        if not has_pw and node_bin:
-            r_pw = subprocess.run([node_bin, "-e", "require.resolve('playwright')"], capture_output=True)
-            has_pw = (r_pw.returncode == 0)
+        pw_path = _discover_playwright_module(node_bin) if node_bin else None
+        require_pw = os.environ.get("BAM_REQUIRE_PLAYWRIGHT") == "1"
         for mjs in ("e2e_cloud_multi_model.mjs", "e2e_user_journeys.mjs"):
             mjs_p = os.path.join(TESTS_DIR, mjs)
             if os.path.isfile(mjs_p):
-                if has_pw and node_bin:
-                    plan.append((f"tests/{mjs} (Playwright)", [node_bin, mjs_p], {"PYTHON_BIN": py}))
+                if pw_path and node_bin:
+                    plan.append((
+                        f"tests/{mjs} (Playwright)",
+                        [node_bin, mjs_p],
+                        {"PYTHON_BIN": py, "PLAYWRIGHT_MODULE": pw_path},
+                    ))
+                elif require_pw:
+                    skipped.append(f"tests/{mjs} (playwright not installed; BAM_REQUIRE_PLAYWRIGHT=1)")
                 else:
-                    skipped.append(f"tests/{mjs} (playwright not installed)")
+                    optional_skipped.append(
+                        f"tests/{mjs} (playwright not installed locally; covered by GitHub Actions playwright-e2e)"
+                    )
 
         real_studio = os.path.join(TESTS_DIR, "e2e_bsgui_real_studio.py")
         if os.path.isfile(real_studio):
@@ -219,7 +327,7 @@ def _build_tier_plan(py, merge=False):
                     [py, real_studio, "--mode", "merge"],
                     None,
                 ))
-    return plan, skipped
+    return plan, skipped, optional_skipped
 
 
 def _git_clean_head(repo_dir=REPO):
@@ -311,7 +419,7 @@ def main():
     py = _pick_python()
     env = dict(os.environ)
     env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    plan, skipped = _build_tier_plan(py, merge=merge)
+    plan, skipped, optional_skipped = _build_tier_plan(py, merge=merge)
 
     if plan_only:
         import json
@@ -319,6 +427,7 @@ def main():
             "tier": "merge" if merge else "commit",
             "steps": [rel for rel, _, _ in plan],
             "skipped": skipped,
+            "optional_skipped": optional_skipped,
             "stamp_eligible": bool(merge and not skipped),
         }, indent=2))
         return 0
@@ -359,6 +468,11 @@ def main():
         print(f"PASS {rel} ({dt:.2f}s)", flush=True)
 
     total_s = time.monotonic() - t_all
+    if optional_skipped:
+        print(
+            f"NOTE: optional suites skipped locally (covered by GitHub Actions playwright-e2e): {optional_skipped}",
+            flush=True,
+        )
     if merge:
         stamp = _write_merge_stamp(REPO, skipped=skipped, expected_sha=start_sha) if start_clean else None
         if stamp:

@@ -16,22 +16,62 @@ PRE_COMMIT="$HOOK_DIR/pre-commit"
 PRE_PUSH="$HOOK_DIR/pre-push"
 mkdir -p "$HOOK_DIR"
 
+backup_if_foreign() {
+  local target="$1"
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    if grep -qE "BamBuild managed git hook|bambuild-merge-gate\.json|tests/test_arch_guards\.py" "$target" 2>/dev/null; then
+      return 0
+    fi
+    local ts
+    ts="$(date +%Y%m%d%H%M%S)"
+    local bak="${target}.bak.${ts}"
+    mv "$target" "$bak"
+    echo "Backed up existing hook $target to $bak"
+  fi
+}
+
+backup_if_foreign "$PRE_COMMIT"
 cat > "$PRE_COMMIT" <<'EOF'
 #!/usr/bin/env bash
+# BamBuild managed git hook
 set -euo pipefail
 REPO="$(git rev-parse --show-toplevel)"
-PY="$HOME/venvs/bsgui/bin/python"
-if [ ! -x "$PY" ]; then
-  PY="$(command -v python3)"
-fi
+find_python() {
+  local cand
+  for cand in \
+    "${BAM_TEST_PYTHON:-}" \
+    "$HOME/venvs/bsgui/bin/python" \
+    "$REPO/.venv/bin/python" \
+    "$REPO/.venv/Scripts/python.exe" \
+    "$HOME/venvs/bsgui/Scripts/python.exe"
+  do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1; then
+    command -v python
+    return 0
+  fi
+  echo "[pre-commit] FAIL: no python interpreter found" >&2
+  return 1
+}
+PY="$(find_python)"
 echo "[pre-commit] Running architecture fitness guards & public hygiene checks..."
 PYTHONPATH="$REPO" "$PY" "$REPO/tests/test_arch_guards.py" >/dev/null
 PYTHONPATH="$REPO" "$PY" "$REPO/tests/check_public_hygiene.py" >/dev/null
 echo "[pre-commit] PASS"
 EOF
 
+backup_if_foreign "$PRE_PUSH"
 cat > "$PRE_PUSH" <<'EOF'
 #!/usr/bin/env bash
+# BamBuild managed git hook
 set -euo pipefail
 
 if [ "${BAM_SKIP_MERGE_GATE:-0}" = "1" ]; then
@@ -42,10 +82,32 @@ fi
 REPO="$(git rev-parse --show-toplevel)"
 GIT_DIR="$(git rev-parse --git-dir)"
 STAMP_FILE="$GIT_DIR/bambuild-merge-gate.json"
-PY="$HOME/venvs/bsgui/bin/python"
-if [ ! -x "$PY" ]; then
-  PY="$(command -v python3)"
-fi
+find_python() {
+  local cand
+  for cand in \
+    "${BAM_TEST_PYTHON:-}" \
+    "$HOME/venvs/bsgui/bin/python" \
+    "$REPO/.venv/bin/python" \
+    "$REPO/.venv/Scripts/python.exe" \
+    "$HOME/venvs/bsgui/Scripts/python.exe"
+  do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1; then
+    command -v python
+    return 0
+  fi
+  echo "[pre-push] FAIL: no python interpreter found" >&2
+  return 1
+}
+PY="$(find_python)"
 
 stamp_matches() {
   local want_sha="$1"

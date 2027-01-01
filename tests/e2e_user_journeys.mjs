@@ -79,15 +79,29 @@ const VERIFIER_SCRIPT = discoverWalkthroughVerifier();
 
 async function loadPlaywright() {
   if (process.env.PLAYWRIGHT_MODULE) {
-    const mod = process.env.PLAYWRIGHT_MODULE;
-    return import(mod.startsWith('/') ? pathToFileURL(mod).href : mod);
+    const raw = process.env.PLAYWRIGHT_MODULE;
+    const target = fs.existsSync(raw) && fs.statSync(raw).isDirectory()
+      ? path.join(raw, 'index.js')
+      : raw;
+    if (path.isAbsolute(target) || target.startsWith('.')) {
+      try {
+        const req = createRequire(import.meta.url);
+        const loaded = req(target);
+        if (loaded && loaded.chromium) return loaded;
+      } catch (_) {}
+      const loaded = await import(pathToFileURL(path.resolve(target)).href);
+      return loaded?.chromium ? loaded : (loaded?.default || loaded);
+    }
+    const loaded = await import(target);
+    return loaded?.chromium ? loaded : (loaded?.default || loaded);
   }
   const cachedPkg = path.join(HOME, '.cache', 'copilot-skills', 'authenticated-browse', 'package.json');
   if (fs.existsSync(cachedPkg)) {
     const req = createRequire(cachedPkg);
     return req('playwright');
   }
-  return import('playwright');
+  const loaded = await import('playwright');
+  return loaded?.chromium ? loaded : (loaded?.default || loaded);
 }
 
 const { chromium } = await loadPlaywright();

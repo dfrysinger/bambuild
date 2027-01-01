@@ -11,15 +11,18 @@ Usage:
 """
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import plistlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +38,7 @@ from sim.virtual_printer import (  # noqa: E402
     start_control_http,
 )
 
-STUDIO_APP = Path(os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app")
+STUDIO_APP = Path("/Applications/BambuStudio.app")
 PRINTER_CER = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer"
 PRINTER_CER_BACKUP = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
 DEFAULT_CERT_DIR = Path(os.path.expanduser("~/.bambuild/sim-certs"))
@@ -46,10 +49,84 @@ CLONE_META_FILE = DEFAULT_CLONE_DIR / "clone-meta.json"
 CLONE_LOCK_FILE = DEFAULT_CLONE_DIR / ".lock"
 CLONE_BUNDLE_ID = "com.bambulab.bambu-studio.simtest"
 REAL_STUDIO_PROFILE = Path(os.path.expanduser("~/Library/Application Support/BambuStudio"))
+DEFAULT_FTPS_PORT = 10990
 
 
-def install_cert(ca_crt: Path, cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):
+def _default_studio_app(clone_app: Path = None) -> Path:
+    """Resolve the stock Bambu Studio bundle lazily without trapping BSGUI_APP pointing at the clone."""
+    env_app = str(os.environ.get("BSGUI_APP") or "").strip()
+    if not env_app:
+        return STUDIO_APP
+    cand = Path(env_app)
+    clone_ref = Path(clone_app) if clone_app is not None else DEFAULT_CLONE_APP
+    try:
+        if cand.resolve() == clone_ref.resolve() or cand.name == DEFAULT_CLONE_APP.name:
+            return STUDIO_APP
+    except OSError:
+        if cand.name == DEFAULT_CLONE_APP.name:
+            return STUDIO_APP
+    return cand
+
+
+@contextlib.contextmanager
+def acquire_clone_lock(lock_path=None):
+    """Acquire an exclusive non-blocking flock across clone prepare, launch, and teardown."""
+    lp = Path(lock_path or CLONE_LOCK_FILE)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        yield lp
+        return
+    import fcntl
+    fh = open(lp, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"Another isolated BambuStudioSim run already holds {lp}; refusing concurrent clone launch"
+            )
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={os.getpid()} at={time.time()}\n")
+        fh.flush()
+        yield lp
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+
+
+def _terminate_process(proc, timeout=8):
+    """Terminate a child process and force-kill if it refuses to exit (e.g. Studio 'Save?' dialog)."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def install_cert(ca_crt: Path, cer_path: Path = None, backup_path: Path = None):
     """Idempotently append our local sim CA to printer.cer, preserving a clean stock backup."""
+    if cer_path is None:
+        cer_path = _default_studio_app() / "Contents" / "Resources" / "cert" / "printer.cer"
+    if backup_path is None:
+        backup_path = _default_studio_app() / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
+    cer_path = Path(cer_path)
+    backup_path = Path(backup_path)
     if not cer_path.is_file():
         raise FileNotFoundError(f"Bambu Studio printer.cer not found at {cer_path}")
     ca_pem = ca_crt.read_text(encoding="utf-8").strip()
@@ -63,8 +140,14 @@ def install_cert(ca_crt: Path, cer_path: Path = PRINTER_CER, backup_path: Path =
     return {"changed": True, "cer": str(cer_path), "backup": str(backup_path)}
 
 
-def restore_cert(cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):
+def restore_cert(cer_path: Path = None, backup_path: Path = None):
     """Restore stock Bambu Studio printer.cer from backup."""
+    if cer_path is None:
+        cer_path = _default_studio_app() / "Contents" / "Resources" / "cert" / "printer.cer"
+    if backup_path is None:
+        backup_path = _default_studio_app() / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
+    cer_path = Path(cer_path)
+    backup_path = Path(backup_path)
     if not backup_path.is_file():
         return {"restored": False, "reason": f"no backup at {backup_path}"}
     shutil.copy2(backup_path, cer_path)
@@ -105,7 +188,7 @@ def _read_bundle_version(app_path: Path):
 
 def prepare_studio_clone(
     ca_crt: Path,
-    stock_app: Path = STUDIO_APP,
+    stock_app: Path = None,
     clone_app: Path = DEFAULT_CLONE_APP,
     meta_path: Path = CLONE_META_FILE,
     sign_clone: bool = True,
@@ -115,8 +198,8 @@ def prepare_studio_clone(
     NEVER modifies `stock_app`. Preserves stock entitlements (`disable-library-validation`,
     `allow-unsigned-executable-memory`) so `libbambu_networking.dylib` loads cleanly in the ad-hoc clone.
     """
-    stock_app = Path(stock_app)
     clone_app = Path(clone_app)
+    stock_app = Path(stock_app) if stock_app is not None else _default_studio_app(clone_app=clone_app)
     meta_path = Path(meta_path)
     if not stock_app.is_dir():
         raise FileNotFoundError(f"Stock Bambu Studio bundle not found at {stock_app}")
@@ -305,14 +388,17 @@ def prepare_isolated_farm_datadir(
             real_conf = {}
 
     park_serial = printers[park_index]["serial"] if printers else ""
-    sanitized_app = dict(real_conf.get("app") or {})
-    sanitized_app.update({
+    real_app = real_conf.get("app") if isinstance(real_conf.get("app"), dict) else {}
+    # Strictly allowlist minimal non-personal UI/onboarding suppression keys; never copy
+    # personal/account keys (preset_folder, slicer_uuid, last_export_path, sync_user_preset,
+    # user_bed_type, etc.) from the user's live BambuStudio.conf.
+    sanitized_app = {
         "single_instance": False,
         "show_home_page": False,
         "dark_color_mode": True,
         "region": "North America",
-        "privacy_version": sanitized_app.get("privacy_version") or "00.00.00.00",
-        "version": sanitized_app.get("version") or "02.09.02.65",
+        "privacy_version": real_app.get("privacy_version") or "00.00.00.00",
+        "version": real_app.get("version") or "02.09.02.65",
         "iot_environment": "3",
         "user_mode": "develop",
         "developer_mode": True,
@@ -321,7 +407,7 @@ def prepare_isolated_farm_datadir(
         "enable_ssl_for_mqtt": True,
         "enable_ssl_for_ftp": True,
         "user_last_selected_machine": park_serial,
-    })
+    }
 
     models_list = []
     seen_models = set()
@@ -348,8 +434,6 @@ def prepare_isolated_farm_datadir(
         "ip_address": ip_addresses,
         "header": real_conf.get("header") or "BambuStudio 02.09.02.65",
     }
-    if isinstance(real_conf.get("presets"), dict):
-        conf["presets"] = real_conf["presets"]
     (datadir / "BambuStudio.conf").write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
     return datadir
 
@@ -405,36 +489,47 @@ async def start_virtual_studio_farm(
     loop = asyncio.get_running_loop()
     instances = []
     ca_crt = None
-    for s in specs:
-        ca_crt, pr_crt, pr_key = ensure_sim_certs(cert_dir, s["serial"], san_ips=(s["ip"],))
-        state = VirtualPrinterState(
-            model=s["model"], ams_preset=s["ams"], serial=s["serial"],
-            name=s["name"], access_code=s["access_code"],
-        )
-        vp = VirtualBambuPrinter(
-            state, pr_crt, pr_key,
-            bind_ip=s["ip"],
-            mqtt_port=mqtt_port,
-            bind_plain_port=bind_plain_port,
-            bind_tls_port=bind_tls_port,
-            ftps_port=None,
-            camera_tls_port=None,
-            camera_rtsps_port=None,
-            enable_ssdp=False,
-        )
-        await vp.start()
-        ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=s["ctl_port"])
-        instances.append({
-            **s,
-            "state": state,
-            "vp": vp,
-            "ctl": ctl,
-            "ctl_url": f"http://127.0.0.1:{ctl.server_address[1]}",
-            "ports": dict(vp.actual_ports),
-        })
+    try:
+        for s in specs:
+            ca_crt, pr_crt, pr_key = ensure_sim_certs(cert_dir, s["serial"], san_ips=(s["ip"],))
+            state = VirtualPrinterState(
+                model=s["model"], ams_preset=s["ams"], serial=s["serial"],
+                name=s["name"], access_code=s["access_code"],
+            )
+            vp = VirtualBambuPrinter(
+                state, pr_crt, pr_key,
+                bind_ip=s["ip"],
+                mqtt_port=mqtt_port,
+                bind_plain_port=bind_plain_port,
+                bind_tls_port=bind_tls_port,
+                ftps_port=None,
+                camera_tls_port=None,
+                camera_rtsps_port=None,
+                enable_ssdp=False,
+            )
+            await vp.start()
+            try:
+                ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=s["ctl_port"])
+            except Exception:
+                try:
+                    await vp.stop()
+                except Exception:
+                    pass
+                raise
+            instances.append({
+                **s,
+                "state": state,
+                "vp": vp,
+                "ctl": ctl,
+                "ctl_url": f"http://127.0.0.1:{ctl.server_address[1]}",
+                "ports": dict(vp.actual_ports),
+            })
 
-    prepare_isolated_farm_datadir(datadir, specs, real_profile=real_profile, park_index=0)
-    return ca_crt, instances
+        prepare_isolated_farm_datadir(datadir, specs, real_profile=real_profile, park_index=0)
+        return ca_crt, instances
+    except Exception:
+        await stop_virtual_studio_farm(instances)
+        raise
 
 
 async def stop_virtual_studio_farm(instances):
@@ -453,13 +548,29 @@ async def stop_virtual_studio_farm(instances):
             pass
 
 
-def main():
+def _build_single_printer_cmd(a, serial: str):
+    """Build single-printer virtual_printer.py argv (always SSDP-off and unprivileged FTPS port)."""
+    cmd = [
+        sys.executable, str(REPO / "sim" / "virtual_printer.py"),
+        "--model", a.model, "--serial", serial, "--access-code", a.access_code,
+        "--bind-ip", a.bind_ip, "--cert-dir", str(a.cert_dir),
+        "--ftps-port", str(a.ftps_port),
+        "--no-ssdp",
+    ]
+    if a.ams:
+        cmd += ["--ams", a.ams]
+    return cmd
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="H3C", choices=sorted(MODEL_SPECS))
     ap.add_argument("--ams", default=None)
     ap.add_argument("--farm", default=None, help="Comma-separated models (e.g. P1S,P3C,H2D) or 'all' for multi-printer farm")
     ap.add_argument("--access-code", default="12345678")
     ap.add_argument("--bind-ip", default="127.0.0.1")
+    ap.add_argument("--ftps-port", type=int, default=DEFAULT_FTPS_PORT,
+                    help="Unprivileged FTPS port for single-printer mode (default 10990; never privileged 990)")
     ap.add_argument("--cert-dir", default=str(DEFAULT_CERT_DIR))
     ap.add_argument("--datadir", default=str(DEFAULT_DATADIR))
     ap.add_argument("--clone-app", default=str(DEFAULT_CLONE_APP))
@@ -468,7 +579,7 @@ def main():
     ap.add_argument("--install-cert", action="store_true", help="Legacy: append sim CA to stock printer.cer (with backup)")
     ap.add_argument("--restore-cert", action="store_true", help="Restore stock Bambu Studio printer.cer from backup")
     ap.add_argument("--launch-studio", action="store_true", help="Also launch cloned/isolated Bambu Studio with --datadir")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     if a.restore_cert:
         print(json.dumps(restore_cert(), indent=2))
@@ -483,7 +594,8 @@ def main():
     ca_crt, _, _ = ensure_sim_certs(a.cert_dir, serial, san_ips=(a.bind_ip,))
 
     if a.prepare_clone:
-        print(json.dumps(prepare_studio_clone(ca_crt, clone_app=Path(a.clone_app)), indent=2))
+        with acquire_clone_lock():
+            print(json.dumps(prepare_studio_clone(ca_crt, clone_app=Path(a.clone_app)), indent=2))
         return
     if a.install_cert:
         print(json.dumps(install_cert(ca_crt), indent=2))
@@ -497,28 +609,37 @@ def main():
             sys.exit(2)
 
         async def _run_farm():
-            ca, instances = await start_virtual_studio_farm(specs, Path(a.cert_dir), Path(a.datadir))
-            clone_info = prepare_studio_clone(ca, clone_app=Path(a.clone_app)) if a.launch_studio else None
-            studio_proc = None
-            try:
-                manifest = {
-                    "ok": True,
-                    "datadir": str(a.datadir),
-                    "clone": clone_info,
-                    "printers": [
-                        {k: v for k, v in inst.items() if k not in ("state", "vp", "ctl", "access_code")}
-                        for inst in instances
-                    ],
-                }
-                print(json.dumps(manifest, indent=2), flush=True)
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            if hasattr(signal, "SIGTERM"):
+                try:
+                    loop.add_signal_handler(signal.SIGTERM, stop_event.set)
+                except (NotImplementedError, RuntimeError):
+                    pass
+            with contextlib.ExitStack() as stack:
                 if a.launch_studio:
-                    studio_bin = Path(a.clone_app) / "Contents" / "MacOS" / "BambuStudio"
-                    studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(a.datadir)])
-                await asyncio.Event().wait()
-            finally:
-                if studio_proc is not None and studio_proc.poll() is None:
-                    studio_proc.terminate()
-                await stop_virtual_studio_farm(instances)
+                    stack.enter_context(acquire_clone_lock())
+                ca, instances = await start_virtual_studio_farm(specs, Path(a.cert_dir), Path(a.datadir))
+                studio_proc = None
+                try:
+                    clone_info = prepare_studio_clone(ca, clone_app=Path(a.clone_app)) if a.launch_studio else None
+                    manifest = {
+                        "ok": True,
+                        "datadir": str(a.datadir),
+                        "clone": clone_info,
+                        "printers": [
+                            {k: v for k, v in inst.items() if k not in ("state", "vp", "ctl", "access_code")}
+                            for inst in instances
+                        ],
+                    }
+                    print(json.dumps(manifest, indent=2), flush=True)
+                    if a.launch_studio:
+                        studio_bin = Path(a.clone_app) / "Contents" / "MacOS" / "BambuStudio"
+                        studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(a.datadir)])
+                    await stop_event.wait()
+                finally:
+                    _terminate_process(studio_proc, timeout=8)
+                    await stop_virtual_studio_farm(instances)
 
         try:
             asyncio.run(_run_farm())
@@ -527,24 +648,34 @@ def main():
         return
 
     datadir = prepare_isolated_datadir(Path(a.datadir), serial, a.access_code, a.bind_ip, a.model)
-    cmd = [sys.executable, str(REPO / "sim" / "virtual_printer.py"),
-           "--model", a.model, "--serial", serial, "--access-code", a.access_code,
-           "--bind-ip", a.bind_ip, "--cert-dir", a.cert_dir]
-    if a.ams:
-        cmd += ["--ams", a.ams]
-    sim_proc = subprocess.Popen(cmd)
-    studio_proc = None
+    cmd = _build_single_printer_cmd(a, serial)
+
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise KeyboardInterrupt()
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
-        if a.launch_studio:
-            studio_bin = STUDIO_APP / "Contents" / "MacOS" / "BambuStudio"
-            studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(datadir)])
-        sim_proc.wait()
-    except KeyboardInterrupt:
-        pass
+        with contextlib.ExitStack() as stack:
+            if a.launch_studio:
+                stack.enter_context(acquire_clone_lock())
+                prepare_studio_clone(ca_crt, clone_app=Path(a.clone_app))
+            sim_proc = subprocess.Popen(cmd)
+            studio_proc = None
+            try:
+                if a.launch_studio:
+                    studio_bin = Path(a.clone_app) / "Contents" / "MacOS" / "BambuStudio"
+                    studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(datadir)])
+                sim_proc.wait()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                _terminate_process(studio_proc, timeout=8)
+                _terminate_process(sim_proc, timeout=8)
     finally:
-        if studio_proc is not None:
-            studio_proc.terminate()
-        sim_proc.terminate()
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

@@ -320,6 +320,7 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
         canary_calls.append({"bsgui_url": bsgui_url, "fresh_devices": fresh_devices})
         return [
             {"printer": "Desk H2D", "model": "H2D", "transport": "bambu_studio", "ok": True, "code": 200, "detail": "dry_run ok"},
+            {"printer": "Desk H2D", "model": "H2D", "transport": "bambu_connect", "ok": True, "code": 200, "detail": "dry_run ok"},
         ]
 
     monkeypatch.setattr(ds, "DATA_DIR", str(tmp_path))
@@ -342,8 +343,10 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
     assert latest["gui_ran"] is True
     check_names = [c["name"] for c in latest["checks"]]
     assert "agentctl_selftest" in check_names
-    assert "canary:Desk H2D" in check_names
+    assert "canary:Desk H2D:bambu_studio" in check_names
+    assert "canary:Desk H2D:bambu_connect" in check_names
     assert "real_studio_nightly_matrix" in check_names
+    assert latest["skipped_checks"] == []
 
     # Assert multi-printer dry_run canary was actually invoked with fresh_devices
     assert len(canary_calls) == 1
@@ -353,3 +356,231 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
     nightly_cmds = [a for a in invocations if len(a) >= 2 and os.path.basename(a[1]) == "e2e_bsgui_real_studio.py"]
     assert any("--mode" in a and "nightly" in a and "--preflight-only" in a for a in nightly_cmds), f"missing preflight in {nightly_cmds!r}"
     assert any("--mode" in a and "nightly" in a and "--preflight-only" not in a for a in nightly_cmds), f"missing nightly run in {nightly_cmds!r}"
+
+
+def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path, monkeypatch):
+    """P0-3: Playwright auto-discovery finds npx/user installs, optional-skips cleanly unless BAM_REQUIRE_PLAYWRIGHT=1, and flags missing cargo."""
+    import json
+    import shutil
+    import subprocess
+    import sys
+    import time
+
+    repo = os.path.dirname(HERE)
+    run_tests = os.path.join(repo, "bin", "run-tests")
+    loader = importlib.machinery.SourceFileLoader("bam_run_tests_p03", run_tests)
+    rt = loader.load_module()
+
+    # 1. Cached ~/.npm/_npx/*/node_modules/playwright discovery picks newest mtime with index.js
+    fake_home = tmp_path / "home_npx"
+    old_pw = fake_home / ".npm" / "_npx" / "aaaa" / "node_modules" / "playwright"
+    new_pw = fake_home / ".npm" / "_npx" / "bbbb" / "node_modules" / "playwright"
+    broken_pw = fake_home / ".npm" / "_npx" / "cccc" / "node_modules" / "playwright"
+    old_pw.mkdir(parents=True)
+    new_pw.mkdir(parents=True)
+    broken_pw.mkdir(parents=True)
+    (old_pw / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
+    (new_pw / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
+    now = time.time()
+    os.utime(old_pw, (now - 100, now - 100))
+    os.utime(new_pw, (now - 10, now - 10))
+    os.utime(broken_pw, (now, now))  # newer, but lacks index.js
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("PLAYWRIGHT_MODULE", raising=False)
+    monkeypatch.delenv("BAM_REQUIRE_PLAYWRIGHT", raising=False)
+    monkeypatch.delenv("BAM_SKIP_RUST_TESTS", raising=False)
+    monkeypatch.delenv("BAM_SKIP_REAL_STUDIO", raising=False)
+    orig_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "npm" else orig_which(name))
+
+    found = rt._discover_playwright_module(orig_which("node"))
+    assert found == str(new_pw / "index.js")
+
+    # Also verify PLAYWRIGHT_MODULE accepts a package directory
+    monkeypatch.setenv("PLAYWRIGHT_MODULE", str(old_pw))
+    assert rt._discover_playwright_module(orig_which("node")) == str(old_pw / "index.js")
+    monkeypatch.delenv("PLAYWRIGHT_MODULE", raising=False)
+
+    # Discovered Playwright passes PLAYWRIGHT_MODULE + PYTHON_BIN to both .mjs scripts
+    plan_found, skipped_found, opt_found = rt._build_tier_plan(sys.executable, merge=True)
+    pw_steps = {lbl: env for lbl, _, env in plan_found if "(Playwright)" in lbl}
+    assert "tests/e2e_cloud_multi_model.mjs (Playwright)" in pw_steps
+    assert "tests/e2e_user_journeys.mjs (Playwright)" in pw_steps
+    assert pw_steps["tests/e2e_cloud_multi_model.mjs (Playwright)"]["PLAYWRIGHT_MODULE"] == str(new_pw / "index.js")
+    assert pw_steps["tests/e2e_user_journeys.mjs (Playwright)"]["PLAYWRIGHT_MODULE"] == str(new_pw / "index.js")
+    assert opt_found == []
+
+    # 2. When Playwright is absent (empty HOME & node resolve fails), optional_skipped is used and stamp_eligible stays True
+    empty_home = tmp_path / "home_empty"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setattr(rt, "_discover_playwright_module", lambda _node: None)
+    plan_abs, skipped_abs, opt_abs = rt._build_tier_plan(sys.executable, merge=True)
+    assert not any("(Playwright)" in lbl for lbl, _, _ in plan_abs)
+    assert len(opt_abs) == 2
+    assert all("playwright-e2e" in s for s in opt_abs)
+    assert not any("playwright" in s.lower() for s in skipped_abs)
+
+    # 3. With BAM_REQUIRE_PLAYWRIGHT=1, absent Playwright moves to required `skipped` (blocks stamp_eligible)
+    monkeypatch.setenv("BAM_REQUIRE_PLAYWRIGHT", "1")
+    _, skipped_req, opt_req = rt._build_tier_plan(sys.executable, merge=True)
+    assert opt_req == []
+    assert sum("playwright" in s.lower() for s in skipped_req) == 2
+    monkeypatch.delenv("BAM_REQUIRE_PLAYWRIGHT", raising=False)
+
+    # 4. Missing cargo with BAM_SKIP_RUST_TESTS != "1" appends explicit skipped entry
+    monkeypatch.setattr(shutil, "which", lambda name: None if name in ("cargo", "npm") else orig_which(name))
+    _, skipped_nocargo, _ = rt._build_tier_plan(sys.executable, merge=True)
+    assert "desktop/src-tauri (cargo not installed)" in skipped_nocargo
+
+    # 5. CLI --merge --plan-only JSON reports optional_skipped without deadlocking stamp_eligible
+    env_clean = dict(os.environ, HOME=str(empty_home))
+    env_clean.pop("PLAYWRIGHT_MODULE", None)
+    env_clean.pop("BAM_REQUIRE_PLAYWRIGHT", None)
+    env_clean.pop("BAM_SKIP_REAL_STUDIO", None)
+    env_clean.pop("BAM_SKIP_RUST_TESTS", None)
+    r_plan = subprocess.run(
+        [sys.executable, run_tests, "--merge", "--plan-only"],
+        capture_output=True, text=True, env=env_clean, check=True,
+    )
+    pj = json.loads(r_plan.stdout)
+    assert "optional_skipped" in pj
+    if not any("(Playwright)" in s for s in pj["steps"]):
+        assert len(pj["optional_skipped"]) == 2
+        assert not any("playwright" in s.lower() for s in pj["skipped"])
+
+
+def test_install_hooks_backs_up_foreign_hooks_and_is_idempotent(tmp_path):
+    """P0-3: bin/install-hooks backs up existing non-BamBuild hooks once and stays idempotent on re-install."""
+    import subprocess
+    import sys
+
+    if sys.platform == "win32":
+        return
+    repo = os.path.dirname(HERE)
+    install_hooks = os.path.join(repo, "bin", "install-hooks")
+
+    gdir = tmp_path / "hook_repo"
+    gdir.mkdir()
+    subprocess.run(["git", "-C", str(gdir), "init", "-q"], check=True)
+    hooks_dir = gdir / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho foreign pre-commit\n", encoding="utf-8")
+    (hooks_dir / "pre-push").write_text("#!/bin/sh\necho foreign pre-push\n", encoding="utf-8")
+
+    subprocess.run(["bash", install_hooks, str(gdir)], check=True)
+    pc_baks = sorted(hooks_dir.glob("pre-commit.bak.*"))
+    pp_baks = sorted(hooks_dir.glob("pre-push.bak.*"))
+    assert len(pc_baks) == 1 and "foreign pre-commit" in pc_baks[0].read_text(encoding="utf-8")
+    assert len(pp_baks) == 1 and "foreign pre-push" in pp_baks[0].read_text(encoding="utf-8")
+
+    # Re-running install-hooks over our own BamBuild hooks MUST NOT create extra .bak files
+    subprocess.run(["bash", install_hooks, str(gdir)], check=True)
+    assert len(list(hooks_dir.glob("pre-commit.bak.*"))) == 1
+    assert len(list(hooks_dir.glob("pre-push.bak.*"))) == 1
+
+
+def test_daily_selftest_nightly_preflight_exit_2_busy_canary_and_pg_timeout(tmp_path, monkeypatch):
+    """P1-9 & P2: nightly preflight exit 2 records explicit skipped check, canary skips BUSY_STATES, timeout kills process group."""
+    import json
+    import sys
+    from cloud import status_store
+    from gui import cloud as gui_cloud
+
+    # 1. Canary skips BUSY_STATES (RUNNING, PREPARE, PAUSE) as well as OFFLINE
+    posted = []
+    monkeypatch.setattr(ds, "http_post_json", lambda url, payload, timeout=90: posted.append(payload) or (200, {"ok": True}))
+    printers = [
+        {"id": "p1", "name": "Busy Run", "model": "H2D", "serial": "S_RUN"},
+        {"id": "p2", "name": "Busy Prep", "model": "P3C", "serial": "S_PREP"},
+        {"id": "p3", "name": "Busy Pause", "model": "X1C", "serial": "S_PAUSE"},
+        {"id": "p4", "name": "Off A1", "model": "A1", "serial": "S_OFF"},
+        {"id": "p5", "name": "Idle P1S", "model": "P1S", "serial": "S_IDLE"},
+    ]
+    fresh = {
+        "S_RUN": {"connected": True, "print": {"gcode_state": "RUNNING"}},
+        "S_PREP": {"connected": True, "print": {"gcode_state": "PREPARE"}},
+        "S_PAUSE": {"connected": True, "print": {"gcode_state": "PAUSE"}},
+        "S_OFF": {"connected": True, "print": {"gcode_state": "OFFLINE"}},
+        "S_IDLE": {"connected": True, "print": {"gcode_state": "IDLE"}},
+    }
+    res_canary = ds.run_multi_printer_dry_run_canary(
+        bsgui_url="http://127.0.0.1:8011", printers=printers, fresh_devices=fresh, include_connect=False
+    )
+    assert [r["printer"] for r in res_canary] == ["Idle P1S"]
+
+    # 2. Nightly preflight exit 2 records explicit skipped check + skipped_checks summary
+    fresh_idle = {"S_IDLE": {"connected": True, "print": {"gcode_state": "IDLE"}}}
+
+    def fake_run_cmd(argv, timeout=180, env=None):
+        if len(argv) >= 3 and os.path.basename(argv[1]) == "agentctl" and argv[2] == "selftest":
+            return {"ok": True, "exit_code": 0, "seconds": 0.2, "stdout": json.dumps({"ok": True, "passed": 3, "failed": 0}), "stderr": ""}
+        if len(argv) >= 4 and os.path.basename(argv[1]) == "agentctl" and argv[2] == "camera":
+            with open(argv[3], "wb") as fh:
+                fh.write(b"\xff\xd8" + b"\x00" * 2048)
+            return {"ok": True, "exit_code": 0, "seconds": 0.1, "stdout": "ok", "stderr": ""}
+        if len(argv) >= 2 and os.path.basename(argv[1]) == "e2e_bsgui_real_studio.py" and "--preflight-only" in argv:
+            return {
+                "ok": False,
+                "exit_code": 2,
+                "seconds": 0.1,
+                "stdout": json.dumps({
+                    "ok": False,
+                    "error": "Loopback aliases missing",
+                    "setup_cmd": "sudo ifconfig lo0 alias 127.0.0.2 up",
+                    "exit_code": 2,
+                }),
+                "stderr": "",
+            }
+        return {"ok": True, "exit_code": 0, "seconds": 0.1, "stdout": "ok", "stderr": ""}
+
+    monkeypatch.setattr(ds, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ds, "GATEWAY", "")
+    monkeypatch.setattr(ds, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(ds, "http_json", lambda url, timeout=8: (200, {"ok": True, "pid": 1, "app_pid": 2}))
+    monkeypatch.setattr(ds, "studio_version", lambda *a, **kw: "02.09.02.65")
+    monkeypatch.setattr(ds, "mac_theme", lambda: "light")
+    monkeypatch.setattr(ds, "hid_idle_seconds", lambda: 120.0)
+    monkeypatch.setattr(ds, "run_multi_printer_dry_run_canary", lambda **kw: [])
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(gui_cloud, "read", lambda: {"state": "IDLE", "age_s": 1.0, "token_days_left": 45.0})
+    monkeypatch.setattr(status_store, "list_fresh_devices", lambda *a, **kw: fresh_idle)
+
+    rc = ds.run_all(skip_gui=False, no_notify=True)
+    assert rc == 0
+    latest = json.loads((tmp_path / "selftest-latest.json").read_text(encoding="utf-8"))
+    assert latest["ok"] is True
+    nightly_entries = [c for c in latest["checks"] if c["name"] == "real_studio_nightly_matrix"]
+    assert len(nightly_entries) == 1
+    assert nightly_entries[0]["ok"] is True
+    assert nightly_entries[0]["skipped"] is True
+    assert "sudo ifconfig lo0 alias" in nightly_entries[0]["detail"]
+    assert len(latest["skipped_checks"]) == 1
+    assert latest["skipped_checks"][0]["name"] == "real_studio_nightly_matrix"
+
+    # 3. Process-group timeout kills child AND grandchild on POSIX
+    monkeypatch.undo()
+    if os.name == "posix":
+        import time
+        pid_file = tmp_path / "grandchild.pid"
+        script = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(60)"
+        )
+        r_to = ds.run_cmd([sys.executable, "-c", script], timeout=1)
+        assert r_to["ok"] is False and r_to["exit_code"] == 124
+        if pid_file.is_file():
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give OS a brief moment to reap the killed grandchild
+            dead = False
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    dead = True
+                    break
+            assert dead, f"Grandchild process {gc_pid} survived process-group timeout kill!"

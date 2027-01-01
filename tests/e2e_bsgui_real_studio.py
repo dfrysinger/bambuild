@@ -40,6 +40,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from bambu_core import platform_paths
 from cloud import status_store
 from gui import bsapp, cloud as gui_cloud, device, server as gui_server
 from sim.virtual_printer import MODEL_SPECS
@@ -55,41 +56,26 @@ def _load_sim_studio():
 @contextlib.contextmanager
 def acquire_clone_lock(lock_path=None):
     """Acquire an exclusive non-blocking flock across clone launch, validation, delivery, and teardown."""
-    import fcntl
     sim_studio = _load_sim_studio()
-    lp = Path(lock_path or sim_studio.CLONE_LOCK_FILE)
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(lp, "a+", encoding="utf-8")
-    try:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError(
-                f"Another isolated BambuStudioSim run already holds {lp}; refusing concurrent clone launch"
-            )
-        fh.seek(0)
-        fh.truncate()
-        fh.write(f"pid={os.getpid()} at={time.time()}\n")
-        fh.flush()
+    with sim_studio.acquire_clone_lock(lock_path=lock_path) as lp:
         yield lp
-    finally:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        fh.close()
 
 
 def assert_isolated_telemetry_paths(bambuild_home: Path, cloud_status_path: Path):
     """Fail closed if isolated test paths resolve to any live user default location."""
     live_home = Path(os.path.expanduser("~/.bambuild")).resolve()
-    live_status = Path(status_store._fallback_status_file()).resolve()
+    live_statuses = {
+        Path(platform_paths.default_cloud_status_file()).resolve(),
+        Path(status_store.DEFAULT_STATUS_FILE).resolve(),
+    }
+    if not os.environ.get("BAMBU_CLOUD_STATUS"):
+        live_statuses.add(Path(status_store.STATUS_FILE).resolve())
     got_home = Path(bambuild_home).resolve()
     got_status = Path(cloud_status_path).resolve()
-    if got_home == live_home:
+    if got_home == live_home or live_home in got_home.parents:
         raise RuntimeError(f"Refusing to run: BAMBUILD_HOME resolves to live directory {live_home}")
-    if got_status == live_status:
-        raise RuntimeError(f"Refusing to seed: BAMBU_CLOUD_STATUS resolves to live status file {live_status}")
+    if got_status in live_statuses:
+        raise RuntimeError(f"Refusing to seed: BAMBU_CLOUD_STATUS resolves to live status file {got_status}")
     return True
 
 
@@ -232,53 +218,63 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
     if preflight_only:
         return {"ok": True, "preflight": True, "mode": mode, "models": models}
 
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"bam-real-studio-{mode}-"))
-    cert_dir = tmp_root / "certs"
-    datadir = tmp_root / "datadir"
-    bambuild_home = tmp_root / "bambuild-home"
-    cloud_status_path = bambuild_home / "cloud-status.json"
-    assert_isolated_telemetry_paths(bambuild_home, cloud_status_path)
+    with acquire_clone_lock():
+        tmp_root = Path(tempfile.mkdtemp(prefix=f"bam-real-studio-{mode}-"))
+        cert_dir = tmp_root / "certs"
+        datadir = tmp_root / "datadir"
+        bambuild_home = tmp_root / "bambuild-home"
+        cloud_status_path = bambuild_home / "cloud-status.json"
+        assert_isolated_telemetry_paths(bambuild_home, cloud_status_path)
 
-    # Start virtual farm in background asyncio thread
-    loop = asyncio.new_event_loop()
-    farm_ready = threading.Event()
-    farm_box = {}
+        # Start virtual farm in background asyncio thread
+        loop = asyncio.new_event_loop()
+        farm_ready = threading.Event()
+        farm_box = {}
 
-    def _farm_thread():
-        asyncio.set_event_loop(loop)
-        try:
-            ca_crt, instances = loop.run_until_complete(
-                sim_studio.start_virtual_studio_farm(specs, cert_dir, datadir)
+        def _farm_thread():
+            asyncio.set_event_loop(loop)
+            try:
+                ca_crt, instances = loop.run_until_complete(
+                    sim_studio.start_virtual_studio_farm(specs, cert_dir, datadir)
+                )
+                farm_box["ca"] = ca_crt
+                farm_box["instances"] = instances
+                farm_ready.set()
+                loop.run_forever()
+            except Exception as e:
+                farm_box["error"] = str(e)
+                farm_ready.set()
+            finally:
+                if farm_box.get("instances"):
+                    loop.run_until_complete(sim_studio.stop_virtual_studio_farm(farm_box["instances"]))
+                loop.close()
+
+        t_farm = threading.Thread(target=_farm_thread, daemon=True)
+        t_farm.start()
+        farm_ready.wait(timeout=20.0)
+        if farm_box.get("error") or not farm_box.get("instances"):
+            shutil.rmtree(tmp_root, ignore_errors=True)
+            return {"ok": False, "error": farm_box.get("error") or "Virtual farm failed to start", "exit_code": 2}
+
+        instances = farm_box["instances"]
+        ca_crt = farm_box["ca"]
+        studio_proc = None
+        saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "BSGUI_APP",
+                "BSGUI_DATADIR",
+                "BSGUI_PID",
+                "BSGUI_STUDIO_CONF",
+                "BAMBUILD_HOME",
+                "BAMBU_CLOUD_STATUS",
             )
-            farm_box["ca"] = ca_crt
-            farm_box["instances"] = instances
-            farm_ready.set()
-            loop.run_forever()
-        except Exception as e:
-            farm_box["error"] = str(e)
-            farm_ready.set()
-        finally:
-            if farm_box.get("instances"):
-                loop.run_until_complete(sim_studio.stop_virtual_studio_farm(farm_box["instances"]))
-            loop.close()
+        }
+        results = []
+        try:
+            sim_studio.verify_no_profile_symlinks(datadir)
+            _seed_isolated_files(bambuild_home, cloud_status_path, instances, poison_idx=2)
 
-    t_farm = threading.Thread(target=_farm_thread, daemon=True)
-    t_farm.start()
-    farm_ready.wait(timeout=20.0)
-    if farm_box.get("error") or not farm_box.get("instances"):
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        return {"ok": False, "error": farm_box.get("error") or "Virtual farm failed to start", "exit_code": 2}
-
-    instances = farm_box["instances"]
-    ca_crt = farm_box["ca"]
-    studio_proc = None
-    saved_env = {k: os.environ.get(k) for k in ("BSGUI_APP", "BSGUI_DATADIR", "BSGUI_PID", "BAMBUILD_HOME", "BAMBU_CLOUD_STATUS")}
-    results = []
-    try:
-        sim_studio.verify_no_profile_symlinks(datadir)
-        _seed_isolated_files(bambuild_home, cloud_status_path, instances, poison_idx=2)
-
-        with acquire_clone_lock():
             clone_info = sim_studio.prepare_studio_clone(ca_crt)
             clone_app = Path(clone_info["clone_app"])
             clone_exe = clone_app / "Contents" / "MacOS" / "BambuStudio"
@@ -301,6 +297,7 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             os.environ["BSGUI_APP"] = str(clone_app)
             os.environ["BSGUI_DATADIR"] = str(datadir)
             os.environ["BSGUI_PID"] = str(studio_proc.pid)
+            os.environ["BSGUI_STUDIO_CONF"] = str(datadir / "BambuStudio.conf")
             os.environ["BAMBUILD_HOME"] = str(bambuild_home)
             os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
 
@@ -395,21 +392,25 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
                         return {"ok": False, "error": f"Nightly rotation failed on {inst['name']}: {rn}", "results": results, "exit_code": cn}
 
             return {"ok": True, "mode": mode, "models": models, "results": results, "exit_code": 0}
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        if studio_proc is not None and studio_proc.poll() is None:
-            studio_proc.terminate()
-            try:
-                studio_proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                studio_proc.kill()
-        loop.call_soon_threadsafe(loop.stop)
-        t_farm.join(timeout=10.0)
-        shutil.rmtree(tmp_root, ignore_errors=True)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            if studio_proc is not None and studio_proc.poll() is None:
+                studio_proc.terminate()
+                try:
+                    studio_proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    studio_proc.kill()
+                    try:
+                        studio_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+            loop.call_soon_threadsafe(loop.stop)
+            t_farm.join(timeout=10.0)
+            shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def main():

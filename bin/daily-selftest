@@ -11,6 +11,7 @@ import json
 import os
 import plistlib
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,64 @@ def ha_call(service_path, payload, ha_url=HA_URL, creds_path=HA_CREDS):
 
 def run_cmd(argv, timeout=180, env=None):
     t0 = time.time()
+    if os.name == "posix":
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as e:
+            return {"ok": False, "exit_code": 127, "seconds": round(time.time() - t0, 1),
+                    "stdout": "", "stderr": str(e)}
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return {
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "seconds": round(time.time() - t0, 1),
+                "stdout": stdout or "",
+                "stderr": (stderr or "")[-2000:],
+            }
+        except subprocess.TimeoutExpired:
+            pgid = None
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pgid = None
+            except OSError:
+                pgid = None
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                if pgid is not None:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            return {"ok": False, "exit_code": 124, "seconds": round(time.time() - t0, 1),
+                    "stdout": "", "stderr": "timed out after %ds" % timeout}
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
         return {
@@ -245,10 +304,12 @@ def _create_canary_3mf(path, orca=False):
 
 
 def run_multi_printer_dry_run_canary(bsgui_url=BSGUI, printers=None, fresh_devices=None, include_connect=None):
-    """Run a safe dry_run=True print canary against every online bound printer via bsgui (never dry_run=False)."""
+    """Run a safe dry_run=True print canary against every online idle bound printer via bsgui (never dry_run=False)."""
+    from bambu_core.printer_specs import BUSY_STATES
     entries = list(printers) if printers is not None else _load_bound_printers()
     out = []
     eligible = []
+    skip_states = {"OFFLINE"} | set(BUSY_STATES)
     for p in entries:
         serial = str(p.get("serial") or "").strip()
         name = str(p.get("name") or p.get("id") or "").strip()
@@ -260,7 +321,7 @@ def run_multi_printer_dry_run_canary(bsgui_url=BSGUI, printers=None, fresh_devic
             if not serial or serial not in fresh_devices:
                 continue
             st = str(((fresh_devices[serial].get("print") or {}).get("gcode_state") or "")).upper()
-            if st == "OFFLINE":
+            if st in skip_states:
                 continue
         eligible.append((name, model))
 
@@ -352,7 +413,8 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         checks.append(rec)
         if not ok:
             failures.append(rec)
-        log("%-26s %s  %s" % (name, "PASS" if ok else "FAIL", detail))
+        status_label = "SKIP" if extra.get("skipped") else ("PASS" if ok else "FAIL")
+        log("%-26s %s  %s" % (name, status_label, detail))
 
     # --- Layer 1: zero-GUI offline tests, cloud multi-model E2E, host CLI slice matrix & service health ---
     base_env = dict(os.environ)
@@ -465,7 +527,11 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
             # Multi-printer safe dry_run=True canary across every online bound printer
             canary_res = run_multi_printer_dry_run_canary(bsgui_url=BSGUI, fresh_devices=fresh_devices)
             for item in canary_res:
-                record("canary:" + item["printer"], item["ok"], item["detail"])
+                record(
+                    f"canary:{item['printer']}:{item.get('transport', 'bambu_studio')}",
+                    item["ok"],
+                    item["detail"],
+                )
 
             # Nightly real Bambu Studio 16-model virtual-farm linear rotation chain (when full_matrix enabled)
             if full_matrix and sys.platform == "darwin":
@@ -476,8 +542,30 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                         r_ns = run_cmd([py, real_studio_script, "--mode", "nightly"], timeout=900, env=base_env)
                         record("real_studio_nightly_matrix", r_ns["ok"],
                                "%.1fs" % r_ns["seconds"] if r_ns["ok"] else (r_ns["stderr"] or r_ns["stdout"]).strip()[-240:])
+                    elif r_pre["exit_code"] == 2:
+                        pre_json = {}
+                        try:
+                            pre_json = json.loads((r_pre["stdout"] or "").strip())
+                        except Exception:   # noqa: BLE001
+                            pre_json = {}
+                        err = str(pre_json.get("error") or (r_pre["stdout"] or r_pre["stderr"]).strip()[:180])
+                        setup_cmd = str(pre_json.get("setup_cmd") or "").strip()
+                        if setup_cmd:
+                            detail = f"skipped (preflight exit 2): {err}; run: {setup_cmd}"
+                        elif "sudo ifconfig lo0 alias" not in err:
+                            detail = f"skipped (preflight exit 2): {err}; restore loopback aliases with sudo ifconfig lo0 alias 127.0.0.2 up (or bin/setup-sim-loopback)"
+                        else:
+                            detail = f"skipped (preflight exit 2): {err}"
+                        record("real_studio_nightly_matrix", True, detail, skipped=True)
                     else:
-                        log("%-26s SKIP  %s" % ("real_studio_nightly_matrix", (r_pre["stdout"] or r_pre["stderr"]).strip()[:180]))
+                        record(
+                            "real_studio_nightly_matrix",
+                            False,
+                            "preflight failed (exit %s): %s" % (
+                                r_pre["exit_code"],
+                                (r_pre["stderr"] or r_pre["stdout"]).strip()[-240:],
+                            ),
+                        )
 
             # Camera snapshot check when printer is online
             if c is not None:
@@ -494,6 +582,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                     except OSError:
                         pass
 
+    skipped_checks = [c for c in checks if c.get("skipped")]
     report = {
         "ok": not failures,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -505,6 +594,7 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         "gui_ran": gui_ran,
         "gui_skipped_reason": gui_skipped_reason,
         "checks": checks,
+        "skipped_checks": skipped_checks,
         "failures": failures,
         "repair_prompt": repair_path if failures else None,
     }

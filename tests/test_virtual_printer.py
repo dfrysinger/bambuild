@@ -362,6 +362,197 @@ def test_ac7_sim_studio_cow_clone_zero_symlinks_user_access_code_and_lock(tmp_pa
     except RuntimeError as e:
         assert "live directory" in str(e)
 
+    try:
+        real_e2e.assert_isolated_telemetry_paths(Path(os.path.expanduser("~/.bambuild/sub/nested")), tmp_path / "cs.json")
+        raise AssertionError("Expected nested live BAMBUILD_HOME refusal")
+    except RuntimeError as e:
+        assert "live directory" in str(e)
+
+
+def test_sim_studio_single_printer_cli_partial_farm_cleanup_and_clean_conf(tmp_path, monkeypatch):
+    """P0-2: single-printer mode forces --no-ssdp + unprivileged --ftps-port + clone_app; partial farm cleans up; clean conf."""
+    import socket
+    import subprocess
+    from pathlib import Path
+
+    sim_studio = _load_sim_studio()
+
+    # 1. _default_studio_app() resolves lazily and refuses BSGUI_APP pointing to clone
+    monkeypatch.setenv("BSGUI_APP", str(sim_studio.DEFAULT_CLONE_APP))
+    assert sim_studio._default_studio_app() == sim_studio.STUDIO_APP
+    custom_stock = tmp_path / "CustomStockBambuStudio.app"
+    monkeypatch.setenv("BSGUI_APP", str(custom_stock))
+    assert sim_studio._default_studio_app() == custom_stock
+    monkeypatch.delenv("BSGUI_APP", raising=False)
+
+    # 2. prepare_isolated_farm_datadir strips personal/account keys from real BambuStudio.conf
+    fake_real_profile = tmp_path / "real_profile_personal"
+    fake_real_profile.mkdir(parents=True)
+    (fake_real_profile / "BambuStudio.conf").write_text(json.dumps({
+        "app": {
+            "preset_folder": "1234567890",
+            "slicer_uuid": "secret-uuid-abc",
+            "last_export_path": str(tmp_path / "private" / "models"),
+            "sync_user_preset": True,
+            "user_bed_type": "Cool Plate SuperTack",
+            "privacy_version": "00.00.00.01",
+            "version": "02.09.02.99",
+        },
+        "presets": {"machine": "My Personal Preset"},
+        "header": "BambuStudio 02.09.02.99",
+    }), encoding="utf-8")
+    specs = sim_studio.build_farm_specs("P1S,H2D")
+    clean_dd = tmp_path / "clean_dd"
+    sim_studio.prepare_isolated_farm_datadir(clean_dd, specs, real_profile=fake_real_profile, park_index=0)
+    clean_conf = json.loads((clean_dd / "BambuStudio.conf").read_text(encoding="utf-8"))
+    for personal_key in ("preset_folder", "slicer_uuid", "last_export_path", "sync_user_preset", "user_bed_type"):
+        assert personal_key not in clean_conf["app"], f"Personal key {personal_key!r} leaked into isolated BambuStudio.conf"
+    assert "presets" not in clean_conf
+    assert clean_conf["app"]["single_instance"] is False
+    assert clean_conf["app"]["show_home_page"] is False
+    assert clean_conf["app"]["version"] == "02.09.02.99"
+
+    # 3. Single-printer CLI mode passes --no-ssdp, --ftps-port 10990 (default), and launches clone_app (not stock STUDIO_APP)
+    spawned = []
+    clone_prepared = []
+    lock_events = []
+
+    class _FakeProc:
+        def __init__(self, argv):
+            self.argv = list(argv)
+            self._exited = False
+            self.terminated = False
+            self.killed = False
+
+        def poll(self):
+            return 0 if self._exited else None
+
+        def wait(self, timeout=None):
+            self._exited = True
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+            self._exited = True
+
+    import contextlib as _cl
+
+    @_cl.contextmanager
+    def _fake_lock(lock_path=None):
+        lock_events.append("enter")
+        try:
+            yield tmp_path / ".lock"
+        finally:
+            lock_events.append("exit")
+
+    def _fake_popen(argv, *a, **kw):
+        p = _FakeProc(argv)
+        spawned.append(p)
+        return p
+
+    clone_app = tmp_path / "custom-clone" / "BambuStudioSim.app"
+    fake_ca = tmp_path / "single-certs" / "ca.crt"
+    fake_ca.parent.mkdir(parents=True, exist_ok=True)
+    fake_ca.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    monkeypatch.setattr(sim_studio, "ensure_sim_certs", lambda *a, **kw: (fake_ca, fake_ca, fake_ca))
+    monkeypatch.setattr(sim_studio, "acquire_clone_lock", _fake_lock)
+    monkeypatch.setattr(sim_studio, "prepare_studio_clone", lambda ca, clone_app=None, **kw: clone_prepared.append(Path(clone_app)) or {"clone_app": str(clone_app)})
+    monkeypatch.setattr(sim_studio, "REAL_STUDIO_PROFILE", fake_real_profile)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+
+    sim_studio.main([
+        "--model", "P1S",
+        "--cert-dir", str(tmp_path / "single-certs"),
+        "--datadir", str(tmp_path / "single-dd"),
+        "--clone-app", str(clone_app),
+        "--launch-studio",
+    ])
+    assert lock_events == ["enter", "exit"]
+    assert clone_prepared == [clone_app]
+    assert len(spawned) == 2
+    vp_argv = spawned[0].argv
+    st_argv = spawned[1].argv
+    assert "--no-ssdp" in vp_argv
+    assert "--ftps-port" in vp_argv
+    assert vp_argv[vp_argv.index("--ftps-port") + 1] == "10990"
+    assert st_argv[0] == str(clone_app / "Contents" / "MacOS" / "BambuStudio")
+    assert str(sim_studio.STUDIO_APP) not in st_argv[0]
+
+    # 4. _terminate_process escalates terminate -> wait(timeout) -> kill + wait
+    class _HungProc:
+        def __init__(self):
+            self.calls = []
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else -9
+
+        def terminate(self):
+            self.calls.append("terminate")
+
+        def wait(self, timeout=None):
+            self.calls.append(("wait", timeout))
+            if self._alive:
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+            return -9
+
+        def kill(self):
+            self.calls.append("kill")
+            self._alive = False
+
+    hp = _HungProc()
+    sim_studio._terminate_process(hp, timeout=8)
+    assert hp.calls == ["terminate", ("wait", 8), "kill", ("wait", 5)]
+
+
+def test_sim_studio_partial_farm_cleanup_on_bind_error(tmp_path, monkeypatch):
+    """P0-2: partial farm startup failure stops already-started 0..k-1 printers/sockets before re-raising."""
+    import socket
+
+    sim_studio = _load_sim_studio()
+    fake_real_profile = tmp_path / "real_profile"
+    fake_real_profile.mkdir(parents=True)
+    specs = sim_studio.build_farm_specs("P1S,H2D")
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    taken_ctl_port = blocker.getsockname()[1]
+    stopped_batches = []
+    orig_stop = sim_studio.stop_virtual_studio_farm
+
+    async def _spy_stop(insts):
+        stopped_batches.append(list(insts))
+        return await orig_stop(insts)
+
+    monkeypatch.setattr(sim_studio, "stop_virtual_studio_farm", _spy_stop)
+    bad_specs = [
+        dict(specs[0], ip="127.0.0.1", ctl_port=0),
+        dict(specs[1], ip="127.0.0.1", ctl_port=taken_ctl_port),
+    ]
+
+    async def _check_partial_cleanup():
+        try:
+            await sim_studio.start_virtual_studio_farm(
+                bad_specs, tmp_path / "pfcerts", tmp_path / "pfdd",
+                real_profile=fake_real_profile, mqtt_port=0, bind_plain_port=0, bind_tls_port=0,
+            )
+            raise AssertionError("Expected partial farm startup to fail on conflicting ctl_port")
+        except OSError:
+            pass
+
+    try:
+        asyncio.run(_check_partial_cleanup())
+    finally:
+        blocker.close()
+
+    assert len(stopped_batches) == 1
+    assert len(stopped_batches[0]) == 1
+    assert stopped_batches[0][0]["serial"] == specs[0]["serial"]
+
 
 def test_virtual_printer_fake_gateway_multicam_and_print_sim(tmp_path):
     """Verify drop-in Fake Gateway API, multi-camera JPEG/MJPEG feeds, and accelerated telemetry print sim."""
