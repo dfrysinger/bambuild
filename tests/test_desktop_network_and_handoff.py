@@ -324,7 +324,8 @@ class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
                         self.assertNotIn(secret_tok, raw_l)
                         self.assertNotIn(secret_pw, raw_l)
                         self.assertTrue(os.path.isfile(tok_file))
-                        self.assertEqual(os.stat(tok_file).st_mode & 0o777, 0o600)
+                        if sys.platform != "win32":
+                            self.assertEqual(os.stat(tok_file).st_mode & 0o777, 0o600)
 
                     # GET /api/cloud/status reports signed_in without token string
                     st_s2, d_s2 = self._req(port, "GET", "/api/cloud/status")

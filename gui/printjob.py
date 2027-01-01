@@ -158,21 +158,21 @@ def _read_send_dialog_printer_info(im, words, cat):
         re.I,
     )
     # Bambu Studio 2.x draws a circular `(?)` tooltip icon next to the "Printer" section header;
-    # Vision OCR frequently reads that glyph as `®`, `©`, `?`, or `ⓘ`.
+    # Vision OCR frequently reads that glyph as `®`, `©`, `?`, `ⓘ`, or a circled digit (`①`/`②`).
     printer_lbl_re = re.compile(
-        r"^(?:%s)\s*[:：]?(?:\s*(?:\(\?\)|[\?？®©ⓘℹ○◎]))?$" % cat.pattern("Printer"),
+        r"^(?:%s)\s*[:：]?(?:\s*(?:\(\?\)|[\?？®©ⓘℹ○◎\u2460-\u2473]))?$" % cat.pattern("Printer"),
         re.I,
     )
-    help_glyph_re = re.compile(r"^(?:\(\?\)|[\?？®©ⓘℹ○◎•·]+)$")
+    help_glyph_re = re.compile(r"^(?:\(\?\)|[\?？®©ⓘℹ○◎•·\u2460-\u2473]+)$")
 
     def _top_visual_row(items):
         """Return only the top horizontal text line from `items`, sorted left-to-right.
 
         Real Bambu Studio 2.x renders a 2-line printer card:
-          Line 1: `<Printer Name>(LAN)`
+          Line 1: `<Printer Name>(LAN)`        [refresh icon ⟳ on far right]
           Line 2: `Bambu Lab <Model>  0.4mm` (gray subtitle)
-        Isolating Line 1 keeps the printer name clean across all 23 locales without hardcoding
-        subtitle tokens.
+        Isolating Line 1 and trimming any detached far-right icon glyph (`⟳` read as 'C'/'O'/'G')
+        keeps the printer name clean across all 23 locales without hardcoding subtitle tokens.
         """
         cleaned_items = [
             (t, b) for t, b in items
@@ -185,8 +185,20 @@ def _read_send_dialog_printer_info(im, words, cat):
         top_cy = ocr_ui.box_center(top_box)[1]
         top_h = max(8.0, float(top_box[3] - top_box[1]))
         line_tol = max(8.0, top_h * 0.75)
-        row = [e for e in by_y if abs(ocr_ui.box_center(e[1])[1] - top_cy) <= line_tol]
-        return sorted(row, key=lambda e: e[1][0])
+        row = sorted(
+            [e for e in by_y if abs(ocr_ui.box_center(e[1])[1] - top_cy) <= line_tol],
+            key=lambda e: e[1][0],
+        )
+        # Drop far-right detached icon tokens (e.g. green refresh icon `⟳` OCR'd as 'C' 100px+ to the right)
+        gap_thr = max(48.0, top_h * 3.0)
+        while len(row) >= 2:
+            tail_t, tail_b = row[-1]
+            prev_b = row[-2][1]
+            if len(tail_t.strip()) <= 2 and (tail_b[0] - prev_b[2]) > gap_thr:
+                row.pop()
+            else:
+                break
+        return row
 
     pr_words = []
     fallback_xy = None
@@ -264,6 +276,49 @@ def _read_send_dialog_printer(im, words, cat):
     return name
 
 
+def _send_button_enabled(im, words, cat):
+    """Return True if the Send dialog's `Send` button is green/enabled, False if gray/disabled, None if not read."""
+    if im is None or not words:
+        return None
+    send_re = cat.exact_re("Send")
+    hits = [
+        b for t, b in words
+        if (b[0] + b[2]) / 2.0 >= im.width * 0.50
+        and (b[1] + b[3]) / 2.0 >= im.height * 0.80
+        and (re.search(send_re, t, re.I) or re.search(send_re, i18n._strip_accents(t), re.I))
+    ]
+    if not hits:
+        return None
+    x0, y0, x1, y1 = sorted(hits, key=lambda b: (-b[1], -b[0]))[0]
+    rx0, ry0 = max(0, int(x0) - 18), max(0, int(y0) - 8)
+    rx1, ry1 = min(im.width - 1, int(x1) + 18), min(im.height - 1, int(y1) + 8)
+    green_px = 0
+    total_px = 0
+    for y in range(ry0, ry1 + 1, 2):
+        for x in range(rx0, rx1 + 1, 2):
+            r, g, b = im.getpixel((x, y))[:3]
+            total_px += 1
+            if g > 110 and g > r + 25 and g > b + 20:
+                green_px += 1
+    if total_px < 10:
+        return None
+    return green_px >= max(12, int(total_px * 0.15))
+
+
+def _send_dialog_error_banner(im, words, cat):
+    """Return localized offline/error banner text inside the Send dialog if present, else None."""
+    if im is None or not words:
+        return None
+    err_re = i18n.upload_error_re(cat=cat)
+    for t, b in words:
+        cy = (b[1] + b[3]) / 2.0
+        if im.height * 0.25 <= cy <= im.height * 0.72:
+            m = err_re.search(t.strip())
+            if m:
+                return t.strip()
+    return None
+
+
 def read_send_dialog(w, catalog=None):
     cat = catalog or i18n.studio()
     im, words = _ocr_window(w["id"], languages=cat.vision_languages)
@@ -292,6 +347,8 @@ def read_send_dialog(w, catalog=None):
             "weight_g": float(re.search(r"(\d+\.\d+)\s*g", text).group(1)) if re.search(r"(\d+\.\d+)\s*g", text) else None,
             "printer": printer_name,
             "printer_xy": printer_xy,
+            "send_enabled": _send_button_enabled(im, words, cat),
+            "error_banner": _send_dialog_error_banner(im, words, cat),
             "mapping": [c[1] for c in chips],
             "mapping_bare": [bool(c[3]) if len(c) > 3 else False for c in chips],
             "chip_xy": [c[2] for c in chips],
@@ -557,21 +614,28 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             ):
                 pxy = state.get("printer_xy")
                 if pxy:
-                    bsapp.click(*pxy, origin=(w["x"], w["y"]))
-                    time.sleep(0.8)
                     picked_xy, picked_origin = None, None
-                    pops = [x for x in d.all_windows() if x["id"] not in (d.wid, w["id"]) and x["w"] >= 120 and x["h"] >= 40]
-                    for pop in sorted(pops, key=lambda x: -x["layer"]):
-                        pim = bsapp.capture(pop["id"])
-                        if pim is None:
-                            continue
-                        pwords = ocr_ui.call_ocr(pim, scale=2, languages=cat.vision_languages)
-                        rows = device._group_ocr_rows(pwords)
-                        hit = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
-                        if hit is not None:
-                            picked_xy, picked_origin = hit, (pop["x"], pop["y"])
+                    for _attempt in range(2):
+                        bsapp.click(*pxy, origin=(w["x"], w["y"]))
+                        pops = []
+                        for _ in range(10):
+                            time.sleep(0.2)
+                            pops = [
+                                x for x in d.all_windows()
+                                if x["id"] not in (d.wid, w["id"]) and x["w"] >= 120 and x["h"] >= 40
+                            ]
+                            if pops:
+                                time.sleep(0.2)
+                                break
+                        for pop in sorted(pops, key=lambda x: -x["layer"]):
+                            hit, _, _ = device._find_printer_in_popup(
+                                pop, printer_name, expected_model=printer_model, vlangs=cat.vision_languages,
+                            )
+                            if hit is not None:
+                                picked_xy, picked_origin = hit, (pop["x"], pop["y"])
+                                break
+                        if picked_xy is not None:
                             break
-                    if picked_xy is None:
                         dlg_im = bsapp.capture(w["id"])
                         if dlg_im is not None:
                             dd_reg = (0, max(0, pxy[1] + 8), dlg_im.width, min(dlg_im.height, pxy[1] + 320))
@@ -580,6 +644,9 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                             hit = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
                             if hit is not None:
                                 picked_xy, picked_origin = hit, (w["x"], w["y"])
+                                break
+                        if pops:
+                            break
                     if picked_xy:
                         bsapp.click(*picked_xy, origin=picked_origin)
                         time.sleep(2.5)
@@ -701,10 +768,27 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 shot = bsapp.save_shot(bsapp.capture(w["id"]), "senddlg")
                 bsapp.key("escape")
                 raise bsapp.GuiError("send dialog did not take %s (screenshot %s)" % (bad, shot), exit_code=6, shot=shot)
+            if cloud.is_printer_explicitly_offline(printer_name, printer_model):
+                shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-offline")
+                bsapp.key("escape")
+                raise bsapp.GuiError(
+                    "Target printer %r went offline before Send" % (printer_name or printer_model),
+                    exit_code=4,
+                    shot=shot,
+                )
+            if state.get("error_banner"):
+                shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-error")
+                bsapp.key("escape")
+                raise bsapp.GuiError(
+                    "Send dialog reported error: %s" % state["error_banner"],
+                    exit_code=4,
+                    shot=shot,
+                )
             evidence.claim(("send dialog filled and read back" if dry_run else "send dialog filled, read back and sent")
                            + (" for plate %d (%s)" % (plate, names.get(plate)) if plate else ""),
                            dialog_job=state["job"], timelapse=state["timelapse"], bed_leveling=state["bed_leveling"],
                            mapping=state["mapping"], print_time=state["time"],
+                           send_enabled=state.get("send_enabled"),
                            sliced_via="bambustudio-cli" if cli_info else "pre-sliced-min-save")
             if dry_run:
                 bsapp.key("escape")
@@ -713,6 +797,14 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     raise bsapp.GuiError("could not close the send dialog after dry run", exit_code=6)
                 out["dry_run"] = True
                 return out
+            if state.get("send_enabled") is False:
+                shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-disabled")
+                bsapp.key("escape")
+                raise bsapp.GuiError(
+                    "Send button is disabled in Send print job dialog (printer offline, nozzle info, or filament mapping issue)",
+                    exit_code=4,
+                    shot=shot,
+                )
             send_xy = d._find_in_window(w, cat.exact_re("Send"), None,
                                         region=(w["w"] * 0.5, w["h"] * 0.8, w["w"], w["h"]),
                                         what="Send print job Send", allow_fallback=False)

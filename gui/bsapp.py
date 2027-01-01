@@ -419,8 +419,17 @@ def open_studio_file(pid, path, app_path=None):
             )
         return cmd
 
+    before_pids = _all_bundle_pids(eff_path)
     cmd = ["/usr/bin/open", "-g", "-a", eff_path, ap]
     subprocess.run(cmd, check=True)
+    after_pids = _all_bundle_pids(eff_path)
+    if pid and pid in before_pids and len(after_pids) > len(before_pids):
+        raise GuiError(
+            "opening file spawned a second Bambu Studio process (%s -> %s); "
+            "set '\"single_instance\": true' in BambuStudio.conf so files open in the active window"
+            % (before_pids, after_pids),
+            exit_code=3,
+        )
     return cmd
 
 
@@ -624,11 +633,26 @@ def restore_window(pid, app_path=None):
     app = AXUIElementCreateApplication(pid)
 
     def unminimise():
+        try:
+            AXUIElementSetAttributeValue(app, "AXHidden", False)
+        except Exception:
+            pass
+        ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid) if NSRunningApplication is not None else None
+        if ra is not None:
+            try:
+                ra.unhide()
+                ra.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+            except Exception:
+                pass
         err, wins = AXUIElementCopyAttributeValue(app, "AXWindows", None)
         for w in wins or []:
             e, mini = AXUIElementCopyAttributeValue(w, "AXMinimized", None)
             if mini:
                 AXUIElementSetAttributeValue(w, "AXMinimized", False)
+            try:
+                AXUIElementPerformAction(w, "AXRaise")
+            except Exception:
+                pass
 
     def ok():
         return main_window(pid) is not None and not _ax_hidden(app)
@@ -1044,12 +1068,22 @@ def _hover(sx, sy):
     time.sleep(0.12)
 
 
+_SYSTEM_OVERLAY_OWNERS = frozenset({
+    "Notification Center", "Control Center", "ControlCenter", "Window Server", "WindowServer", "Dock",
+})
+
+
 def _perform_click(x, y, click_fn, origin=None, settle=0.15, pid=None):
     ox, oy = origin or target_frame()[:2]
     sx, sy = ox + x, oy + y
     pid = pid or app_pid()
     _hover(sx, sy)
     cov = _covered_by(pid, sx, sy)
+    if cov and pid and cov[1] not in _SYSTEM_OVERLAY_OWNERS:
+        activate(pid, timeout=1.5)
+        time.sleep(0.15)
+        _hover(sx, sy)
+        cov = _covered_by(pid, sx, sy)
     persistent = cov and time.time() - _last_cover.get(cov[1], 0) < 120
     end = time.time() + (0 if persistent else COVER_WAIT_S)
     while cov and time.time() < end:
@@ -1065,6 +1099,7 @@ def _perform_click(x, y, click_fn, origin=None, settle=0.15, pid=None):
                        exit_code=3, shot=save_shot(capture_screen(), "covered-screen"))
     win, (wx, wy, _, _) = hit
     tried = []
+    reactivated_during_slide = False
     try:
         for dx, dy in _offsets(sx, sy, cov[0]):
             _ax_move(win, wx + dx, wy + dy)
@@ -1075,6 +1110,11 @@ def _perform_click(x, y, click_fn, origin=None, settle=0.15, pid=None):
                 continue
             nx, ny = sx + dx, sy + dy
             c2 = _covered_by(pid, nx, ny)
+            if c2 and pid and c2[1] not in _SYSTEM_OVERLAY_OWNERS and not reactivated_during_slide:
+                reactivated_during_slide = True
+                activate(pid, timeout=1.5)
+                time.sleep(0.15)
+                c2 = _covered_by(pid, nx, ny)
             if c2:
                 tried.append((dx, dy, c2[1]))
                 continue

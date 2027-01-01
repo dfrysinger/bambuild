@@ -153,16 +153,16 @@ def _build_plan(py):
     """Build Tier 1 commit/PR offline test plan: `[(label, argv), ...]` (backwards-compatible)."""
     plan = []
     for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.py"))):
-        rel = os.path.relpath(path, REPO)
+        rel = os.path.relpath(path, REPO).replace("\\", "/")
         if _has_main_block(path):
             plan.append((rel, [py, path]))
         else:
             plan.append((rel, [py, os.path.realpath(__file__), "--run-pytest-file", path]))
     hygiene = os.path.join(TESTS_DIR, "check_public_hygiene.py")
     if os.path.isfile(hygiene):
-        plan.append((os.path.relpath(hygiene, REPO), [py, hygiene, "--self-test"]))
+        plan.append((os.path.relpath(hygiene, REPO).replace("\\", "/"), [py, hygiene, "--self-test"]))
     for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.mjs"))):
-        plan.append((os.path.relpath(path, REPO), ["node", path]))
+        plan.append((os.path.relpath(path, REPO).replace("\\", "/"), ["node", path]))
     cargo_manifest = os.path.join(REPO, "desktop", "src-tauri", "Cargo.toml")
     cargo_bin = shutil.which("cargo")
     if cargo_bin and os.path.isfile(cargo_manifest) and os.environ.get("BAM_SKIP_RUST_TESTS") != "1":

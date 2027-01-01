@@ -594,6 +594,10 @@ async def stop_virtual_studio_farm(instances):
         except Exception:
             pass
         try:
+            inst["ctl"].server_close()
+        except Exception:
+            pass
+        try:
             await inst["vp"].stop()
         except Exception:
             pass

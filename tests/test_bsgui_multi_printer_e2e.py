@@ -1972,7 +1972,9 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
 
         # 2. bsapp.double_click runs _covered_by() check and posts click_state 1 then 2
         mouse_events = []
-        with mock.patch.object(bsapp, "target_frame", return_value=(100, 50, 1920, 964)), \
+        fake_quartz = mock.Mock(kCGEventLeftMouseDown=1, kCGEventLeftMouseUp=2)
+        with mock.patch.object(bsapp, "Quartz", fake_quartz), \
+             mock.patch.object(bsapp, "target_frame", return_value=(100, 50, 1920, 964)), \
              mock.patch.object(bsapp, "app_pid", return_value=4242), \
              mock.patch.object(bsapp, "_covered_by", return_value=None) as m_cov, \
              mock.patch.object(bsapp, "_hover"), \
@@ -2048,6 +2050,127 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             self.assertIn(("key", "escape"), events)
             self.assertIn(("click", 860.0, 590.0), events)
             self.assertLess(events.index(("key", "escape")), events.index(("click", 860.0, 590.0)))
+
+    def test_chaos_hardening_scroll_popup_cjk_send_disabled_and_focus_recovery(self):
+        """Regression tests for all 6 real-Studio chaos hardening fixes (Linux/Windows/macOS portable):
+        1. _find_printer_in_popup scrolls down & up across overflowing 14-printer lists and stops at bounds.
+        2. CJK sidebar prefix '〉Sim P1S #1' strips cleanly; Send dialog Chinese '打印机 ②' + detached 'C' refresh icon.
+        3. _send_button_enabled distinguishes green enabled vs gray disabled Send button.
+        4. dismiss_popover works off-Device tab (no Control header).
+        5. _perform_click re-activates pid when a non-system app steals focus while sliding past Notification Center.
+        6. open_studio_file detects non-isolated single_instance=False extra PID spawn cleanly."""
+        # 1. Scrollable printer popup (below-the-fold target found on scroll step 2)
+        pop = {"id": 901, "x": 20, "y": 110, "w": 216, "h": 364, "layer": 101}
+        pop_im = Image.new("RGB", (216, 364), (255, 255, 255))
+        pages = [
+            [
+                ("My Device", (16, 12, 120, 28)),
+                ("Sim A1 #4(LAN)", (36, 48, 160, 64)),
+                ("Sim H2D #3(LAN)", (36, 84, 160, 100)),
+                ("Sim P1S #1(LAN)", (36, 120, 160, 136)),
+                ("Sim P2S #10(LAN)", (36, 156, 160, 172)),
+            ],
+            [
+                ("Sim P3C #2(LAN)", (36, 48, 160, 64)),
+                ("Sim X1C #6(LAN)", (36, 84, 160, 100)),
+                ("Sim X1E #7(LAN)", (36, 120, 160, 136)),
+                ("Sim X2D #14(LAN)", (36, 156, 160, 172)),
+            ],
+        ]
+        scroll_deltas = []
+        page_idx = {"i": 0}
+        fake_q = mock.Mock(
+            kCGScrollEventUnitLine=0,
+            kCGHIDEventTap=0,
+            CGEventCreateScrollWheelEvent=lambda _src, _unit, _cnt, delta: scroll_deltas.append(delta) or mock.Mock(),
+            CGEventSetLocation=mock.Mock(),
+            CGEventPost=mock.Mock(),
+        )
+        def _fake_scroll_ocr(_im, **_kw):
+            return pages[min(page_idx["i"], len(pages) - 1)]
+        def _adv_scroll(_src, _unit, _cnt, delta):
+            scroll_deltas.append(delta)
+            if delta < 0:
+                page_idx["i"] = min(len(pages) - 1, page_idx["i"] + 1)
+            return mock.Mock()
+        fake_q.CGEventCreateScrollWheelEvent = _adv_scroll
+        with mock.patch.object(device, "Quartz", fake_q), \
+             mock.patch.object(device.bsapp, "capture", return_value=pop_im), \
+             mock.patch.object(device.bsapp, "_hover"), \
+             mock.patch.object(device.ocr_ui, "call_ocr", side_effect=_fake_scroll_ocr), \
+             mock.patch.object(device.time, "sleep"):
+            hit, _, _ = device._find_printer_in_popup(pop, "Sim X2D #14", expected_model="X2D", vlangs=("en-US",))
+        self.assertIsNotNone(hit)
+        self.assertTrue(len(scroll_deltas) >= 1 and scroll_deltas[0] < 0)
+
+        # 2. CJK sidebar prefix & Chinese Send dialog ('打印机 ②' + detached far-right 'C' refresh icon)
+        self.assertEqual(device._strip_sidebar_printer_prefix("〉Sim P1S #1"), "Sim P1S #1")
+        cat_zh = i18n.Catalog("Bambu Studio", "zh_CN", {"Printer": "打印机", "Send print job": "发送打印任务", "Send": "发送"})
+        dlg_im = Image.new("RGB", (700, 692), (245, 245, 245))
+        zh_words = [
+            ("发送打印任务", (78.0, 9.9, 162.0, 26.1)),
+            ("打印机 ②", (220.0, 178.0, 286.0, 194.0)),
+            ("Sim P3C #2（LAN）", (294.0, 218.0, 410.0, 232.0)),
+            ("Bambu Lab P3C 0.4mm", (294.0, 242.0, 444.0, 254.0)),
+            ("C", (528.0, 228.0, 544.0, 244.0)),
+        ]
+        pr_zh, _ = printjob._read_send_dialog_printer_info(dlg_im, zh_words, cat_zh)
+        self.assertEqual(pr_zh, "Sim P3C #2")
+
+        # 3. _send_button_enabled distinguishes enabled green button vs disabled gray button
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+        send_words = [("Send", (610.0, 640.0, 654.0, 656.0))]
+        gray_im = Image.new("RGB", (700, 692), (190, 190, 190))
+        self.assertIs(printjob._send_button_enabled(gray_im, send_words, cat_en), False)
+        green_im = Image.new("RGB", (700, 692), (245, 245, 245))
+        for y in range(632, 666):
+            for x in range(592, 672):
+                green_im.putpixel((x, y), (0, 174, 66))
+        self.assertIs(printjob._send_button_enabled(green_im, send_words, cat_en), True)
+
+        # 4. dismiss_popover off-Device tab (no Control header) clicks neutral chrome instead of raising
+        dev = object.__new__(device.Device)
+        dev.im = Image.new("RGB", (1920, 964), (245, 245, 245))
+        dev.words = [("Preview", (212.0, 41.0, 293.0, 58.0))]
+        dev._cat = lambda: cat_en
+        clicked_pts = []
+        with mock.patch.object(device.bsapp, "click", side_effect=lambda x, y, **kw: clicked_pts.append((x, y))), \
+             mock.patch.object(device.time, "sleep"):
+            dev.dismiss_popover()
+        self.assertEqual(len(clicked_pts), 1)
+        self.assertEqual(clicked_pts[0][1], 16.0)
+
+        # 5. _perform_click re-activates pid if a non-system app steals focus while sliding past Notification Center
+        reactivated = []
+        cov_seq = iter([
+            (99, "Notification Center"),   # initial hover under Notification Center (persistent skips wait loop)
+            (77, "Bambu Connect"),         # after sliding left, Bambu Connect stole focus!
+            None,                          # after re-activate(pid), clear!
+        ])
+        clicked_at = []
+        with mock.patch.object(bsapp, "_hover"), \
+             mock.patch.object(bsapp, "_covered_by", side_effect=lambda *_a: next(cov_seq, None)), \
+             mock.patch.object(bsapp, "_ax_window_at", return_value=(mock.Mock(), (0, 25, 1920, 964))), \
+             mock.patch.object(bsapp, "_offsets", return_value=[(-360, 0)]), \
+             mock.patch.object(bsapp, "_ax_move"), \
+             mock.patch.object(bsapp, "_ax_frame", return_value=(-360, 25, 1920, 964)), \
+             mock.patch.object(bsapp, "activate", side_effect=lambda p, timeout=1.5: reactivated.append(p) or True), \
+             mock.patch.object(bsapp, "_last_cover", {"Notification Center": time.time()}), \
+             mock.patch.object(bsapp.time, "sleep"):
+            bsapp._perform_click(1860, 80, lambda x, y, s: clicked_at.append((x, y)), origin=(0, 25), settle=0.0, pid=4242)
+        self.assertEqual(reactivated, [4242])
+        self.assertEqual(clicked_at, [(1500, 105)])
+
+        # 6. open_studio_file detects non-isolated single_instance=False extra PID spawn cleanly
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BSGUI_PID", None)
+            os.environ.pop("BSGUI_DATADIR", None)
+            pid_seq = iter([[100], [100, 200]])
+            with mock.patch.object(bsapp, "_all_bundle_pids", side_effect=lambda *_a: next(pid_seq)), \
+                 mock.patch.object(bsapp.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                with self.assertRaises(bsapp.GuiError) as octx:
+                    bsapp.open_studio_file(100, "/tmp/demo.gcode.3mf", app_path="/Applications/BambuStudio.app")
+            self.assertIn("single_instance", str(octx.exception))
 
 
 if __name__ == "__main__":

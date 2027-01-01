@@ -55,7 +55,7 @@ def _device_chrome_re(cat=None):
     return re.compile(r"^(?:" + "|".join(parts) + r")$", re.I)
 
 
-_SIDEBAR_CHEVRON_PREFIX_RE = re.compile(r"^.{0,6}[>›»▸►]\s*")
+_SIDEBAR_CHEVRON_PREFIX_RE = re.compile(r"^.{0,6}[>›»▸►〉》]\s*")
 
 
 def _strip_sidebar_printer_prefix(text):
@@ -137,6 +137,55 @@ def _printer_row_matches(expected_name, row_text, expected_model=None, strict_cu
     if cleaned and cleaned != s:
         return printer_names_match(expected_name, cleaned, expected_model=expected_model, strict_custom=strict_custom)
     return False
+
+
+def _find_printer_in_popup(pop, expected_name, expected_model=None, vlangs=None, max_scrolls=8):
+    """Search a printer-list popup window for `(expected_name, expected_model)`, scrolling down
+    (and then up if needed) when the list overflows the popup height (e.g. 10–16+ printer farms).
+    Returns `(hit_xy, last_im, last_row_texts)`."""
+    vlangs = vlangs or i18n.studio().vision_languages
+    pim = bsapp.capture(pop["id"])
+    if pim is None:
+        return None, None, []
+
+    def _scan(im_cur):
+        pw = ocr_ui.call_ocr(im_cur, scale=2, languages=vlangs)
+        pr = _group_ocr_rows(pw)
+        h = _pick_printer_row(pr, expected_name, expected_model=expected_model)
+        if h is None:
+            h = _pick_printer_row(pw, expected_name, expected_model=expected_model)
+        return h, [r for r, _ in pr]
+
+    hit, rows_txt = _scan(pim)
+    if hit is not None:
+        return hit, pim, rows_txt
+
+    # Scroll only when Quartz is available and the popup looks like a scrollable list
+    if Quartz is None or pop["h"] < 180 or len(rows_txt) < 4:
+        return None, pim, rows_txt
+
+    cx = pop["x"] + pop["w"] * 0.5
+    cy = pop["y"] + pop["h"] * 0.5
+    for delta in (-6, 8):
+        prev_sig = tuple(rows_txt)
+        for _ in range(max_scrolls):
+            bsapp._hover(cx, cy)
+            ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, delta)
+            Quartz.CGEventSetLocation(ev, (cx, cy))
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.35)
+            pim2 = bsapp.capture(pop["id"])
+            if pim2 is None:
+                break
+            pim = pim2
+            hit, rows_txt = _scan(pim)
+            if hit is not None:
+                return hit, pim, rows_txt
+            sig = tuple(rows_txt)
+            if sig == prev_sig:
+                break
+            prev_sig = sig
+    return None, pim, rows_txt
 
 
 def _pick_printer_row(rows, expected_name, expected_model=None, exclude_fn=None):
@@ -246,8 +295,12 @@ class Device:
         for w in ax.attr(AXUIElementCreateApplication(self.pid), "AXWindows") or []:
             if ax.attr(w, "AXSubrole") == "AXDialog" or ax.attr(w, "AXModal"):
                 title = ax.attr(w, "AXTitle") or ""
-                cb = ax.attr(w, "AXCloseButton")
-                if cb is not None and ax.press(cb):
+                btn = (
+                    ax.attr(w, "AXCloseButton")
+                    or ax.attr(w, "AXCancelButton")
+                    or ax.attr(w, "AXDefaultButton")
+                )
+                if btn is not None and ax.press(btn):
                     closed.append(title)
         if closed:
             evidence.step("closed leftover dialogs with their close button", titles=closed)
@@ -260,9 +313,14 @@ class Device:
 
     def dismiss_popover(self):
         """Close a live popover the way a person does: a click on empty panel space (the Control header row, left
-        of the header). Escape and a title-bar click do not close them. Call while the app is in front."""
-        ctl = self.need(self._cat().exact_re("Control"), what="the Control header")
-        bsapp.click(ctl["x"] - 200, ctl["y"])
+        of the header — or neutral top chrome when on a non-Device tab). Escape and a title-bar click do not
+        always close them. Call while the app is in front."""
+        ctl = self.find(self._cat().exact_re("Control"), self.control_region())
+        if ctl:
+            bsapp.click(ctl["x"] - 200, ctl["y"])
+        else:
+            w = self.im.width if self.im is not None else bsapp.target_frame()[2]
+            bsapp.click(max(80.0, w * 0.55), 16.0)
         time.sleep(0.8)
 
     def close_popovers(self, restart=True, opener=None):
@@ -509,7 +567,23 @@ class Device:
         lamp = self.lamp_label()
         if not lamp:
             lamp = self.need(cat.exact_re("Control"), self.control_region(), what="the Control panel header")
-        prog = self.need(cat.pattern("Printing Progress"), what="the Printing Progress header")
+        prog = self.find(cat.pattern("Printing Progress"))
+        if not prog and self.im is not None:
+            # Small/low-contrast CJK & localized headers (e.g. zh_CN '打印进度' in light mode) can be
+            # missed on a full-window Retina pass; recover with a tight 3x crop of the progress band.
+            preg = (
+                self.im.width * 0.08,
+                self.im.height * 0.62,
+                self.im.width * 0.48,
+                self.im.height * 0.88,
+            )
+            p_re = cat.pattern("Printing Progress")
+            for t, b in ocr_ui.ocr_crop(self.im, preg, scale=3, languages=cat.vision_languages):
+                if re.search(p_re, t, re.I) or re.search(p_re, i18n._strip_accents(t), re.I):
+                    prog = {"x": (b[0] + b[2]) / 2.0, "y": (b[1] + b[3]) / 2.0, "text": t, "box": b}
+                    break
+        if not prog:
+            prog = self.need(cat.pattern("Printing Progress"), what="the Printing Progress header")
         lx, ly = lamp["x"], lamp["y"]
         bar_y = int(prog["y"] + 99)
         # Theme-independent (light mode broke "max(p) > 150" at 11:41 on 2026-12-17: the whole light panel is
@@ -601,8 +675,9 @@ class Device:
         return hit["text"] if hit else None
 
     def _find_printer_in_list(self, expected_name, expected_model=None, anchor_box=None):
-        """Search popup windows first, then the main window's left dropdown area, for a printer matching
-        `(expected_name, expected_model)`. Returns `(click_xy, origin_xy)` or `(None, None)`."""
+        """Search popup windows first (scrolling when overflowing), then the main window's left dropdown
+        area, for a printer matching `(expected_name, expected_model)`. Returns `(click_xy, origin_xy)`
+        or `(None, None)`."""
         cat = self._cat()
         vlangs = cat.vision_languages
         wins = sorted(
@@ -611,17 +686,13 @@ class Device:
         )
         seen_pops = []
         for pop in wins:
-            pim = bsapp.capture(pop["id"])
-            if pim is None:
-                continue
-            pwords = ocr_ui.call_ocr(pim, scale=2, languages=vlangs)
-            prows = _group_ocr_rows(pwords)
-            hit = _pick_printer_row(prows, expected_name, expected_model=expected_model)
-            if hit is None:
-                hit = _pick_printer_row(pwords, expected_name, expected_model=expected_model)
+            hit, pim, prows_txt = _find_printer_in_popup(
+                pop, expected_name, expected_model=expected_model, vlangs=vlangs,
+            )
             if hit is not None:
                 return hit, (pop["x"], pop["y"])
-            seen_pops.append((pop, pim, [r for r, _ in prows]))
+            if pim is not None:
+                seen_pops.append((pop, pim, prows_txt))
 
         im = bsapp.capture(self.wid)
         if im is None:
@@ -658,6 +729,11 @@ class Device:
         """
         if not expected_name:
             return None
+        try:
+            if self.close_strays():
+                self.refresh()
+        except Exception:
+            pass
         observed = self.selected_printer_name()
         if printer_names_match(expected_name, observed, expected_model=expected_model, strict_custom=True):
             return observed
@@ -727,6 +803,11 @@ class Device:
         """Fail closed if `expected_name` is given and Bambu Studio's selected printer is unreadable or mismatches."""
         if not expected_name:
             return None
+        try:
+            if self.close_strays():
+                self.refresh()
+        except Exception:
+            pass
         observed = self.selected_printer_name()
         if not printer_names_match(expected_name, observed, expected_model=expected_model, strict_custom=True):
             raise bsapp.GuiError(

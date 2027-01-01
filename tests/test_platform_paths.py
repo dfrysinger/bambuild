@@ -119,6 +119,7 @@ class TestPlatformPaths(unittest.TestCase):
 
             env = {
                 "HOME": fake_home,
+                "USERPROFILE": fake_home,
                 "XDG_CONFIG_HOME": os.path.join(fake_home, ".config"),
                 "BSGUI_APP": os.path.join(td, "nonexistent_app"),
             }
@@ -269,6 +270,7 @@ class TestPlatformPaths(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             env = {
                 "HOME": td,
+                "USERPROFILE": td,
                 "APPDATA": os.path.join(td, "Roaming"),
                 "LOCALAPPDATA": os.path.join(td, "Local"),
                 "BAM_STATE_DIR": os.path.join(td, "state"),
