@@ -1682,6 +1682,36 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             got, _ = printjob._read_send_dialog_printer_info(dlg_im, words, cat_en)
             self.assertEqual(got, expected, f"raw={raw!r}")
 
+        # 1b. Dynamic multi-language status & (LAN) stripping across EVERY installed Bambu Studio locale
+        for lang in i18n.studio_available_languages():
+            cat_l = i18n.studio(lang=lang)
+            for key in ("(LAN)", "Idle", "Offline", "Online", "Printing", "Busy"):
+                for variant in cat_l.variants(key):
+                    if not variant:
+                        continue
+                    v = variant.strip()
+                    cand = f"Workshop P3C (West){v}" if v.startswith(("(", "（", "[", "【")) else f"Workshop P3C (West) {v}"
+                    self.assertEqual(
+                        device._strip_row_status(cand, cat=cat_l),
+                        "Workshop P3C (West)",
+                        f"lang={lang} key={key} variant={v!r} cand={cand!r}",
+                    )
+                    self.assertTrue(
+                        device._printer_row_matches("Workshop P3C (West)", cand, expected_model="P3C", strict_custom=True),
+                        f"lang={lang} key={key} variant={v!r}",
+                    )
+        # Fallback non-English rows work even on CI without BambuStudio.app installed
+        for raw_row in (
+            "Sim P3C #2（局域网）",
+            "Sim P3C #2（區域網）",
+            "Sim P3C #2 Fuera de línea",
+            "Sim P3C #2 Hors ligne",
+            "Sim P3C #2 Не в сети",
+            "Sim P3C #2 オフライン",
+            "Sim P3C #2 Boşta",
+        ):
+            self.assertEqual(device._strip_row_status(raw_row), "Sim P3C #2", raw_row)
+
         # 2. Send dialog showing "Workshop P3C (West)" MUST fail closed (exit 4) when caller targets "Workshop P3C"
         with tempfile.TemporaryDirectory() as td:
             f3mf = os.path.join(td, "west_part.gcode.3mf")

@@ -630,3 +630,145 @@ def active_vision_languages(app="studio"):
     """Return Vision recognition languages for the active `studio` or `connect` locale."""
     cat = connect() if app == "connect" else studio()
     return cat.vision_languages
+
+
+# ------------------------------------------------------------------ Shared dynamic multi-locale regex SSOT
+_ROW_STATUS_WORD_LATIN_FALLBACK = (
+    "lan only", "lan", "idle", "printing", "offline", "online", "busy", "paused", "pause",
+    "finished", "finish", "ready", "connected", "disconnected", "preparing", "running", "failed",
+    "leerlauf", "druckt", "drucken", "pausiert", "verbunden", "getrennt", "inaktiv", "beschäftigt",
+    "inactif", "impression", "en pause", "connecté", "connecte", "déconnecté", "deconnecte", "hors ligne", "en ligne", "occupé",
+    "inactivo", "imprimiendo", "pausado", "conectado", "desconectado", "fuera de línea", "en línea", "ocupado",
+    "inattivo", "in stampa", "occupato", "boşta", "çevrim dışı", "çevrim içi", "meşgul",
+    "не в сети", "в сети", "не в мережі", "у мережі", "εκτός σύνδεσης", "σε σύνδεση",
+    "inactief", "bezet", "nie pracuje", "zajęte", "ocioso", "siaga", "nečinný", "ngoại tuyến", "trực tuyến",
+)
+_ROW_STATUS_WORD_CJK_FALLBACK = (
+    "局域网", "區域網", "區域網路",
+    "空闲", "空閒", "离线", "離線", "在线", "在線", "打印中", "列印中", "暂停", "暫停", "忙碌",
+    "待機中", "印刷中", "一時停止", "オフライン", "オンライン",
+    "대기 중", "대기중", "출력 중", "출력중", "오프라인", "온라인",
+    "ออฟไลน์", "ออนไลน์",
+)
+_ROW_STATUS_I18N_KEYS = (
+    "(LAN)", "LAN", "LAN Only",
+    "Idle", "Offline", "Online", "Printing", "Busy", "Pause", "Paused",
+    "Connected", "Disconnected", "Preparing", "Running", "Failed", "Finish", "Finished", "Ready",
+)
+_UPLOAD_ERROR_FALLBACK = (
+    r"fail\w*", r"error", r"timed?\s*out", r"disconnect\w*", r"not\s+(?:connected|ready)", r"offline",
+    "失败", "错误", "超时", "断开", "离线", "無法連接", "失敗", "錯誤", "超時",
+    "fehler", "fehlgeschlagen", "échec", "erreur", "エラー", "실패", "오류", "ล้มเหลว", "ผิดพลาด",
+)
+_UPLOAD_ERROR_I18N_KEYS = ("Failed", "Error", "Offline", "Disconnected")
+_ROW_STATUS_RE_CACHE = {}
+_UPLOAD_ERROR_RE_CACHE = {}
+
+
+def _is_nonspaced_script(text):
+    return any(
+        ("\u3000" <= ch <= "\u9fff")
+        or ("\uac00" <= ch <= "\ud7af")
+        or ("\u0e00" <= ch <= "\u0e7f")
+        for ch in text
+    )
+
+
+def status_and_lan_suffix_re(cat=None):
+    """Return a compiled regex matching localized printer status & `(LAN)` badges across ALL
+    installed Bambu Studio `.mo` locales (plus static fallback when Studio is not installed).
+
+    Single source of truth for stripping status/LAN suffixes without ever stripping arbitrary
+    custom parenthesized qualifiers like `(West)`.
+    """
+    avail = tuple(studio_available_languages())
+    extra_lang = getattr(cat, "lang", None) if cat is not None else None
+    cache_key = (avail, extra_lang)
+    with _CACHE_LOCK:
+        cached = _ROW_STATUS_RE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    spaced_tokens = set(_ROW_STATUS_WORD_LATIN_FALLBACK)
+    nonspaced_tokens = set(_ROW_STATUS_WORD_CJK_FALLBACK)
+
+    def _add_token(raw):
+        s = str(raw or "").strip()
+        if not s:
+            return
+        s = re.sub(r"^[\(\[（【\s]+|[\)\]）】\s\.…]+$", "", s).strip()
+        if not s or len(s) > 32 or (not _is_nonspaced_script(s) and len(s) < 2):
+            return
+        if _is_nonspaced_script(s):
+            nonspaced_tokens.add(s)
+        else:
+            spaced_tokens.add(s)
+            plain = _strip_accents(s)
+            if plain and plain != s:
+                spaced_tokens.add(plain)
+
+    cats = []
+    if cat is not None:
+        cats.append(cat)
+    for lang in avail:
+        try:
+            cats.append(studio(lang=lang))
+        except Exception:
+            continue
+    for c in cats:
+        for k in _ROW_STATUS_I18N_KEYS:
+            try:
+                for v in c.variants(k):
+                    _add_token(v)
+            except Exception:
+                continue
+
+    def _pat(tok):
+        return r"\s+".join(re.escape(p) for p in tok.split())
+
+    spaced_alt = "|".join(_pat(t) for t in sorted(spaced_tokens, key=lambda x: (-len(x), x)))
+    nonspaced_alt = "|".join(_pat(t) for t in sorted(nonspaced_tokens, key=lambda x: (-len(x), x)))
+    all_alt = f"(?:{spaced_alt}|{nonspaced_alt})" if nonspaced_alt else f"(?:{spaced_alt})"
+    compiled = re.compile(
+        rf"(?:\s*[\(\[（【]\s*{all_alt}\s*(?:\.\.\.|…)?\s*[\)\]）】]"
+        rf"|\s+(?:{spaced_alt})(?:\.\.\.|…)?"
+        rf"|\s*(?:{nonspaced_alt})(?:\.\.\.|…)?)+$",
+        re.I,
+    )
+    with _CACHE_LOCK:
+        _ROW_STATUS_RE_CACHE[cache_key] = compiled
+    return compiled
+
+
+def upload_error_re(cat=None):
+    """Return a compiled regex matching localized upload/connection error text across installed locales."""
+    avail = tuple(studio_available_languages())
+    extra_lang = getattr(cat, "lang", None) if cat is not None else None
+    cache_key = (avail, extra_lang)
+    with _CACHE_LOCK:
+        cached = _UPLOAD_ERROR_RE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    raw_pats = list(_UPLOAD_ERROR_FALLBACK)
+    seen = {p.lower() for p in raw_pats}
+    cats = [cat] if cat is not None else []
+    for lang in avail:
+        try:
+            cats.append(studio(lang=lang))
+        except Exception:
+            continue
+    for c in cats:
+        for k in _UPLOAD_ERROR_I18N_KEYS:
+            try:
+                for v in c.variants(k):
+                    tok = str(v or "").strip().rstrip(".…")
+                    if tok and 2 <= len(tok) <= 32 and tok.lower() not in seen:
+                        seen.add(tok.lower())
+                        raw_pats.append(re.escape(tok))
+            except Exception:
+                continue
+    compiled = re.compile(r"(?:" + "|".join(raw_pats) + r")[^.\n]*", re.I)
+    with _CACHE_LOCK:
+        _UPLOAD_ERROR_RE_CACHE[cache_key] = compiled
+    return compiled

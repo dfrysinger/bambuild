@@ -44,12 +44,7 @@ else:
 
 DEFAULT_CONNECT_APP = i18n.DEFAULT_CONNECT_APP
 
-_UPLOAD_ERROR_RE = re.compile(
-    r"(fail\w*|error|timed?\s*out|disconnect\w*|not\s+(?:connected|ready)|offline"
-    r"|失败|错误|超时|断开|离线|無法連接|失敗|錯誤|超時"
-    r"|fehler|fehlgeschlagen|échec|erreur|エラー|실패|오류|ล้มเหลว|ผิดพลาด)[^.\n]*",
-    re.I,
-)
+_UPLOAD_ERROR_RE = i18n.upload_error_re()
 _PLATE_BLOCK_RE = re.compile(r"<plate\b[^>]*>[\s\S]*?</plate>")
 _PLATER_ID_RE = re.compile(r'key=["\']plater_id["\']\s+value=["\'](\d+)["\']')
 
@@ -285,7 +280,7 @@ def read_send_modal(im, words=None, catalog=None):
     # Preserve the full selected printer label (stripping only chevron/status suffixes, NOT collapsing
     # custom names like "Workshop P3C" down to "P3C") so same-model printers stay distinguishable.
     cleaned_pr = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
-    cleaned_pr = device._ROW_STATUS_SUFFIX_RE.sub("", cleaned_pr).strip(" :-–—|•·v∨>▾▼")
+    cleaned_pr = device._strip_row_status(cleaned_pr, cat=cat).strip(" :-–—|•·v∨>▾▼")
     printer_name = cleaned_pr or (pm.group(1) if pm else None)
     if pr_words:
         px0 = min(b[0] for _, b in pr_words)

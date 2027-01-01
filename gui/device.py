@@ -113,32 +113,12 @@ def printer_names_match(expected_name, observed_name, expected_model=None, stric
     )
 
 
-_ROW_STATUS_WORD_LATIN = (
-    r"lan(?:\s+only)?|idle|printing|offline|online|busy|paused|pause|finish|finished|ready|"
-    r"connected|disconnected|preparing|running|failed|"
-    r"leerlauf|druckt|drucken|pausiert|verbunden|getrennt|"
-    r"inactif|impression|en\s+pause|connect[eé]|d[eé]connect[eé]|"
-    r"inactivo|imprimiendo|pausado|conectado|desconectado"
-)
-_ROW_STATUS_WORD_CJK = (
-    r"局域网|區域網路|空闲|空閒|离线|離線|在线|在線|打印中|列印中|暂停|暫停|忙碌|"
-    r"待機中|印刷中|一時停止|オフライン|オンライン|"
-    r"대기\s*중|출력\s*중|오프라인|온라인"
-)
-_ROW_STATUS_WORD = rf"(?:{_ROW_STATUS_WORD_LATIN}|{_ROW_STATUS_WORD_CJK})"
-_ROW_STATUS_SUFFIX_RE = re.compile(
-    rf"(?:\s*[\(\[（【]\s*{_ROW_STATUS_WORD}\s*[\)\]）】]"
-    rf"|\s+(?:{_ROW_STATUS_WORD_LATIN})"
-    rf"|\s*(?:{_ROW_STATUS_WORD_CJK}))+$",
-    re.I,
-)
-
-
-def _strip_row_status(row_text):
+def _strip_row_status(row_text, cat=None):
+    """Strip known localized printer status / `(LAN)` suffixes via `gui.i18n` SSOT."""
     s = str(row_text or "").strip()
     if not s:
         return ""
-    cleaned = _ROW_STATUS_SUFFIX_RE.sub("", s).strip(" :-–—|•·")
+    cleaned = i18n.status_and_lan_suffix_re(cat=cat).sub("", s).strip(" :-–—|•·")
     return cleaned or s
 
 

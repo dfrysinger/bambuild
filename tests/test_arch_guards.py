@@ -4990,5 +4990,79 @@ class ArchGuardsTest(unittest.TestCase):
             patch_hits = _audit_no_raw_cloud_read_patches(fh.read(), "tests/test_ocr_ui.py")
         self.assertEqual(patch_hits, [], "Forbidden raw cloud.read patch in tests/test_ocr_ui.py:\n" + "\n".join(patch_hits))
 
+    # ==================== GUARD 47: i18n SSOT — NO HARDCODED LOCALIZED UI WORDS OUTSIDE gui/i18n.py ====================
+
+    def test_guard47_no_hardcoded_locale_translations_outside_i18n(self):
+        """Guard 47: Every gui/*.py module outside gui/i18n.py must derive localized UI labels,
+        badges, status suffixes, and error patterns from gui/i18n.py instead of hardcoding
+        non-English translation words or multi-language regexes."""
+        multi_lang_status_re = re.compile(
+            r"\b(?:leerlauf|inactif|inactivo|inattivo|hors\s+ligne|fuera\s+de\s+l[ií]nea|"
+            r"drucken|impression|imprimiendo|fehler|fehlgeschlagen|erreur|besch[äa]ftigt)\b",
+            re.I,
+        )
+
+        def _docstring_const_ids(tree):
+            ids = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if (
+                        node.body
+                        and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)
+                    ):
+                        ids.add(id(node.body[0].value))
+            return ids
+
+        def _audit_no_hardcoded_i18n(src_text, filename):
+            tree = ast.parse(src_text, filename=filename)
+            doc_ids = _docstring_const_ids(tree)
+            violations = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+                    val = node.value
+                    # Single-char OCR homoglyph maps (e.g. Cyrillic 'А' -> 'A') are allowed; 2+ non-ASCII letters
+                    # outside gui/i18n.py indicate a hardcoded localized word or translation list.
+                    non_ascii_letters = [ch for ch in val if ord(ch) > 127 and ch.isalpha()]
+                    if len(non_ascii_letters) >= 2:
+                        violations.append(
+                            f"{filename}:{node.lineno}: hardcoded non-English string {val[:60]!r} — move into gui/i18n.py"
+                        )
+                    elif multi_lang_status_re.search(val):
+                        violations.append(
+                            f"{filename}:{node.lineno}: hardcoded foreign UI word {val[:60]!r} — use gui/i18n.py"
+                        )
+            return violations
+
+        # Negative self-checks so Guard 47 can never silently go blind
+        self.assertTrue(_audit_no_hardcoded_i18n('BAD = r"(?:空闲|离线)"\n', "<self-test-cjk>"))
+        self.assertTrue(_audit_no_hardcoded_i18n('BAD = r"(?:leerlauf|inactif|inactivo)"\n', "<self-test-eu>"))
+        self.assertTrue(_audit_no_hardcoded_i18n('BAD = "局域网"\n', "<self-test-lan>"))
+        # Positive self-checks: docstrings, UI symbols, and 1-char homoglyphs are allowed
+        self.assertEqual(
+            _audit_no_hardcoded_i18n(
+                'def f():\n    """Docstring mentioning 空闲 and Fuera de línea."""\n'
+                '    HOMOGLYPHS = {"А": "A", "Ο": "O"}\n    CHEVRONS = "v∨>▾▼"\n    return i18n.status_and_lan_suffix_re()\n',
+                "<self-test-ok>",
+            ),
+            [],
+        )
+
+        gui_dir = os.path.join(REPO_ROOT, "gui")
+        all_hits = []
+        for fn in sorted(os.listdir(gui_dir)):
+            if not fn.endswith(".py") or fn == "i18n.py":
+                continue
+            fp = os.path.join(gui_dir, fn)
+            with open(fp, "r", encoding="utf-8") as fh:
+                all_hits.extend(_audit_no_hardcoded_i18n(fh.read(), f"gui/{fn}"))
+        self.assertEqual(
+            all_hits,
+            [],
+            "Hardcoded non-English UI translations found outside gui/i18n.py:\n" + "\n".join(all_hits),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

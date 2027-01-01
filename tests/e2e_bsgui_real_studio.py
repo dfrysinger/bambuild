@@ -122,24 +122,33 @@ def _fault_post(ctl_url, path, payload=None):
         return json.loads(resp.read() or b"{}")
 
 
-def _write_fixture_3mf(path: Path):
-    from PIL import Image
-    with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr("Metadata/plate_1.gcode", "; HEADER_BLOCK_START\n; total layer number: 3\nG28\nM400\n")
-        zf.writestr(
-            "Metadata/slice_info.config",
-            '<config><header><header_item key="X-BBL-Client-Type" value="BambuStudio"/></header>'
-            '<plate><metadata key="index" value="1"/><metadata key="name" value="SimGate"/>'
-            '<metadata key="prediction" value="180"/><metadata key="weight" value="2.0"/></plate></config>',
-        )
-        zf.writestr(
-            "Metadata/model_settings.config",
-            '<config><plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="SimGate"/></plate></config>',
-        )
-        zf.writestr("3D/3dmodel.model", '<model><metadata name="Application">BambuStudio</metadata></model>')
-        buf = io.BytesIO()
-        Image.new("RGB", (64, 64), (30, 120, 200)).save(buf, format="PNG")
-        zf.writestr("Metadata/plate_1.png", buf.getvalue())
+def _write_fixture_3mf(path: Path, printer_model: str = "P3C"):
+    """Build a genuine Bambu Studio CLI-sliced `.gcode.3mf` (20x20x4 mm cube) so real Bambu Studio loads it."""
+    from gui import slicer
+    from workspace import assembly
+
+    raw_src = path.parent / "sim_merge_box.3mf"
+    v = [
+        (118, 118, 0), (138, 118, 0), (138, 138, 0), (118, 138, 0),
+        (118, 118, 4), (138, 118, 4), (138, 138, 4), (118, 138, 4),
+    ]
+    t = [
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+        (2, 3, 7), (2, 7, 6), (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+    ]
+    assembly.write_assembly_3mf(
+        [{"name": "SimCube", "vertices": v, "triangles": t, "color_hex": "#E86A24"}],
+        str(raw_src),
+    )
+    res = slicer.slice_file(
+        str(raw_src),
+        out_path=str(path),
+        min_save=True,
+        printer_model=printer_model,
+        timeout=90,
+    )
+    if not path.is_file():
+        raise RuntimeError(f"Failed slicing real fixture 3MF: {res}")
 
 
 def _seed_isolated_files(bambuild_home: Path, cloud_status_path: Path, farm_instances: list, poison_idx: int = 2):
@@ -343,7 +352,7 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
 
             # Scenario 1b: Real dry_run Studio print on Printer 1 (exercises open_studio_file + Send dialog!)
             fixture_3mf = tmp_root / "sim_merge_gate.gcode.3mf"
-            _write_fixture_3mf(fixture_3mf)
+            _write_fixture_3mf(fixture_3mf, printer_model=p1["model"])
             c1p, r1p = gui_server._run_action(
                 "print",
                 {"file": str(fixture_3mf), "pre_sliced": True, "printer_name": p1["name"], "printer_model": p1["model"]},
