@@ -1672,11 +1672,13 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
 
         # 3. gui/server.py fails closed on printer_name mismatch and allows match / omitted printer_name
         class _FakeDevice:
-            def __init__(self):
+            def __init__(self, printer_name=None, printer_model=None):
+                self.printer_name = printer_name
+                self.printer_model = printer_model
                 self.words = [("Bambu Lab P1S", (20, 80, 180, 100))]
                 self.temp_calls = []
 
-            def show_device_tab(self, need_printer=True):
+            def show_device_tab(self, need_printer=True, printer_name=None, printer_model=None):
                 return self
 
             selected_printer_name = gui_device.Device.selected_printer_name

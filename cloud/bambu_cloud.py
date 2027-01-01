@@ -223,10 +223,7 @@ def _finalize_login_token(tok, resp_payload=None, email=None):
     devs = (bind.get("devices") if isinstance(bind, dict) else None) or []
     dev = None
     if devs:
-        dev = devs[0] if len(devs) == 1 else next(
-            (d for d in devs if "P1S" in (d.get("dev_product_name") or "")),
-            devs[0],
-        )
+        dev = next((d for d in devs if d.get("online")), devs[0])
     try:
         expires_in = int(r.get("expiresIn") or 90 * 86400)
     except (TypeError, ValueError):
@@ -688,23 +685,70 @@ def write_status(state):
         raise
 
 
-def watch():
+def _watch_bound_serials(tok_doc):
+    """Resolve all bound cloud serials to monitor (primary first, deduplicated, zero model favoritism)."""
+    primary = str((tok_doc or {}).get("dev_id") or "").strip()
+    serials = [primary] if primary else []
+    try:
+        _uid, devs = fetch_bound_devices()
+        for d in devs or []:
+            did = str((d or {}).get("dev_id") or "").strip()
+            if did and did not in serials:
+                serials.append(did)
+    except Exception:
+        pass
+    return primary, serials
+
+
+def _extract_topic_serial(topic):
+    parts = str(topic or "").split("/")
+    if len(parts) >= 3 and parts[0] == "device" and parts[1]:
+        return parts[1]
+    return ""
+
+
+def watch(stop_event=None, max_runtime_s=None):
+    """Single-writer multi-device Bambu Cloud MQTT watcher.
+
+    Subscribes to every bound cloud serial on one MQTT socket, sends initial/periodic/trigger-driven
+    `pushall` requests to every subscribed serial, and persists per-serial snapshots under
+    `state["devices"][dev_id]` while keeping the legacy top-level projection strictly pinned to the
+    token's primary `dev_id` (never rotating top-level fields on secondary device traffic).
+    """
     backoff = 5
+    started_at = time.monotonic()
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if max_runtime_s is not None and (time.monotonic() - started_at) >= max_runtime_s:
+            return
         try:
             t = load_token()
         except (OSError, ValueError):
             write_status({"connected": False, "error": "no token: run bambu_cloud.py login", "at": time.time()})
             log("no token at %s; run: bambu_cloud.py login" % _token_path())
+            if stop_event is not None or max_runtime_s is not None:
+                return
             time.sleep(300)
             continue
-        dev = t.get("dev_id")
+        primary_dev, serials = _watch_bound_serials(t)
+        dev = primary_dev or (serials[0] if serials else None)
         state = {
             "connected": False,
             "device_id": dev,
             "print": {},
             "at": time.time(),
             "token_expires_at": t.get("expires_at"),
+            "devices": {
+                sid: {
+                    "connected": False,
+                    "device_id": sid,
+                    "print": {},
+                    "at": time.time(),
+                    "token_expires_at": t.get("expires_at"),
+                }
+                for sid in serials
+            },
         }
         sock = None
         try:
@@ -726,27 +770,39 @@ def watch():
                 why = {4: "bad user name or password (token expired? run login)", 5: "not authorised"}.get(rc, rc)
                 write_status({"connected": False, "device_id": dev, "error": "broker refused: %s" % why, "at": time.time()})
                 log("broker refused connection:", why)
+                if stop_event is not None or max_runtime_s is not None:
+                    return
                 time.sleep(600 if rc in (4, 5) else backoff)
                 continue
-            dev = t["dev_id"]
-            state["device_id"] = dev
-            sock.sendall(pkt_subscribe(1, "device/%s/report" % dev))
             pushall = json.dumps({"pushing": {"sequence_id": "0", "command": "pushall", "version": 1,
                                               "push_target": 1}}).encode()
-            sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
-            log("connected; subscribed; full report requested")
+            for idx, sid in enumerate(serials, start=1):
+                sock.sendall(pkt_subscribe(idx, "device/%s/report" % sid))
+                sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
+            log("connected; subscribed to %d device(s); full reports requested" % len(serials))
             state["connected"], backoff = True, 5
+            for sid in serials:
+                state["devices"][sid]["connected"] = True
             last_push = last_ping = time.monotonic()
             ping_sent_at = None
             last_write = None
             dirty = False
-            sock.settimeout(1.0)
+            sock.settimeout(0.5 if (stop_event is not None or max_runtime_s is not None) else 1.0)
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    if dirty:
+                        write_status(state)
+                    return
                 now_mono = time.monotonic()
+                if max_runtime_s is not None and (now_mono - started_at) >= max_runtime_s:
+                    if dirty:
+                        write_status(state)
+                    return
                 if ping_sent_at is not None and (now_mono - ping_sent_at) >= PING_TIMEOUT_S:
                     raise ConnectionError("MQTT PINGRESP timeout")
                 if now_mono - last_push > PUSHALL_EVERY_S or consume_pushall_trigger(now_mono, last_push):
-                    sock.sendall(pkt_publish("device/%s/request" % dev, pushall))
+                    for sid in serials:
+                        sock.sendall(pkt_publish("device/%s/request" % sid, pushall))
                     last_push = now_mono
                 if ping_sent_at is None and now_mono - last_ping > KEEPALIVE_S / 2:
                     sock.sendall(PINGREQ)
@@ -765,15 +821,38 @@ def watch():
                     continue
                 if typ != 3:
                     continue
-                _, payload = parse_publish(flags, body)
+                topic, payload = parse_publish(flags, body)
                 try:
                     msg = json.loads(payload)
                 except ValueError:
                     continue
                 if isinstance(msg.get("print"), dict):
                     p = msg["print"]
-                    merge(state["print"], p)
-                    state["at"] = time.time()
+                    msg_dev = _extract_topic_serial(topic) or str(p.get("dev_id") or "").strip() or dev
+                    now_wall = time.time()
+                    if msg_dev:
+                        d_entry = state["devices"].setdefault(
+                            msg_dev,
+                            {
+                                "connected": True,
+                                "device_id": msg_dev,
+                                "print": {},
+                                "at": now_wall,
+                                "token_expires_at": t.get("expires_at"),
+                            },
+                        )
+                        merge(d_entry["print"], p)
+                        if "dev_id" not in d_entry["print"]:
+                            d_entry["print"]["dev_id"] = msg_dev
+                        d_entry["at"] = now_wall
+                        d_entry["connected"] = str(d_entry["print"].get("gcode_state") or "").upper() != "OFFLINE"
+                    # Pin legacy top-level projection strictly to primary `dev` — never rotate on secondary reports.
+                    if msg_dev == dev:
+                        merge(state["print"], p)
+                        if dev and "dev_id" not in state["print"]:
+                            state["print"]["dev_id"] = dev
+                        state["at"] = now_wall
+                        state["connected"] = str(state["print"].get("gcode_state") or "").upper() != "OFFLINE"
                     dirty = True
                     now_write = time.monotonic()
                     if last_write is None or now_write - last_write >= 1.0 or any(k in p for k in URGENT_KEYS):
@@ -784,6 +863,8 @@ def watch():
             safe_err = _printer_specs().redact_credentials(str(e), secret=t.get("access_token"))[:200]
             write_status({"connected": False, "device_id": dev, "error": safe_err, "at": time.time()})
             log("connection lost:", safe_err, "; retrying in %ds" % backoff)
+            if stop_event is not None or max_runtime_s is not None:
+                return
             time.sleep(backoff)
             backoff = min(backoff * 2, 300)
         finally:

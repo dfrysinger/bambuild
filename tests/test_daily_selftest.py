@@ -124,3 +124,166 @@ def test_run_all_reports_cli_slice_matrix_failure_in_repair_brief(tmp_path, monk
     repair_md = (tmp_path / "repair-prompt.md").read_text()
     assert "bambu_cli_slice_matrix" in repair_md
     assert "H2D profile renamed" in repair_md
+
+
+def test_ac8_run_tests_merge_plan_stamp_eligibility_and_pre_push_hook(tmp_path):
+    """AC-8: --merge plan includes real Studio gate, skipped runs write no stamp, pre-push guards main/v*."""
+    import json
+    import subprocess
+    import sys
+
+    repo = os.path.dirname(HERE)
+    run_tests = os.path.join(repo, "bin", "run-tests")
+    install_hooks = os.path.join(repo, "bin", "install-hooks")
+
+    # 1. --plan-only for --merge with BAM_SKIP_REAL_STUDIO=1 must mark stamp_eligible=False
+    env_skip = dict(os.environ, BAM_SKIP_REAL_STUDIO="1")
+    r_skip = subprocess.run([sys.executable, run_tests, "--merge", "--plan-only"], capture_output=True, text=True, env=env_skip, check=True)
+    plan_skip = json.loads(r_skip.stdout)
+    assert plan_skip["tier"] == "merge"
+    assert plan_skip["stamp_eligible"] is False
+    assert any("BAM_SKIP_REAL_STUDIO=1" in s for s in plan_skip["skipped"])
+
+    # 2. On macOS without skip, --merge --plan-only includes e2e_bsgui_real_studio.py --mode merge
+    env_full = dict(os.environ)
+    env_full.pop("BAM_SKIP_REAL_STUDIO", None)
+    r_full = subprocess.run([sys.executable, run_tests, "--merge", "--plan-only"], capture_output=True, text=True, env=env_full, check=True)
+    plan_full = json.loads(r_full.stdout)
+    if sys.platform == "darwin":
+        assert any("e2e_bsgui_real_studio.py --mode merge" in s for s in plan_full["steps"])
+
+    # 3. Verify _write_merge_stamp refuses to write when any step was skipped
+    loader = importlib.machinery.SourceFileLoader("bam_run_tests", run_tests)
+    rt = loader.load_module()
+    assert rt._write_merge_stamp(repo, skipped=["tests/e2e_bsgui_real_studio.py (BAM_SKIP_REAL_STUDIO=1)"]) is None
+
+    # 4. Test installed pre-push hook in an isolated temp git repo (POSIX hosts)
+    if sys.platform == "win32":
+        return
+    gdir = tmp_path / "repo"
+    gdir.mkdir()
+    subprocess.run(["git", "-C", str(gdir), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(gdir), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(gdir), "config", "user.name", "Test"], check=True)
+    # Create a fake bin/run-tests inside temp repo that records whether BAM_SKIP_REAL_STUDIO was unset
+    (gdir / "bin").mkdir()
+    marker = tmp_path / "hook_env.txt"
+    (gdir / "bin" / "run-tests").write_text(
+        f"#!/usr/bin/env python3\nimport os, sys\nopen({str(marker)!r}, 'w').write('skip=' + repr(os.environ.get('BAM_SKIP_REAL_STUDIO')) + ' args=' + repr(sys.argv[1:]))\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    os.chmod(gdir / "bin" / "run-tests", 0o755)
+    (gdir / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(gdir), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(gdir), "commit", "-q", "-m", "init"], check=True)
+    head_sha = subprocess.run(["git", "-C", str(gdir), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    subprocess.run(["bash", install_hooks, str(gdir)], check=True)
+    hook = gdir / ".git" / "hooks" / "pre-push"
+    assert hook.is_file()
+
+    # (a) Feature branch push passes immediately without running --merge
+    r_feat = subprocess.run(
+        [str(hook)], cwd=str(gdir),
+        input=f"refs/heads/feat {head_sha} refs/heads/feat 0000000000000000000000000000000000000000\n",
+        capture_output=True, text=True,
+    )
+    assert r_feat.returncode == 0 and not marker.exists()
+
+    # (b) Push to main with inherited BAM_SKIP_REAL_STUDIO=1 MUST unset BAM_SKIP_REAL_STUDIO and run --merge (failing here because fake runner returns 1)
+    r_main_fail = subprocess.run(
+        [str(hook)], cwd=str(gdir),
+        input=f"refs/heads/main {head_sha} refs/heads/main 0000000000000000000000000000000000000000\n",
+        capture_output=True, text=True,
+        env=dict(os.environ, BAM_SKIP_REAL_STUDIO="1"),
+    )
+    assert r_main_fail.returncode != 0
+    assert marker.read_text() == "skip=None args=['--merge']"
+
+    # (c) Skipped --merge exiting 0 WITHOUT writing a stamp MUST still fail closed in pre-push!
+    (gdir / "bin" / "run-tests").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    os.chmod(gdir / "bin" / "run-tests", 0o755)
+    subprocess.run(["git", "-C", str(gdir), "add", "bin/run-tests"], check=True)
+    subprocess.run(["git", "-C", str(gdir), "commit", "--no-verify", "-q", "-m", "runner exits 0 without stamp"], check=True)
+    sha2 = subprocess.run(["git", "-C", str(gdir), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    r_no_stamp = subprocess.run(
+        [str(hook)], cwd=str(gdir),
+        input=f"refs/heads/main {sha2} refs/heads/main 0000000000000000000000000000000000000000\n",
+        capture_output=True, text=True,
+    )
+    assert r_no_stamp.returncode != 0, "pre-push must reject push if --merge exited 0 without producing a stamp"
+
+    # (d) Two-ref push (unstamped main + stamped v1.0.0 tag listed LAST) MUST still reject!
+    (gdir / ".git" / "bambuild-merge-gate.json").write_text(
+        json.dumps({"commit": head_sha, "tier": "merge", "real_studio_passed": True}),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(gdir), "tag", "-a", "v1.0.0", "-m", "rel", head_sha], check=True)
+    tag_obj_sha = subprocess.run(["git", "-C", str(gdir), "rev-parse", "v1.0.0"], capture_output=True, text=True, check=True).stdout.strip()
+    assert tag_obj_sha != head_sha  # confirm annotated tag object SHA differs from commit SHA
+    r_two_refs = subprocess.run(
+        [str(hook)], cwd=str(gdir),
+        input=(
+            f"refs/heads/main {sha2} refs/heads/main 0000000000000000000000000000000000000000\n"
+            f"refs/tags/v1.0.0 {tag_obj_sha} refs/tags/v1.0.0 0000000000000000000000000000000000000000\n"
+        ),
+        capture_output=True, text=True,
+    )
+    assert r_two_refs.returncode != 0, "Two-ref push with unstamped main + stamped tag last MUST fail"
+
+    # (e) Annotated tag peeled to stamped commit SHA passes cleanly!
+    r_ann_ok = subprocess.run(
+        [str(hook)], cwd=str(gdir),
+        input=f"refs/tags/v1.0.0 {tag_obj_sha} refs/tags/v1.0.0 0000000000000000000000000000000000000000\n",
+        capture_output=True, text=True,
+    )
+    assert r_ann_ok.returncode == 0, f"Annotated tag peeling to stamped commit must pass: {r_ann_ok.stderr}"
+
+
+def test_ac9_daily_selftest_multi_printer_dry_run_canary_never_sends_live(monkeypatch):
+    """AC-9: Multi-printer canary sends valid gui/server.py {cmd, args, dry_run: True} payloads and skips offline/empty."""
+    from gui import server as gui_server
+
+    posted = []
+
+    def _fake_post(url, payload, timeout=90):
+        # Verify exact gui/server.py Handler.do_POST contract: cmd, nested args dict, top-level dry_run=True!
+        assert payload.get("cmd") == "print"
+        assert isinstance(payload.get("args"), dict)
+        assert payload.get("dry_run") is True
+        assert "dry" not in payload
+        assert os.path.isfile(payload["args"]["file"])
+        assert payload["args"].get("printer_name")
+        posted.append((url, dict(payload)))
+        return 200, {"ok": True, "dry_run": True}
+
+    monkeypatch.setattr(ds, "http_post_json", _fake_post)
+    printers = [
+        {"id": "p1", "name": "Desk H2D", "model": "H2D", "serial": "SER_H2D"},
+        {"id": "p2", "name": "Studio P3C", "model": "P3C", "serial": "SER_P3C"},
+        {"id": "p3", "name": "Offline A1", "model": "A1", "serial": "SER_A1"},
+    ]
+    # 1. Empty fresh_devices={} (all printers powered off overnight) MUST skip every printer (zero false failures!)
+    res_empty = ds.run_multi_printer_dry_run_canary(
+        bsgui_url="http://127.0.0.1:8011", printers=printers, fresh_devices={}, include_connect=True
+    )
+    assert res_empty == [] and posted == []
+
+    # 2. Two online printers + one OFFLINE -> exercises Studio + Connect with dry_run=True only on online printers
+    fresh = {
+        "SER_H2D": {"connected": True, "print": {"gcode_state": "IDLE"}},
+        "SER_P3C": {"connected": True, "print": {"gcode_state": "FINISH"}},
+        "SER_A1": {"connected": True, "print": {"gcode_state": "OFFLINE"}},
+    }
+    res = ds.run_multi_printer_dry_run_canary(
+        bsgui_url="http://127.0.0.1:8011", printers=printers, fresh_devices=fresh, include_connect=True
+    )
+    assert [(r["printer"], r["transport"]) for r in res] == [
+        ("Desk H2D", "bambu_studio"),
+        ("Desk H2D", "bambu_connect"),
+        ("Studio P3C", "bambu_studio"),
+        ("Studio P3C", "bambu_connect"),
+    ]
+    assert all(r["ok"] for r in res)
+    assert all(p["dry_run"] is True for _, p in posted)
+    assert hasattr(gui_server, "Handler")

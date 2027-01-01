@@ -80,6 +80,15 @@ def _run_action(cmd, args, dry):
             with bsapp.FrameOverride(frame_ov), i18n.LangOverride(lang_ov), evidence.run(cmd, args, dry) as ev:
                 printer_name = args.get("printer_name")
                 printer_model = args.get("printer_model")
+                if printer_model and not printer_name:
+                    resolved_name = device.cloud.resolve_unique_printer_name_for_model(printer_model)
+                    if not resolved_name:
+                        raise bsapp.GuiError(
+                            "printer_model=%r could not be uniquely resolved to a configured printer; pass printer_name"
+                            % (printer_model,),
+                            exit_code=4,
+                        )
+                    printer_name = resolved_name
                 if cmd == "print":
                     use_connect = (
                         args.get("transport") == "bambu_connect"
@@ -104,9 +113,9 @@ def _run_action(cmd, args, dry):
                                           pre_sliced=bool(args.get("pre_sliced", False)),
                                           printer_name=printer_name, printer_model=printer_model)
                 elif cmd in ACTIONS:
-                    d = device.Device()
-                    if printer_name:
-                        d.show_device_tab()
+                    d = device.Device(printer_name=printer_name, printer_model=printer_model)
+                    if printer_name or printer_model:
+                        d.show_device_tab(printer_name=printer_name, printer_model=printer_model)
                         d.verify_selected_printer(printer_name, expected_model=printer_model)
                     r = ACTIONS[cmd](d, args, dry)
                 else:

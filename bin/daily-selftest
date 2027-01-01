@@ -191,7 +191,140 @@ def notify_clear():
     return ha_call("persistent_notification/dismiss", {"notification_id": NOTIF_ID})
 
 
-def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, no_notify=False):
+def _load_bound_printers():
+    """Load configured printers from BAMBUILD_HOME/printers.json or ~/.bambuild/printers.json."""
+    env_home = os.environ.get("BAMBUILD_HOME")
+    cfg = os.path.join(os.path.abspath(os.path.expanduser(env_home)), "printers.json") if env_home else os.path.expanduser("~/.bambuild/printers.json")
+    if not os.path.isfile(cfg):
+        return []
+    try:
+        with open(cfg, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        entries = data.get("printers") if isinstance(data, dict) else data
+        return [p for p in entries if isinstance(p, dict)] if isinstance(entries, list) else []
+    except Exception:
+        return []
+
+
+def http_post_json(url, payload, timeout=45):
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except Exception as e:  # noqa: BLE001
+        return None, {"error": str(e)[:200]}
+
+
+def _create_canary_3mf(path, orca=False):
+    """Create a tiny valid --min-save .gcode.3mf fixture for safe dry_run=True print canaries."""
+    import io
+    import zipfile
+    from PIL import Image
+    creator = "OrcaSlicer" if orca else "BambuStudio"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", "; HEADER_BLOCK_START\n; total layer number: 2\nG28\nM400\n")
+        zf.writestr(
+            "Metadata/slice_info.config",
+            f'<config><header><header_item key="X-BBL-Client-Type" value="{creator}"/></header>'
+            '<plate><metadata key="index" value="1"/><metadata key="name" value="Canary"/>'
+            '<metadata key="prediction" value="120"/><metadata key="weight" value="1.5"/></plate></config>',
+        )
+        zf.writestr(
+            "Metadata/model_settings.config",
+            '<config><plate><metadata key="plater_id" value="1"/><metadata key="plater_name" value="Canary"/></plate></config>',
+        )
+        zf.writestr("3D/3dmodel.model", f'<model><metadata name="Application">{creator}</metadata></model>')
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (30, 120, 200)).save(buf, format="PNG")
+        zf.writestr("Metadata/plate_1.png", buf.getvalue())
+
+
+def run_multi_printer_dry_run_canary(bsgui_url=BSGUI, printers=None, fresh_devices=None, include_connect=None):
+    """Run a safe dry_run=True print canary against every online bound printer via bsgui (never dry_run=False)."""
+    entries = list(printers) if printers is not None else _load_bound_printers()
+    out = []
+    eligible = []
+    for p in entries:
+        serial = str(p.get("serial") or "").strip()
+        name = str(p.get("name") or p.get("id") or "").strip()
+        model = str(p.get("model") or "").strip()
+        if not name:
+            continue
+        # Distinguish fresh_devices=None (unfiltered explicit test) from fresh_devices={} (all printers powered off!)
+        if fresh_devices is not None:
+            if not serial or serial not in fresh_devices:
+                continue
+            st = str(((fresh_devices[serial].get("print") or {}).get("gcode_state") or "")).upper()
+            if st == "OFFLINE":
+                continue
+        eligible.append((name, model))
+
+    if not eligible:
+        return out
+
+    from gui import bambu_connect as _bc
+    use_connect = _bc.is_available() if include_connect is None else bool(include_connect)
+    tmp_dir = tempfile.mkdtemp(prefix="bam-canary-")
+    try:
+        studio_3mf = os.path.join(tmp_dir, "canary_studio.gcode.3mf")
+        _create_canary_3mf(studio_3mf, orca=False)
+        connect_3mf = os.path.join(tmp_dir, "canary_orca.gcode.3mf")
+        if use_connect:
+            _create_canary_3mf(connect_3mf, orca=True)
+        for name, model in eligible:
+            payload = {
+                "cmd": "print",
+                "args": {
+                    "file": studio_3mf,
+                    "pre_sliced": True,
+                    "printer_name": name,
+                    "printer_model": model,
+                },
+                "dry_run": True,
+            }
+            code, resp = http_post_json(bsgui_url.rstrip("/") + "/action", payload, timeout=90)
+            ok = (code == 200 and resp.get("ok") is True)
+            out.append({
+                "printer": name,
+                "model": model,
+                "transport": "bambu_studio",
+                "ok": ok,
+                "code": code,
+                "detail": resp.get("error") or "dry_run ok",
+            })
+            if use_connect:
+                c_payload = {
+                    "cmd": "print",
+                    "args": {
+                        "file": connect_3mf,
+                        "transport": "bambu_connect",
+                        "printer_name": name,
+                        "printer_model": model,
+                    },
+                    "dry_run": True,
+                }
+                ccode, cresp = http_post_json(bsgui_url.rstrip("/") + "/action", c_payload, timeout=90)
+                cok = (ccode == 200 and cresp.get("ok") is True)
+                out.append({
+                    "printer": name,
+                    "model": model,
+                    "transport": "bambu_connect",
+                    "ok": cok,
+                    "code": ccode,
+                    "detail": cresp.get("error") or "dry_run ok",
+                })
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(tmp_dir, ignore_errors=True)
+    return out
+
+
+def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, no_notify=False, full_matrix=True):
     from cloud import status_store
     from gui import cloud as gui_cloud
 
@@ -261,8 +394,15 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                "connected=%s" % gw.get("printer_connected") if code == 200 else str(gw.get("error")))
 
     c = gui_cloud.read()
+    fresh_devices = status_store.list_fresh_devices(path=gui_cloud._status_path())
     token_days = c.get("token_days_left") if c else None
-    if c is None:
+    if token_days is None and fresh_devices:
+        for _dev_entry in fresh_devices.values():
+            exp = _dev_entry.get("token_expires_at")
+            if isinstance(exp, (int, float)):
+                token_days = round((exp - time.time()) / 86400.0, 1)
+                break
+    if c is None and not fresh_devices:
         # Printer may simply be powered off; check if cloud-status.json exists and has an auth error
         raw_c = status_store.read_status_json(gui_cloud._status_path())
         if raw_c is not None:
@@ -277,19 +417,26 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
         else:
             record("cloud_status", True, "printer offline or idle (%s)" % (err or "stale"))
     else:
-        record("cloud_status", True, "state=%s age=%.1fs" % (c["state"], c["age_s"]))
+        dev_summary = "%d fresh device(s)" % len(fresh_devices) if fresh_devices else (
+            "state=%s age=%.1fs" % (c["state"], c["age_s"])
+        )
+        record("cloud_status", True, dev_summary)
 
     if token_days is not None:
         record("cloud_token_expiry", token_days >= TOKEN_WARN_DAYS,
                "%.1f days remaining (warn < %d)" % (token_days, TOKEN_WARN_DAYS))
 
-    # --- Layer 2: safe live GUI dry-run selftest ---
+    # --- Layer 2: safe live GUI dry-run selftest, multi-printer canary & nightly real-Studio 16-model chain ---
     gui_ran = False
     gui_skipped_reason = None
+    any_busy = (c is not None and c["state"] in gui_cloud.BUSY_STATES) or any(
+        str(((d.get("print") or {}).get("gcode_state") or "")).upper() in gui_cloud.BUSY_STATES
+        for d in fresh_devices.values()
+    )
     if skip_gui:
         gui_skipped_reason = "--skip-gui"
-    elif c is not None and c["state"] in gui_cloud.BUSY_STATES:
-        gui_skipped_reason = "printer busy (%s)" % c["state"]
+    elif any_busy:
+        gui_skipped_reason = "printer busy"
     else:
         idle_s = hid_idle_seconds()
         if not force_gui and idle_s is not None and idle_s < min_idle:
@@ -314,6 +461,23 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                                evidence=b.get("evidence"), report=st_json.get("report"))
                 else:
                     record("agentctl_selftest", False, (r_st["stderr"] or r_st["stdout"])[:240])
+
+            # Multi-printer safe dry_run=True canary across every online bound printer
+            canary_res = run_multi_printer_dry_run_canary(bsgui_url=BSGUI, fresh_devices=fresh_devices)
+            for item in canary_res:
+                record("canary:" + item["printer"], item["ok"], item["detail"])
+
+            # Nightly real Bambu Studio 16-model virtual-farm linear rotation chain (when full_matrix enabled)
+            if full_matrix and sys.platform == "darwin":
+                real_studio_script = os.path.join(REPO, "tests/e2e_bsgui_real_studio.py")
+                if os.path.isfile(real_studio_script):
+                    r_pre = run_cmd([py, real_studio_script, "--mode", "nightly", "--preflight-only"], timeout=30, env=base_env)
+                    if r_pre["ok"]:
+                        r_ns = run_cmd([py, real_studio_script, "--mode", "nightly"], timeout=900, env=base_env)
+                        record("real_studio_nightly_matrix", r_ns["ok"],
+                               "%.1fs" % r_ns["seconds"] if r_ns["ok"] else (r_ns["stderr"] or r_ns["stdout"]).strip()[-240:])
+                    else:
+                        log("%-26s SKIP  %s" % ("real_studio_nightly_matrix", (r_pre["stdout"] or r_pre["stderr"]).strip()[:180]))
 
             # Camera snapshot check when printer is online
             if c is not None:
@@ -371,9 +535,13 @@ def main():
     ap.add_argument("--notify-service", default=os.environ.get("DAILY_SELFTEST_NOTIFY"),
                     help="optional HA notify service (e.g. mobile_app_...)")
     ap.add_argument("--no-notify", action="store_true", help="do not call Home Assistant notify services")
+    ap.add_argument("--full-matrix", dest="full_matrix", action="store_true", default=True,
+                    help="run nightly 16-model real-Studio chain + multi-printer canary when idle (default: on)")
+    ap.add_argument("--no-full-matrix", dest="full_matrix", action="store_false",
+                    help="skip nightly 16-model real-Studio chain")
     a = ap.parse_args()
     sys.exit(run_all(skip_gui=a.skip_gui, force_gui=a.force_gui, min_idle=a.min_idle,
-                     notify_service=a.notify_service, no_notify=a.no_notify))
+                     notify_service=a.notify_service, no_notify=a.no_notify, full_matrix=a.full_matrix))
 
 
 if __name__ == "__main__":

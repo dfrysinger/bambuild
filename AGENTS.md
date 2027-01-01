@@ -5,12 +5,14 @@ Keep this repository **simple, modular, zero-build, and SSOT-driven**. Do not in
 ## Quick Verification Commands
 
 - **Fast pre-commit check (~3s):** `python3 tests/test_arch_guards.py && python3 tests/check_public_hygiene.py`
-- **Full offline test suite (~50s, all offline Python, Node, and hygiene suites):** `./bin/run-tests` (set `BAM_SKIP_LIVE_CLI=1` on hosts without Bambu Studio installed)
+- **Tier 1 commit CI (~50s, all offline Python/Node/Rust/hygiene + exhaustive 16×16 multi-printer `bsgui` E2E):** `./bin/run-tests` (set `BAM_SKIP_LIVE_CLI=1` on hosts without Bambu Studio installed)
+- **Tier 2 merge-to-production gate (before merging/pushing `main` or `v*` tags on macOS):** `./bin/run-tests --merge` (runs Tier 1 + live CLI slice matrix + Playwright Virtual Cloud sweeps + real Bambu Studio APFS CoW clone multi-virtual-printer farm; setup once via `./bin/sim-studio --prepare-clone` and `./bin/sim-studio --check-loopback`)
+- **Tier 3 nightly full matrix (all 16 models linear rotation + multi-printer `dry_run` canary):** `./bin/daily-selftest`
+- **Install local `pre-commit` + `main`-guarding `pre-push` hooks:** `./bin/install-hooks`
 - **Live Playwright Chromium E2E (mobile + desktop):**
   ```sh
   PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs PYTHON_BIN=~/venvs/bsgui/bin/python node tests/e2e_phase1.mjs
   ```
-- **Install local pre-commit hook:** `./bin/install-hooks`
 - **Live printer hardware selftest (when printer is idle):** `./agentctl selftest`
 
 ## Module Map (Put Code in the Owning Module)
@@ -46,3 +48,4 @@ Keep this repository **simple, modular, zero-build, and SSOT-driven**. Do not in
 5. **Hardware & slicer fail-closed boundaries:** Physical smart plug `OFF` overrides stale Cloud MQTT `IDLE`; `prepare_3mf_for_cli()` rejects non-canonical UI bed labels; `verify_sliced_bed_type()` fails closed on missing or mismatched emitted bed types; heuristic G-code lint findings stay advisory (never leak into `blocking_errors`).
 6. **Frontend hygiene & iOS Safari invariants:** Escape all untrusted strings with `escHtml()` / `safeCssColor()` before `innerHTML`; use `--z-*` tokens (zero raw integer `z-index`) and `--mob-bottom-hud-h` in `styles.css`; **never** put `position: fixed` on `html` or `body` (breaks `SAFARI_TOP_BLEED`); never use `fetch()` on `multipart/x-mixed-replace` camera streams.
 7. **Public repository hygiene:** Never commit personal paths, usernames, hostnames, serials, tokens, or IPs (`tests/check_public_hygiene.py` enforces this).
+8. **Multi-printer telemetry & GUI isolation (Guards 35–37):** Never call raw `cloud.read()`/`cloud.wait()` inside `gui/` outside `gui/cloud.py` — always use `cloud.read_for_printer(...)` / `cloud.wait_for_printer(...)`. Every `gui/server.py` route must forward `printer_name` and `printer_model` and switch printers *before* checking offline state. Keep `cloud/bambu_cloud.py` model-agnostic (zero hardcoded `"P1S"` fallback preference).

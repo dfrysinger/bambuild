@@ -114,22 +114,117 @@ def read_status_json(path=None):
         return None
 
 
+def _validate_raw_entry(entry, max_age_s=DEFAULT_FRESH_S, now=None):
+    """Return `entry` if connected, fresh, and carrying print.gcode_state; otherwise None."""
+    if not isinstance(entry, dict):
+        return None
+    p = entry.get("print")
+    if not isinstance(p, dict) or not entry.get("connected") or not p.get("gcode_state"):
+        return None
+    t = now if now is not None else time.time()
+    at = entry.get("at") or 0
+    if max_age_s is not None and (t - at) > max_age_s:
+        return None
+    return entry
+
+
 def read_raw_status(path=None, max_age_s=DEFAULT_FRESH_S, now=None):
     """Read cloud-status.json and return the raw dict when connected, fresh, and carrying gcode_state.
 
     Returns None when missing, malformed, disconnected, stale (age > max_age_s), or missing print.gcode_state.
     """
     c = read_status_json(path)
-    if c is None:
+    return _validate_raw_entry(c, max_age_s=max_age_s, now=now)
+
+
+def read_raw_status_for_device(dev_id, path=None, max_age_s=DEFAULT_FRESH_S, now=None):
+    """Read cloud-status.json strictly for `dev_id` (fail closed: returns None on mismatch/missing/stale).
+
+    Prefers the per-serial `devices[dev_id]` map; falls back to the legacy top-level projection
+    only when the top-level `device_id` / `print.dev_id` equals `dev_id`.
+    """
+    want = str(dev_id or "").strip()
+    if not want:
         return None
-    p = c.get("print")
-    if not isinstance(p, dict) or not c.get("connected") or not p.get("gcode_state"):
+    c = read_status_json(path)
+    if isinstance(c, dict):
+        devices = c.get("devices")
+        if isinstance(devices, dict) and want in devices:
+            entry = devices.get(want)
+            if isinstance(entry, dict):
+                # Inherit token_expires_at from outer envelope if not repeated per device
+                merged = dict(entry)
+                if "token_expires_at" not in merged and "token_expires_at" in c:
+                    merged["token_expires_at"] = c.get("token_expires_at")
+                if "connected" not in merged and "connected" in c:
+                    merged["connected"] = c.get("connected")
+                return _validate_raw_entry(merged, max_age_s=max_age_s, now=now)
+            return None
+    top = read_raw_status(path=path, max_age_s=max_age_s, now=now)
+    if not isinstance(top, dict):
         return None
+    top_dev = str(top.get("device_id") or (top.get("print") or {}).get("dev_id") or "").strip()
+    if top_dev != want:
+        return None
+    return top
+
+
+def is_device_explicitly_offline(dev_id, path=None, max_age_s=DEFAULT_FRESH_S, now=None):
+    """True if cloud-status.json holds a fresh report for `dev_id` whose gcode_state is explicitly OFFLINE.
+
+    Unlike `read_raw_status_for_device`, this inspects fresh entries even when `connected=False`
+    (which `bambu_cloud.py watch` sets when a device reports `gcode_state == "OFFLINE"`).
+    """
+    want = str(dev_id or "").strip()
+    if not want:
+        return False
+    c = read_status_json(path)
+    if not isinstance(c, dict):
+        return False
     t = now if now is not None else time.time()
-    at = c.get("at") or 0
+    entry = None
+    devices = c.get("devices")
+    if isinstance(devices, dict) and want in devices and isinstance(devices.get(want), dict):
+        entry = devices[want]
+    else:
+        top_dev = str(c.get("device_id") or (c.get("print") or {}).get("dev_id") or "").strip()
+        if top_dev == want:
+            entry = c
+    if not isinstance(entry, dict):
+        return False
+    at = entry.get("at") or 0
     if max_age_s is not None and (t - at) > max_age_s:
-        return None
-    return c
+        return False
+    p = entry.get("print")
+    return isinstance(p, dict) and str(p.get("gcode_state") or "").upper() == "OFFLINE"
+
+
+def list_fresh_devices(path=None, max_age_s=DEFAULT_FRESH_S, now=None):
+    """Return `{dev_id: raw_entry}` for every fresh, connected device in cloud-status.json."""
+    c = read_status_json(path)
+    if c is None:
+        return {}
+    out = {}
+    devices = c.get("devices")
+    if isinstance(devices, dict):
+        for dev_id, entry in devices.items():
+            did = str(dev_id or "").strip()
+            if not did or not isinstance(entry, dict):
+                continue
+            merged = dict(entry)
+            if "token_expires_at" not in merged and "token_expires_at" in c:
+                merged["token_expires_at"] = c.get("token_expires_at")
+            if "connected" not in merged and "connected" in c:
+                merged["connected"] = c.get("connected")
+            valid = _validate_raw_entry(merged, max_age_s=max_age_s, now=now)
+            if valid is not None:
+                out[did] = valid
+    top_dev = str(c.get("device_id") or (c.get("print") or {}).get("dev_id") or "").strip()
+    if top_dev and top_dev not in out:
+        valid_top = _validate_raw_entry(c, max_age_s=max_age_s, now=now)
+        if valid_top is not None:
+            out[top_dev] = valid_top
+    return out
 
 
 def load_token(path=None):

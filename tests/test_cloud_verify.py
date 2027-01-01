@@ -62,7 +62,7 @@ def fake_device(icon="idle", light=False, nozzle_t=0, bed_t=0, speed_txt="100%",
         "load_en": False, "unload_en": False,
     }
     d._st = st
-    d.show_device_tab = lambda need_printer=True: d
+    d.show_device_tab = lambda need_printer=True, **kw: d
     d.control_header = lambda: {"x": 100, "y": 50, "text": "Control", "box": (90, 40, 120, 60)}
     d.refresh = lambda: d.im
     d.geom = lambda: {

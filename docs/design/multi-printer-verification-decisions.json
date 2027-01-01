@@ -1,0 +1,52 @@
+{
+  "packet_revision": "mpt-v1",
+  "repo": "bambuild",
+  "decisions": [
+    {
+      "event_id": "d-001",
+      "topic": "Model-agnostic multi-printer testing, virtual printers in real Bambu Studio, and layered testing strategy",
+      "question": "Proposed 5-part bridge plan with virtual GUI harness, poisoned cloud-status.json, printer-scoped cloud helper, parity matrix, and daily-selftest dry_run.",
+      "recommended_answer": "5-part bridge plan",
+      "user_quote": "yes but im not sure this is far enough, it sounds like a lot of hard coded p1s states, then it will only be able to switch from a p1s to another printer but not from any printer to any printer. also while some testing can use screenshots i dont understand why we can use fake virtual printers that fool the actual Bambu Studio into thinking there are printers there (both offline and online ones) thay we can switch between for real in all the various states. seems like we could do all our bsgui testing with virtual printers in the real app, and secondary testing with screenshots, and then the fake cloud printers for the cloud integration testing of bambuild, is that fair? anything else we should add? what am i missing? is there a better plan?",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "d-002",
+      "topic": "Three-tier test cadence (commit / merge-to-production / nightly full matrix)",
+      "question": "Upgraded 4-tier testing pyramid with fast headless CI, virtual cloud E2E, real Bambu Studio + multi-virtual-printer farm, and real-cloud/Bambu Connect dry-run canary.",
+      "recommended_answer": "4-tier pyramid starting with quick feasibility spike",
+      "user_quote": "yes to all that but it seems like the fast ci for commits is good but for a merge to production we should run a larger real set of tests and then the full suite of all printers all combinations nightly, does that seem right? i want this to be very thurough",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "d-003",
+      "topic": "Process governance and Bravo handoff clearance",
+      "question": "Follow development-loop and coordinate with Agy Bravo's working tree changes.",
+      "recommended_answer": "Wait for Bravo / coordinate cleanly and follow development-loop",
+      "user_quote": "and also bravo is done so you should be good to go\nand follow development loop please if you arent already",
+      "authority": "top-level",
+      "resolved": true
+    },
+    {
+      "event_id": "d-004",
+      "topic": "How real Bambu Studio trusts test CA and connects to multiple simultaneous virtual printers on macOS",
+      "question": "Option A (Recommended): APFS copy-on-write clone of BambuStudio.app in ~/.bambuild/ (keeps /Applications/BambuStudio.app untouched & stock) + one-time sudo loopback aliases (127.0.0.2-17). Option B: Patch /Applications/BambuStudio.app/Contents/Resources/cert/printer.cer in place. Option C: Zero-sudo fallback (no real Studio multi-printer switching).",
+      "recommended_answer": "Option A",
+      "user_quote": "a seems great",
+      "authority": "scoped",
+      "resolved": true
+    },
+    {
+      "event_id": "d-005",
+      "topic": "Merge-to-production gate trigger mechanism",
+      "question": "Option A (Recommended): bin/run-tests --merge + local pre-push hook guarding pushes to main (with escape hatch) and documented in AGENTS.md. Option B: Manual-only bin/run-tests --merge without pre-push hook.",
+      "recommended_answer": "Option A",
+      "user_quote": "A seems good, and this is in github right?",
+      "authority": "scoped",
+      "resolved": true
+    }
+  ],
+  "unresolved_event_ids": []
+}

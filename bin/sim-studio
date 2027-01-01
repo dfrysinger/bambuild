@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Safe launcher for running stock Bambu Studio against a simulated Virtual Bambu Printer.
+"""Safe launcher & APFS CoW test-clone manager for running stock Bambu Studio against Virtual Bambu Printers.
 
 Usage:
-  bin/sim-studio --model H3C --ams ams_3h
-  bin/sim-studio --install-cert        # opt-in: append local sim CA to Bambu Studio's printer.cer (with backup)
-  bin/sim-studio --restore-cert        # restore stock printer.cer from backup
+  bin/sim-studio --model H3C --ams ams_3h            # single virtual printer on 127.0.0.1
+  bin/sim-studio --prepare-clone                     # create/refresh APFS CoW test clone (leaves stock app untouched)
+  bin/sim-studio --check-loopback                    # verify loopback aliases 127.0.0.2..17 (prints setup cmd if missing)
+  bin/sim-studio --farm P1S,P3C,H2D                  # run N simultaneous virtual printers (SSDP off, unprivileged ports)
+  bin/sim-studio --install-cert                      # legacy opt-in: append sim CA to stock printer.cer (with backup)
+  bin/sim-studio --restore-cert                      # restore stock printer.cer from backup
 """
 import argparse
+import asyncio
+import hashlib
 import json
 import os
+import plistlib
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,13 +27,25 @@ REPO = HERE.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from sim.virtual_printer import MODEL_SPECS, ensure_sim_certs  # noqa: E402
+from sim.virtual_printer import (  # noqa: E402
+    MODEL_SPECS,
+    VirtualBambuPrinter,
+    VirtualPrinterState,
+    ensure_sim_certs,
+    start_control_http,
+)
 
 STUDIO_APP = Path(os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app")
 PRINTER_CER = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer"
 PRINTER_CER_BACKUP = STUDIO_APP / "Contents" / "Resources" / "cert" / "printer.cer.before-bam-sim"
 DEFAULT_CERT_DIR = Path(os.path.expanduser("~/.bambuild/sim-certs"))
 DEFAULT_DATADIR = Path(os.path.expanduser("~/.bambuild/sim-studio-datadir"))
+DEFAULT_CLONE_DIR = Path(os.path.expanduser("~/.bambuild/sim-studio-app"))
+DEFAULT_CLONE_APP = DEFAULT_CLONE_DIR / "BambuStudioSim.app"
+CLONE_META_FILE = DEFAULT_CLONE_DIR / "clone-meta.json"
+CLONE_LOCK_FILE = DEFAULT_CLONE_DIR / ".lock"
+CLONE_BUNDLE_ID = "com.bambulab.bambu-studio.simtest"
+REAL_STUDIO_PROFILE = Path(os.path.expanduser("~/Library/Application Support/BambuStudio"))
 
 
 def install_cert(ca_crt: Path, cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_BACKUP):
@@ -51,66 +71,459 @@ def restore_cert(cer_path: Path = PRINTER_CER, backup_path: Path = PRINTER_CER_B
     return {"restored": True, "cer": str(cer_path)}
 
 
-def prepare_isolated_datadir(datadir: Path, serial: str, access_code: str, bind_ip: str, model_key: str):
-    """Seed an isolated Bambu Studio --datadir so tests never touch the user's real profile."""
-    datadir.mkdir(parents=True, exist_ok=True)
-    real_plugins = Path(os.path.expanduser("~/Library/Application Support/BambuStudio/plugins"))
-    dst_plugins = datadir / "plugins"
-    if real_plugins.is_dir() and not dst_plugins.exists():
-        dst_plugins.symlink_to(real_plugins)
-    spec = MODEL_SPECS[model_key]
-    machine_name = f"Bambu Lab {spec['product_name']}"
-    conf = {
-        "app": {
-            "single_instance": False,
-            "show_home_page": False,
-            "dark_color_mode": True,
-            "region": "North America",
-            "privacy_version": "00.00.00.00",
-            "version": "02.09.02.65",
-            "iot_environment": "3",
-            "user_mode": "develop",
-            "developer_mode": True,
-            "installed_networking": "1",
-            "update_network_plugin": False,
-            "enable_ssl_for_mqtt": True,
-            "enable_ssl_for_ftp": True,
-            "user_last_selected_machine": serial,
-        },
-        "firstguide": {"finish": True, "privacyuse": True},
-        "models": [
-            {"model": machine_name, "nozzle_diameter": "0.4", "vendor": "BBL"},
-            {"model": "Bambu Lab P1S", "nozzle_diameter": "0.4", "vendor": "BBL"},
-        ],
-        "access_code": {serial: access_code},
-        "ip_address": {serial: bind_ip},
-        "header": "BambuStudio 02.09.02.65",
+def _cow_copy_tree(src: Path, dst: Path):
+    """Copy a directory using APFS copy-on-write (`cp -cR`) on macOS, falling back to shutil.copytree."""
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin":
+        r = subprocess.run(["/bin/cp", "-cR", str(src), str(dst)], capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+    shutil.copytree(src, dst, symlinks=False)
+
+
+def _sha256_file(path: Path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_bundle_version(app_path: Path):
+    plist_p = app_path / "Contents" / "Info.plist"
+    if not plist_p.is_file():
+        return ("unknown", "unknown")
+    with open(plist_p, "rb") as fh:
+        pl = plistlib.load(fh)
+    return (str(pl.get("CFBundleShortVersionString") or ""), str(pl.get("CFBundleVersion") or ""))
+
+
+def prepare_studio_clone(
+    ca_crt: Path,
+    stock_app: Path = STUDIO_APP,
+    clone_app: Path = DEFAULT_CLONE_APP,
+    meta_path: Path = CLONE_META_FILE,
+    sign_clone: bool = True,
+):
+    """Create or refresh an APFS CoW test clone of BambuStudio.app with patched printer.cer & distinct bundle ID.
+
+    NEVER modifies `stock_app`. Preserves stock entitlements (`disable-library-validation`,
+    `allow-unsigned-executable-memory`) so `libbambu_networking.dylib` loads cleanly in the ad-hoc clone.
+    """
+    stock_app = Path(stock_app)
+    clone_app = Path(clone_app)
+    meta_path = Path(meta_path)
+    if not stock_app.is_dir():
+        raise FileNotFoundError(f"Stock Bambu Studio bundle not found at {stock_app}")
+    stock_resolved = stock_app.resolve()
+    clone_resolved = clone_app.resolve()
+
+    def _same_or_nested(a: Path, b: Path):
+        if a == b or b in a.parents or a in b.parents:
+            return True
+        # Guard case-insensitive filesystems (e.g. APFS /Applications/bambustudio.app vs BambuStudio.app)
+        # by comparing filesystem inode/device identity across existing path & ancestors.
+        for anc in (a, *a.parents):
+            if anc.exists() and b.exists():
+                try:
+                    if os.path.samefile(anc, b):
+                        return True
+                except OSError:
+                    pass
+        for anc in (b, *b.parents):
+            if anc.exists() and a.exists():
+                try:
+                    if os.path.samefile(anc, a):
+                        return True
+                except OSError:
+                    pass
+        return False
+
+    if _same_or_nested(clone_resolved, stock_resolved):
+        raise ValueError(
+            f"Refusing to clone over or inside stock Bambu Studio bundle: clone_app={clone_resolved} stock_app={stock_resolved}"
+        )
+    stock_cer = stock_app / "Contents" / "Resources" / "cert" / "printer.cer"
+    if not stock_cer.is_file():
+        raise FileNotFoundError(f"Stock printer.cer not found at {stock_cer}")
+
+    stock_ver, stock_build = _read_bundle_version(stock_app)
+    ca_sha = _sha256_file(Path(ca_crt))
+    stock_cer_sha = _sha256_file(stock_cer)
+    want_meta = {
+        "stock_app": str(stock_app),
+        "stock_ver": stock_ver,
+        "stock_build": stock_build,
+        "ca_sha256": ca_sha,
+        "stock_cer_sha256": stock_cer_sha,
+        "bundle_id": CLONE_BUNDLE_ID,
     }
+    if clone_app.is_dir() and meta_path.is_file():
+        try:
+            cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except ValueError:
+            cur_meta = {}
+        if cur_meta == want_meta:
+            return {"changed": False, "clone_app": str(clone_app), **want_meta}
+
+    _cow_copy_tree(stock_app, clone_app)
+
+    # 1. Append sim CA ONLY to the clone's printer.cer
+    clone_cer = clone_app / "Contents" / "Resources" / "cert" / "printer.cer"
+    ca_pem = Path(ca_crt).read_text(encoding="utf-8").strip()
+    existing_cer = clone_cer.read_text(encoding="utf-8")
+    if ca_pem not in existing_cer:
+        sep = "" if existing_cer.endswith("\n") else "\n"
+        clone_cer.write_text(existing_cer + sep + ca_pem + "\n", encoding="utf-8")
+
+    # 2. Give the clone a distinct CFBundleIdentifier so open/osascript never collides with stock Studio
+    plist_p = clone_app / "Contents" / "Info.plist"
+    if plist_p.is_file():
+        with open(plist_p, "rb") as fh:
+            pl = plistlib.load(fh)
+        pl["CFBundleIdentifier"] = CLONE_BUNDLE_ID
+        with open(plist_p, "wb") as fh:
+            plistlib.dump(pl, fh)
+
+    # 3. Ad-hoc sign while preserving stock entitlements (macOS only)
+    entitlements_preserved = False
+    if sign_clone and sys.platform == "darwin" and shutil.which("codesign"):
+        r_ent = subprocess.run(
+            ["codesign", "--display", "--entitlements", ":-", str(stock_app)],
+            capture_output=True, text=True,
+        )
+        cs_cmd = ["codesign", "--force", "--sign", "-"]
+        ent_tmp = None
+        try:
+            if r_ent.returncode == 0 and "<plist" in (r_ent.stdout or ""):
+                fd, ent_tmp = tempfile.mkstemp(prefix="bam-sim-ent-", suffix=".plist")
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(r_ent.stdout)
+                cs_cmd += ["--entitlements", ent_tmp]
+                entitlements_preserved = True
+            cs_cmd.append(str(clone_app))
+            r_cs = subprocess.run(cs_cmd, capture_output=True, text=True)
+            if r_cs.returncode != 0:
+                raise RuntimeError(f"codesign failed on clone: {r_cs.stderr.strip()}")
+        finally:
+            if ent_tmp and os.path.exists(ent_tmp):
+                try:
+                    os.unlink(ent_tmp)
+                except OSError:
+                    pass
+
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(json.dumps(want_meta, indent=2) + "\n", encoding="utf-8")
+    return {
+        "changed": True,
+        "clone_app": str(clone_app),
+        "entitlements_preserved": entitlements_preserved,
+        **want_meta,
+    }
+
+
+def farm_loopback_ips(count, start_octet=2):
+    """Return `count` distinct loopback IPv4 addresses starting at 127.0.0.<start_octet>."""
+    if count < 1 or start_octet + count - 1 > 254:
+        raise ValueError(f"invalid loopback range: start={start_octet} count={count}")
+    return [f"127.0.0.{start_octet + i}" for i in range(count)]
+
+
+def check_loopback_aliases(ips=None):
+    """Verify each requested loopback IP can be bound locally. Never invokes sudo."""
+    target_ips = list(ips or farm_loopback_ips(16, start_octet=2))
+    ready = []
+    missing = []
+    for ip in target_ips:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind((ip, 0))
+            ready.append(ip)
+        except OSError:
+            missing.append(ip)
+        finally:
+            s.close()
+    setup_cmd = None
+    if missing:
+        if sys.platform == "darwin":
+            setup_cmd = " && ".join(f"sudo ifconfig lo0 alias {ip} up" for ip in missing)
+        else:
+            setup_cmd = " && ".join(f"sudo ip addr add {ip}/8 dev lo" for ip in missing)
+    return {"ok": len(missing) == 0, "ready": ready, "missing": missing, "setup_cmd": setup_cmd}
+
+
+def verify_no_profile_symlinks(datadir: Path, real_profile: Path = REAL_STUDIO_PROFILE):
+    """Fail closed if any symlink inside `datadir` resolves into `real_profile`."""
+    real_resolved = Path(real_profile).resolve()
+    datadir = Path(datadir)
+    for root, dirs, files in os.walk(datadir, followlinks=False):
+        for name in list(dirs) + list(files):
+            p = Path(root) / name
+            if p.is_symlink():
+                target = p.resolve()
+                if target == real_resolved or real_resolved in target.parents:
+                    raise RuntimeError(
+                        f"Isolation violation: symlink {p} resolves into live Studio profile {real_resolved}"
+                    )
+    return True
+
+
+def prepare_isolated_farm_datadir(
+    datadir: Path,
+    printers: list,
+    real_profile: Path = REAL_STUDIO_PROFILE,
+    park_index: int = 0,
+):
+    """Seed an isolated Bambu Studio `--datadir` for N virtual printers using APFS CoW copies (zero symlinks).
+
+    Seeds `ip_address`, `access_code`, AND `user_access_code` for every farm serial so Bambu Studio
+    can restore local machines without SSDP multicast (`enable_ssdp=False`).
+    """
+    datadir = Path(datadir)
+    datadir.mkdir(parents=True, exist_ok=True)
+    real_profile = Path(real_profile)
+
+    # Copy plugins/system/printers/hms via APFS CoW (zero symlinks -> dismiss_startup_dialogs can never mutate real profile)
+    for sub in ("plugins", "system", "printers", "hms"):
+        src = real_profile / sub
+        if src.is_dir():
+            _cow_copy_tree(src, datadir / sub)
+
+    verify_no_profile_symlinks(datadir, real_profile=real_profile)
+
+    real_conf = {}
+    real_conf_p = real_profile / "BambuStudio.conf"
+    if real_conf_p.is_file():
+        try:
+            real_conf = json.loads(real_conf_p.read_text(encoding="utf-8"))
+        except ValueError:
+            real_conf = {}
+
+    park_serial = printers[park_index]["serial"] if printers else ""
+    sanitized_app = dict(real_conf.get("app") or {})
+    sanitized_app.update({
+        "single_instance": False,
+        "show_home_page": False,
+        "dark_color_mode": True,
+        "region": "North America",
+        "privacy_version": sanitized_app.get("privacy_version") or "00.00.00.00",
+        "version": sanitized_app.get("version") or "02.09.02.65",
+        "iot_environment": "3",
+        "user_mode": "develop",
+        "developer_mode": True,
+        "installed_networking": "1",
+        "update_network_plugin": False,
+        "enable_ssl_for_mqtt": True,
+        "enable_ssl_for_ftp": True,
+        "user_last_selected_machine": park_serial,
+    })
+
+    models_list = []
+    seen_models = set()
+    access_codes = {}
+    user_access_codes = {}
+    ip_addresses = {}
+    for p in printers:
+        spec = MODEL_SPECS[p["model"]]
+        mname = f"Bambu Lab {spec['product_name']}"
+        if mname not in seen_models:
+            seen_models.add(mname)
+            models_list.append({"model": mname, "nozzle_diameter": "0.4", "vendor": "BBL"})
+        ser = p["serial"]
+        access_codes[ser] = p["access_code"]
+        user_access_codes[ser] = p["access_code"]
+        ip_addresses[ser] = p["ip"]
+
+    conf = {
+        "app": sanitized_app,
+        "firstguide": {"finish": True, "privacyuse": True},
+        "models": models_list,
+        "access_code": access_codes,
+        "user_access_code": user_access_codes,
+        "ip_address": ip_addresses,
+        "header": real_conf.get("header") or "BambuStudio 02.09.02.65",
+    }
+    if isinstance(real_conf.get("presets"), dict):
+        conf["presets"] = real_conf["presets"]
     (datadir / "BambuStudio.conf").write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
     return datadir
+
+
+def prepare_isolated_datadir(datadir: Path, serial: str, access_code: str, bind_ip: str, model_key: str):
+    """Backwards-compatible single-printer isolated datadir seeder (delegates to CoW farm seeder)."""
+    return prepare_isolated_farm_datadir(
+        datadir,
+        [{"serial": serial, "access_code": access_code, "ip": bind_ip, "model": model_key}],
+    )
+
+
+def build_farm_specs(models, access_code="12345678", start_octet=2, ctl_base_port=18910):
+    """Build deterministic multi-printer farm specs for `models` (any subset of MODEL_SPECS or 'all')."""
+    if isinstance(models, str):
+        raw = models.strip()
+        model_list = sorted(MODEL_SPECS.keys()) if raw.lower() == "all" else [m.strip().upper().replace("-", "_") for m in raw.split(",") if m.strip()]
+    else:
+        model_list = [str(m).strip().upper().replace("-", "_") for m in models]
+    for m in model_list:
+        if m not in MODEL_SPECS:
+            raise ValueError(f"Unknown model {m!r}; valid: {sorted(MODEL_SPECS)}")
+    ips = farm_loopback_ips(len(model_list), start_octet=start_octet)
+    out = []
+    for idx, (m, ip) in enumerate(zip(model_list, ips)):
+        spec = MODEL_SPECS[m]
+        serial = f"{spec['serial_prefix']}00S{idx + 1:09d}"
+        out.append({
+            "id": f"sim-{m.lower()}-{idx + 1}",
+            "name": f"Sim {spec['product_name']} #{idx + 1}",
+            "model": m,
+            "ams": spec["default_ams"],
+            "serial": serial,
+            "access_code": str(access_code),
+            "ip": ip,
+            "ctl_port": ctl_base_port + idx,
+        })
+    return out
+
+
+async def start_virtual_studio_farm(
+    specs,
+    cert_dir: Path,
+    datadir: Path,
+    real_profile: Path = REAL_STUDIO_PROFILE,
+    mqtt_port: int = 8883,
+    bind_plain_port: int = 3000,
+    bind_tls_port: int = 3002,
+):
+    """Start N VirtualBambuPrinter instances on distinct loopback IPs with SSDP disabled and zero privileged binds."""
+    cert_dir = Path(cert_dir)
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+    instances = []
+    ca_crt = None
+    for s in specs:
+        ca_crt, pr_crt, pr_key = ensure_sim_certs(cert_dir, s["serial"], san_ips=(s["ip"],))
+        state = VirtualPrinterState(
+            model=s["model"], ams_preset=s["ams"], serial=s["serial"],
+            name=s["name"], access_code=s["access_code"],
+        )
+        vp = VirtualBambuPrinter(
+            state, pr_crt, pr_key,
+            bind_ip=s["ip"],
+            mqtt_port=mqtt_port,
+            bind_plain_port=bind_plain_port,
+            bind_tls_port=bind_tls_port,
+            ftps_port=None,
+            camera_tls_port=None,
+            camera_rtsps_port=None,
+            enable_ssdp=False,
+        )
+        await vp.start()
+        ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=s["ctl_port"])
+        instances.append({
+            **s,
+            "state": state,
+            "vp": vp,
+            "ctl": ctl,
+            "ctl_url": f"http://127.0.0.1:{ctl.server_address[1]}",
+            "ports": dict(vp.actual_ports),
+        })
+
+    prepare_isolated_farm_datadir(datadir, specs, real_profile=real_profile, park_index=0)
+    return ca_crt, instances
+
+
+async def stop_virtual_studio_farm(instances):
+    for inst in instances or []:
+        try:
+            inst["state"].stop_print_simulation()
+        except Exception:
+            pass
+        try:
+            inst["ctl"].shutdown()
+        except Exception:
+            pass
+        try:
+            await inst["vp"].stop()
+        except Exception:
+            pass
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="H3C", choices=sorted(MODEL_SPECS))
     ap.add_argument("--ams", default=None)
+    ap.add_argument("--farm", default=None, help="Comma-separated models (e.g. P1S,P3C,H2D) or 'all' for multi-printer farm")
     ap.add_argument("--access-code", default="12345678")
     ap.add_argument("--bind-ip", default="127.0.0.1")
     ap.add_argument("--cert-dir", default=str(DEFAULT_CERT_DIR))
     ap.add_argument("--datadir", default=str(DEFAULT_DATADIR))
-    ap.add_argument("--install-cert", action="store_true", help="Append sim CA to Bambu Studio printer.cer (with backup)")
+    ap.add_argument("--clone-app", default=str(DEFAULT_CLONE_APP))
+    ap.add_argument("--prepare-clone", action="store_true", help="Create/refresh APFS CoW test clone of BambuStudio.app")
+    ap.add_argument("--check-loopback", action="store_true", help="Check 127.0.0.2..17 loopback aliases (never runs sudo)")
+    ap.add_argument("--install-cert", action="store_true", help="Legacy: append sim CA to stock printer.cer (with backup)")
     ap.add_argument("--restore-cert", action="store_true", help="Restore stock Bambu Studio printer.cer from backup")
-    ap.add_argument("--launch-studio", action="store_true", help="Also launch Bambu Studio with the isolated --datadir")
+    ap.add_argument("--launch-studio", action="store_true", help="Also launch cloned/isolated Bambu Studio with --datadir")
     a = ap.parse_args()
 
     if a.restore_cert:
         print(json.dumps(restore_cert(), indent=2))
         return
+    if a.check_loopback:
+        res = check_loopback_aliases()
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res["ok"] else 2)
+
     spec = MODEL_SPECS[a.model]
     serial = f"{spec['serial_prefix']}00S000000001"
     ca_crt, _, _ = ensure_sim_certs(a.cert_dir, serial, san_ips=(a.bind_ip,))
+
+    if a.prepare_clone:
+        print(json.dumps(prepare_studio_clone(ca_crt, clone_app=Path(a.clone_app)), indent=2))
+        return
     if a.install_cert:
         print(json.dumps(install_cert(ca_crt), indent=2))
+        return
+
+    if a.farm:
+        specs = build_farm_specs(a.farm, access_code=a.access_code)
+        lb = check_loopback_aliases([s["ip"] for s in specs])
+        if not lb["ok"]:
+            print(json.dumps({"ok": False, "error": "missing loopback aliases", **lb}, indent=2), file=sys.stderr)
+            sys.exit(2)
+
+        async def _run_farm():
+            ca, instances = await start_virtual_studio_farm(specs, Path(a.cert_dir), Path(a.datadir))
+            clone_info = prepare_studio_clone(ca, clone_app=Path(a.clone_app)) if a.launch_studio else None
+            studio_proc = None
+            try:
+                manifest = {
+                    "ok": True,
+                    "datadir": str(a.datadir),
+                    "clone": clone_info,
+                    "printers": [
+                        {k: v for k, v in inst.items() if k not in ("state", "vp", "ctl", "access_code")}
+                        for inst in instances
+                    ],
+                }
+                print(json.dumps(manifest, indent=2), flush=True)
+                if a.launch_studio:
+                    studio_bin = Path(a.clone_app) / "Contents" / "MacOS" / "BambuStudio"
+                    studio_proc = subprocess.Popen([str(studio_bin), "--datadir", str(a.datadir)])
+                await asyncio.Event().wait()
+            finally:
+                if studio_proc is not None and studio_proc.poll() is None:
+                    studio_proc.terminate()
+                await stop_virtual_studio_farm(instances)
+
+        try:
+            asyncio.run(_run_farm())
+        except KeyboardInterrupt:
+            pass
         return
 
     datadir = prepare_isolated_datadir(Path(a.datadir), serial, a.access_code, a.bind_ip, a.model)

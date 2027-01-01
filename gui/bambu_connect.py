@@ -276,12 +276,17 @@ def read_send_modal(im, words=None, catalog=None):
             (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2, languages=("en-US",))
             if not hdr_pat.search(t)
         ]
-        en_pm = ocr_ui.PRINTER_MODEL_RE.search(" ".join(t.strip() for t, _ in en_pr_words))
+        en_text = " ".join(t.strip() for t, _ in en_pr_words)
+        en_pm = ocr_ui.PRINTER_MODEL_RE.search(en_text)
         if en_pm:
             pm = en_pm
             pr_words = en_pr_words
-            pr_text = " ".join(t.strip() for t, _ in pr_words)
-    printer_name = pm.group(1) if pm else (pr_text.strip(" v∨>") or None)
+            pr_text = en_text
+    # Preserve the full selected printer label (stripping only chevron/status suffixes, NOT collapsing
+    # custom names like "Workshop P3C" down to "P3C") so same-model printers stay distinguishable.
+    cleaned_pr = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text.strip()).strip()
+    cleaned_pr = device._ROW_STATUS_SUFFIX_RE.sub("", cleaned_pr).strip(" :-–—|•·v∨>▾▼")
+    printer_name = cleaned_pr or (pm.group(1) if pm else None)
     if pr_words:
         px0 = min(b[0] for _, b in pr_words)
         py0 = min(b[1] for _, b in pr_words)
@@ -397,13 +402,14 @@ def _dismiss_stale_modals(pid, wid, catalog=None):
         time.sleep(0.8)
 
 
-def _confirm_cloud_started(stem, plate_name, layers, before, timeout=150):
+def _confirm_cloud_started(stem, plate_name, layers, before, timeout=150,
+                           printer_name=None, printer_model=None):
     """Confirm the print job actually started on the printer via Bambu Cloud MQTT report."""
     end = time.time() + timeout
     last = None
     before_idle = before is not None and before.get("state") in cloud.IDLE_STATES
     while time.time() < end:
-        c = cloud.read()
+        c = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
         last = c
         if c is not None and c.get("state") in ("RUNNING", "PREPARE"):
             fresh = c.get("state") == "PREPARE" or (c.get("layer_num") or 0) <= 1
@@ -443,9 +449,13 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
     before = None
     if not dry_run:
-        c = cloud.read()
+        if cloud.is_printer_explicitly_offline(printer_name=printer_name, printer_model=printer_model):
+            raise bsapp.GuiError("printer is offline (OFFLINE)", exit_code=4)
+        c = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
         if c is None:
             raise bsapp.GuiError("cloud status unavailable; refusing blind Bambu Connect print", exit_code=4)
+        if str(c.get("state") or "").upper() == "OFFLINE":
+            raise bsapp.GuiError("printer is offline (OFFLINE)", exit_code=4)
         if c.get("state") in cloud.BUSY_STATES:
             raise bsapp.GuiError("printer is busy (%s)" % c.get("state"), exit_code=4)
         before = {k: c.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
@@ -553,7 +563,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
             # Verify target printer (open dropdown via OCR-anchored printer_xy if unreadable or mismatched)
             if printer_name and not device.printer_names_match(
-                printer_name, state.get("printer"), expected_model=printer_model
+                printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 px, py = state["printer_xy"]
                 bsapp.click(px, py, pid=pid)
@@ -562,11 +572,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 mx0, my0, mx1, my1 = state["modal_box"]
                 mw = mx1 - mx0
                 dd_words = ocr_ui.ocr_crop(dd_im, (mx0, py + 15, mx0 + mw * 0.55, min(dd_im.height, py + 360)), scale=2, languages=vlangs)
-                picked = None
-                for t, b in dd_words:
-                    if device.printer_names_match(printer_name, t, expected_model=printer_model):
-                        picked = ocr_ui.box_center(b)
-                        break
+                rows = device._group_ocr_rows(dd_words)
+                picked = device._pick_printer_row(rows, printer_name, expected_model=printer_model)
+                if picked is None:
+                    picked = device._pick_printer_row(dd_words, printer_name, expected_model=printer_model)
                 if picked:
                     bsapp.click(picked[0], picked[1], pid=pid)
                     time.sleep(1.0)
@@ -574,7 +583,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     modal_words = screen_status.ocr(modal_im, languages=vlangs)
                     state = read_send_modal(modal_im, modal_words, catalog=cat)
             if printer_name and not device.printer_names_match(
-                printer_name, state.get("printer"), expected_model=printer_model
+                printer_name, state.get("printer"), expected_model=printer_model, strict_custom=True
             ):
                 shot = bsapp.save_shot(modal_im, "connect-printer-mismatch")
                 if state.get("cancel_xy"):
@@ -582,6 +591,19 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError(
                     "Bambu Connect printer mismatch: expected %r but dialog targets %r"
                     % (printer_name, state.get("printer")),
+                    exit_code=4,
+                    shot=shot,
+                )
+
+            # Re-verify target printer is not explicitly OFFLINE (including watcher connected=False + OFFLINE)
+            explicit_off = cloud.is_printer_explicitly_offline(printer_name=printer_name, printer_model=printer_model)
+            c_post = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
+            if explicit_off or (c_post is not None and str(c_post.get("state") or "").upper() == "OFFLINE") or (not dry_run and c_post is None):
+                shot = bsapp.save_shot(modal_im, "connect-printer-offline")
+                if state.get("cancel_xy"):
+                    bsapp.click(*state["cancel_xy"], pid=pid)
+                raise bsapp.GuiError(
+                    "printer is offline (OFFLINE)" if (explicit_off or c_post is not None) else "cloud status unavailable; refusing blind Bambu Connect print",
                     exit_code=4,
                     shot=shot,
                 )
@@ -704,7 +726,10 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             raise bsapp.GuiError("Bambu Connect Send modal did not close within 120s", exit_code=6, shot=shot)
 
         pname = names.get(eff_plate) or ""
-        r = _confirm_cloud_started(display_name, pname, layers, before)
+        r = _confirm_cloud_started(
+            display_name, pname, layers, before,
+            printer_name=printer_name, printer_model=printer_model,
+        )
         out.update({
             "sent": True,
             "state": r["state"],

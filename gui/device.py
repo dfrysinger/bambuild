@@ -93,53 +93,24 @@ def _selected_printer_box(words, cat=None):
 
 def _canonical_bambu_model(text):
     """Return canonical PRINTER_SPECS key if `text` is a recognized Bambu model label, else None."""
-    if not text:
-        return None
-    s = str(text).strip()
-    if any(ord(ch) > 127 for ch in s):
-        return None
     try:
         from bambu_core import printer_specs as _printer_specs
-        key = _printer_specs.normalize_printer_model(s)
-        return key if key in _printer_specs.PRINTER_SPECS else None
+        return _printer_specs.canonical_bambu_model(text)
     except Exception:
         return None
 
 
 def _norm_printer_label(text):
-    return re.sub(r"[\W_]+", " ", str(text or "").strip().lower(), flags=re.UNICODE).strip()
+    from bambu_core import printer_specs as _printer_specs
+    return _printer_specs.norm_printer_label(text)
 
 
-def printer_names_match(expected_name, observed_name, expected_model=None):
-    """True when `expected_name` is omitted, or `observed_name` is readable and matches `expected_name` / `expected_model`.
-
-    Fails closed (returns False) whenever `expected_name` is non-empty and `observed_name` is None/empty/unreadable.
-    """
-    if not expected_name:
-        return True
-    exp_norm = _norm_printer_label(expected_name)
-    if not exp_norm:
-        return True
-    if not observed_name:
-        return False
-    obs_norm = _norm_printer_label(observed_name)
-    if not obs_norm:
-        return False
-    if exp_norm == obs_norm:
-        return True
-
-    exp_model = _canonical_bambu_model(expected_model) or _canonical_bambu_model(expected_name)
-    obs_model = _canonical_bambu_model(observed_name)
-
-    # If both resolve to canonical Bambu models (e.g. "A1 mini" vs "A1", or "P3C" vs "P1S"),
-    # only match when they are the same model (and if observed is a custom name, require exact match).
-    if obs_model is not None:
-        if exp_model is not None:
-            return exp_model == obs_model
-        return False
-
-    # Observed is a custom user-assigned printer name (e.g. "P1S Right"): do not blindly match a different custom name.
-    return False
+def printer_names_match(expected_name, observed_name, expected_model=None, strict_custom=False):
+    """SSOT re-export of `bambu_core.printer_specs.printer_names_match`."""
+    from bambu_core import printer_specs as _printer_specs
+    return _printer_specs.printer_names_match(
+        expected_name, observed_name, expected_model=expected_model, strict_custom=strict_custom
+    )
 
 
 _ROW_STATUS_SUFFIX_RE = re.compile(
@@ -148,7 +119,15 @@ _ROW_STATUS_SUFFIX_RE = re.compile(
 )
 
 
-def _printer_row_matches(expected_name, row_text, expected_model=None):
+def _strip_row_status(row_text):
+    s = str(row_text or "").strip()
+    if not s:
+        return ""
+    cleaned = _ROW_STATUS_SUFFIX_RE.sub("", s).strip(" :-–—|•·")
+    return cleaned or s
+
+
+def _printer_row_matches(expected_name, row_text, expected_model=None, strict_custom=False):
     """True when an OCR printer-list row matches `(expected_name, expected_model)`.
 
     Tolerates trailing status words (e.g. 'P3C Idle', 'P3C (Online)') while preserving
@@ -157,12 +136,42 @@ def _printer_row_matches(expected_name, row_text, expected_model=None):
     if not row_text:
         return False
     s = str(row_text).strip()
-    if printer_names_match(expected_name, s, expected_model=expected_model):
+    if printer_names_match(expected_name, s, expected_model=expected_model, strict_custom=strict_custom):
         return True
-    cleaned = _ROW_STATUS_SUFFIX_RE.sub("", s).strip(" :-–—|•·")
+    cleaned = _strip_row_status(s)
     if cleaned and cleaned != s:
-        return printer_names_match(expected_name, cleaned, expected_model=expected_model)
+        return printer_names_match(expected_name, cleaned, expected_model=expected_model, strict_custom=strict_custom)
     return False
+
+
+def _pick_printer_row(rows, expected_name, expected_model=None, exclude_fn=None):
+    """Select the click center `(x, y)` of the matching printer row with exact-first same-model disambiguation.
+
+    Precedence:
+      1. Exact normalized custom/canonical name match (ignoring status suffixes).
+      2. Model-equivalence match ONLY when no exact match exists AND exactly one visible row matches
+         the model (returns None fail-closed if 2+ same-model rows are ambiguous).
+    """
+    if not rows or not expected_name:
+        return None
+    exp_norm = _norm_printer_label(expected_name)
+    exact_hits = []
+    fuzzy_hits = []
+    for row_text, rbox in rows:
+        if exclude_fn and exclude_fn(row_text, rbox):
+            continue
+        cleaned = _strip_row_status(row_text)
+        if exp_norm and _norm_printer_label(cleaned) == exp_norm:
+            exact_hits.append(rbox)
+        elif _printer_row_matches(expected_name, row_text, expected_model=expected_model):
+            fuzzy_hits.append(rbox)
+    if len(exact_hits) == 1:
+        return ocr_ui.box_center(exact_hits[0])
+    if len(exact_hits) > 1:
+        return None
+    if len(fuzzy_hits) == 1:
+        return ocr_ui.box_center(fuzzy_hits[0])
+    return None
 
 
 def _group_ocr_rows(words, row_tol=12.0):
@@ -193,7 +202,9 @@ def _group_ocr_rows(words, row_tol=12.0):
 
 
 class Device:
-    def __init__(self):
+    def __init__(self, printer_name=None, printer_model=None):
+        self.printer_name = printer_name
+        self.printer_model = printer_model
         self._catalog = i18n.studio()
         self._catalog.require_vision_support()
         self.pid = bsapp.ensure_running()
@@ -202,6 +213,20 @@ class Device:
         self.close_strays()
         self.im = None
         self.words = []
+
+    def _cloud_read(self):
+        return cloud.read_for_printer(
+            printer_name=getattr(self, "printer_name", None),
+            printer_model=getattr(self, "printer_model", None),
+        )
+
+    def _cloud_wait(self, pred, timeout, every=0.5):
+        return cloud.wait_for_printer(
+            pred, timeout,
+            printer_name=getattr(self, "printer_name", None),
+            printer_model=getattr(self, "printer_model", None),
+            every=every,
+        )
 
     def _cat(self):
         cat = getattr(self, "_catalog", None)
@@ -386,6 +411,14 @@ class Device:
         the whole panel still renders, so without this every action "worked" against nothing (13:31, 2026-12-17:
         light/temp/unload/load dry runs passed, ams-get returned data, camera saved a stale frame). Only pure
         observers (the status poller, camera-stop) pass need_printer=False."""
+        if printer_name is None:
+            printer_name = getattr(self, "printer_name", None)
+        else:
+            self.printer_name = printer_name
+        if printer_model is None:
+            printer_model = getattr(self, "printer_model", None)
+        else:
+            self.printer_model = printer_model
         cat = self._cat()
         cat.require_vision_support()
         tabs.ensure(self, "Device")
@@ -401,8 +434,8 @@ class Device:
             time.sleep(1.5)
             self.refresh()
         if self.printer_offline():
-            c_live = cloud.read() if cloud.matches_printer(printer_name, printer_model) else None
-            if need_printer and c_live is not None and c_live["age_s"] < 30:
+            c_live = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
+            if need_printer and c_live is not None and c_live["age_s"] < 30 and str(c_live.get("state") or "").upper() != "OFFLINE":
                 evidence.step("app showed offline while cloud report is fresh; re-checking once",
                               cloud_age_s=c_live["age_s"])
                 time.sleep(3.0)
@@ -579,12 +612,11 @@ class Device:
             if pim is None:
                 continue
             pwords = ocr_ui.call_ocr(pim, scale=2, languages=vlangs)
-            for row_text, rbox in _group_ocr_rows(pwords):
-                if _printer_row_matches(expected_name, row_text, expected_model=expected_model):
-                    return ocr_ui.box_center(rbox), (pop["x"], pop["y"])
-            for tok, tbox in pwords:
-                if _printer_row_matches(expected_name, tok, expected_model=expected_model):
-                    return ocr_ui.box_center(tbox), (pop["x"], pop["y"])
+            hit = _pick_printer_row(_group_ocr_rows(pwords), expected_name, expected_model=expected_model)
+            if hit is None:
+                hit = _pick_printer_row(pwords, expected_name, expected_model=expected_model)
+            if hit is not None:
+                return hit, (pop["x"], pop["y"])
 
         im = bsapp.capture(self.wid)
         if im is None:
@@ -593,16 +625,13 @@ class Device:
         y_bot = min(im.height, (int(anchor_box[3]) if anchor_box else 140) + 480)
         reg = (0, y_top, min(im.width, 620), y_bot)
         dwords = ocr_ui.ocr_crop(im, reg, scale=2, languages=vlangs)
-        for row_text, rbox in _group_ocr_rows(dwords):
-            if anchor_box and abs(ocr_ui.box_center(rbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and rbox[0] < anchor_box[2]:
-                continue
-            if _printer_row_matches(expected_name, row_text, expected_model=expected_model):
-                return ocr_ui.box_center(rbox), None
-        for tok, tbox in dwords:
-            if anchor_box and abs(ocr_ui.box_center(tbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and tbox[0] < anchor_box[2]:
-                continue
-            if _printer_row_matches(expected_name, tok, expected_model=expected_model):
-                return ocr_ui.box_center(tbox), None
+        def _skip_anchor(_txt, rbox):
+            return bool(anchor_box and abs(ocr_ui.box_center(rbox)[1] - ocr_ui.box_center(anchor_box)[1]) < 14 and rbox[0] < anchor_box[2])
+        hit = _pick_printer_row(_group_ocr_rows(dwords), expected_name, expected_model=expected_model, exclude_fn=_skip_anchor)
+        if hit is None:
+            hit = _pick_printer_row(dwords, expected_name, expected_model=expected_model, exclude_fn=_skip_anchor)
+        if hit is not None:
+            return hit, None
         return None, None
 
     def select_printer(self, expected_name, expected_model=None, settle_s=8.0):
@@ -615,7 +644,7 @@ class Device:
         if not expected_name:
             return None
         observed = self.selected_printer_name()
-        if printer_names_match(expected_name, observed, expected_model=expected_model):
+        if printer_names_match(expected_name, observed, expected_model=expected_model, strict_custom=True):
             return observed
         box = self.selected_printer_box()
         if not box:
@@ -640,7 +669,7 @@ class Device:
                 time.sleep(1.0)
                 self.refresh()
                 now_obs = self.selected_printer_name()
-                if printer_names_match(expected_name, now_obs, expected_model=expected_model) and not self.printer_offline():
+                if printer_names_match(expected_name, now_obs, expected_model=expected_model, strict_custom=True) and not self.printer_offline():
                     break
                 if time.time() >= end:
                     break
@@ -651,7 +680,7 @@ class Device:
         if not expected_name:
             return None
         observed = self.selected_printer_name()
-        if not printer_names_match(expected_name, observed, expected_model=expected_model):
+        if not printer_names_match(expected_name, observed, expected_model=expected_model, strict_custom=True):
             raise bsapp.GuiError(
                 "selected printer mismatch: expected %r but Bambu Studio has %r selected"
                 % (expected_name, observed),
@@ -842,16 +871,16 @@ class Device:
         the screen once it confirms to record a soft diagnostic check); without a cloud feed, screen_pred() is
         authoritative. Returns (screen_ok, cloud_ok, last_cloud)."""
         if use_cloud is None:
-            use_cloud = cloud.read() is not None
+            use_cloud = self._cloud_read() is not None
         end = time.time() + timeout
-        s_ok, c_ok, c_last = False, not use_cloud, cloud.read()
+        s_ok, c_ok, c_last = False, not use_cloud, self._cloud_read()
         last_req = 0.0
         while time.time() < end:
             if use_cloud and not c_ok and time.time() - last_req >= 4.0:
                 cloud.request_refresh()
                 last_req = time.time()
             time.sleep(every)
-            c_last = cloud.read()
+            c_last = self._cloud_read()
             c_ok = (c_last is not None and bool(cloud_pred(c_last))) if use_cloud else True
             if use_cloud and c_ok:
                 self.refresh()
@@ -901,7 +930,7 @@ class Device:
     def set_light(self, on, dry_run=False):
         self.show_device_tab()
         g = self.geom()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         lamp_box = self._around(g["lamp"])
         already = (c["chamber_light"] is on) if (use_cloud and c["chamber_light"] is not None) else (self.lamp_on(g) == on)
@@ -944,7 +973,7 @@ class Device:
             )
         self.show_device_tab()
         g = self.geom()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         key = "%s_target" % which
         region = "%s_region" % which
@@ -978,7 +1007,7 @@ class Device:
             raise bsapp.GuiError("speed must be one of %s" % ", ".join(self.SPEEDS), exit_code=64)
         self.show_device_tab()
         g = self.geom()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         if self._in_start_sequence(c):
             raise bsapp.GuiError("not yet, start sequence (layer 0; speed changes work from layer 1)", exit_code=4)
@@ -1030,7 +1059,7 @@ class Device:
     def _toggle(self, want_before, want_after, dry_run=False):
         self.show_device_tab()
         g = self.geom()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         want_cloud = "PAUSE" if want_after == "paused" else "RUNNING"
         want_before_cloud = "RUNNING" if want_before == "running" else "PAUSE"
@@ -1064,7 +1093,7 @@ class Device:
     def stop(self, dry_run=False):
         self.show_device_tab()
         g = self.geom()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         st = self.icon_state(g)
         if (use_cloud and c["state"] in cloud.IDLE_STATES) or (not use_cloud and st == "idle"):
@@ -1113,7 +1142,7 @@ class Device:
         return s
 
     def _filament_cycle(self, button, done, timeout, cloud_done=None, cloud_desc=None):
-        use_cloud = cloud.read() is not None
+        use_cloud = self._cloud_read() is not None
         b = self.need(self._cat().exact_re(button), what="the %s button" % button)
         with bsapp.Foreground(self.pid):
             time.sleep(0.3)
@@ -1149,7 +1178,7 @@ class Device:
 
     def unload(self, slot=None, dry_run=False):
         self.show_device_tab()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot unload during a print", exit_code=4)
@@ -1197,7 +1226,7 @@ class Device:
 
     def load(self, slot, dry_run=False):
         self.show_device_tab()
-        c = cloud.read()
+        c = self._cloud_read()
         use_cloud = c is not None
         if (use_cloud and c["state"] in cloud.BUSY_STATES) or (not use_cloud and self.icon_state() != "idle"):
             raise bsapp.GuiError("cannot load during a print", exit_code=4)
@@ -1487,7 +1516,7 @@ class Device:
                 raise bsapp.GuiError("colour must be RRGGBB", exit_code=64)
         if bool(vendor) != bool(preset):
             raise bsapp.GuiError("give both --vendor and --preset", exit_code=64)
-        c = cloud.read()
+        c = self._cloud_read()
         if c is not None and str(c.get("state") or "").upper() in cloud.BUSY_STATES:
             raise bsapp.GuiError("cannot edit AMS slot during a print (%s)" % c.get("state"), exit_code=4)
         if c is None:
@@ -1534,11 +1563,11 @@ class Device:
             self._close_dialog(w)
             return {"dry_run": True, "slot": slot, "slot_label": slot_label, "before": before, "would_set": staged}
         self._close_dialog(w, "confirm")
-        use_cloud = cloud.read() is not None
+        use_cloud = self._cloud_read() is not None
         c_after = None
         if use_cloud:
             if colour:
-                c_ok, c_after = cloud.wait(
+                c_ok, c_after = self._cloud_wait(
                     lambda r: (self._cloud_tray_for_slot(r, slot_idx, slot_label) or {}).get("colour") == colour, 15
                 )
                 self._expect_cloud(
@@ -1547,7 +1576,7 @@ class Device:
                     observed=(self._cloud_tray_for_slot(c_after, slot_idx, slot_label) or {}).get("colour"),
                 )
             else:
-                c_ok, c_after = cloud.wait(
+                c_ok, c_after = self._cloud_wait(
                     lambda r: (self._cloud_tray_for_slot(r, slot_idx, slot_label) or {}).get("exists"), 10
                 )
                 self._expect_cloud(

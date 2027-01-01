@@ -3514,6 +3514,73 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertNotIn('Access-Control-Allow-Origin", "*"', routes_src)
         self.assertNotIn("Access-Control-Allow-Origin', '*'", routes_src)
 
+    # ==================== GUARDS 35–37: MULTI-PRINTER TELEMETRY & DISPATCH CONTRACTS ====================
+
+    def test_guard35_no_raw_cloud_read_or_wait_in_gui(self):
+        """Guard 35: No gui/*.py module outside gui/cloud.py may call raw cloud.read() or cloud.wait().
+
+        Every GUI pathway must go through cloud.read_for_printer(...) / cloud.wait_for_printer(...)
+        so legacy single-printer telemetry can never bleed across printers.
+        """
+        gui_dir = os.path.join(REPO_ROOT, "gui")
+        offenders = []
+        for fn in sorted(os.listdir(gui_dir)):
+            if not fn.endswith(".py") or fn == "cloud.py":
+                continue
+            fp = os.path.join(gui_dir, fn)
+            with open(fp, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=fp)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ("read", "wait") and isinstance(node.func.value, ast.Name) and node.func.value.id == "cloud":
+                        offenders.append(f"gui/{fn}:{node.lineno}: cloud.{node.func.attr}()")
+        self.assertEqual(
+            offenders,
+            [],
+            f"gui/ modules outside gui/cloud.py must use cloud.read_for_printer / cloud.wait_for_printer, not raw cloud.read/wait: {offenders}",
+        )
+
+    def test_guard36_gui_server_forwards_target_printer_on_every_route(self):
+        """Guard 36: Every dispatch route in gui/server.py:_run_action forwards printer_name & printer_model."""
+        srv_path = os.path.join(REPO_ROOT, "gui", "server.py")
+        with open(srv_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=srv_path)
+        run_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_action"), None)
+        self.assertIsNotNone(run_fn, "gui/server.py must define _run_action")
+        found = {"bambu_connect.send": False, "printjob.send": False, "device.Device": False, "show_device_tab": False}
+        for node in ast.walk(run_fn):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            kw_names = {kw.arg for kw in node.keywords if kw.arg}
+            if isinstance(node.func.value, ast.Name):
+                key = f"{node.func.value.id}.{node.func.attr}"
+                if key in ("bambu_connect.send", "printjob.send", "device.Device"):
+                    if {"printer_name", "printer_model"}.issubset(kw_names):
+                        found[key] = True
+            if node.func.attr == "show_device_tab":
+                if {"printer_name", "printer_model"}.issubset(kw_names):
+                    found["show_device_tab"] = True
+        for k, ok in found.items():
+            self.assertTrue(ok, f"gui/server.py:_run_action must pass printer_name and printer_model to {k}")
+
+    def test_guard37_no_hardcoded_p1s_fallback_in_bambu_cloud_login(self):
+        """Guard 37: cloud/bambu_cloud.py:_finalize_login_token must not hardcode a P1S model preference."""
+        bc_path = os.path.join(REPO_ROOT, "cloud", "bambu_cloud.py")
+        with open(bc_path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=bc_path)
+        fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_finalize_login_token"), None)
+        self.assertIsNotNone(fn, "cloud/bambu_cloud.py must define _finalize_login_token")
+        p1s_lits = [
+            node.lineno
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and "P1S" in node.value.upper()
+        ]
+        self.assertEqual(
+            p1s_lits,
+            [],
+            f"cloud/bambu_cloud.py:_finalize_login_token must not hardcode P1S preference (lines {p1s_lits})",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

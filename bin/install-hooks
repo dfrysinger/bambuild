@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
-# Install a fast (~3s) pre-commit hook running architecture fitness guards and public hygiene checks.
+# Install local git hooks:
+#   - pre-commit (~3s): architecture fitness guards + public hygiene checks.
+#   - pre-push: guards pushes to refs/heads/main and refs/tags/v* with commit-bound `bin/run-tests --merge`
+#     (peels annotated tags, validates EVERY protected commit, requires a clean unskipped stamp;
+#     feature branches stay instant; BAM_SKIP_MERGE_GATE=1 is the explicit owner escape hatch).
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 HOOK_DIR="$(git -C "$REPO" rev-parse --git-path hooks)"
-HOOK="$HOOK_DIR/pre-commit"
+case "$HOOK_DIR" in
+  /*) ;;
+  *) HOOK_DIR="$REPO/$HOOK_DIR" ;;
+esac
+PRE_COMMIT="$HOOK_DIR/pre-commit"
+PRE_PUSH="$HOOK_DIR/pre-push"
 mkdir -p "$HOOK_DIR"
 
-cat > "$HOOK" <<'EOF'
+cat > "$PRE_COMMIT" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 REPO="$(git rev-parse --show-toplevel)"
@@ -21,5 +30,106 @@ PYTHONPATH="$REPO" "$PY" "$REPO/tests/check_public_hygiene.py" >/dev/null
 echo "[pre-commit] PASS"
 EOF
 
-chmod +x "$HOOK"
-echo "Installed pre-commit hook at $HOOK"
+cat > "$PRE_PUSH" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${BAM_SKIP_MERGE_GATE:-0}" = "1" ]; then
+  echo "[pre-push] BAM_SKIP_MERGE_GATE=1 set; skipping merge-to-production gate."
+  exit 0
+fi
+
+REPO="$(git rev-parse --show-toplevel)"
+GIT_DIR="$(git rev-parse --git-dir)"
+STAMP_FILE="$GIT_DIR/bambuild-merge-gate.json"
+PY="$HOME/venvs/bsgui/bin/python"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3)"
+fi
+
+stamp_matches() {
+  local want_sha="$1"
+  [ -f "$STAMP_FILE" ] || return 1
+  "$PY" - "$STAMP_FILE" "$want_sha" <<'PYEOF'
+import json, sys
+p, want = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(p, encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+ok = (
+    isinstance(d, dict)
+    and d.get("commit") == want
+    and d.get("tier") == "merge"
+    and d.get("real_studio_passed") is True
+)
+sys.exit(0 if ok else 1)
+PYEOF
+}
+
+PROTECTED_COMMITS=()
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ -z "${remote_ref:-}" ] || [ "${local_sha:-}" = "0000000000000000000000000000000000000000" ]; then
+    continue
+  fi
+  case "$remote_ref" in
+    refs/heads/main|refs/tags/v*)
+      peeled="$(git rev-parse "${local_sha}^{commit}" 2>/dev/null || printf '%s' "$local_sha")"
+      already=0
+      for existing in "${PROTECTED_COMMITS[@]:-}"; do
+        if [ "$existing" = "$peeled" ]; then
+          already=1
+          break
+        fi
+      done
+      if [ "$already" -eq 0 ]; then
+        PROTECTED_COMMITS+=("$peeled")
+      fi
+      ;;
+  esac
+done
+
+if [ "${#PROTECTED_COMMITS[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+# Never allow an inherited BAM_SKIP_REAL_STUDIO=1 to silently bypass Tier 2 on a protected push.
+unset BAM_SKIP_REAL_STUDIO
+
+UNSTAMPED=()
+for sha in "${PROTECTED_COMMITS[@]}"; do
+  if stamp_matches "$sha"; then
+    echo "[pre-push] Verified merge-gate stamp matches outgoing commit ${sha:0:7}."
+  else
+    UNSTAMPED+=("$sha")
+  fi
+done
+
+if [ "${#UNSTAMPED[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+HEAD_SHA="$(git rev-parse HEAD)"
+if [ "${#UNSTAMPED[@]}" -gt 1 ] || [ "${UNSTAMPED[0]}" != "$HEAD_SHA" ]; then
+  echo "[pre-push] FAIL: pushing unstamped protected commit(s) (${UNSTAMPED[*]}) not matching clean HEAD ${HEAD_SHA:0:7}." >&2
+  echo "[pre-push] Check out each commit cleanly and run 'bin/run-tests --merge' first (or BAM_SKIP_MERGE_GATE=1 to bypass)." >&2
+  exit 1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "[pre-push] FAIL: working tree is dirty; commit or stash changes before running merge gate for ${HEAD_SHA:0:7}." >&2
+  exit 1
+fi
+
+echo "[pre-push] Running merge-to-production gate (bin/run-tests --merge) for ${HEAD_SHA:0:7}..."
+"$PY" "$REPO/bin/run-tests" --merge
+
+if ! stamp_matches "$HEAD_SHA"; then
+  echo "[pre-push] FAIL: merge gate did not produce a valid unskipped stamp for ${HEAD_SHA:0:7} (required Tier 2 suites skipped or tree changed)." >&2
+  exit 1
+fi
+EOF
+
+chmod +x "$PRE_COMMIT" "$PRE_PUSH"
+echo "Installed pre-commit hook at $PRE_COMMIT"
+echo "Installed pre-push hook at $PRE_PUSH"

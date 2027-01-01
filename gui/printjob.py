@@ -63,7 +63,7 @@ def open_file(d, path, timeout=90):
     loading_titles = set(cat.dialog_titles("Loading..."))
     print_plate_re = cat.exact_re("Print plate")
     stem = os.path.basename(path).split(".")[0]
-    subprocess.run(["open", "-g", "-a", APP, path], check=True)
+    bsapp.open_studio_file(d.pid, path, app_path=APP if APP != bsapp.APP_PATH else None)
     end = time.time() + timeout
     while time.time() < end:
         time.sleep(1.0)
@@ -327,13 +327,14 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=N
     evidence.expect(not still_open, "the send dialog closes after Send", expected="closed",
                     observed=("still open after %ds" % timeout) if still_open else "closed", exit_code=6)
     r = None
+    c_init = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
     if use_cloud is None:
-        use_cloud = cloud.matches_printer(printer_name, printer_model) and (cloud.read() is not None)
+        use_cloud = c_init is not None
     else:
-        use_cloud = bool(use_cloud) and (cloud.read() is not None)
-    c = cloud.read() if use_cloud else None
+        use_cloud = bool(use_cloud) and (c_init is not None)
+    c = c_init if use_cloud else None
     while time.time() < end:
-        c = cloud.read() if use_cloud else None
+        c = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model) if use_cloud else None
         c_ready = (not use_cloud) or (
             c is not None
             and c["state"] in ("RUNNING", "PREPARE")
@@ -407,13 +408,14 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     path = os.path.abspath(path)
     if not os.path.isfile(path):
         raise bsapp.GuiError("no such file: %s" % path, exit_code=64)
-    d = device.Device()
+    d = device.Device(printer_name=printer_name, printer_model=printer_model)
     out = {"file": path}
     d.show_device_tab(printer_name=printer_name, printer_model=printer_model)  # switch first, then verify online
     d.verify_selected_printer(printer_name, expected_model=printer_model)
-    use_cloud = cloud.matches_printer(printer_name, printer_model)
+    c_pre = cloud.read_for_printer(printer_name=printer_name, printer_model=printer_model)
+    use_cloud = c_pre is not None
     if not dry_run:
-        c = cloud.read() if use_cloud else None
+        c = c_pre
         if d.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
             raise bsapp.GuiError("printer is busy (%s)" % (c["state"] if c and c["state"] in cloud.BUSY_STATES
                                                            else d.icon_state()), exit_code=4)

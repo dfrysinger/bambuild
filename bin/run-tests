@@ -150,6 +150,7 @@ def _has_main_block(path):
 
 
 def _build_plan(py):
+    """Build Tier 1 commit/PR offline test plan: `[(label, argv), ...]` (backwards-compatible)."""
     plan = []
     for path in sorted(glob.glob(os.path.join(TESTS_DIR, "test_*.py"))):
         rel = os.path.relpath(path, REPO)
@@ -170,6 +171,101 @@ def _build_plan(py):
             [cargo_bin, "test", "--locked", "--manifest-path", cargo_manifest],
         ))
     return plan
+
+
+def _build_tier_plan(py, merge=False):
+    """Return `(steps_with_env, skipped)` where each step is `(label, argv, extra_env_or_None)`."""
+    plan = [(rel, cmd, None) for rel, cmd in _build_plan(py)]
+    skipped = []
+    if os.environ.get("BAM_SKIP_RUST_TESTS") == "1":
+        skipped.append("desktop/src-tauri (BAM_SKIP_RUST_TESTS=1)")
+
+    if merge:
+        # Tier 2 Merge-to-Production Gate additions:
+        cli_test = os.path.join(TESTS_DIR, "test_filament_profiles.py")
+        studio_cli = "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
+        if os.path.isfile(cli_test) and (os.path.isfile(studio_cli) or os.environ.get("BAM_REQUIRE_LIVE_CLI") == "1"):
+            plan.append((
+                "tests/test_filament_profiles.py (live CLI slice matrix)",
+                [py, cli_test],
+                {"BAM_REQUIRE_LIVE_CLI": "1", "BAM_SKIP_LIVE_CLI": ""},
+            ))
+        else:
+            skipped.append("live_cli_slice_matrix (slicer binary not installed)")
+
+        node_bin = shutil.which("node")
+        pw_mod = os.environ.get("PLAYWRIGHT_MODULE")
+        has_pw = bool(pw_mod and os.path.isfile(pw_mod))
+        if not has_pw and node_bin:
+            r_pw = subprocess.run([node_bin, "-e", "require.resolve('playwright')"], capture_output=True)
+            has_pw = (r_pw.returncode == 0)
+        for mjs in ("e2e_cloud_multi_model.mjs", "e2e_user_journeys.mjs"):
+            mjs_p = os.path.join(TESTS_DIR, mjs)
+            if os.path.isfile(mjs_p):
+                if has_pw and node_bin:
+                    plan.append((f"tests/{mjs} (Playwright)", [node_bin, mjs_p], {"PYTHON_BIN": py}))
+                else:
+                    skipped.append(f"tests/{mjs} (playwright not installed)")
+
+        real_studio = os.path.join(TESTS_DIR, "e2e_bsgui_real_studio.py")
+        if os.path.isfile(real_studio):
+            if os.environ.get("BAM_SKIP_REAL_STUDIO") == "1":
+                skipped.append("tests/e2e_bsgui_real_studio.py (BAM_SKIP_REAL_STUDIO=1)")
+            elif sys.platform != "darwin":
+                skipped.append(f"tests/e2e_bsgui_real_studio.py (platform={sys.platform})")
+            else:
+                plan.append((
+                    "tests/e2e_bsgui_real_studio.py --mode merge (real Studio farm)",
+                    [py, real_studio, "--mode", "merge"],
+                    None,
+                ))
+    return plan, skipped
+
+
+def _git_clean_head(repo_dir=REPO):
+    """Return `(head_sha, is_clean)` for `repo_dir`, or `(None, False)` if not a git repo."""
+    r_sha = subprocess.run(["git", "-C", repo_dir, "rev-parse", "HEAD"], capture_output=True, text=True)
+    if r_sha.returncode != 0:
+        return None, False
+    sha = r_sha.stdout.strip()
+    r_st = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain"], capture_output=True, text=True)
+    return sha, (r_st.returncode == 0 and not r_st.stdout.strip())
+
+
+def _merge_stamp_path(repo_dir=REPO):
+    r = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--git-dir"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    gd = r.stdout.strip()
+    if not os.path.isabs(gd):
+        gd = os.path.join(repo_dir, gd)
+    return os.path.join(gd, "bambuild-merge-gate.json")
+
+
+def _write_merge_stamp(repo_dir=REPO, skipped=(), expected_sha=None):
+    """Persist a reusable merge-gate stamp ONLY when tree was clean on the exact same SHA before AND after,
+    and zero Tier 2 suites were skipped."""
+    if skipped:
+        return None
+    sha, clean = _git_clean_head(repo_dir)
+    if not sha or not clean:
+        return None
+    if expected_sha is not None and sha != expected_sha:
+        return None
+    stamp_p = _merge_stamp_path(repo_dir)
+    if not stamp_p:
+        return None
+    import json
+    payload = {
+        "commit": sha,
+        "tier": "merge",
+        "real_studio_passed": True,
+        "passed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    with open(stamp_p, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+    return stamp_p
 
 
 def _ensure_tauri_resources_placeholder():
@@ -209,18 +305,40 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--run-pytest-file":
         return _run_pytest_style_file(sys.argv[2])
 
+    merge = "--merge" in sys.argv[1:]
+    plan_only = "--plan-only" in sys.argv[1:]
+
     py = _pick_python()
     env = dict(os.environ)
     env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    plan = _build_plan(py)
+    plan, skipped = _build_tier_plan(py, merge=merge)
+
+    if plan_only:
+        import json
+        print(json.dumps({
+            "tier": "merge" if merge else "commit",
+            "steps": [rel for rel, _, _ in plan],
+            "skipped": skipped,
+            "stamp_eligible": bool(merge and not skipped),
+        }, indent=2))
+        return 0
+
+    start_sha, start_clean = _git_clean_head(REPO) if merge else (None, False)
     t_all = time.monotonic()
     passed = 0
 
-    for rel, cmd in plan:
+    for rel, cmd, extra_env in plan:
         cleanup = _ensure_tauri_resources_placeholder() if rel.startswith("desktop/src-tauri") else None
+        step_env = dict(env)
+        if extra_env:
+            for k, v in extra_env.items():
+                if v == "":
+                    step_env.pop(k, None)
+                else:
+                    step_env[k] = v
         t0 = time.monotonic()
         try:
-            p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+            p = subprocess.run(cmd, cwd=REPO, env=step_env, capture_output=True, text=True)
         finally:
             if cleanup is not None:
                 cleanup()
@@ -241,6 +359,16 @@ def main():
         print(f"PASS {rel} ({dt:.2f}s)", flush=True)
 
     total_s = time.monotonic() - t_all
+    if merge:
+        stamp = _write_merge_stamp(REPO, skipped=skipped, expected_sha=start_sha) if start_clean else None
+        if stamp:
+            print(f"MERGE GATE STAMPED: {stamp}", flush=True)
+        elif skipped:
+            print(f"NOTE: merge gate passed with skipped steps ({skipped}); no reusable stamp written.", flush=True)
+        elif not start_clean:
+            print("NOTE: merge gate started from a dirty working tree; no reusable stamp written.", flush=True)
+        else:
+            print("NOTE: working tree or HEAD changed during merge gate; no reusable stamp written.", flush=True)
     print(f"ALL PASS: {passed}/{len(plan)} suites passed in {total_s:.2f}s", flush=True)
     return 0
 

@@ -258,6 +258,111 @@ def test_sim_studio_cert_install_and_restore(tmp_path):
     assert r3["restored"] is True and cer.read_text() == stock
 
 
+def test_ac7_sim_studio_cow_clone_zero_symlinks_user_access_code_and_lock(tmp_path):
+    """AC-7: APFS CoW clone leaves stock app untouched, seeds user_access_code, zero symlinks, SSDP off, exclusive lock."""
+    import hashlib
+    import os
+    import plistlib
+    from pathlib import Path
+    from tests import e2e_bsgui_real_studio as real_e2e
+
+    sim_studio = _load_sim_studio()
+    ca_crt, _, _ = vp.ensure_sim_certs(tmp_path / "ca", "33100S000000001")
+
+    # Build fake stock BambuStudio.app bundle
+    stock_app = tmp_path / "StockBambuStudio.app"
+    (stock_app / "Contents" / "Resources" / "cert").mkdir(parents=True)
+    stock_cer = stock_app / "Contents" / "Resources" / "cert" / "printer.cer"
+    stock_cer.write_text("-----BEGIN CERTIFICATE-----\nSTOCK\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    with open(stock_app / "Contents" / "Info.plist", "wb") as fh:
+        plistlib.dump({"CFBundleIdentifier": "com.bambulab.bambu-studio", "CFBundleShortVersionString": "02.09.02.65", "CFBundleVersion": "1"}, fh)
+    stock_sha_before = hashlib.sha256(stock_cer.read_bytes()).hexdigest()
+
+    clone_app = tmp_path / "sim-app" / "BambuStudioSim.app"
+    meta_path = tmp_path / "sim-app" / "clone-meta.json"
+    r1 = sim_studio.prepare_studio_clone(ca_crt, stock_app=stock_app, clone_app=clone_app, meta_path=meta_path, sign_clone=False)
+    assert r1["changed"] is True
+    assert hashlib.sha256(stock_cer.read_bytes()).hexdigest() == stock_sha_before, "Stock printer.cer must remain byte-identical"
+
+    # Refuses to overwrite stock bundle itself (including case-variant path on case-insensitive APFS)
+    for bad_clone in (stock_app, stock_app.parent / stock_app.name.lower()):
+        if not bad_clone.exists():
+            continue
+        try:
+            sim_studio.prepare_studio_clone(ca_crt, stock_app=stock_app, clone_app=bad_clone, meta_path=meta_path, sign_clone=False)
+            raise AssertionError(f"Expected prepare_studio_clone to refuse cloning over {bad_clone}")
+        except ValueError as e:
+            assert "Refusing to clone over" in str(e)
+    assert stock_cer.is_file(), "Stock printer.cer must survive refused self-clone attempt"
+    assert ca_crt.read_text().strip() in (clone_app / "Contents" / "Resources" / "cert" / "printer.cer").read_text()
+    with open(clone_app / "Contents" / "Info.plist", "rb") as fh:
+        clone_pl = plistlib.load(fh)
+    assert clone_pl["CFBundleIdentifier"] == sim_studio.CLONE_BUNDLE_ID
+
+    # Idempotent refresh when stock version & CA unchanged
+    r2 = sim_studio.prepare_studio_clone(ca_crt, stock_app=stock_app, clone_app=clone_app, meta_path=meta_path, sign_clone=False)
+    assert r2["changed"] is False
+
+    # Isolated farm datadir: CoW copies (ZERO symlinks into real profile), seeds user_access_code + access_code + ip_address
+    fake_real_profile = tmp_path / "real_profile"
+    for sub in ("plugins", "system", "printers", "hms"):
+        (fake_real_profile / sub).mkdir(parents=True)
+        (fake_real_profile / sub / "marker.txt").write_text("stock", encoding="utf-8")
+    specs = sim_studio.build_farm_specs("P1S,P3C,H2D")
+    datadir = tmp_path / "isolated_dd"
+    sim_studio.prepare_isolated_farm_datadir(datadir, specs, real_profile=fake_real_profile, park_index=0)
+    assert sim_studio.verify_no_profile_symlinks(datadir, real_profile=fake_real_profile) is True
+    conf = json.loads((datadir / "BambuStudio.conf").read_text(encoding="utf-8"))
+    for s in specs:
+        assert conf["ip_address"][s["serial"]] == s["ip"]
+        assert conf["access_code"][s["serial"]] == s["access_code"]
+        assert conf["user_access_code"][s["serial"]] == s["access_code"]
+
+    # Deliberate symlink into real profile MUST fail closed (POSIX hosts)
+    import sys as _sys
+    if _sys.platform != "win32":
+        (datadir / "bad_link").symlink_to(fake_real_profile / "system")
+        try:
+            sim_studio.verify_no_profile_symlinks(datadir, real_profile=fake_real_profile)
+            raise AssertionError("Expected verify_no_profile_symlinks to fail on symlink into real profile")
+        except RuntimeError as e:
+            assert "Isolation violation" in str(e)
+
+    # Farm starts with SSDP off and zero privileged ports (bind on 127.0.0.1 ephemeral ports for CI portability)
+    ephem_specs = [dict(specs[0], ip="127.0.0.1", ctl_port=0)]
+
+    async def _check_farm():
+        _ca, insts = await sim_studio.start_virtual_studio_farm(
+            ephem_specs, tmp_path / "fcerts", tmp_path / "fdd",
+            real_profile=fake_real_profile, mqtt_port=0, bind_plain_port=0, bind_tls_port=0,
+        )
+        try:
+            vp_obj = insts[0]["vp"]
+            assert vp_obj.enable_ssdp is False
+            assert vp_obj.ftps_port is None
+            assert vp_obj.camera_rtsps_port is None
+        finally:
+            await sim_studio.stop_virtual_studio_farm(insts)
+
+    asyncio.run(_check_farm())
+
+    # Exclusive flock rejects concurrent clone launch (POSIX hosts); assert_isolated_telemetry_paths refuses live defaults
+    if _sys.platform != "win32":
+        lock_p = tmp_path / "clone.lock"
+        with real_e2e.acquire_clone_lock(lock_p):
+            try:
+                with real_e2e.acquire_clone_lock(lock_p):
+                    raise AssertionError("Expected concurrent clone lock acquisition to fail")
+            except RuntimeError as e:
+                assert "already holds" in str(e)
+
+    try:
+        real_e2e.assert_isolated_telemetry_paths(Path(os.path.expanduser("~/.bambuild")), tmp_path / "cs.json")
+        raise AssertionError("Expected live BAMBUILD_HOME refusal")
+    except RuntimeError as e:
+        assert "live directory" in str(e)
+
+
 def test_virtual_printer_fake_gateway_multicam_and_print_sim(tmp_path):
     """Verify drop-in Fake Gateway API, multi-camera JPEG/MJPEG feeds, and accelerated telemetry print sim."""
     from workspace import printers, video_recorder

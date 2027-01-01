@@ -696,3 +696,55 @@ def slot_to_gateway_index(slot, ams_units=None):
             return (uid << 8) | tid
         return tid
     return 254
+
+
+def canonical_bambu_model(text):
+    """Return canonical PRINTER_SPECS key if `text` is a recognized Bambu model label, else None."""
+    if not text:
+        return None
+    s = str(text).strip()
+    if any(ord(ch) > 127 for ch in s):
+        return None
+    key = normalize_printer_model(s)
+    return key if key in PRINTER_SPECS else None
+
+
+def norm_printer_label(text):
+    """Normalize a printer display label for case/punctuation-insensitive equality checks."""
+    return re.sub(r"[\W_]+", " ", str(text or "").strip().lower(), flags=re.UNICODE).strip()
+
+
+def printer_names_match(expected_name, observed_name, expected_model=None, strict_custom=False):
+    """True when `expected_name` is omitted, or `observed_name` is readable and matches `expected_name` / `expected_model`.
+
+    Fails closed (returns False) whenever `expected_name` is non-empty and `observed_name` is None/empty/unreadable.
+    When `strict_custom=True` and `expected_name` is a custom user-assigned name (not itself a canonical
+    Bambu model label), requires exact normalized name equality so two same-model printers (e.g.
+    "Workshop P3C" vs "Garage P3C") cannot falsely match a bare model label "P3C".
+    """
+    if not expected_name:
+        return True
+    exp_norm = norm_printer_label(expected_name)
+    if not exp_norm:
+        return True
+    if not observed_name:
+        return False
+    obs_norm = norm_printer_label(observed_name)
+    if not obs_norm:
+        return False
+    if exp_norm == obs_norm:
+        return True
+
+    exp_is_canonical = canonical_bambu_model(expected_name) is not None
+    if strict_custom and not exp_is_canonical:
+        return False
+
+    exp_model = canonical_bambu_model(expected_model) or canonical_bambu_model(expected_name)
+    obs_model = canonical_bambu_model(observed_name)
+
+    if obs_model is not None:
+        if exp_model is not None:
+            return exp_model == obs_model
+        return False
+
+    return False

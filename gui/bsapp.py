@@ -64,9 +64,59 @@ def _evidence_shot(name, im, **kw):
 
 
 # ------------------------------------------------------------------ app and window
+def _app_path(app_path=None):
+    """Resolve target .app bundle path dynamically, honoring BSGUI_APP when app_path is omitted."""
+    if app_path:
+        return os.path.abspath(os.path.expanduser(app_path))
+    env_app = str(os.environ.get("BSGUI_APP") or "").strip()
+    if env_app:
+        return os.path.abspath(os.path.expanduser(env_app))
+    return os.path.abspath(os.path.expanduser(APP_PATH))
+
+
+def _is_studio_app(eff_path):
+    """True when `eff_path` is Bambu Studio (or an isolated Studio test clone), not Bambu Connect."""
+    name = os.path.basename(str(eff_path or "")).lower()
+    return "connect" not in name
+
+
+def _bundle_identifier(app_path=None):
+    """Read CFBundleIdentifier from `<app_path>/Contents/Info.plist` (fallback com.bambulab.bambu-studio)."""
+    ap = _app_path(app_path)
+    plist_p = os.path.join(ap, "Contents", "Info.plist")
+    if os.path.isfile(plist_p):
+        try:
+            import plistlib
+            with open(plist_p, "rb") as fh:
+                bid = plistlib.load(fh).get("CFBundleIdentifier")
+            if bid:
+                return str(bid)
+        except Exception:
+            pass
+    return "com.bambulab.bambu-studio"
+
+
+def _studio_isolation_pins(eff_path):
+    """Return `(pinned_pid, datadir)` for Bambu Studio isolation, or `(None, None)` for non-Studio apps."""
+    if not _is_studio_app(eff_path):
+        return None, None
+    raw_pid = str(os.environ.get("BSGUI_PID") or "").strip()
+    pinned_pid = None
+    if raw_pid:
+        try:
+            val = int(raw_pid)
+            if val > 0:
+                pinned_pid = val
+        except ValueError:
+            pinned_pid = -1  # invalid pin -> fail closed
+    raw_dd = str(os.environ.get("BSGUI_DATADIR") or "").strip()
+    datadir = os.path.abspath(os.path.expanduser(raw_dd)) if raw_dd else None
+    return pinned_pid, datadir
+
+
 def _bundle_executable(app_path):
     """Return the main executable path inside a macOS .app bundle."""
-    ap = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    ap = _app_path(app_path)
     plist_p = os.path.join(ap, "Contents", "Info.plist")
     if os.path.isfile(plist_p):
         try:
@@ -86,13 +136,17 @@ def app_pid(app_path=None):
 
     Always prefers `process_pid()` (kernel process table via `ps`) over
     `NSWorkspace.sharedWorkspace().runningApplications()`, because `NSWorkspace`'s cached app
-    list goes stale in long-running daemons without an active `NSRunLoop` (returning a dead PID
-    forever after Bambu Studio or Bambu Connect restarts).
+    list goes stale in long-running daemons without an active `NSRunLoop`.
+    Under Studio isolation (`BSGUI_PID` or `BSGUI_DATADIR`), fails closed (`return None`) when
+    the pinned process is absent — NEVER falls back to `NSWorkspace` bundle-path lookup.
     """
-    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    eff_path = _app_path(app_path)
+    pinned_pid, datadir = _studio_isolation_pins(eff_path)
     pid = process_pid(app_path=eff_path)
     if pid:
         return pid
+    if pinned_pid is not None or datadir is not None:
+        return None
     if NSWorkspace is not None:
         for a in NSWorkspace.sharedWorkspace().runningApplications():
             b = a.bundleURL()
@@ -118,8 +172,23 @@ _CLI_SLICER_FLAGS = (
 )
 
 
-def _filter_gui_pids(ps_output, exe_path):
-    """Return PIDs from `ps -axo pid=,args=` matching `exe_path` while excluding headless CLI slicer invocations."""
+def _extract_datadir_arg(tokens):
+    for i, tok in enumerate(tokens):
+        if tok == "--datadir" and i + 1 < len(tokens):
+            return os.path.abspath(os.path.expanduser(tokens[i + 1]))
+        if tok.startswith("--datadir="):
+            return os.path.abspath(os.path.expanduser(tok.split("=", 1)[1]))
+    return None
+
+
+def _filter_gui_pids(ps_output, exe_path, datadir=None, pinned_pid=None):
+    """Return PIDs from `ps -axo pid=,args=` matching `exe_path` while excluding headless CLI slicer invocations.
+
+    When `datadir` or `pinned_pid` is given, enforces exact match on `--datadir <path>` and/or PID.
+    """
+    if pinned_pid is not None and pinned_pid <= 0:
+        return []
+    want_dd = os.path.abspath(os.path.expanduser(datadir)) if datadir else None
     pids = []
     for raw_line in (ps_output or "").splitlines():
         line = raw_line.strip()
@@ -145,17 +214,30 @@ def _filter_gui_pids(ps_output, exe_path):
         )
         if is_cli:
             continue
+        if pinned_pid is not None and pid != pinned_pid:
+            continue
+        if want_dd is not None and _extract_datadir_arg(tokens) != want_dd:
+            continue
         pids.append(pid)
     return pids
 
 
-def process_pid(app_path=None):
-    """The app's GUI process from the process table. NSWorkspace drops an app as soon as it starts terminating —
-    even while its Save dialog is still up and it never exits (2026-12-17) — so "is it gone?" asks this.
-    Excludes headless CLI slicer invocations (--slice/--info/--arrange/etc.)."""
-    exe = _bundle_executable(app_path or APP_PATH)
+def _all_bundle_pids(app_path=None):
+    """Return all live GUI PIDs for `app_path`'s executable (ignoring BSGUI_PID/BSGUI_DATADIR filters)."""
+    eff_path = _app_path(app_path)
+    exe = _bundle_executable(eff_path)
     r = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True)
-    pids = _filter_gui_pids(r.stdout, exe)
+    return _filter_gui_pids(r.stdout, exe)
+
+
+def process_pid(app_path=None):
+    """The app's GUI process from the process table. Excludes headless CLI slicer invocations.
+    Honors `BSGUI_PID` and `BSGUI_DATADIR` pins when targeting Bambu Studio."""
+    eff_path = _app_path(app_path)
+    exe = _bundle_executable(eff_path)
+    pinned_pid, datadir = _studio_isolation_pins(eff_path)
+    r = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True)
+    pids = _filter_gui_pids(r.stdout, exe, datadir=datadir, pinned_pid=pinned_pid)
     return pids[0] if pids else None
 
 
@@ -163,8 +245,9 @@ def quit_app(timeout=60, app_path=None, pid=None):
     """Quit the app and prove it exited. For Bambu Studio, answers "Bambu Studio - Save" with No (the open
     project is always a scratch copy; see printjob.open_file). Returns the seconds it took; raises if the
     process outlives timeout."""
-    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
-    is_studio = (eff_path == os.path.abspath(os.path.expanduser(APP_PATH)))
+    eff_path = _app_path(app_path)
+    is_studio = _is_studio_app(eff_path)
+    bundle_id = _bundle_identifier(eff_path)
     app_name = os.path.splitext(os.path.basename(eff_path))[0]
     t0 = time.time()
     if pid is None:
@@ -213,7 +296,7 @@ def quit_app(timeout=60, app_path=None, pid=None):
         if a:
             a.terminate()
         else:
-            subprocess.run(["/usr/bin/osascript", "-e", 'tell application id "com.bambulab.bambu-studio" to quit'])
+            subprocess.run(["/usr/bin/osascript", "-e", 'tell application id "%s" to quit' % bundle_id.replace('"', '\\"')])
         answered = 0
         while time.time() - t0 < timeout:
             time.sleep(1.0)
@@ -261,21 +344,84 @@ def quit_app(timeout=60, app_path=None, pid=None):
 
 
 def ensure_running(timeout=120, app_path=None):
-    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    eff_path = _app_path(app_path)
+    pinned_pid, datadir = _studio_isolation_pins(eff_path)
     pid = app_pid(app_path=eff_path)
     if pid:
         return pid
-    subprocess.run(["/usr/bin/open", "-g", "-a", eff_path], check=False)
+    if pinned_pid is not None:
+        raise GuiError(
+            "pinned Bambu Studio process (BSGUI_PID=%s) is not running; refusing to launch or attach to another instance"
+            % (pinned_pid,),
+            exit_code=3,
+        )
+    if datadir is not None:
+        exe = _bundle_executable(eff_path)
+        subprocess.Popen([exe, "--datadir", datadir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.run(["/usr/bin/open", "-g", "-a", eff_path], check=False)
     end = time.time() + timeout
     while time.time() < end:
         pid = app_pid(app_path=eff_path)
         mw = main_window(pid) if pid else None
         # Wait for the real main window (>=800x500), not the tiny splash screen during cold start
         if mw and mw[1]["Width"] >= 800 and mw[1]["Height"] >= 500:
-            time.sleep(3 if eff_path != os.path.abspath(APP_PATH) else 5)
+            time.sleep(3 if not _is_studio_app(eff_path) else 5)
             return pid
         time.sleep(1)
     raise GuiError("%s did not start" % os.path.basename(eff_path))
+
+
+def open_studio_file(pid, path, app_path=None):
+    """Deliver a `.3mf`/`.gcode.3mf` file to Bambu Studio safely (fail-closed under isolation).
+
+    Never uses `open -n`. Under Studio isolation (`BSGUI_PID` or `BSGUI_DATADIR`), verifies that
+    exactly one live process runs the clone bundle AND matches `pid` both before and immediately
+    after `open`, passing `--args --datadir <BSGUI_DATADIR>` so even a launch race cannot touch
+    the user's live Bambu Studio profile.
+    """
+    eff_path = _app_path(app_path)
+    ap = os.path.abspath(path)
+    pinned_pid, datadir = _studio_isolation_pins(eff_path)
+    isolated = (pinned_pid is not None or datadir is not None)
+    expected_pid = pinned_pid if pinned_pid is not None else pid
+
+    if isolated:
+        if not expected_pid or expected_pid <= 0:
+            raise GuiError("isolated Bambu Studio file delivery requires a valid target PID", exit_code=3)
+        if not datadir:
+            raise GuiError(
+                "isolated Bambu Studio file delivery requires BSGUI_DATADIR alongside BSGUI_PID "
+                "(refusing LaunchServices open without --datadir)",
+                exit_code=3,
+            )
+        before_pids = _all_bundle_pids(eff_path)
+        if before_pids != [expected_pid]:
+            raise GuiError(
+                "isolated Bambu Studio pin mismatch before open: expected [%s], found %s"
+                % (expected_pid, before_pids),
+                exit_code=3,
+            )
+        cmd = ["/usr/bin/open", "-g", "-a", eff_path, ap, "--args", "--datadir", datadir]
+        subprocess.run(cmd, check=True)
+        after_pids = _all_bundle_pids(eff_path)
+        if after_pids != [expected_pid]:
+            for extra in after_pids:
+                if extra != expected_pid:
+                    try:
+                        os.kill(extra, 15)
+                    except OSError:
+                        pass
+            raise GuiError(
+                "isolated Bambu Studio pin race detected after open: expected [%s], found %s"
+                % (expected_pid, after_pids),
+                exit_code=3,
+            )
+        return cmd
+
+    cmd = ["/usr/bin/open", "-g", "-a", eff_path, ap]
+    subprocess.run(cmd, check=True)
+    return cmd
 
 
 def main_window(pid):
@@ -473,7 +619,8 @@ def restore_window(pid, app_path=None):
     window's subrole is AXDialog, so no subrole filter). `open -g -a` unhides sometimes; only a plain
     `open -a` (what a Dock click sends) always does — it takes focus, so it waits for the user to pause and
     hands focus back, like a click."""
-    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    eff_path = _app_path(app_path)
+    pinned_pid, datadir = _studio_isolation_pins(eff_path)
     app = AXUIElementCreateApplication(pid)
 
     def unminimise():
@@ -499,6 +646,9 @@ def restore_window(pid, app_path=None):
     unminimise()
     if wait_ok(2):
         return "ax"
+    # Under Studio isolation, NEVER invoke LaunchServices `open -a` (which could touch stock Studio or launch without --datadir).
+    if pinned_pid is not None or datadir is not None:
+        return None
     subprocess.run(["open", "-g", "-a", eff_path], timeout=10)
     time.sleep(1.0)
     unminimise()
@@ -564,7 +714,7 @@ def wake_display(hold_s=15, timeout=5.0):
 
 
 def check_frame(pid, app_path=None):
-    eff_path = os.path.abspath(os.path.expanduser(app_path or APP_PATH))
+    eff_path = _app_path(app_path)
     wake_display()
     mw = main_window(pid)
     if not mw or _ax_hidden(AXUIElementCreateApplication(pid)):

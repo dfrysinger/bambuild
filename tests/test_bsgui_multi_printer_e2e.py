@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Tier 1 fast headless multi-printer bsgui E2E suite (AC-1 through AC-6).
+
+Exercises the REAL right-hand call stack:
+  gui/server.py:_run_action -> printjob.py / bambu_connect.py / device.py / cloud.py / bsapp.py
+  and cloud/bambu_cloud.py:watch -> cloud/status_store.py
+
+Zero hardcoded P1S assumptions: derives the full N x N ordered model product directly from
+`bambu_core.printer_specs.PRINTER_SPECS` (16 x 16 = 256 ordered pairs including same-model
+distinct-identity pairs), runs against a stateful fake Studio & Bambu Connect window simulator
+with poisoned non-target telemetry, and runs in <3 seconds on macOS/Linux/Windows CI.
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from unittest import mock
+
+from PIL import Image
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from bambu_core import printer_specs
+from cloud import bambu_cloud, status_store
+from gui import bambu_connect, bsapp, cloud as gui_cloud, device, i18n, ocr_ui, printjob, server as gui_server
+from sim import virtual_cloud as vc
+
+
+def _make_min_save_3mf(path, plate_name="Plate 1", orca=False):
+    """Create a valid minimal --min-save .gcode.3mf fixture for Studio or OrcaSlicer/Bambu Connect."""
+    creator = "OrcaSlicer" if orca else "BambuStudio"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", "; HEADER_BLOCK_START\n; total layer number: 5\nG28\nM400\n")
+        zf.writestr(
+            "Metadata/slice_info.config",
+            f"<config><header><header_item key=\"X-BBL-Client-Type\" value=\"{creator}\"/></header>"
+            f"<plate><metadata key=\"index\" value=\"1\"/><metadata key=\"name\" value=\"{plate_name}\"/>"
+            f"<metadata key=\"prediction\" value=\"600\"/><metadata key=\"weight\" value=\"12.5\"/></plate></config>",
+        )
+        zf.writestr(
+            "Metadata/model_settings.config",
+            f"<config><plate><metadata key=\"plater_id\" value=\"1\"/><metadata key=\"plater_name\" value=\"{plate_name}\"/></plate></config>",
+        )
+        zf.writestr("3D/3dmodel.model", f"<model><metadata name=\"Application\">{creator}</metadata></model>")
+        im = Image.new("RGB", (64, 64), (30, 120, 200))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        zf.writestr("Metadata/plate_1.png", buf.getvalue())
+
+
+def _make_studio_image(width=1920, height=964, online=True, state="idle", lamp_on=False):
+    """Build a synthetic Studio Device-tab frame with accurate Wi-Fi icon, pause icon, and lamp pixels."""
+    im = Image.new("RGB", (width, height), (36, 36, 38))
+    # Wi-Fi status icon box in sidebar (~x=195..220, y=108..124)
+    icon_col = (0, 174, 66) if online else (235, 130, 20)
+    for x in range(198, 214):
+        for y in range(110, 124):
+            im.putpixel((x, y), icon_col)
+    # Pause/resume icon near Control header (Control at x=1360, y=95 -> pause around (1210, 210))
+    if state == "running":
+        for x in range(1205, 1218):
+            for y in range(205, 218):
+                im.putpixel((x, y), (240, 140, 20))  # orange bars
+    elif state == "paused":
+        for x in range(1205, 1218):
+            for y in range(205, 218):
+                im.putpixel((x, y), (0, 180, 70))    # green triangle
+    return im
+
+
+class _StatefulStudioSim:
+    """Stateful fake Bambu Studio window where clicking the printer dropdown mutates active printer & state."""
+
+    def __init__(self, printers, selected_name, send_dialog_printer=None):
+        # printers: dict[name -> {"model": str, "online": bool, "state": "idle"|"running"|"paused", "lamp": bool, "bed": int, "nozzle": int}]
+        self.printers = {k: dict(v) for k, v in printers.items()}
+        self.selected = selected_name
+        self.dropdown_open = False
+        self.send_dialog_open = False
+        self.send_dialog_printer = send_dialog_printer or selected_name
+        self.actions_applied = []
+        self.send_clicks = 0
+        self.pid = 424242
+        self.wid = 9001
+
+    def current(self):
+        return self.printers[self.selected]
+
+    def sidebar_words(self):
+        cur = self.current()
+        words = [
+            ("Device", (310, 10, 370, 30)),
+            ("Preview", (220, 10, 290, 30)),
+            ("Prepare", (130, 10, 200, 30)),
+            (f"> {self.selected}", (24, 108, 175, 126)),
+            ("Status", (24, 175, 90, 195)),
+            ("Camera", (260, 108, 330, 126)),
+            ("Control", (1360, 88, 1440, 108)),
+            ("Lamp", (1465, 380, 1510, 398)),
+            ("Print plate", (1730, 48, 1840, 72)),
+            ("Total time: 10m", (1620, 90, 1760, 110)),
+        ]
+        if not cur["online"]:
+            words.append(("Failed to connect to the printer", (16, 72, 240, 92)))
+        return words
+
+    def dropdown_rows(self):
+        rows = []
+        y = 148
+        for name, info in self.printers.items():
+            suffix = "Offline" if not info["online"] else ("Printing" if info["state"] == "running" else "Idle")
+            rows.append((f"{name} {suffix}", (20, y, 210, y + 22)))
+            y += 30
+        return rows
+
+    def click(self, x, y, origin=None, pid=None):
+        ox, oy = origin or (0, 0)
+        gx, gy = x + ox, y + oy
+        # Clicking sidebar printer selector opens dropdown
+        if 15 <= gx <= 200 and 100 <= gy <= 135:
+            self.dropdown_open = True
+            return
+        if self.dropdown_open:
+            for idx, (name, _info) in enumerate(self.printers.items()):
+                ry0 = 148 + idx * 30
+                if ry0 - 6 <= gy <= ry0 + 26:
+                    self.selected = name
+                    self.dropdown_open = False
+                    return
+            self.dropdown_open = False
+            return
+
+
+class TestBsguiMultiPrinterE2E(unittest.TestCase):
+    """AC-1..AC-6 comprehensive headless multi-printer verification."""
+
+    def test_ac1_per_serial_telemetry_isolation_pinned_primary_and_same_model_disambiguation(self):
+        """AC-1: Per-serial isolation, pinned top-level primary, and same-model two-printer disambiguation."""
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            printers_cfg = os.path.join(td, "printers.json")
+            status_path = os.path.join(td, "cloud-status.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "printers": [
+                            {"id": "h2d-main", "name": "Studio H2D", "model": "H2D", "serial": "09400A000000001"},
+                            {"id": "p3c-work", "name": "Workshop P3C", "model": "P3C", "serial": "33100A000000001"},
+                            {"id": "p3c-gar", "name": "Garage P3C", "model": "P3C", "serial": "33100A000000002"},
+                            {"id": "x1c-solo", "name": "Lab X1C", "model": "X1C", "serial": "00M00A000000001"},
+                        ]
+                    },
+                    fh,
+                )
+            payload = {
+                "connected": True,
+                "device_id": "09400A000000001",
+                "at": now,
+                "token_expires_at": now + 86400 * 30,
+                "print": {"dev_id": "09400A000000001", "gcode_state": "RUNNING", "subtask_name": "h2d_job.gcode.3mf"},
+                "devices": {
+                    "09400A000000001": {
+                        "connected": True,
+                        "device_id": "09400A000000001",
+                        "at": now,
+                        "print": {"dev_id": "09400A000000001", "gcode_state": "RUNNING", "subtask_name": "h2d_job.gcode.3mf"},
+                    },
+                    "33100A000000001": {
+                        "connected": True,
+                        "device_id": "33100A000000001",
+                        "at": now,
+                        "print": {"dev_id": "33100A000000001", "gcode_state": "IDLE", "subtask_name": ""},
+                    },
+                    "33100A000000002": {
+                        "connected": True,
+                        "device_id": "33100A000000002",
+                        "at": now,
+                        "print": {"dev_id": "33100A000000002", "gcode_state": "PAUSE", "subtask_name": "gar_job.gcode.3mf"},
+                    },
+                },
+            }
+            with open(status_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_HOME": td, "BAMBU_CLOUD_STATUS": status_path}):
+                # Exact reads isolate per serial
+                r_h2d = gui_cloud.read_for_printer("Studio H2D", "H2D", now=now)
+                r_w = gui_cloud.read_for_printer("Workshop P3C", "P3C", now=now)
+                r_g = gui_cloud.read_for_printer("Garage P3C", "P3C", now=now)
+                r_x = gui_cloud.read_for_printer("Lab X1C", "X1C", now=now)
+                self.assertEqual(r_h2d["state"], "RUNNING")
+                self.assertEqual(r_w["state"], "IDLE")
+                self.assertEqual(r_g["state"], "PAUSE")
+                self.assertIsNone(r_x, "Missing device must fail closed (None), never returning H2D RUNNING")
+
+                # Ambiguous same-model query without unique custom name MUST fail closed (None)
+                self.assertIsNone(gui_cloud.read_for_printer("P3C", "P3C", now=now))
+                self.assertIsNone(gui_cloud.read_for_printer(None, "P3C", now=now))
+                self.assertIsNone(gui_cloud.read_for_printer("Unknown P3C", "P3C", now=now))
+
+                # Exact name with conflicting recognized model MUST fail closed (None)
+                self.assertIsNone(gui_cloud.read_for_printer("Workshop P3C", "H2D", now=now))
+
+                # Unique single-model fallback works when only one printer of that model exists
+                self.assertEqual(gui_cloud.read_for_printer("H2D", "H2D", now=now)["state"], "RUNNING")
+                self.assertEqual(gui_cloud.read_for_printer(None, "H2D", now=now)["state"], "RUNNING")
+
+                # resolve_unique_printer_name_for_model resolves unique H2D, fails closed on ambiguous P3C,
+                # punctuation-only names ('.'), and duplicate normalized labels across different models
+                self.assertEqual(gui_cloud.resolve_unique_printer_name_for_model("H2D"), "Studio H2D")
+                self.assertIsNone(gui_cloud.resolve_unique_printer_name_for_model("P3C"))
+                with open(printers_cfg, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {"printers": [
+                            {"id": "dot", "name": ".", "model": "A1_MINI", "serial": "030A"},
+                            {"id": "dup1", "name": "Main", "model": "X1C", "serial": "00MA"},
+                            {"id": "dup2", "name": "main!", "model": "H2S", "serial": "093A"},
+                        ]},
+                        fh,
+                    )
+                self.assertIsNone(gui_cloud.resolve_unique_printer_name_for_model("A1_MINI"))
+                self.assertIsNone(gui_cloud.resolve_unique_printer_name_for_model("X1C"))
+                self.assertIsNone(gui_cloud.resolve_unique_printer_name_for_model("H2S"))
+
+                # list_fresh_devices returns all 3 fresh devices
+                fresh = status_store.list_fresh_devices(path=status_path, now=now)
+                self.assertEqual(set(fresh.keys()), {"09400A000000001", "33100A000000001", "33100A000000002"})
+
+    def test_ac1_real_multi_device_watch_against_virtual_cloud_pushall_and_pinned_primary(self):
+        """AC-1: Run real cloud.bambu_cloud.watch() against VirtualBambuCloud with 2 quiet bound devices."""
+        with tempfile.TemporaryDirectory() as td:
+            vcloud = vc.VirtualBambuCloud(uid="900011122", access_token="sim_watch_tok_01", cert_dir=os.path.join(td, "certs"))
+            dev_a = vcloud.add_printer(model="H2D", name="Primary H2D", serial="09400W000000001", online=True)
+            dev_b = vcloud.add_printer(model="P3C", name="Secondary P3C", serial="33100W000000002", online=True)
+            dev_a.state.gcode_state = "IDLE"
+            dev_b.state.gcode_state = "RUNNING"
+            dev_b.state.subtask_name = "p3c_active.gcode.3mf"
+            vcloud.start()
+            try:
+                tok_path = vcloud.write_token_file(os.path.join(td, "cloud-token.json"))
+                status_path = os.path.join(td, "cloud-status.json")
+                stop_ev = threading.Event()
+                env_patch = dict(vcloud.env_vars(token_path=tok_path), BAMBU_CLOUD_STATUS=status_path)
+                with mock.patch.dict(os.environ, env_patch):
+                    t = threading.Thread(target=bambu_cloud.watch, kwargs={"stop_event": stop_ev, "max_runtime_s": 8.0}, daemon=True)
+                    t.start()
+                    deadline = time.time() + 6.0
+                    doc = None
+                    while time.time() < deadline:
+                        doc = status_store.read_status_json(status_path)
+                        devs = (doc or {}).get("devices") or {}
+                        a_st = ((devs.get(dev_a.serial) or {}).get("print") or {}).get("gcode_state")
+                        b_st = ((devs.get(dev_b.serial) or {}).get("print") or {}).get("gcode_state")
+                        if a_st == "IDLE" and b_st == "RUNNING":
+                            break
+                        time.sleep(0.15)
+                    stop_ev.set()
+                    t.join(timeout=4.0)
+
+                self.assertIsNotNone(doc, "watch must persist cloud-status.json")
+                devs = doc.get("devices") or {}
+                self.assertEqual(((devs.get(dev_a.serial) or {}).get("print") or {}).get("gcode_state"), "IDLE")
+                self.assertEqual(((devs.get(dev_b.serial) or {}).get("print") or {}).get("gcode_state"), "RUNNING")
+                # Legacy top-level projection MUST stay strictly pinned to primary dev_a (never rotated to dev_b!)
+                self.assertEqual(doc.get("device_id"), dev_a.serial)
+                self.assertEqual((doc.get("print") or {}).get("gcode_state"), "IDLE")
+                self.assertNotEqual((doc.get("print") or {}).get("subtask_name"), "p3c_active.gcode.3mf")
+            finally:
+                vcloud.stop()
+
+    def test_ac2_exhaustive_all_16x16_model_pairs_and_states_with_poisoned_cloud(self):
+        """AC-2: Full product of ALL PRINTER_SPECS ordered pairs x ALL 3 source states (16x16x3=768) through
+        real gui_server._run_action across all 12 bsgui commands + same-model custom vs bare model check."""
+        models = sorted(printer_specs.PRINTER_SPECS.keys())
+        self.assertGreaterEqual(len(models), 16, "Expected full PRINTER_SPECS registry")
+        src_states = ("offline", "idle", "running")
+        now = time.time()
+        executed_cases = 0
+        commands_seen = set()
+
+        with tempfile.TemporaryDirectory() as td:
+            printers_cfg = os.path.join(td, "printers.json")
+            status_path = os.path.join(td, "cloud-status.json")
+            studio_3mf = os.path.join(td, "studio_part.gcode.3mf")
+            orca_3mf = os.path.join(td, "orca_part.gcode.3mf")
+            _make_min_save_3mf(studio_3mf, plate_name="Plate 1", orca=False)
+            _make_min_save_3mf(orca_3mf, plate_name="Plate 1", orca=True)
+            poison_serial = "99900P000000999"
+            with open(status_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "connected": True,
+                        "device_id": poison_serial,
+                        "at": now,
+                        "print": {"dev_id": poison_serial, "gcode_state": "RUNNING", "subtask_name": "poison.gcode.3mf"},
+                        "devices": {
+                            poison_serial: {
+                                "connected": True,
+                                "device_id": poison_serial,
+                                "at": now,
+                                "print": {"dev_id": poison_serial, "gcode_state": "RUNNING", "subtask_name": "poison.gcode.3mf"},
+                            }
+                        },
+                    },
+                    fh,
+                )
+
+            all_12_cmds = [
+                ("light", {"on": True}, "set_light"),
+                ("temp", {"which": "bed", "c": 60}, "set_temp"),
+                ("speed", {"level": "standard"}, "set_speed"),
+                ("pause", {}, "pause"),
+                ("resume", {}, "resume"),
+                ("stop", {}, "stop"),
+                ("load", {"slot": 0}, "load"),
+                ("unload", {"slot": 0}, "unload"),
+                ("ams-get", {"slot": 0}, "ams_get"),
+                ("ams-set", {"slot": 0, "colour": "FFFFFF"}, "ams_set"),
+                ("print_studio", {"file": studio_3mf, "pre_sliced": True}, None),
+                ("print_connect", {"file": orca_3mf, "transport": "bambu_connect"}, None),
+            ]
+            RealDevice = device.Device
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_HOME": td, "BAMBU_CLOUD_STATUS": status_path}), \
+                 mock.patch.object(gui_server.bsapp, "ensure_unlocked"), \
+                 mock.patch.object(gui_server.evidence, "run") as _mock_ev, \
+                 mock.patch.object(device.tabs, "ensure"), \
+                 mock.patch.object(device.bsapp, "Foreground"), \
+                 mock.patch.object(device.time, "sleep"):
+                _mock_ev.return_value.__enter__.return_value = mock.Mock(dir=td, data={"claim": "ok"})
+                _mock_ev.return_value.__exit__.return_value = False
+
+                for i, src_m in enumerate(models):
+                    for j, dst_m in enumerate(models):
+                        src_name = f"Bench {src_m}"
+                        dst_name = f"Target {dst_m}"
+                        with open(printers_cfg, "w", encoding="utf-8") as fh:
+                            json.dump(
+                                {
+                                    "printers": [
+                                        {"id": "src", "name": src_name, "model": src_m, "serial": f"S{i:02d}000000000001"},
+                                        {"id": "dst", "name": dst_name, "model": dst_m, "serial": f"D{j:02d}000000000002"},
+                                        {"id": "poison", "name": "Poison Printer", "model": "X1E", "serial": poison_serial},
+                                    ]
+                                },
+                                fh,
+                            )
+                        for s_idx, src_state in enumerate(src_states):
+                            cmd_key, extra_args, method_name = all_12_cmds[executed_cases % len(all_12_cmds)]
+                            commands_seen.add(cmd_key)
+                            sim = _StatefulStudioSim(
+                                {
+                                    src_name: {"model": src_m, "online": src_state != "offline", "state": "idle" if src_state == "offline" else src_state},
+                                    dst_name: {"model": dst_m, "online": True, "state": "idle"},
+                                },
+                                selected_name=src_name,
+                            )
+
+                            def _make_dev(printer_name=None, printer_model=None, _sim=sim, _m=method_name):
+                                d = RealDevice.__new__(RealDevice)
+                                d.printer_name = printer_name
+                                d.printer_model = printer_model
+                                d.pid = _sim.pid
+                                d.wid = _sim.wid
+                                d._catalog = i18n.studio("en")
+
+                                def _refresh():
+                                    cur = _sim.current()
+                                    d.im = _make_studio_image(online=cur["online"], state=cur["state"])
+                                    d.words = _sim.sidebar_words()
+                                    return d.im
+
+                                d.refresh = _refresh
+                                d.all_windows = lambda: []
+                                d._find_printer_in_list = lambda exp, expected_model=None, anchor_box=None: (
+                                    device._pick_printer_row(_sim.dropdown_rows(), exp, expected_model=expected_model),
+                                    None,
+                                )
+                                if _m:
+                                    setattr(d, _m, lambda *a, **kw: {"dry_run": True, "selected": _sim.selected, "cloud": d._cloud_read()})
+                                d.refresh()
+                                return d
+
+                            args = dict(extra_args, printer_name=dst_name, printer_model=dst_m)
+                            if cmd_key == "print_studio":
+                                def _fake_studio_send(path, **kw):
+                                    d = _make_dev(printer_name=kw.get("printer_name"), printer_model=kw.get("printer_model"))
+                                    d.show_device_tab(printer_name=kw.get("printer_name"), printer_model=kw.get("printer_model"))
+                                    d.verify_selected_printer(kw.get("printer_name"), expected_model=kw.get("printer_model"))
+                                    self.assertIsNone(d._cloud_read())
+                                    return {"dry_run": True, "selected": sim.selected}
+
+                                with mock.patch.object(gui_server.printjob, "send", side_effect=_fake_studio_send), \
+                                     mock.patch.object(device.bsapp, "click", side_effect=sim.click):
+                                    code, res = gui_server._run_action("print", args, dry=True)
+                            elif cmd_key == "print_connect":
+                                def _fake_conn_send(path, **kw):
+                                    self.assertEqual(kw.get("printer_name"), dst_name)
+                                    self.assertEqual(kw.get("printer_model"), dst_m)
+                                    self.assertIsNone(gui_cloud.read_for_printer(dst_name, dst_m))
+                                    sim.selected = dst_name
+                                    return {"dry_run": True, "selected": dst_name}
+
+                                with mock.patch.object(gui_server.bambu_connect, "send", side_effect=_fake_conn_send):
+                                    code, res = gui_server._run_action("print", args, dry=True)
+                            else:
+                                with mock.patch.object(gui_server.device, "Device", side_effect=_make_dev), \
+                                     mock.patch.object(device.bsapp, "click", side_effect=sim.click):
+                                    code, res = gui_server._run_action(cmd_key, args, dry=True)
+
+                            self.assertEqual(code, 0, f"Failed {src_m}({src_state})->{dst_m} via {cmd_key}: {res}")
+                            self.assertEqual(sim.selected, dst_name)
+                            executed_cases += 1
+
+                # Extra Studio custom-vs-bare same-model check: parked on bare "P3C" while targeting "Workshop P3C" MUST switch!
+                sim_same = _StatefulStudioSim(
+                    {
+                        "P3C": {"model": "P3C", "online": True, "state": "idle"},
+                        "Workshop P3C": {"model": "P3C", "online": True, "state": "idle"},
+                    },
+                    selected_name="P3C",
+                )
+                d_same = RealDevice.__new__(RealDevice)
+                d_same.printer_name = "Workshop P3C"
+                d_same.printer_model = "P3C"
+                d_same.pid = sim_same.pid
+                d_same.wid = sim_same.wid
+                d_same._catalog = i18n.studio("en")
+                d_same.refresh = lambda: (setattr(d_same, "im", _make_studio_image(online=True)), setattr(d_same, "words", sim_same.sidebar_words()))[0]
+                d_same.all_windows = lambda: []
+                d_same._find_printer_in_list = lambda exp, expected_model=None, anchor_box=None: (
+                    device._pick_printer_row(sim_same.dropdown_rows(), exp, expected_model=expected_model), None
+                )
+                d_same.refresh()
+                # Before switching, verify_selected_printer("Workshop P3C", "P3C") MUST fail closed on bare "P3C"!
+                with self.assertRaises(bsapp.GuiError):
+                    d_same.verify_selected_printer("Workshop P3C", expected_model="P3C")
+                # select_printer MUST actually switch from bare "P3C" to "Workshop P3C"!
+                with mock.patch.object(device.bsapp, "click", side_effect=sim_same.click):
+                    d_same.select_printer("Workshop P3C", expected_model="P3C")
+                self.assertEqual(sim_same.selected, "Workshop P3C")
+
+                # Model-only gui_server._run_action with ambiguous model MUST fail closed with exit 4
+                with open(printers_cfg, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {"printers": [
+                            {"id": "p1", "name": "Workshop P3C", "model": "P3C", "serial": "331A"},
+                            {"id": "p2", "name": "Garage P3C", "model": "P3C", "serial": "331B"},
+                        ]},
+                        fh,
+                    )
+                code_amb, res_amb = gui_server._run_action("light", {"on": True, "printer_model": "P3C"}, dry=True)
+                self.assertEqual(code_amb, 4, f"Ambiguous model-only dispatch must fail closed: {res_amb}")
+
+        self.assertEqual(executed_cases, (len(models) ** 2) * len(src_states))
+        self.assertEqual(len(commands_seen), 12)
+
+    def test_ac2_ac3_all_10_server_actions_switch_before_offline_and_fail_closed_when_target_offline(self):
+        """AC-2 & AC-3: Every command in gui/server.py:ACTIONS switches off offline A to B and fails closed on offline B."""
+        action_cases = [
+            ("light", {"on": True}, "set_light"),
+            ("temp", {"which": "bed", "c": 60}, "set_temp"),
+            ("speed", {"level": "standard"}, "set_speed"),
+            ("pause", {}, "pause"),
+            ("resume", {}, "resume"),
+            ("stop", {}, "stop"),
+            ("load", {"slot": 0}, "load"),
+            ("unload", {"slot": 0}, "unload"),
+            ("ams-get", {"slot": 0}, "ams_get"),
+            ("ams-set", {"slot": 0, "colour": "FFFFFF"}, "ams_set"),
+        ]
+        self.assertEqual(set(k for k, _, _ in action_cases), set(gui_server.ACTIONS.keys()))
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            printers_cfg = os.path.join(td, "printers.json")
+            status_path = os.path.join(td, "cloud-status.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "printers": [
+                            {"id": "a", "name": "Desk H2D", "model": "H2D", "serial": "09400X000000001"},
+                            {"id": "b", "name": "Studio P3C", "model": "P3C", "serial": "33100X000000002"},
+                            {"id": "c", "name": "Rack X1C", "model": "X1C", "serial": "00M00X000000003"},
+                        ]
+                    },
+                    fh,
+                )
+            # Poison printer C as RUNNING in cloud-status.json while targeting B
+            with open(status_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "connected": True,
+                        "device_id": "00M00X000000003",
+                        "at": now,
+                        "print": {"dev_id": "00M00X000000003", "gcode_state": "RUNNING"},
+                        "devices": {
+                            "00M00X000000003": {
+                                "connected": True,
+                                "device_id": "00M00X000000003",
+                                "at": now,
+                                "print": {"dev_id": "00M00X000000003", "gcode_state": "RUNNING"},
+                            }
+                        },
+                    },
+                    fh,
+                )
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_HOME": td, "BAMBU_CLOUD_STATUS": status_path}), \
+                 mock.patch.object(gui_server.bsapp, "ensure_unlocked"), \
+                 mock.patch.object(device.tabs, "ensure"), \
+                 mock.patch.object(device.bsapp, "Foreground"), \
+                 mock.patch.object(device.time, "sleep"):
+                RealDevice = device.Device
+                for cmd, extra_args, method_name in action_cases:
+                    # 1. Parked on OFFLINE Desk H2D -> targeting ONLINE Studio P3C -> MUST switch and succeed!
+                    sim = _StatefulStudioSim(
+                        {
+                            "Desk H2D": {"model": "H2D", "online": False, "state": "idle"},
+                            "Studio P3C": {"model": "P3C", "online": True, "state": "idle"},
+                        },
+                        selected_name="Desk H2D",
+                    )
+                    called = []
+
+                    def _make_dev(printer_name=None, printer_model=None, _sim=sim, _m=method_name, _called=called):
+                        d = RealDevice.__new__(RealDevice)
+                        d.printer_name = printer_name
+                        d.printer_model = printer_model
+                        d.pid = _sim.pid
+                        d.wid = _sim.wid
+                        d._catalog = i18n.studio("en")
+
+                        def _refresh():
+                            cur = _sim.current()
+                            d.im = _make_studio_image(online=cur["online"], state=cur["state"])
+                            d.words = _sim.sidebar_words()
+                            return d.im
+
+                        d.refresh = _refresh
+                        d.all_windows = lambda: []
+                        d._find_printer_in_list = lambda exp, expected_model=None, anchor_box=None: (
+                            device._pick_printer_row(_sim.dropdown_rows(), exp, expected_model=expected_model),
+                            None,
+                        )
+                        setattr(d, _m, lambda *a, **kw: (_called.append((_sim.selected, d._cloud_read())), {"dry_run": True})[1])
+                        d.refresh()
+                        return d
+
+                    args = dict(extra_args, printer_name="Studio P3C", printer_model="P3C")
+                    with mock.patch.object(gui_server.device, "Device", side_effect=_make_dev), \
+                         mock.patch.object(device.bsapp, "click", side_effect=sim.click):
+                        code, res = gui_server._run_action(cmd, args, dry=True)
+                    self.assertEqual(code, 0, f"ACTIONS[{cmd}] failed when switching from offline H2D to online P3C: {res}")
+                    self.assertTrue(res.get("ok"))
+                    self.assertEqual(called, [("Studio P3C", None)], f"ACTIONS[{cmd}] must execute on Studio P3C with zero C bleed")
+
+                # 2. AC-3: Parked on ONLINE Desk H2D -> targeting OFFLINE Studio P3C (while C is IDLE in cloud) -> exit 4!
+                with open(status_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "connected": True,
+                            "device_id": "00M00X000000003",
+                            "at": now,
+                            "print": {"dev_id": "00M00X000000003", "gcode_state": "IDLE"},
+                        },
+                        fh,
+                    )
+                sim_off = _StatefulStudioSim(
+                    {
+                        "Desk H2D": {"model": "H2D", "online": True, "state": "idle"},
+                        "Studio P3C": {"model": "P3C", "online": False, "state": "idle"},
+                    },
+                    selected_name="Desk H2D",
+                )
+                ran_action = []
+
+                def _make_dev_off(printer_name=None, printer_model=None):
+                    d = RealDevice.__new__(RealDevice)
+                    d.printer_name = printer_name
+                    d.printer_model = printer_model
+                    d.pid = sim_off.pid
+                    d.wid = sim_off.wid
+                    d._catalog = i18n.studio("en")
+
+                    def _refresh():
+                        cur = sim_off.current()
+                        d.im = _make_studio_image(online=cur["online"], state=cur["state"])
+                        d.words = sim_off.sidebar_words()
+                        return d.im
+
+                    d.refresh = _refresh
+                    d.all_windows = lambda: []
+                    d._find_printer_in_list = lambda exp, expected_model=None, anchor_box=None: (
+                        device._pick_printer_row(sim_off.dropdown_rows(), exp, expected_model=expected_model),
+                        None,
+                    )
+                    d.set_light = lambda *a, **kw: ran_action.append(True)
+                    d.refresh()
+                    return d
+
+                with mock.patch.object(gui_server.device, "Device", side_effect=_make_dev_off), \
+                     mock.patch.object(device.bsapp, "click", side_effect=sim_off.click):
+                    code, res = gui_server._run_action(
+                        "light", {"on": True, "printer_name": "Studio P3C", "printer_model": "P3C"}, dry=True
+                    )
+                self.assertEqual(code, 4, f"Offline target must fail closed with exit 4: {res}")
+                self.assertEqual(ran_action, [], "Action must never execute when target printer is offline")
+
+    def test_ac3_ac4_bambu_connect_grouped_rows_same_model_readback_and_offline_fail_closed(self):
+        """AC-3 & AC-4: Bambu Connect grouped rows, full-label same-model readback, failed click, and explicit OFFLINE."""
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "orca_part.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=True)
+            printers_cfg = os.path.join(td, "printers.json")
+            status_path = os.path.join(td, "cloud-status.json")
+            with open(printers_cfg, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "printers": [
+                            {"id": "w-p3c", "name": "Workshop P3C", "model": "P3C", "serial": "33100C000000001"},
+                            {"id": "g-p3c", "name": "Garage P3C", "model": "P3C", "serial": "33100C000000002"},
+                            {"id": "poison", "name": "Main H2D", "model": "H2D", "serial": "09400C000000003"},
+                        ]
+                    },
+                    fh,
+                )
+
+            def _write_cloud(w_state="IDLE", g_state="IDLE", h2d_state="IDLE", include_w=True, w_connected=None):
+                devs = {
+                    "33100C000000002": {"connected": True, "device_id": "33100C000000002", "at": now, "print": {"dev_id": "33100C000000002", "gcode_state": g_state}},
+                    "09400C000000003": {"connected": True, "device_id": "09400C000000003", "at": now, "print": {"dev_id": "09400C000000003", "gcode_state": h2d_state}},
+                }
+                if include_w:
+                    wc = (w_state != "OFFLINE") if w_connected is None else bool(w_connected)
+                    devs["33100C000000001"] = {"connected": wc, "device_id": "33100C000000001", "at": now, "print": {"dev_id": "33100C000000001", "gcode_state": w_state}}
+                with open(status_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "connected": True,
+                            "device_id": "09400C000000003",
+                            "at": now,
+                            "print": {"dev_id": "09400C000000003", "gcode_state": h2d_state},
+                            "devices": devs,
+                        },
+                        fh,
+                    )
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_HOME": td, "BAMBU_CLOUD_STATUS": status_path}), \
+                 mock.patch.object(bambu_connect, "is_available", return_value=True):
+                # 1. AC-3: Missing Workshop P3C telemetry while Garage P3C & Main H2D are IDLE -> live send fails closed (exit 4)
+                _write_cloud(include_w=False)
+                with self.assertRaises(bsapp.GuiError) as cm:
+                    bambu_connect.send(f3mf, dry_run=False, printer_name="Workshop P3C", printer_model="P3C")
+                self.assertEqual(cm.exception.exit_code, 4)
+
+                # 2. AC-3: Fresh explicit gcode_state="OFFLINE" on Workshop P3C -> live send fails closed (exit 4)
+                _write_cloud(w_state="OFFLINE", include_w=True)
+                with self.assertRaises(bsapp.GuiError) as cm2:
+                    bambu_connect.send(f3mf, dry_run=False, printer_name="Workshop P3C", printer_model="P3C")
+                self.assertEqual(cm2.exception.exit_code, 4)
+
+                # 3. AC-4: read_send_modal preserves FULL custom printer name ("Workshop P3C", NOT collapsed to "P3C")
+                im = Image.new("RGB", (1200, 800), (245, 245, 245))
+                modal_words = [
+                    ("Send to print", (360, 140, 500, 165)),
+                    ("Workshop", (355, 225, 430, 245)),
+                    ("P3C", (435, 225, 470, 245)),
+                    ("Idle", (475, 225, 505, 245)),
+                    ("Cancel", (720, 610, 775, 635)),
+                    ("Send", (800, 610, 855, 635)),
+                ]
+                with mock.patch.object(bambu_connect.ocr_ui, "extract_slot_chips", return_value=[]), \
+                     mock.patch.object(bambu_connect.ocr_ui, "find_binary_toggle", return_value=None):
+                    st_modal = bambu_connect.read_send_modal(im, modal_words, catalog=i18n.connect("en"))
+                self.assertEqual(st_modal["printer"], "Workshop P3C")
+                self.assertTrue(device.printer_names_match("Workshop P3C", st_modal["printer"], expected_model="P3C", strict_custom=True))
+                self.assertFalse(device.printer_names_match("Garage P3C", st_modal["printer"], expected_model="P3C", strict_custom=True))
+                # Bare model label "P3C" must NOT satisfy strict_custom check for custom name "Workshop P3C"
+                self.assertFalse(device.printer_names_match("Workshop P3C", "P3C", expected_model="P3C", strict_custom=True))
+
+                # 4. AC-4: Stateful Bambu Connect dropdown flow — valid click succeeds, stalled click fails closed,
+                #    and explicit OFFLINE in dry_run fails closed with exit 4 & zero Send clicks!
+                def _run_connect_flow(click_works=True, w_state="IDLE", dry_run=True):
+                    _write_cloud(w_state=w_state, g_state="RUNNING", h2d_state="RUNNING", include_w=True)
+                    ui = {"stage": "import", "selected": "Garage P3C", "send_clicks": 0, "cancel_clicks": 0}
+                    blank = Image.new("RGB", (1200, 800), (245, 245, 245))
+
+                    def _fake_ocr(_im, languages=None):
+                        if ui["stage"] == "import":
+                            return [("Import file", (450, 260, 560, 285)), ("Import Gcode 3MF", (580, 460, 740, 485))]
+                        if ui["stage"] == "preview":
+                            return [
+                                ("Print", (1020, 140, 1080, 165)),
+                                ("Bed type: Textured PEI", (860, 240, 1040, 260)),
+                                ("Time: 10m", (860, 280, 960, 300)),
+                                ("Weight: 12.5g", (860, 310, 970, 330)),
+                            ]
+                        if ui["stage"] == "modal":
+                            parts = ui["selected"].split()
+                            return [
+                                ("Send to print", (360, 140, 500, 165)),
+                                (parts[0], (355, 225, 430, 245)),
+                                (parts[1], (435, 225, 475, 245)),
+                                ("Idle", (480, 225, 510, 245)),
+                                ("Cancel", (720, 610, 775, 635)),
+                                ("Send", (800, 610, 855, 635)),
+                            ]
+                        return []
+
+                    def _fake_ocr_crop(_im, region, scale=2, languages=None):
+                        # Multi-word status-suffixed dropdown rows for two same-model printers
+                        return [
+                            ("Garage", (355, 265, 415, 285)),
+                            ("P3C", (420, 265, 455, 285)),
+                            ("Idle", (460, 265, 495, 285)),
+                            ("Workshop", (355, 305, 430, 325)),
+                            ("P3C", (435, 305, 470, 325)),
+                            ("Idle", (475, 305, 505, 325)),
+                        ]
+
+                    def _fake_click(x, y, pid=None):
+                        if ui["stage"] == "import":
+                            ui["stage"] = "preview"
+                        elif ui["stage"] == "preview":
+                            ui["stage"] = "modal"
+                        elif ui["stage"] == "modal":
+                            if 300 <= y <= 330 and click_works:
+                                ui["selected"] = "Workshop P3C"
+                            elif 710 <= x <= 785 and 600 <= y <= 645:
+                                ui["cancel_clicks"] += 1
+                                ui["stage"] = "closed"
+                            elif 790 <= x <= 865 and 600 <= y <= 645:
+                                ui["send_clicks"] += 1
+                                ui["stage"] = "closed"
+
+                    def _fake_toggle(_im, _words, pat, **kw):
+                        if "Timelapse" in str(pat):
+                            return {"on": (500, 480), "off": (540, 480), "state": "off"}
+                        return {"on": (700, 480), "off": (740, 480), "state": "on"}
+
+                    with mock.patch.object(bambu_connect.bsapp, "ensure_running", return_value=777), \
+                         mock.patch.object(bambu_connect.bsapp, "check_frame", return_value=888), \
+                         mock.patch.object(bambu_connect.bsapp, "Foreground"), \
+                         mock.patch.object(bambu_connect.bsapp, "capture", return_value=blank), \
+                         mock.patch.object(bambu_connect.bsapp, "click", side_effect=_fake_click), \
+                         mock.patch.object(bambu_connect.bsapp, "save_shot", return_value="shot.png"), \
+                         mock.patch.object(bambu_connect.subprocess, "run"), \
+                         mock.patch.object(bambu_connect.screen_status, "ocr", side_effect=_fake_ocr), \
+                         mock.patch.object(bambu_connect.ocr_ui, "ocr_crop", side_effect=_fake_ocr_crop), \
+                         mock.patch.object(bambu_connect.ocr_ui, "extract_slot_chips", return_value=[]), \
+                         mock.patch.object(bambu_connect.ocr_ui, "find_binary_toggle", side_effect=_fake_toggle), \
+                         mock.patch.object(bambu_connect.time, "sleep"):
+                        res = bambu_connect.send(
+                            f3mf, dry_run=dry_run, printer_name="Workshop P3C", printer_model="P3C"
+                        )
+                    return res, ui
+
+                # Valid click switches Garage P3C -> Workshop P3C and succeeds (despite Garage P3C & Main H2D RUNNING!)
+                res_ok, ui_ok = _run_connect_flow(click_works=True, w_state="IDLE", dry_run=True)
+                self.assertTrue(res_ok.get("dry_run"))
+                self.assertEqual(ui_ok["selected"], "Workshop P3C")
+                self.assertEqual(ui_ok["send_clicks"], 0)
+
+                # Stalled click (stays on Garage P3C) MUST fail closed (exit 4) instead of matching bare "P3C"
+                with self.assertRaises(bsapp.GuiError) as cm_stall:
+                    _run_connect_flow(click_works=False, w_state="IDLE", dry_run=True)
+                self.assertEqual(cm_stall.exception.exit_code, 4)
+
+                # Explicit OFFLINE report (matching real watcher connected=False + OFFLINE!) in dry_run MUST fail closed (exit 4, zero Send clicks)
+                with self.assertRaises(bsapp.GuiError) as cm_off:
+                    _run_connect_flow(click_works=True, w_state="OFFLINE", dry_run=True)
+                self.assertEqual(cm_off.exception.exit_code, 4)
+
+    def test_ac6_bsapp_studio_isolation_pins_no_nsworkspace_fallback_and_open_file_races(self):
+        """AC-6: Studio-only BSGUI_PID/BSGUI_DATADIR pins, no NSWorkspace fallback, no open -n, and race refusal."""
+        with tempfile.TemporaryDirectory() as td:
+            clone_app = os.path.join(td, "BambuStudioSim.app")
+            clone_exe = os.path.join(clone_app, "Contents", "MacOS", "BambuStudio")
+            os.makedirs(os.path.dirname(clone_exe), exist_ok=True)
+            with open(os.path.join(clone_app, "Contents", "Info.plist"), "wb") as fh:
+                import plistlib
+                plistlib.dump({"CFBundleExecutable": "BambuStudio", "CFBundleIdentifier": "com.bambulab.bambu-studio.simtest"}, fh)
+            dd_target = os.path.join(td, "dd-target")
+            dd_sibling = os.path.join(td, "dd-sibling")
+            sample_file = os.path.join(td, "part.gcode.3mf")
+            with open(sample_file, "wb") as fh:
+                fh.write(b"PK")
+
+            ps_both = (
+                f" 101 /Applications/BambuStudio.app/Contents/MacOS/BambuStudio\n"
+                f" 202 {clone_exe} --datadir {dd_target}\n"
+                f" 303 {clone_exe} --datadir {dd_sibling}\n"
+                f" 404 /Applications/Bambu Connect.app/Contents/MacOS/Bambu Connect\n"
+            )
+            ps_only_target = f" 202 {clone_exe} --datadir {dd_target}\n"
+            ps_only_sibling = f" 303 {clone_exe} --datadir {dd_sibling}\n"
+            ps_after_race = f" 202 {clone_exe} --datadir {dd_target}\n 999 {clone_exe}\n"
+
+            class _FakeNSApp:
+                def __init__(self, path, pid):
+                    self._path = path
+                    self._pid = pid
+                def bundleURL(self):
+                    return mock.Mock(path=lambda: self._path)
+                def processIdentifier(self):
+                    return self._pid
+
+            fake_ws = mock.Mock()
+            fake_ws.runningApplications.return_value = [_FakeNSApp(clone_app, 303)]
+            fake_nsws = mock.Mock(sharedWorkspace=mock.Mock(return_value=fake_ws))
+
+            self.assertEqual(bsapp._bundle_identifier(clone_app), "com.bambulab.bambu-studio.simtest")
+
+            # 1. Valid pin selects ONLY target PID 202; Connect app ignores Studio pins
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp.subprocess, "run", return_value=mock.Mock(stdout=ps_both)):
+                self.assertEqual(bsapp.app_pid(), 202)
+                self.assertEqual(bsapp.app_pid("/Applications/Bambu Connect.app"), 404)
+
+            # 2. Absent pinned PID with live sibling clone on another datadir MUST return None (NO NSWorkspace fallback!)
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp.subprocess, "run", return_value=mock.Mock(stdout=ps_only_sibling)), \
+                 mock.patch.object(bsapp, "NSWorkspace", fake_nsws):
+                self.assertIsNone(bsapp.app_pid(), "Isolated app_pid must NEVER fall back to NSWorkspace sibling")
+                with self.assertRaises(bsapp.GuiError):
+                    bsapp.ensure_running(timeout=1)
+
+            # 3. ensure_running with BSGUI_DATADIR (no BSGUI_PID) launches via Popen([exe, --datadir, dd]) (never open -g -a)
+            popen_calls = []
+            ps_seq = iter([mock.Mock(stdout=""), mock.Mock(stdout=ps_only_target)])
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_DATADIR": dd_target}, clear=False):
+                os.environ.pop("BSGUI_PID", None)
+                with mock.patch.object(bsapp.subprocess, "run", side_effect=lambda *a, **kw: next(ps_seq)), \
+                     mock.patch.object(bsapp.subprocess, "Popen", side_effect=lambda argv, **kw: popen_calls.append(argv)), \
+                     mock.patch.object(bsapp, "main_window", return_value=(1, {"Width": 1200, "Height": 800})), \
+                     mock.patch.object(bsapp.time, "sleep"):
+                    got_pid = bsapp.ensure_running(timeout=5)
+            self.assertEqual(got_pid, 202)
+            self.assertEqual(popen_calls, [[clone_exe, "--datadir", os.path.abspath(dd_target)]])
+
+            # 4. open_studio_file under isolation: valid single PID passes --args --datadir and NEVER -n
+            open_cmds = []
+
+            def _run_ok(cmd, **kw):
+                if cmd[0] == "/bin/ps":
+                    return mock.Mock(stdout=ps_only_target)
+                open_cmds.append(cmd)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp.subprocess, "run", side_effect=_run_ok):
+                bsapp.open_studio_file(202, sample_file)
+            self.assertEqual(len(open_cmds), 1)
+            self.assertNotIn("-n", open_cmds[0])
+            self.assertEqual(open_cmds[0][-3:], ["--args", "--datadir", os.path.abspath(dd_target)])
+
+            # 5. open_studio_file refuses BEFORE open when sibling shares bundle path
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp.subprocess, "run", return_value=mock.Mock(stdout=ps_both)):
+                with self.assertRaises(bsapp.GuiError):
+                    bsapp.open_studio_file(202, sample_file)
+
+            # 6. open_studio_file detects POST-open sibling spawn race, kills rogue PID 999, and fails closed!
+            ps_race_iter = iter([ps_only_target, ps_after_race])
+            killed = []
+
+            def _run_race(cmd, **kw):
+                if cmd[0] == "/bin/ps":
+                    return mock.Mock(stdout=next(ps_race_iter))
+                return mock.Mock(returncode=0)
+
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp.subprocess, "run", side_effect=_run_race), \
+                 mock.patch.object(bsapp.os, "kill", side_effect=lambda p, sig: killed.append((p, sig))):
+                with self.assertRaises(bsapp.GuiError):
+                    bsapp.open_studio_file(202, sample_file)
+            # 7. PID-only isolation (BSGUI_PID without BSGUI_DATADIR) MUST fail closed on open_studio_file
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202"}, clear=False):
+                os.environ.pop("BSGUI_DATADIR", None)
+                with self.assertRaises(bsapp.GuiError):
+                    bsapp.open_studio_file(202, sample_file)
+
+            # 8. restore_window under Studio isolation MUST skip `open -a` fallback and return None when AX fails
+            restore_runs = []
+            with mock.patch.dict(os.environ, {"BSGUI_APP": clone_app, "BSGUI_PID": "202", "BSGUI_DATADIR": dd_target}), \
+                 mock.patch.object(bsapp, "AXUIElementCreateApplication", return_value=object()), \
+                 mock.patch.object(bsapp, "AXUIElementCopyAttributeValue", return_value=(0, [])), \
+                 mock.patch.object(bsapp, "main_window", return_value=None), \
+                 mock.patch.object(bsapp, "_ax_hidden", return_value=True), \
+                 mock.patch.object(bsapp.time, "sleep"), \
+                 mock.patch.object(bsapp.subprocess, "run", side_effect=lambda cmd, **kw: restore_runs.append(cmd)):
+                res_rest = bsapp.restore_window(202)
+            self.assertIsNone(res_rest)
+            self.assertEqual(restore_runs, [], "restore_window must NEVER invoke `open -a` under Studio isolation")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
