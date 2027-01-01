@@ -234,7 +234,7 @@ def _box_mesh(x0, y0, z0, x1, y1, z1):
 class ArchGuardsTest(unittest.TestCase):
     # ==================== GUARD 1: SSOT CONSTANTS ====================
 
-    def test_guard1_bed_types_defined_only_in_bambu_core(self):
+    def test_guard1a_bed_types_defined_only_in_bambu_core(self):
         from bambu_core import bambu_profiles
         from workspace import plate_ops, slicer_catalog
 
@@ -271,7 +271,7 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertIs(plate_ops.BED_TYPES, bambu_profiles.BED_TYPES)
         self.assertIs(slicer_catalog.BED_TYPES, bambu_profiles.BED_TYPES)
 
-    def test_guard1_view_skip_features_identity(self):
+    def test_guard1b_view_skip_features_identity(self):
         from gcode_inspect import lint as gc_lint, parser as gc_parser
         from workspace import slice_stream
 
@@ -286,7 +286,7 @@ class ArchGuardsTest(unittest.TestCase):
             "workspace.slice_stream.VIEW_SKIP_FEATURES must alias gcode_inspect.parser.VIEW_SKIP_FEATURES",
         )
 
-    def test_guard1_interior_features_ssot(self):
+    def test_guard1c_interior_features_ssot(self):
         from workspace import server as ws_server, slice_stream
 
         self.assertIsInstance(slice_stream.INTERIOR_FEATURES, frozenset)
@@ -328,7 +328,7 @@ class ArchGuardsTest(unittest.TestCase):
 
     # ==================== GUARD 2: STYLES.CSS INVARIANTS ====================
 
-    def test_guard2_styles_css_z_index_tokens_and_no_fixed_root(self):
+    def test_guard2a_styles_css_z_index_tokens_and_no_fixed_root(self):
         with open(STYLES_CSS, "r", encoding="utf-8") as fh:
             raw_css = fh.read()
         clean_css = re.sub(r"/\*[\s\S]*?\*/", "", raw_css)
@@ -372,7 +372,7 @@ class ArchGuardsTest(unittest.TestCase):
             f"position: fixed must NEVER target html or body (breaks Safari top bleed): {fixed_root}",
         )
 
-    def test_guard2_pending_skeleton_data_hide_ssot(self):
+    def test_guard2b_pending_skeleton_data_hide_ssot(self):
         """Pending skeleton UI hides data-bound children via one SSOT [data-hide-pending] rule."""
         from html.parser import HTMLParser
 
@@ -469,7 +469,7 @@ class ArchGuardsTest(unittest.TestCase):
 
     # ==================== GUARD 3: FRONTEND ES MODULES & NO-UNDEF ====================
 
-    def test_guard3_js_syntax_import_graph_and_exports(self):
+    def test_guard3a_js_syntax_import_graph_and_exports(self):
         js_files = _iter_non_vendor_js()
         self.assertGreaterEqual(len(js_files), 15, f"Unexpectedly few JS files found: {js_files}")
 
@@ -532,7 +532,7 @@ class ArchGuardsTest(unittest.TestCase):
                             )
         self.assertEqual(errors, [], "Frontend ES module import violations:\n" + "\n".join(errors))
 
-    def test_guard3_deno_no_undef_when_available(self):
+    def test_guard3b_deno_no_undef_when_available(self):
         deno_bin = shutil.which("deno")
         if not deno_bin:
             self.skipTest("deno not installed")
@@ -3521,7 +3521,71 @@ class ArchGuardsTest(unittest.TestCase):
 
         Every GUI pathway must go through cloud.read_for_printer(...) / cloud.wait_for_printer(...)
         so legacy single-printer telemetry can never bleed across printers.
+        Catches:
+          1. cloud.read(...) / cloud.wait(...)
+          2. *.cloud.read(...) / *.cloud.wait(...) attribute chains (e.g. device.cloud.read())
+          3. Aliased cloud module imports (`from . import cloud as c; c.read()`, `import gui.cloud as gc; gc.wait()`)
+          4. Direct function imports (`from .cloud import read, wait`, `from gui.cloud import read as r; r()`)
         """
+        def _audit_gui_no_raw_cloud(src_text, filename):
+            tree = ast.parse(src_text, filename=filename)
+            cloud_mod_aliases = {"cloud"}
+            cloud_fn_aliases = set()
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.name or ""
+                        if name == "cloud" or name.endswith(".cloud"):
+                            if alias.asname:
+                                cloud_mod_aliases.add(alias.asname)
+                            elif name == "cloud":
+                                cloud_mod_aliases.add("cloud")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "" or mod == "gui":
+                        for alias in node.names:
+                            if alias.name == "cloud":
+                                cloud_mod_aliases.add(alias.asname or alias.name)
+                    elif mod == "cloud" or mod.endswith(".cloud"):
+                        for alias in node.names:
+                            if alias.name in ("read", "wait"):
+                                cloud_fn_aliases.add(alias.asname or alias.name)
+
+            hits = []
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if isinstance(fn, ast.Attribute) and fn.attr in ("read", "wait"):
+                    if isinstance(fn.value, ast.Name) and fn.value.id in cloud_mod_aliases:
+                        hits.append(f"{filename}:{node.lineno}: {fn.value.id}.{fn.attr}()")
+                    elif isinstance(fn.value, ast.Attribute) and fn.value.attr == "cloud":
+                        hits.append(f"{filename}:{node.lineno}: *.cloud.{fn.attr}()")
+                elif isinstance(fn, ast.Name) and fn.id in cloud_fn_aliases:
+                    hits.append(f"{filename}:{node.lineno}: direct cloud {fn.id}()")
+            return hits
+
+        # Negative self-checks proving all 4 raw cloud.read/wait patterns are caught
+        self.assertTrue(_audit_gui_no_raw_cloud("cloud.read()\n", "<self-test-1a>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("cloud.wait(pred, 5)\n", "<self-test-1b>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("device.cloud.read()\n", "<self-test-2a>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("self.device.cloud.wait(pred, 5)\n", "<self-test-2b>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("from . import cloud as c\nc.read()\n", "<self-test-3a>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("import gui.cloud as gc\ngc.wait(pred, 5)\n", "<self-test-3b>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("from .cloud import read, wait\nread()\nwait(pred, 5)\n", "<self-test-4a>"))
+        self.assertTrue(_audit_gui_no_raw_cloud("from gui.cloud import read as r\nr()\n", "<self-test-4b>"))
+        # Positive self-check: scoped helpers remain allowed
+        self.assertEqual(
+            _audit_gui_no_raw_cloud(
+                "from . import cloud as c\n"
+                "c.read_for_printer(printer_name='P3C')\n"
+                "device.cloud.wait_for_printer(pred, 5, printer_name='P3C')\n",
+                "<self-test-ok>",
+            ),
+            [],
+        )
+
         gui_dir = os.path.join(REPO_ROOT, "gui")
         offenders = []
         for fn in sorted(os.listdir(gui_dir)):
@@ -3529,11 +3593,7 @@ class ArchGuardsTest(unittest.TestCase):
                 continue
             fp = os.path.join(gui_dir, fn)
             with open(fp, "r", encoding="utf-8") as fh:
-                tree = ast.parse(fh.read(), filename=fp)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    if node.func.attr in ("read", "wait") and isinstance(node.func.value, ast.Name) and node.func.value.id == "cloud":
-                        offenders.append(f"gui/{fn}:{node.lineno}: cloud.{node.func.attr}()")
+                offenders.extend(_audit_gui_no_raw_cloud(fh.read(), f"gui/{fn}"))
         self.assertEqual(
             offenders,
             [],
@@ -3541,27 +3601,178 @@ class ArchGuardsTest(unittest.TestCase):
         )
 
     def test_guard36_gui_server_forwards_target_printer_on_every_route(self):
-        """Guard 36: Every dispatch route in gui/server.py:_run_action forwards printer_name & printer_model."""
+        """Guard 36: Every dispatch route in gui/server.py:_run_action forwards non-None target printer
+        identity (ALL-semantics) and calls show_device_tab(...) strictly before verify_selected_printer(...)."""
+
+        def _is_none_literal(expr):
+            return isinstance(expr, ast.Constant) and expr.value is None
+
+        def _call_target_key(node):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                return None
+            if isinstance(node.func.value, ast.Name):
+                dotted = f"{node.func.value.id}.{node.func.attr}"
+                if dotted in ("bambu_connect.send", "printjob.send", "device.Device"):
+                    return dotted
+            if node.func.attr in ("show_device_tab", "verify_selected_printer"):
+                return node.func.attr
+            return None
+
+        def _audit_gui_server_dispatch(src_text, filename="gui/server.py"):
+            tree = ast.parse(src_text, filename=filename)
+            run_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_action"), None)
+            if run_fn is None:
+                return [f"{filename}: must define _run_action"]
+
+            required_targets = (
+                "bambu_connect.send",
+                "printjob.send",
+                "device.Device",
+                "show_device_tab",
+                "verify_selected_printer",
+            )
+            counts = {k: 0 for k in required_targets}
+            violations = []
+
+            for node in ast.walk(run_fn):
+                key = _call_target_key(node)
+                if key is None:
+                    continue
+                counts[key] += 1
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                if key == "verify_selected_printer":
+                    name_expr = (
+                        kw_map.get("printer_name")
+                        or kw_map.get("expected_name")
+                        or (node.args[0] if len(node.args) >= 1 else None)
+                    )
+                    model_expr = (
+                        kw_map.get("printer_model")
+                        or kw_map.get("expected_model")
+                        or (node.args[1] if len(node.args) >= 2 else None)
+                    )
+                    if name_expr is None or _is_none_literal(name_expr):
+                        violations.append(
+                            f"{filename}:{node.lineno}: verify_selected_printer must pass non-None printer_name/expected_name"
+                        )
+                    if model_expr is None or _is_none_literal(model_expr):
+                        violations.append(
+                            f"{filename}:{node.lineno}: verify_selected_printer must pass non-None printer_model/expected_model"
+                        )
+                else:
+                    for req_kw in ("printer_name", "printer_model"):
+                        val = kw_map.get(req_kw)
+                        if val is None or _is_none_literal(val):
+                            violations.append(
+                                f"{filename}:{node.lineno}: {key} must pass non-None keyword {req_kw}=..."
+                            )
+
+            for k, cnt in counts.items():
+                if cnt < 1:
+                    violations.append(f"{filename}: _run_action must contain at least one call to {k}")
+
+            # Ordering check (M10a killer): inside _run_action, d.show_device_tab(...) MUST appear
+            # strictly before d.verify_selected_printer(...) in statement & AST line/column order.
+            def _check_block_order(stmts, seen_show_pos=None):
+                cur_show_pos = seen_show_pos
+                for stmt in stmts:
+                    calls_in_stmt = sorted(
+                        (
+                            (sub.lineno, sub.col_offset, _call_target_key(sub))
+                            for sub in ast.walk(stmt)
+                            if _call_target_key(sub) in ("show_device_tab", "verify_selected_printer")
+                        ),
+                        key=lambda t: (t[0], t[1]),
+                    )
+                    # Check compound child blocks recursively so branch-local ordering is exact
+                    if isinstance(stmt, ast.If):
+                        _check_block_order(stmt.body, cur_show_pos)
+                        _check_block_order(stmt.orelse, cur_show_pos)
+                        continue
+                    if isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                        _check_block_order(stmt.body, cur_show_pos)
+                        if getattr(stmt, "orelse", None):
+                            _check_block_order(stmt.orelse, cur_show_pos)
+                        continue
+                    if isinstance(stmt, ast.Try):
+                        _check_block_order(stmt.body, cur_show_pos)
+                        for h in stmt.handlers:
+                            _check_block_order(h.body, cur_show_pos)
+                        _check_block_order(stmt.orelse, cur_show_pos)
+                        _check_block_order(stmt.finalbody, cur_show_pos)
+                        continue
+                    for lineno, col, ckey in calls_in_stmt:
+                        pos = (lineno, col)
+                        if ckey == "show_device_tab":
+                            cur_show_pos = pos
+                        elif ckey == "verify_selected_printer":
+                            if cur_show_pos is None or not (cur_show_pos < pos):
+                                violations.append(
+                                    f"{filename}:{lineno}: verify_selected_printer() must appear strictly after show_device_tab()"
+                                )
+
+            _check_block_order(run_fn.body)
+            return violations
+
+        # Self-checks proving swapped order (M10a), second unguarded printjob.send(), and printer_name=None all fail
+        good_src = (
+            "def _run_action(cmd, args, dry):\n"
+            "    bambu_connect.send(f, printer_name=pn, printer_model=pm)\n"
+            "    printjob.send(f, printer_name=pn, printer_model=pm)\n"
+            "    d = device.Device(printer_name=pn, printer_model=pm)\n"
+            "    if pn or pm:\n"
+            "        d.show_device_tab(printer_name=pn, printer_model=pm)\n"
+            "        d.verify_selected_printer(pn, expected_model=pm)\n"
+        )
+        self.assertEqual(_audit_gui_server_dispatch(good_src, "<self-test-ok>"), [])
+
+        bad_swapped_order = (
+            "def _run_action(cmd, args, dry):\n"
+            "    bambu_connect.send(f, printer_name=pn, printer_model=pm)\n"
+            "    printjob.send(f, printer_name=pn, printer_model=pm)\n"
+            "    d = device.Device(printer_name=pn, printer_model=pm)\n"
+            "    if pn or pm:\n"
+            "        d.verify_selected_printer(pn, expected_model=pm)\n"
+            "        d.show_device_tab(printer_name=pn, printer_model=pm)\n"
+        )
+        self.assertTrue(
+            _audit_gui_server_dispatch(bad_swapped_order, "<self-test-swapped>"),
+            "Guard 36 must fail when verify_selected_printer precedes show_device_tab (M10a)",
+        )
+
+        bad_second_unguarded = (
+            "def _run_action(cmd, args, dry):\n"
+            "    bambu_connect.send(f, printer_name=pn, printer_model=pm)\n"
+            "    printjob.send(f, printer_name=pn, printer_model=pm)\n"
+            "    printjob.send(f2)\n"
+            "    d = device.Device(printer_name=pn, printer_model=pm)\n"
+            "    if pn or pm:\n"
+            "        d.show_device_tab(printer_name=pn, printer_model=pm)\n"
+            "        d.verify_selected_printer(pn, expected_model=pm)\n"
+        )
+        self.assertTrue(
+            _audit_gui_server_dispatch(bad_second_unguarded, "<self-test-second-call>"),
+            "Guard 36 must enforce ALL-semantics and reject a second unguarded printjob.send()",
+        )
+
+        bad_none_literal = (
+            "def _run_action(cmd, args, dry):\n"
+            "    bambu_connect.send(f, printer_name=pn, printer_model=pm)\n"
+            "    printjob.send(f, printer_name=None, printer_model=pm)\n"
+            "    d = device.Device(printer_name=pn, printer_model=pm)\n"
+            "    if pn or pm:\n"
+            "        d.show_device_tab(printer_name=pn, printer_model=pm)\n"
+            "        d.verify_selected_printer(pn, expected_model=pm)\n"
+        )
+        self.assertTrue(
+            _audit_gui_server_dispatch(bad_none_literal, "<self-test-none>"),
+            "Guard 36 must reject literal printer_name=None",
+        )
+
         srv_path = os.path.join(REPO_ROOT, "gui", "server.py")
         with open(srv_path, "r", encoding="utf-8") as fh:
-            tree = ast.parse(fh.read(), filename=srv_path)
-        run_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_action"), None)
-        self.assertIsNotNone(run_fn, "gui/server.py must define _run_action")
-        found = {"bambu_connect.send": False, "printjob.send": False, "device.Device": False, "show_device_tab": False}
-        for node in ast.walk(run_fn):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            kw_names = {kw.arg for kw in node.keywords if kw.arg}
-            if isinstance(node.func.value, ast.Name):
-                key = f"{node.func.value.id}.{node.func.attr}"
-                if key in ("bambu_connect.send", "printjob.send", "device.Device"):
-                    if {"printer_name", "printer_model"}.issubset(kw_names):
-                        found[key] = True
-            if node.func.attr == "show_device_tab":
-                if {"printer_name", "printer_model"}.issubset(kw_names):
-                    found["show_device_tab"] = True
-        for k, ok in found.items():
-            self.assertTrue(ok, f"gui/server.py:_run_action must pass printer_name and printer_model to {k}")
+            hits = _audit_gui_server_dispatch(fh.read(), "gui/server.py")
+        self.assertEqual(hits, [], "Guard 36 gui/server.py dispatch guard failed:\n" + "\n".join(hits))
 
     def test_guard37_no_hardcoded_p1s_fallback_in_bambu_cloud_login(self):
         """Guard 37: cloud/bambu_cloud.py:_finalize_login_token must not hardcode a P1S model preference."""
@@ -3581,10 +3792,10 @@ class ArchGuardsTest(unittest.TestCase):
             f"cloud/bambu_cloud.py:_finalize_login_token must not hardcode P1S preference (lines {p1s_lits})",
         )
 
-    # ==================== GUARD 35 (R7): DESKTOP & MUTATING ROUTE SECURITY AST GUARD ====================
+    # ==================== GUARD 38: DESKTOP & MUTATING ROUTE SECURITY AST GUARD ====================
 
-    def test_guard35_desktop_and_mutating_route_security_ast(self):
-        """Guard 35: AST-verify Handler.do_GET/do_POST/do_DELETE enforce _check_host(),
+    def test_guard38_desktop_and_mutating_route_security_ast(self):
+        """Guard 38: AST-verify Handler.do_GET/do_POST/do_DELETE enforce _check_host(),
         do_POST/do_DELETE enforce _check_origin(), and every mutating /api/desktop/*,
         /api/cloud/*, /api/slicer/engines, and /api/printers route enforces _require_direct_loopback()."""
 
@@ -3683,7 +3894,7 @@ class ArchGuardsTest(unittest.TestCase):
                                 )
             return violations, checked_counts
 
-        # Self-checks so Guard 35 can never silently go blind
+        # Self-checks so Guard 38 can never silently go blind
         bad_missing_loopback = (
             "class Handler:\n"
             "    def do_GET(self):\n"
@@ -3719,12 +3930,12 @@ class ArchGuardsTest(unittest.TestCase):
             "Desktop/mutating route security AST guard failed:\n" + "\n".join(violations),
         )
         for cat, cnt in counts.items():
-            self.assertGreater(cnt, 0, f"Guard 35 expected >= 1 checked route for category {cat!r}")
+            self.assertGreater(cnt, 0, f"Guard 38 expected >= 1 checked route for category {cat!r}")
 
-    # ==================== GUARD 36: RUST<->PYTHON DESKTOP CONTRACT SSOT GUARD ====================
+    # ==================== GUARD 39: RUST<->PYTHON DESKTOP CONTRACT SSOT GUARD ====================
 
-    def test_guard36_rust_python_desktop_contract_ssot(self):
-        """Guard 36: Verify Rust desktop settings constants match Python SSOT (RESTART_EXIT_CODE=75,
+    def test_guard39_rust_python_desktop_contract_ssot(self):
+        """Guard 39: Verify Rust desktop settings constants match Python SSOT (RESTART_EXIT_CODE=75,
         DEFAULT_PORT=8012) and bin/run-tests invokes `cargo test --locked`."""
         from bambu_core import platform_paths
         from workspace import server as ws_server, server_lifecycle
@@ -3736,7 +3947,7 @@ class ArchGuardsTest(unittest.TestCase):
             )
             return int(m.group(1)) if m else None
 
-        # Self-check so Guard 36 parser can never silently go blind
+        # Self-check so Guard 39 parser can never silently go blind
         self.assertEqual(_parse_rust_const_int("pub const FOO: i32 = 42;", "FOO"), 42)
         self.assertIsNone(_parse_rust_const_int("const FOO: i32 = 42;", "FOO"))
 
@@ -3764,10 +3975,10 @@ class ArchGuardsTest(unittest.TestCase):
             rt_src = fh.read()
         self.assertIn('"test", "--locked"', rt_src, "bin/run-tests must run `cargo test --locked`")
 
-    # ==================== GUARD 37: FRONTEND ES-MODULE ACYCLICITY & SHARED/ LEAF BOUNDARY ====================
+    # ==================== GUARD 40: FRONTEND ES-MODULE ACYCLICITY & SHARED/ LEAF BOUNDARY ====================
 
-    def test_guard37_frontend_esm_acyclicity_and_shared_leaf_boundary(self):
-        """Guard 37: DFS-verify 0 import cycles across all non-vendor workspace/web/**/*.js
+    def test_guard40_frontend_esm_acyclicity_and_shared_leaf_boundary(self):
+        """Guard 40: DFS-verify 0 import cycles across all non-vendor workspace/web/**/*.js
         and assert no file in workspace/web/shared/*.js imports outside shared/."""
         import posixpath
 
@@ -3818,14 +4029,14 @@ class ArchGuardsTest(unittest.TestCase):
             ]
             return cycles, shared_escapes
 
-        # Self-checks so Guard 37 can never silently go blind
+        # Self-checks so Guard 40 can never silently go blind
         cyc_test, esc_test = _find_cycles_and_shared_escapes({
             "a.js": ["b.js"],
             "b.js": ["a.js"],
             "shared/util.js": ["app.js"],
             "app.js": [],
         })
-        self.assertTrue(cyc_test, "Guard 37 must detect 2-node JS cycle")
+        self.assertTrue(cyc_test, "Guard 40 must detect 2-node JS cycle")
         self.assertEqual(esc_test, ["shared/util.js -> app.js"])
 
         graph = {}
@@ -3854,10 +4065,10 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(shared_escapes),
         )
 
-    # ==================== GUARD 38: CROSS-PLATFORM FRAMEWORK & PLATFORM_PATHS SSOT GUARD ====================
+    # ==================== GUARD 41: CROSS-PLATFORM FRAMEWORK & PLATFORM_PATHS SSOT GUARD ====================
 
-    def test_guard38_cross_platform_frameworks_and_platform_paths_ssot(self):
-        """Guard 38: Scan bambu_core/, cloud/, gcode_inspect/, and workspace/ (including function bodies!)
+    def test_guard41_cross_platform_frameworks_and_platform_paths_ssot(self):
+        """Guard 41: Scan bambu_core/, cloud/, gcode_inspect/, and workspace/ (including function bodies!)
         for macOS-only frameworks and unguarded ~/Library/ strings."""
         forbidden_macos = frozenset({
             "Quartz",
@@ -3932,7 +4143,7 @@ class ArchGuardsTest(unittest.TestCase):
             _visit(tree, False)
             return framework_hits, library_hits
 
-        # Self-checks so Guard 38 can never silently go blind
+        # Self-checks so Guard 41 can never silently go blind
         fw_bad, lib_bad = _scan_python_src(
             "def f():\n    import Quartz\n    return '~/Library/Application Support/foo'\n",
             "<self-test>",
@@ -3975,10 +4186,10 @@ class ArchGuardsTest(unittest.TestCase):
             + "\n".join(all_lib),
         )
 
-    # ==================== GUARD 39: STAGED PYTHON RUNTIME & PACKAGING COMPLETENESS GUARD ====================
+    # ==================== GUARD 42: STAGED PYTHON RUNTIME & PACKAGING COMPLETENESS GUARD ====================
 
-    def test_guard39_staged_python_runtime_and_packaging_completeness(self):
-        """Guard 39: Assert scripts/stage_python_runtime.py never uses symlinks=True when copying
+    def test_guard42_staged_python_runtime_and_packaging_completeness(self):
+        """Guard 42: Assert scripts/stage_python_runtime.py never uses symlinks=True when copying
         managed Python, includes gui/server.py / full gui/ on darwin, and calls verify_staged_runtime()."""
 
         def _audit_stage_script(src_text, rel_label):
@@ -4035,7 +4246,7 @@ class ArchGuardsTest(unittest.TestCase):
                 violations.append(f"{rel_label}: stage_all()/main() must call verify_staged_runtime()")
             return violations
 
-        # Self-checks so Guard 39 can never silently go blind
+        # Self-checks so Guard 42 can never silently go blind
         bad_stage = (
             "def stage_standalone_python(a, b):\n"
             "    shutil.copytree(a, b, symlinks=True)\n"
@@ -4056,14 +4267,14 @@ class ArchGuardsTest(unittest.TestCase):
             "Staged Python runtime & packaging completeness guard failed:\n" + "\n".join(hits),
         )
 
-    # ==================== GUARD 40: OS PACKAGING & PRIVACY MANIFEST GUARD ====================
+    # ==================== GUARD 43: OS PACKAGING & PRIVACY MANIFEST GUARD ====================
 
-    def test_guard40_os_packaging_and_privacy_manifest(self):
-        """Guard 40: Verify macOS Info.plist privacy keys, Windows NSIS preinstall/preuninstall hooks
+    def test_guard43_os_packaging_and_privacy_manifest(self):
+        """Guard 43: Verify macOS Info.plist privacy keys, Windows NSIS preinstall/preuninstall hooks
         with qualified executable paths only, and release.yml heredoc $GITHUB_ENV + contents: read."""
         import plistlib
 
-        # 40a. macOS Info.plist privacy usage descriptions
+        # 43a. macOS Info.plist privacy usage descriptions
         plist_path = os.path.join(REPO_ROOT, "desktop", "src-tauri", "Info.plist")
         with open(plist_path, "rb") as fh:
             plist_data = plistlib.load(fh)
@@ -4072,7 +4283,7 @@ class ArchGuardsTest(unittest.TestCase):
             self.assertIsInstance(val, str, f"Info.plist missing string key {key}")
             self.assertTrue(val.strip(), f"Info.plist key {key} must be non-empty")
 
-        # 40b. Windows NSIS hooks.nsh macros & qualified executable invocations
+        # 43b. Windows NSIS hooks.nsh macros & qualified executable invocations
         def _strip_nsis_comment(raw_line):
             """Strip NSIS `;` comments only outside quoted strings (respecting NSIS `$\\'` / `$\\"` escapes)."""
             quote = None
@@ -4148,7 +4359,7 @@ class ArchGuardsTest(unittest.TestCase):
             nsis_hits = _audit_nsis_hooks(fh.read())
         self.assertEqual(nsis_hits, [], "NSIS hooks guard failed:\n" + "\n".join(nsis_hits))
 
-        # 40c. .github/workflows/release.yml top-level contents: read and heredoc $GITHUB_ENV writes
+        # 43c. .github/workflows/release.yml top-level contents: read and heredoc $GITHUB_ENV writes
         def _audit_release_workflow(src_text):
             violations = []
             # Top-level permissions block before `jobs:`
@@ -4190,6 +4401,463 @@ class ArchGuardsTest(unittest.TestCase):
         with open(rel_wf_path, "r", encoding="utf-8") as fh:
             wf_hits = _audit_release_workflow(fh.read())
         self.assertEqual(wf_hits, [], "release.yml security guard failed:\n" + "\n".join(wf_hits))
+
+    # ==================== GUARD 44: PRINT DIALOG STRICT_CUSTOM & SHARED SELECTOR SSOT ====================
+
+    def test_guard44_print_dialog_strict_custom_and_shared_selector_ssot(self):
+        """Guard 44: AST-verify every printer_names_match(...) call in gui/printjob.py, gui/bambu_connect.py,
+        and gui/cloud.py passes literal strict_custom=True; _read_send_dialog_printer_info never uses
+        _PRINTER_MODEL_RE; and gui/printjob.py:send calls device._pick_printer_row and
+        cloud.is_printer_explicitly_offline."""
+
+        def _audit_strict_custom_calls(src_text, filename):
+            tree = ast.parse(src_text, filename=filename)
+            violations = []
+            call_count = 0
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                is_match_call = (
+                    (isinstance(node.func, ast.Name) and node.func.id == "printer_names_match")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "printer_names_match")
+                )
+                if not is_match_call:
+                    continue
+                call_count += 1
+                sc_kw = next((kw for kw in node.keywords if kw.arg == "strict_custom"), None)
+                if sc_kw is None or not (isinstance(sc_kw.value, ast.Constant) and sc_kw.value.value is True):
+                    violations.append(
+                        f"{filename}:{node.lineno}: printer_names_match() must pass literal strict_custom=True"
+                    )
+            if call_count < 1:
+                violations.append(f"{filename}: expected at least one printer_names_match(...) call")
+            return violations
+
+        def _audit_printjob_selector_ssot(src_text, filename="gui/printjob.py"):
+            tree = ast.parse(src_text, filename=filename)
+            funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+            violations = []
+
+            read_info_fn = funcs.get("_read_send_dialog_printer_info")
+            if read_info_fn is None:
+                violations.append(f"{filename}: missing _read_send_dialog_printer_info()")
+            else:
+                for node in ast.walk(read_info_fn):
+                    if (
+                        (isinstance(node, ast.Name) and node.id in ("_PRINTER_MODEL_RE", "PRINTER_MODEL_RE"))
+                        or (isinstance(node, ast.Attribute) and node.attr in ("_PRINTER_MODEL_RE", "PRINTER_MODEL_RE"))
+                    ):
+                        violations.append(
+                            f"{filename}:{node.lineno}: _read_send_dialog_printer_info must not reference _PRINTER_MODEL_RE"
+                        )
+
+            send_fn = funcs.get("send")
+            if send_fn is None:
+                violations.append(f"{filename}: missing send()")
+            else:
+                has_pick_row = False
+                has_offline_chk = False
+                for node in ast.walk(send_fn):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                        if node.func.value.id == "device" and node.func.attr == "_pick_printer_row":
+                            has_pick_row = True
+                        elif node.func.value.id == "cloud" and node.func.attr == "is_printer_explicitly_offline":
+                            has_offline_chk = True
+                if not has_pick_row:
+                    violations.append(f"{filename}: send() must call device._pick_printer_row(...)")
+                if not has_offline_chk:
+                    violations.append(f"{filename}: send() must call cloud.is_printer_explicitly_offline(...)")
+            return violations
+
+        # Negative self-checks so Guard 44 can never silently go blind
+        self.assertTrue(_audit_strict_custom_calls("device.printer_names_match(a, b)\n", "<self-test-missing>"))
+        self.assertTrue(_audit_strict_custom_calls("device.printer_names_match(a, b, strict_custom=False)\n", "<self-test-false>"))
+        self.assertTrue(_audit_strict_custom_calls("device.printer_names_match(a, b, strict_custom=flag)\n", "<self-test-nonlit>"))
+        self.assertEqual(_audit_strict_custom_calls("device.printer_names_match(a, b, strict_custom=True)\n", "<self-test-ok>"), [])
+        self.assertTrue(
+            _audit_printjob_selector_ssot(
+                "def _read_send_dialog_printer_info(im, words, cat):\n"
+                "    return _PRINTER_MODEL_RE.search('P3C'), None\n"
+                "def send():\n"
+                "    device._pick_printer_row([], 'P3C')\n"
+                "    cloud.is_printer_explicitly_offline('P3C')\n",
+                "<self-test-regex>",
+            )
+        )
+        self.assertEqual(
+            len(
+                _audit_printjob_selector_ssot(
+                    "def _read_send_dialog_printer_info(im, words, cat):\n"
+                    "    return 'Workshop P3C', None\n"
+                    "def send():\n"
+                    "    pass\n",
+                    "<self-test-missing-calls>",
+                )
+            ),
+            2,
+        )
+
+        for rel in ("gui/printjob.py", "gui/bambu_connect.py", "gui/cloud.py"):
+            fp = os.path.join(REPO_ROOT, rel)
+            with open(fp, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            hits = _audit_strict_custom_calls(src, rel)
+            self.assertEqual(hits, [], f"Guard 44 strict_custom=True check failed for {rel}:\n" + "\n".join(hits))
+            if rel == "gui/printjob.py":
+                pj_hits = _audit_printjob_selector_ssot(src, rel)
+                self.assertEqual(pj_hits, [], "Guard 44 printjob selector SSOT failed:\n" + "\n".join(pj_hits))
+
+    # ==================== GUARD 45: STUDIO ISOLATION, SIM-STUDIO & PRINTERS CONFIG SSOT ====================
+
+    def test_guard45_studio_isolation_sim_studio_and_printers_config_ssot(self):
+        """Guard 45:
+        - Every function in gui/bsapp.py containing a '/usr/bin/open' string literal must call _studio_isolation_pins(...).
+        - bin/sim-studio passes '--no-ssdp' in single-printer mode, calls acquire_clone_lock(), and never
+          constructs STUDIO_APP / 'Contents' / 'MacOS' / 'BambuStudio' inside main().
+        - gui/cloud.py and bin/daily-selftest call printers_config_path() from platform_paths
+          (no raw BAMBUILD_HOME-only printers.json resolver)."""
+
+        def _docstring_const_ids(tree):
+            ids = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if (
+                        node.body
+                        and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)
+                    ):
+                        ids.add(id(node.body[0].value))
+            return ids
+
+        def _audit_bsapp_open_isolation(src_text, filename="gui/bsapp.py"):
+            tree = ast.parse(src_text, filename=filename)
+            doc_ids = _docstring_const_ids(tree)
+            violations = []
+            checked_fns = 0
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                has_usr_bin_open = any(
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and id(sub) not in doc_ids
+                    and "/usr/bin/open" in sub.value
+                    for sub in ast.walk(node)
+                )
+                if not has_usr_bin_open:
+                    continue
+                checked_fns += 1
+                calls_pins = any(
+                    isinstance(sub, ast.Call)
+                    and (
+                        (isinstance(sub.func, ast.Name) and sub.func.id == "_studio_isolation_pins")
+                        or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "_studio_isolation_pins")
+                    )
+                    for sub in ast.walk(node)
+                )
+                if not calls_pins:
+                    violations.append(
+                        f"{filename}:{node.lineno}: {node.name}() references '/usr/bin/open' without calling _studio_isolation_pins(...)"
+                    )
+            if checked_fns < 1:
+                violations.append(f"{filename}: expected >= 1 function containing '/usr/bin/open'")
+            return violations
+
+        def _flatten_div_chain(node):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                return _flatten_div_chain(node.left) + _flatten_div_chain(node.right)
+            if isinstance(node, ast.Name):
+                return [("name", node.id)]
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return [("str", node.value)]
+            return [("other", None)]
+
+        def _audit_sim_studio(src_text, filename="bin/sim-studio"):
+            tree = ast.parse(src_text, filename=filename)
+            funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+            violations = []
+
+            main_fn = funcs.get("main")
+            if main_fn is None:
+                return [f"{filename}: missing main()"]
+
+            # 1. Single-printer mode passes "--no-ssdp"
+            builder_fn = funcs.get("_build_single_printer_cmd")
+            main_calls_builder = any(
+                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "_build_single_printer_cmd"
+                for sub in ast.walk(main_fn)
+            )
+            builder_has_no_ssdp = builder_fn is not None and any(
+                isinstance(sub, ast.Constant) and sub.value == "--no-ssdp"
+                for sub in ast.walk(builder_fn)
+            )
+            main_has_no_ssdp = any(
+                isinstance(sub, ast.Constant) and sub.value == "--no-ssdp"
+                for sub in ast.walk(main_fn)
+            )
+            if not ((main_calls_builder and builder_has_no_ssdp) or main_has_no_ssdp):
+                violations.append(f"{filename}: single-printer mode must pass '--no-ssdp'")
+
+            # 2. main() calls acquire_clone_lock()
+            calls_lock = any(
+                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "acquire_clone_lock"
+                for sub in ast.walk(main_fn)
+            )
+            if not calls_lock:
+                violations.append(f"{filename}: main() must call acquire_clone_lock()")
+
+            # 3. main() must NEVER construct STUDIO_APP / "Contents" / "MacOS" / "BambuStudio"
+            forbidden_chain = [
+                ("name", "STUDIO_APP"),
+                ("str", "Contents"),
+                ("str", "MacOS"),
+                ("str", "BambuStudio"),
+            ]
+            for sub in ast.walk(main_fn):
+                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
+                    if _flatten_div_chain(sub) == forbidden_chain:
+                        violations.append(
+                            f"{filename}:{sub.lineno}: main() must not construct STUDIO_APP / 'Contents' / 'MacOS' / 'BambuStudio'"
+                        )
+            return violations
+
+        def _audit_printers_config_ssot(src_text, filename):
+            tree = ast.parse(src_text, filename=filename)
+            doc_ids = _docstring_const_ids(tree)
+            violations = []
+
+            imports_platform_paths = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    names = {a.name for a in node.names}
+                    if mod == "bambu_core" and "platform_paths" in names:
+                        imports_platform_paths = True
+                    elif mod == "bambu_core.platform_paths" and "printers_config_path" in names:
+                        imports_platform_paths = True
+                elif isinstance(node, ast.Import):
+                    if any(a.name == "bambu_core.platform_paths" for a in node.names):
+                        imports_platform_paths = True
+
+            calls_printers_cfg = any(
+                isinstance(sub, ast.Call)
+                and (
+                    (isinstance(sub.func, ast.Name) and sub.func.id == "printers_config_path")
+                    or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "printers_config_path")
+                )
+                for sub in ast.walk(tree)
+            )
+            if not imports_platform_paths or not calls_printers_cfg:
+                violations.append(f"{filename}: must import platform_paths and call printers_config_path()")
+
+            for sub in ast.walk(tree):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in doc_ids:
+                    if sub.value == "BAMBUILD_HOME" or "printers.json" in sub.value:
+                        violations.append(
+                            f"{filename}:{sub.lineno}: forbidden raw printers.json / BAMBUILD_HOME resolver literal {sub.value!r}"
+                        )
+            return violations
+
+        # Negative self-checks so Guard 45 can never silently go blind
+        self.assertTrue(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp>",
+            )
+        )
+        self.assertEqual(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    _studio_isolation_pins(app)\n    subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp-ok>",
+            ),
+            [],
+        )
+        self.assertTrue(
+            _audit_sim_studio(
+                "def _build_single_printer_cmd(a, serial):\n    return ['python', 'vp.py']\n"
+                "def main():\n    _build_single_printer_cmd(a, s)\n    acquire_clone_lock()\n",
+                "<self-test-no-ssdp>",
+            )
+        )
+        self.assertTrue(
+            _audit_sim_studio(
+                "def _build_single_printer_cmd(a, serial):\n    return ['python', 'vp.py', '--no-ssdp']\n"
+                "def main():\n    _build_single_printer_cmd(a, s)\n",
+                "<self-test-no-lock>",
+            )
+        )
+        self.assertTrue(
+            _audit_sim_studio(
+                "def _build_single_printer_cmd(a, serial):\n    return ['python', 'vp.py', '--no-ssdp']\n"
+                "def main():\n    _build_single_printer_cmd(a, s)\n    acquire_clone_lock()\n"
+                "    p = STUDIO_APP / 'Contents' / 'MacOS' / 'BambuStudio'\n",
+                "<self-test-stock-bin>",
+            )
+        )
+        self.assertTrue(
+            _audit_printers_config_ssot(
+                "def _cfg():\n    return os.path.join(os.environ.get('BAMBUILD_HOME', '~/.bambuild'), 'printers.json')\n",
+                "<self-test-raw-printers>",
+            )
+        )
+
+        bsapp_path = os.path.join(REPO_ROOT, "gui", "bsapp.py")
+        with open(bsapp_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(_audit_bsapp_open_isolation(fh.read(), "gui/bsapp.py"), [])
+
+        sim_studio_path = os.path.join(REPO_ROOT, "bin", "sim-studio")
+        with open(sim_studio_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(_audit_sim_studio(fh.read(), "bin/sim-studio"), [])
+
+        for rel in ("gui/cloud.py", "bin/daily-selftest"):
+            fp = os.path.join(REPO_ROOT, rel)
+            with open(fp, "r", encoding="utf-8") as fh:
+                hits = _audit_printers_config_ssot(fh.read(), rel)
+            self.assertEqual(hits, [], f"Guard 45 printers_config_path SSOT failed for {rel}:\n" + "\n".join(hits))
+
+    # ==================== GUARD 46: CLEAN-HOME TEST ISOLATION & UNIQUE GUARD NUMBERS ====================
+
+    def test_guard46_clean_home_test_isolation_and_unique_guard_numbers(self):
+        """Guard 46:
+        - Parse tests/test_arch_guards.py and assert NO duplicate test_guard<N>_ numbers exist.
+        - AST-verify tests/test_ocr_ui.py has zero mock.patch.object(bambu_connect.cloud, 'read', ...)
+          or mock.patch.object(printjob.cloud, 'read', ...) calls (preventing clean-HOME CI leaks)."""
+
+        def _audit_unique_guard_numbers(src_text, filename="tests/test_arch_guards.py"):
+            tree = ast.parse(src_text, filename=filename)
+            guard_re = re.compile(r"^test_guard(\d+)([a-z]?)_")
+            seen_exact = {}
+            by_num = {}
+            violations = []
+
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                m = guard_re.match(node.name)
+                if not m:
+                    continue
+                num_str, suffix = m.group(1), m.group(2)
+                key = f"{num_str}{suffix}"
+                if key in seen_exact:
+                    violations.append(
+                        f"{filename}:{node.lineno}: duplicate guard identifier test_guard{key}_ "
+                        f"({node.name} collides with {seen_exact[key]})"
+                    )
+                else:
+                    seen_exact[key] = f"{node.name}@L{node.lineno}"
+                by_num.setdefault(num_str, []).append((suffix, node.name, node.lineno))
+
+            for num_str, items in sorted(by_num.items(), key=lambda kv: int(kv[0])):
+                suffixes = {s for s, _, _ in items}
+                if "" in suffixes and len(suffixes) > 1:
+                    names = ", ".join(f"{n}@L{ln}" for _, n, ln in items)
+                    violations.append(
+                        f"{filename}: guard {num_str} mixes bare and suffixed methods ({names})"
+                    )
+            return violations, len(seen_exact)
+
+        def _is_forbidden_cloud_target(expr):
+            if isinstance(expr, ast.Attribute) and expr.attr == "cloud":
+                base = expr.value
+                if isinstance(base, ast.Name) and base.id in ("bambu_connect", "printjob"):
+                    return f"{base.id}.cloud"
+                if isinstance(base, ast.Attribute) and base.attr in ("bambu_connect", "printjob"):
+                    return f"{base.attr}.cloud"
+            return None
+
+        def _audit_no_raw_cloud_read_patches(src_text, filename="tests/test_ocr_ui.py"):
+            tree = ast.parse(src_text, filename=filename)
+            violations = []
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                # Check mock.patch.object(bambu_connect.cloud | printjob.cloud, "read" | "wait", ...)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "object"
+                    and (
+                        (isinstance(node.func.value, ast.Name) and node.func.value.id == "patch")
+                        or (isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "patch")
+                    )
+                ):
+                    target = node.args[0] if len(node.args) >= 1 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "target"), None
+                    )
+                    attr_expr = node.args[1] if len(node.args) >= 2 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "attribute"), None
+                    )
+                    tgt_label = _is_forbidden_cloud_target(target)
+                    if (
+                        tgt_label
+                        and isinstance(attr_expr, ast.Constant)
+                        and attr_expr.value in ("read", "wait")
+                    ):
+                        violations.append(
+                            f"{filename}:{node.lineno}: forbidden patch.object({tgt_label}, {attr_expr.value!r}) "
+                            f"(patch 'read_for_printer' / 'wait_for_printer' instead)"
+                        )
+                # Also catch string-target mock.patch("...bambu_connect.cloud.read" | "...printjob.cloud.read")
+                elif (
+                    (isinstance(node.func, ast.Name) and node.func.id == "patch")
+                    or (isinstance(node.func, ast.Attribute) and node.func.attr == "patch")
+                ):
+                    target = node.args[0] if len(node.args) >= 1 else next(
+                        (kw.value for kw in node.keywords if kw.arg == "target"), None
+                    )
+                    if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                        if re.search(r"\b(?:bambu_connect|printjob)\.cloud\.(?:read|wait)\b", target.value):
+                            violations.append(
+                                f"{filename}:{node.lineno}: forbidden string patch({target.value!r})"
+                            )
+            return violations
+
+        # Negative self-checks so Guard 46 can never silently go blind
+        dup_hits, _ = _audit_unique_guard_numbers(
+            "class T:\n    def test_guard35_one(self): pass\n    def test_guard35_two(self): pass\n",
+            "<self-test-dup>",
+        )
+        self.assertTrue(dup_hits, "Guard 46 must detect duplicate test_guard35_ numbers")
+
+        mix_hits, _ = _audit_unique_guard_numbers(
+            "class T:\n    def test_guard35_one(self): pass\n    def test_guard35a_two(self): pass\n",
+            "<self-test-mix>",
+        )
+        self.assertTrue(mix_hits, "Guard 46 must detect bare + suffixed guard number collisions")
+
+        self.assertTrue(
+            _audit_no_raw_cloud_read_patches(
+                "with mock.patch.object(bambu_connect.cloud, 'read', return_value=None): pass\n",
+                "<self-test-bc>",
+            )
+        )
+        self.assertTrue(
+            _audit_no_raw_cloud_read_patches(
+                "with mock.patch.object(printjob.cloud, 'read', return_value=None): pass\n",
+                "<self-test-pj>",
+            )
+        )
+        self.assertEqual(
+            _audit_no_raw_cloud_read_patches(
+                "with mock.patch.object(bambu_connect.cloud, 'read_for_printer', return_value=None): pass\n"
+                "with mock.patch.object(printjob.cloud, 'read_for_printer', return_value=None): pass\n",
+                "<self-test-ok>",
+            ),
+            [],
+        )
+
+        # 46a. Verify zero duplicate guard numbers across tests/test_arch_guards.py
+        guards_path = os.path.join(REPO_ROOT, "tests", "test_arch_guards.py")
+        with open(guards_path, "r", encoding="utf-8") as fh:
+            guard_hits, guard_count = _audit_unique_guard_numbers(fh.read(), "tests/test_arch_guards.py")
+        self.assertGreaterEqual(guard_count, 45, "Expected >= 45 numbered guard methods in tests/test_arch_guards.py")
+        self.assertEqual(guard_hits, [], "Duplicate guard numbers detected:\n" + "\n".join(guard_hits))
+
+        # 46b. Verify tests/test_ocr_ui.py never patches raw bambu_connect.cloud.read or printjob.cloud.read
+        ocr_ui_test_path = os.path.join(REPO_ROOT, "tests", "test_ocr_ui.py")
+        with open(ocr_ui_test_path, "r", encoding="utf-8") as fh:
+            patch_hits = _audit_no_raw_cloud_read_patches(fh.read(), "tests/test_ocr_ui.py")
+        self.assertEqual(patch_hits, [], "Forbidden raw cloud.read patch in tests/test_ocr_ui.py:\n" + "\n".join(patch_hits))
 
 if __name__ == "__main__":
     unittest.main()
