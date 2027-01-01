@@ -340,9 +340,9 @@ def check_loopback_aliases(ips=None):
     return {"ok": len(missing) == 0, "ready": ready, "missing": missing, "setup_cmd": setup_cmd}
 
 
-def verify_no_profile_symlinks(datadir: Path, real_profile: Path = REAL_STUDIO_PROFILE):
+def verify_no_profile_symlinks(datadir: Path, real_profile: Path = None):
     """Fail closed if any symlink inside `datadir` resolves into `real_profile`."""
-    real_resolved = Path(real_profile).resolve()
+    real_resolved = Path(REAL_STUDIO_PROFILE if real_profile is None else real_profile).resolve()
     datadir = Path(datadir)
     for root, dirs, files in os.walk(datadir, followlinks=False):
         for name in list(dirs) + list(files):
@@ -359,7 +359,7 @@ def verify_no_profile_symlinks(datadir: Path, real_profile: Path = REAL_STUDIO_P
 def prepare_isolated_farm_datadir(
     datadir: Path,
     printers: list,
-    real_profile: Path = REAL_STUDIO_PROFILE,
+    real_profile: Path = None,
     park_index: int = 0,
 ):
     """Seed an isolated Bambu Studio `--datadir` for N virtual printers using APFS CoW copies (zero symlinks).
@@ -369,7 +369,7 @@ def prepare_isolated_farm_datadir(
     """
     datadir = Path(datadir)
     datadir.mkdir(parents=True, exist_ok=True)
-    real_profile = Path(real_profile)
+    real_profile = Path(REAL_STUDIO_PROFILE if real_profile is None else real_profile)
 
     # Copy plugins/system/printers/hms via APFS CoW (zero symlinks -> dismiss_startup_dialogs can never mutate real profile)
     for sub in ("plugins", "system", "printers", "hms"):
