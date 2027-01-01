@@ -157,7 +157,36 @@ def _read_send_dialog_printer_info(im, words, cat):
         r"(?:%s)|^(?:Enable AMS|Use AMS|AMS|Filament)$" % cat.pattern("Send print job"),
         re.I,
     )
-    printer_lbl_re = re.compile(r"^(?:%s)\s*[:：]?$" % cat.pattern("Printer"), re.I)
+    # Bambu Studio 2.x draws a circular `(?)` tooltip icon next to the "Printer" section header;
+    # Vision OCR frequently reads that glyph as `®`, `©`, `?`, or `ⓘ`.
+    printer_lbl_re = re.compile(
+        r"^(?:%s)\s*[:：]?(?:\s*(?:\(\?\)|[\?？®©ⓘℹ○◎]))?$" % cat.pattern("Printer"),
+        re.I,
+    )
+    help_glyph_re = re.compile(r"^(?:\(\?\)|[\?？®©ⓘℹ○◎•·]+)$")
+
+    def _top_visual_row(items):
+        """Return only the top horizontal text line from `items`, sorted left-to-right.
+
+        Real Bambu Studio 2.x renders a 2-line printer card:
+          Line 1: `<Printer Name>(LAN)`
+          Line 2: `Bambu Lab <Model>  0.4mm` (gray subtitle)
+        Isolating Line 1 keeps the printer name clean across all 23 locales without hardcoding
+        subtitle tokens.
+        """
+        cleaned_items = [
+            (t, b) for t, b in items
+            if t.strip() and not help_glyph_re.match(t.strip())
+        ]
+        if not cleaned_items:
+            return []
+        by_y = sorted(cleaned_items, key=lambda e: (ocr_ui.box_center(e[1])[1], e[1][0]))
+        top_box = by_y[0][1]
+        top_cy = ocr_ui.box_center(top_box)[1]
+        top_h = max(8.0, float(top_box[3] - top_box[1]))
+        line_tol = max(8.0, top_h * 0.75)
+        row = [e for e in by_y if abs(ocr_ui.box_center(e[1])[1] - top_cy) <= line_tol]
+        return sorted(row, key=lambda e: e[1][0])
 
     pr_words = []
     fallback_xy = None
@@ -171,48 +200,39 @@ def _read_send_dialog_printer_info(im, words, cat):
         lcy = (ly0 + ly1) / 2.0
         fallback_xy = (min(im.width * 0.75, lx1 + 90.0), lcy)
         row_tol = max(24.0, (ly1 - ly0) * 1.8)
-        pr_words = sorted(
-            [
-                (t, b) for t, b in words
-                if b[0] >= lx1 - 4.0
-                and abs(ocr_ui.box_center(b)[1] - lcy) <= row_tol
-                and not hdr_re.search(t.strip())
-            ],
-            key=lambda e: e[1][0],
-        )
+        pr_words = _top_visual_row([
+            (t, b) for t, b in words
+            if b[0] >= lx1 - 4.0
+            and abs(ocr_ui.box_center(b)[1] - lcy) <= row_tol
+            and not hdr_re.search(t.strip())
+        ])
         if not pr_words:
-            pr_words = sorted(
-                [
-                    (t, b) for t, b in words
-                    if (ly1 - 4.0) <= ocr_ui.box_center(b)[1] <= (ly1 + im.height * 0.09)
-                    and (lx0 - 16.0) <= ocr_ui.box_center(b)[0] <= (im.width * 0.85)
-                    and not hdr_re.search(t.strip())
-                ],
-                key=lambda e: (e[1][1], e[1][0]),
-            )
+            pr_words = _top_visual_row([
+                (t, b) for t, b in words
+                if (ly1 - 4.0) <= ocr_ui.box_center(b)[1] <= (ly1 + im.height * 0.09)
+                and (lx0 - 16.0) <= ocr_ui.box_center(b)[0] <= (im.width * 0.85)
+                and not hdr_re.search(t.strip())
+            ])
         if not pr_words:
             sel_reg = (lx1, max(0.0, ly0 - 10.0), im.width * 0.96, min(im.height * 0.50, ly1 + 14.0))
-            pr_words = [
+            pr_words = _top_visual_row([
                 (t, b) for t, b in ocr_ui.ocr_crop(im, sel_reg, scale=2, languages=vlangs)
                 if not hdr_re.search(t.strip())
-            ]
+            ])
     else:
         # 2. Fallback to the dedicated printer selector band (below title/time/weight, above filament chips)
         pr_region = (im.width * 0.02, im.height * 0.22, im.width * 0.65, im.height * 0.48)
-        pr_words = sorted(
-            [
-                (t, b) for t, b in words
-                if pr_region[0] <= ocr_ui.box_center(b)[0] <= pr_region[2]
-                and pr_region[1] <= ocr_ui.box_center(b)[1] <= pr_region[3]
-                and not hdr_re.search(t.strip())
-            ],
-            key=lambda e: (e[1][1], e[1][0]),
-        )
+        pr_words = _top_visual_row([
+            (t, b) for t, b in words
+            if pr_region[0] <= ocr_ui.box_center(b)[0] <= pr_region[2]
+            and pr_region[1] <= ocr_ui.box_center(b)[1] <= pr_region[3]
+            and not hdr_re.search(t.strip())
+        ])
         if not pr_words:
-            pr_words = [
+            pr_words = _top_visual_row([
                 (t, b) for t, b in ocr_ui.ocr_crop(im, pr_region, scale=2, languages=vlangs)
                 if not hdr_re.search(t.strip())
-            ]
+            ])
 
     click_xy = fallback_xy
     if pr_words:
@@ -230,7 +250,7 @@ def _read_send_dialog_printer_info(im, words, cat):
     # same-model printers stay distinguishable.
     cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", pr_text).strip()
     if cleaned:
-        cleaned = device._strip_row_status(cleaned)
+        cleaned = device._strip_row_status(cleaned, cat=cat)
         cleaned = re.sub(r"(?:\s+[v∨>▾▼]+|[∨>▾▼]+)$", "", cleaned).strip()
     return (cleaned or None), click_xy
 

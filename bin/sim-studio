@@ -436,8 +436,11 @@ def prepare_isolated_farm_datadir(
     # Strictly allowlist minimal non-personal UI/onboarding suppression keys; never copy
     # personal/account keys (preset_folder, slicer_uuid, last_export_path, sync_user_preset,
     # user_bed_type, etc.) from the user's live BambuStudio.conf.
+    # Keep single_instance=True: Studio scopes its lock to `<datadir>/cache/*.lock` (so it never
+    # collides with /Applications/BambuStudio.app), and single_instance=False causes macOS `open`
+    # to spawn a child BambuStudio process WITHOUT `--datadir` that opens the user's live profile!
     sanitized_app = {
-        "single_instance": False,
+        "single_instance": True,
         "show_home_page": False,
         "dark_color_mode": True,
         "region": "North America",

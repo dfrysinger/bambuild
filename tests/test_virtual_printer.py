@@ -415,7 +415,7 @@ def test_sim_studio_single_printer_cli_partial_farm_cleanup_and_clean_conf(tmp_p
     assert clean_conf["app"]["slicer_uuid"] == sim_studio.SIM_SLICER_UUID
     assert clean_conf["app"]["slicer_uuid"] != "secret-uuid-abc"
     assert "presets" not in clean_conf
-    assert clean_conf["app"]["single_instance"] is False
+    assert clean_conf["app"]["single_instance"] is True
     assert clean_conf["app"]["show_home_page"] is False
     assert clean_conf["app"]["version"] == "02.09.02.99"
 

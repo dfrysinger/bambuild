@@ -1071,6 +1071,19 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             pr_lbl, _ = printjob._read_send_dialog_printer_info(dlg_im, words_gar, cat_en)
             self.assertEqual(pr_lbl, "Garage P3C")
 
+            # Real Bambu Studio 2.x 2-line Printer card: "Printer ®" tooltip header above Line 1 ("Sim P3C #2(LAN)")
+            # and Line 2 ("Bambu Lab P3C 0.4mm") subtitle -> must isolate Line 1 and strip (LAN) cleanly!
+            words_2line = [
+                ("Send print job", (80.0, 10.0, 176.0, 24.0)),
+                ("Printer ®", (220.0, 172.0, 292.0, 188.0)),
+                ("Sim P3C #2(LAN)", (293.8, 211.8, 410.2, 228.8)),
+                ("Bambu Lab P3C 0.4mm", (290.0, 236.0, 444.0, 250.0)),
+            ]
+            pr_lbl2, pr_xy2 = printjob._read_send_dialog_printer_info(dlg_im, words_2line, cat_en)
+            self.assertEqual(pr_lbl2, "Sim P3C #2")
+            self.assertIsNotNone(pr_xy2)
+            self.assertTrue(290.0 <= pr_xy2[0] <= 415.0 and 210.0 <= pr_xy2[1] <= 230.0)
+
             def _run_same_model_send(switch_works, explicit_offline=False):
                 dlg_state = {"printer": "Garage P3C Idle ▾", "dropdown_open": False, "clicks": []}
                 dlg_win = {"id": 333, "x": 100, "y": 50, "w": 700, "h": 692, "layer": 0}

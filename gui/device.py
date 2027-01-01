@@ -664,20 +664,53 @@ class Device:
         box = self.selected_printer_box()
         if not box:
             return self.verify_selected_printer(expected_name, expected_model=expected_model)
-        evidence.step("switching Bambu Studio Device tab printer", want=expected_name, observed=observed)
+        evidence.step("switching Bambu Studio Device tab printer", want=expected_name, observed=observed, box=box["box"])
         switched_click = False
+        click_pts = [
+            (box["x"], box["y"]),
+            (max(16.0, float(box["box"][0]) + 18.0), box["y"]),
+        ]
         with bsapp.Foreground(self.pid):
             time.sleep(0.2)
-            bsapp.click(box["x"], box["y"])
-            time.sleep(0.8)
-            xy, origin = self._find_printer_in_list(
-                expected_name, expected_model=expected_model, anchor_box=box["box"],
-            )
+            xy, origin = None, None
+            for attempt, (cx, cy) in enumerate(click_pts):
+                if attempt > 0 and not bsapp.is_front(self.pid):
+                    bsapp.activate(self.pid)
+                    time.sleep(0.2)
+                bsapp.click(cx, cy)
+                # Poll for Bambu Studio's layer-101 printer-list popup (cold Device tab can take >0.8s to paint it).
+                for _ in range(10):
+                    time.sleep(0.2)
+                    if any(w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40 for w in self.all_windows()):
+                        time.sleep(0.2)
+                        break
+                xy, origin = self._find_printer_in_list(
+                    expected_name, expected_model=expected_model, anchor_box=box["box"],
+                )
+                if xy is not None:
+                    break
+                # If a popup did open (just didn't list the target printer), don't re-click the toggle button
+                # (which would close it) — break and fail closed cleanly.
+                if any(w["id"] != self.wid and w["w"] >= 120 and w["h"] >= 40 for w in self.all_windows()):
+                    break
+                evidence.step(
+                    "printer selector click produced no popup",
+                    attempt=attempt,
+                    click=(round(cx, 1), round(cy, 1)),
+                    front_pid=bsapp.front_pid(),
+                    self_pid=self.pid,
+                )
             if xy is not None:
                 bsapp.click(xy[0], xy[1], origin=origin)
                 switched_click = True
             else:
                 bsapp.key("escape")
+                time.sleep(0.2)
+                if self.stuck_popovers():
+                    try:
+                        self.dismiss_popover()
+                    except (bsapp.GuiError, KeyError):
+                        pass
         if switched_click:
             end = time.time() + max(1.0, float(settle_s))
             while True:

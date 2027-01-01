@@ -110,6 +110,29 @@ def check_macos_tcc(wid=None):
     return (len(problems) == 0), "; ".join(problems)
 
 
+def _terminate_clone_pids(clone_app: Path, timeout: float = 8.0):
+    """Terminate any stray/orphan processes running the isolated BambuStudioSim.app clone."""
+    pids = bsapp._all_bundle_pids(str(clone_app))
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive = bsapp._all_bundle_pids(str(clone_app))
+        if not alive:
+            return
+        time.sleep(0.25)
+    for pid in bsapp._all_bundle_pids(str(clone_app)):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
 def _fault_post(ctl_url, path, payload=None):
     body = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(
@@ -268,6 +291,7 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
         instances = farm_box["instances"]
         ca_crt = farm_box["ca"]
         studio_proc = None
+        clone_app = None
         saved_env = {
             k: os.environ.get(k)
             for k in (
@@ -289,9 +313,13 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             clone_info = sim_studio.prepare_studio_clone(ca_crt)
             clone_app = Path(clone_info["clone_app"])
             clone_exe = clone_app / "Contents" / "MacOS" / "BambuStudio"
+            # Sweep any orphan clone processes from prior interrupted runs before launching
+            _terminate_clone_pids(clone_app)
 
-            # Set Printer 0 OFFLINE, Printer 1 ONLINE IDLE, Printer 2 ONLINE RUNNING before Studio launches
-            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": True})
+            # Keep all farm printers ONLINE during initial Studio boot so libbambu_networking discovers and
+            # registers every configured LAN printer (enable_ssdp=False has no multicast discovery for
+            # never-seen printers), then fault Printer 0 offline before Scenario 1a.
+            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
             _fault_post(instances[1]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
             if len(instances) > 2:
                 _fault_post(
@@ -332,6 +360,16 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             tcc_ok, tcc_err = check_macos_tcc(wid=wid)
             if not tcc_ok:
                 return {"ok": False, "error": tcc_err, "exit_code": 2}
+
+            # Wait briefly for Studio's libbambu_networking to establish initial MQTT sessions to the farm
+            # printers before faulting Printer 0 offline (so Printer 0 is genuinely registered & parked).
+            conn_deadline = time.time() + 15.0
+            while time.time() < conn_deadline:
+                if all(len(inst["vp"]._clients) > 0 for inst in instances[:3]):
+                    break
+                time.sleep(0.5)
+            _fault_post(instances[0]["ctl_url"], "/fault", {"offline": True})
+            time.sleep(2.5)
 
             # Scenario 1a: Parked on offline Printer 0 -> switch to online Printer 1 -> dry_run light
             p1 = instances[1]
@@ -385,12 +423,23 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
 
             # Scenario 3: Bring Printer 0 ONLINE and switch back -> symmetric switching proof
             _fault_post(instances[0]["ctl_url"], "/fault", {"offline": False, "gcode_state": "IDLE"})
-            time.sleep(2.0)
+            rec_deadline = time.time() + 20.0
+            while time.time() < rec_deadline:
+                if len(instances[0]["vp"]._clients) > 0:
+                    time.sleep(2.0)
+                    break
+                time.sleep(0.5)
             p0 = instances[0]
             c3, r3 = gui_server._run_action(
                 "light", {"on": True, "printer_name": p0["name"], "printer_model": p0["model"]}, dry=True
             )
-            results.append({"scenario": "recovered_online_0_switch_back", "code": c3, "ok": c3 == 0, "res": r3})
+            results.append({
+                "scenario": "recovered_online_0_switch_back",
+                "code": c3,
+                "ok": c3 == 0,
+                "reconnected_clients": len(instances[0]["vp"]._clients),
+                "res": r3,
+            })
             if c3 != 0:
                 return {"ok": False, "error": f"Failed switching back to recovered {p0['name']}: {r3}", "results": results, "exit_code": c3}
 
@@ -423,6 +472,8 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
                         studio_proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+            if clone_app is not None:
+                _terminate_clone_pids(clone_app)
             loop.call_soon_threadsafe(loop.stop)
             t_farm.join(timeout=10.0)
             shutil.rmtree(tmp_root, ignore_errors=True)
