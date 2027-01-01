@@ -7,8 +7,15 @@ import json
 import os
 import time
 
-DEFAULT_STATUS_FILE = os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/cloud-status.json"
+try:
+    from bambu_core import platform_paths as _platform_paths
+except ImportError:
+    _platform_paths = None
+
+DEFAULT_STATUS_FILE = (
+    _platform_paths.default_cloud_status_file()
+    if _platform_paths is not None
+    else os.path.expanduser("~/Library/Application Support/printer-gateway/cloud-status.json")
 )
 DEFAULT_TOKEN_FILE = os.path.expanduser("~/.config/bambu-printer/cloud-token.json")
 DEFAULT_FRESH_S = 400

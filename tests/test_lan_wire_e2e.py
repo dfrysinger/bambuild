@@ -418,7 +418,8 @@ def test_sim_farm_generates_pure_lan_printers_json(tmp_path):
     ]}), encoding="utf-8")
 
     sim_farm.enable_in_bambuild(cfg_path, base_port=8910)
-    assert (os.stat(cfg_path).st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (os.stat(cfg_path).st_mode & 0o777) == 0o600
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))["printers"]
     assert len(raw) == 6 and raw[0]["id"] == "p1s-real"
 

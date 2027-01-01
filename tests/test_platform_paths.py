@@ -1,0 +1,335 @@
+"""Behavioral tests for cross-platform paths, slicer roots/shell blocking, and remote path containment (T1)."""
+import http.client
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from bambu_core import platform_paths, slicer_engines
+from workspace import http_routes, server as ws_server
+
+
+class TestPlatformPaths(unittest.TestCase):
+    def test_darwin_preserves_legacy_paths(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("PRINTER_GATEWAY_DATA_DIR", "PRINTER_GATEWAY_CAMERA_DIR", "BAMBU_STUDIO_DATA_DIR"):
+                os.environ.pop(key, None)
+            gw = platform_paths.gateway_data_dir("darwin")
+            self.assertTrue(gw.endswith(os.path.join("Library", "Application Support", "printer-gateway")))
+            self.assertTrue(platform_paths.default_cloud_status_file("darwin").endswith("cloud-status.json"))
+            self.assertTrue(platform_paths.default_camera_dir("darwin").endswith("camera"))
+            self.assertTrue(platform_paths.bambu_studio_user_data_dir("darwin").endswith(
+                os.path.join("Library", "Application Support", "BambuStudio")
+            ))
+            self.assertEqual(platform_paths.default_slicer_app_path("bambu", "darwin"), "/Applications/BambuStudio.app")
+            self.assertEqual(platform_paths.default_slicer_app_path("orca", "darwin"), "/Applications/OrcaSlicer.app")
+
+    def test_windows_paths_resolve_without_darwin_hardcoding(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "LOCALAPPDATA": os.path.join(td, "LocalAppData"),
+                "APPDATA": os.path.join(td, "RoamingAppData"),
+                "ProgramFiles": os.path.join(td, "ProgramFiles"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("PRINTER_GATEWAY_DATA_DIR", None)
+                os.environ.pop("BAMBU_STUDIO_DATA_DIR", None)
+                gw = platform_paths.gateway_data_dir("win32")
+                self.assertIn("LocalAppData", gw)
+                self.assertNotIn("Library", gw)
+                bs_user = platform_paths.bambu_studio_user_data_dir("win32")
+                self.assertIn("RoamingAppData", bs_user)
+                self.assertTrue(bs_user.endswith("BambuStudio"))
+                self.assertTrue(platform_paths.default_slicer_app_path("bambu", "win32").endswith("bambu-studio.exe"))
+                self.assertTrue(platform_paths.default_slicer_app_path("orca", "win32").endswith("orca-slicer.exe"))
+
+    def test_linux_paths_respect_xdg_and_state_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {
+                "BAM_STATE_DIR": os.path.join(td, "state"),
+                "XDG_CONFIG_HOME": os.path.join(td, "xdg"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("PRINTER_GATEWAY_DATA_DIR", None)
+                os.environ.pop("BAMBU_STUDIO_DATA_DIR", None)
+                self.assertEqual(platform_paths.bambuild_state_dir(), os.path.abspath(env["BAM_STATE_DIR"]))
+                self.assertEqual(
+                    platform_paths.bambuild_handoff_dir(),
+                    os.path.join(os.path.abspath(env["BAM_STATE_DIR"]), "handoff"),
+                )
+                self.assertEqual(
+                    platform_paths.gateway_data_dir("linux"),
+                    os.path.join(os.path.abspath(env["BAM_STATE_DIR"]), "gateway"),
+                )
+                self.assertEqual(
+                    platform_paths.bambu_studio_user_data_dir("linux"),
+                    os.path.join(os.path.abspath(env["XDG_CONFIG_HOME"]), "BambuStudio"),
+                )
+
+    def test_find_ffmpeg_prefers_env_and_state_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_ff = os.path.join(td, "ffmpeg")
+            with open(fake_ff, "wb") as fh:
+                fh.write(b"#!/bin/sh\n")
+            os.chmod(fake_ff, stat.S_IRWXU)
+            with mock.patch.dict(os.environ, {"BAMBUILD_FFMPEG": fake_ff}, clear=False):
+                self.assertEqual(platform_paths.find_ffmpeg("linux"), os.path.abspath(fake_ff))
+
+    def test_desktop_settings_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "desktop_settings.json")
+            # Missing file -> loopback
+            cfg = platform_paths.load_desktop_settings(p)
+            self.assertEqual(cfg["bind_host"], "127.0.0.1")
+            self.assertEqual(cfg["port"], 8012)
+            self.assertFalse(cfg["lan_warning_acknowledged"])
+
+            # Corrupt JSON -> loopback
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt json")
+            self.assertEqual(platform_paths.load_desktop_settings(p)["bind_host"], "127.0.0.1")
+
+            # 0.0.0.0 without acknowledgement -> loopback
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({"bind_host": "0.0.0.0", "port": 8012, "lan_warning_acknowledged": False}, fh)
+            self.assertEqual(platform_paths.load_desktop_settings(p)["bind_host"], "127.0.0.1")
+
+            # save_desktop_settings rejects unacked 0.0.0.0
+            with self.assertRaises(ValueError):
+                platform_paths.save_desktop_settings(
+                    {"bind_host": "0.0.0.0", "lan_warning_acknowledged": False}, path=p
+                )
+
+            # Valid acknowledged 0.0.0.0 persists and reloads
+            saved = platform_paths.save_desktop_settings(
+                {"bind_host": "0.0.0.0", "port": 8012, "lan_warning_acknowledged": True}, path=p
+            )
+            self.assertEqual(saved["bind_host"], "0.0.0.0")
+            self.assertTrue(saved["lan_warning_acknowledged"])
+            self.assertEqual(platform_paths.load_desktop_settings(p)["bind_host"], "0.0.0.0")
+
+            # Malformed ports (Infinity, float, bool, string) fail closed to 8012 without OverflowError
+            for bad_raw in (
+                '{"bind_host":"127.0.0.1","port":1e999,"lan_warning_acknowledged":false}',
+                '{"bind_host":"127.0.0.1","port":8012.5,"lan_warning_acknowledged":false}',
+                '{"bind_host":"127.0.0.1","port":true,"lan_warning_acknowledged":false}',
+                '{"bind_host":"127.0.0.1","port":"8012","lan_warning_acknowledged":false}',
+            ):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(bad_raw)
+                self.assertEqual(platform_paths.load_desktop_settings(p)["port"], 8012)
+
+
+class TestSlicerEngineSecurity(unittest.TestCase):
+    def _touch_exec(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(b"#!/bin/sh\n")
+        os.chmod(path, stat.S_IRWXU)
+        return path
+
+    def test_linux_allows_slicer_and_rejects_shells_and_outside_roots(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = os.path.join(td, "opt")
+            outside = os.path.join(td, "untrusted")
+            good_orca = self._touch_exec(os.path.join(root, "orca-slicer"))
+            good_appimg = self._touch_exec(os.path.join(root, "OrcaSlicer_Linux_V2.3.AppImage"))
+            bad_sh = self._touch_exec(os.path.join(root, "sh"))
+            bad_py = self._touch_exec(os.path.join(root, "python3"))
+            bad_outside = self._touch_exec(os.path.join(outside, "orca-slicer"))
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_ALLOWED_SLICER_ROOTS": root}, clear=False):
+                with mock.patch.object(sys, "platform", "linux"):
+                    self.assertTrue(slicer_engines.is_allowed_slicer_app_path(good_orca))
+                    self.assertTrue(slicer_engines.is_allowed_slicer_app_path(good_appimg))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_sh))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_py))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_outside))
+
+    def test_windows_allows_slicer_exe_and_rejects_shells_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as td:
+            prog = os.path.join(td, "ProgramFiles")
+            good_bs = self._touch_exec(os.path.join(prog, "Bambu Studio", "bambu-studio.exe"))
+            bad_cmd = self._touch_exec(os.path.join(prog, "cmd.exe"))
+            bad_ps = self._touch_exec(os.path.join(prog, "powershell.exe"))
+            bad_pwsh = self._touch_exec(os.path.join(prog, "pwsh.exe"))
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_ALLOWED_SLICER_ROOTS": prog}, clear=False):
+                with mock.patch.object(sys, "platform", "win32"):
+                    self.assertTrue(slicer_engines.is_allowed_slicer_app_path(good_bs))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_cmd))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_ps))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_app_path(bad_pwsh))
+
+    def test_darwin_rejects_shell_or_interpreter_inside_app_bundle(self):
+        with tempfile.TemporaryDirectory() as td:
+            apps = os.path.join(td, "Applications")
+            good_app = os.path.join(apps, "OrcaSlicer.app")
+            good_bin = self._touch_exec(os.path.join(good_app, "Contents", "MacOS", "OrcaSlicer"))
+            bad_app = os.path.join(apps, "FakeSlicer.app")
+            bad_sh = self._touch_exec(os.path.join(bad_app, "Contents", "MacOS", "sh"))
+            bad_py = self._touch_exec(os.path.join(bad_app, "Contents", "MacOS", "python3"))
+
+            with mock.patch.dict(os.environ, {"BAMBUILD_ALLOWED_SLICER_ROOTS": apps}, clear=False):
+                with mock.patch.object(sys, "platform", "darwin"):
+                    self.assertTrue(slicer_engines.is_allowed_slicer_binary(good_bin, platform="darwin"))
+                    self.assertTrue(slicer_engines._is_valid_custom_bundle_binary(good_app, good_bin, platform="darwin"))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_binary(bad_sh, platform="darwin"))
+                    self.assertFalse(slicer_engines._is_valid_custom_bundle_binary(bad_app, bad_sh, platform="darwin"))
+                    self.assertFalse(slicer_engines.is_allowed_slicer_binary(bad_py, platform="darwin"))
+                    self.assertFalse(slicer_engines._is_valid_custom_bundle_binary(bad_app, bad_py, platform="darwin"))
+
+
+class TestHostPathAndRemoteContainment(unittest.TestCase):
+    def test_sensitive_credentials_and_windows_dirs_denied(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = os.path.join(td, "home")
+            appdata = os.path.join(td, "AppData", "Roaming")
+            local_app = os.path.join(td, "AppData", "Local")
+            os.makedirs(os.path.join(fake_home, ".ssh"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".kube"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".docker"), exist_ok=True)
+            os.makedirs(os.path.join(appdata, "Microsoft", "Credentials"), exist_ok=True)
+            os.makedirs(os.path.join(local_app, "Microsoft", "Vault"), exist_ok=True)
+            os.makedirs(os.path.join(fake_home, ".bambuild", "handoff"), exist_ok=True)
+            for rel in (".netrc", ".git-credentials", os.path.join(".bambuild", "printers.json"), os.path.join(".bambuild", "desktop_settings.json")):
+                p = os.path.join(fake_home, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("secret")
+
+            env = {
+                "HOME": fake_home,
+                "USERPROFILE": fake_home,
+                "APPDATA": appdata,
+                "LOCALAPPDATA": local_app,
+                "BAM_STATE_DIR": os.path.join(fake_home, ".bambuild"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                for blocked in (
+                    os.path.join(fake_home, ".netrc"),
+                    os.path.join(fake_home, ".git-credentials"),
+                    os.path.join(fake_home, ".kube", "config"),
+                    os.path.join(fake_home, ".docker", "config.json"),
+                    os.path.join(appdata, "Microsoft", "Credentials", "cred"),
+                    os.path.join(local_app, "Microsoft", "Vault", "v"),
+                    os.path.join(fake_home, ".bambuild", "printers.json"),
+                    os.path.join(fake_home, ".bambuild", "desktop_settings.json"),
+                    "/etc/passwd",
+                    "/proc/self/environ",
+                ):
+                    with self.assertRaises(http_routes.HostPathDeniedError, msg=f"expected denial for {blocked}"):
+                        http_routes.validate_host_path(blocked, purpose="read")
+
+                # ~/.bambuild/handoff is readable
+                handoff_f = os.path.join(fake_home, ".bambuild", "handoff", "plate1.gcode.3mf")
+                with open(handoff_f, "wb") as fh:
+                    fh.write(b"PK")
+                self.assertEqual(
+                    http_routes.validate_host_path(handoff_f, purpose="read"),
+                    os.path.realpath(handoff_f),
+                )
+
+    def test_remote_caller_blocked_from_home_and_sibling_files_when_project_in_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = os.path.join(td, "home")
+            proj_sub = os.path.join(fake_home, "prints", "rocket")
+            os.makedirs(proj_sub, exist_ok=True)
+            home_proj = os.path.join(fake_home, "part.3mf")
+            home_notes = os.path.join(fake_home, "notes.txt")
+            sub_proj = os.path.join(proj_sub, "body.3mf")
+            sub_guide = os.path.join(proj_sub, "guide.md")
+            for p in (home_proj, home_notes, sub_proj, sub_guide):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("data")
+
+            state_dir = os.path.join(fake_home, ".bambuild")
+            env = {"HOME": fake_home, "USERPROFILE": fake_home, "BAM_STATE_DIR": state_dir}
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("BAM_ALLOWED_ROOTS", None)
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                with hub.lock:
+                    hub.state["file"] = home_proj
+                    hub.plates = [{"id": "p1", "file": home_proj, "source_file": home_proj, "plate_num": 1}]
+
+                # Exact loaded project file in $HOME is readable remotely...
+                self.assertEqual(hub.validate_host_path(home_proj, purpose="read", remote=True), os.path.realpath(home_proj))
+                # ...but sibling file in $HOME is DENIED remotely!
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    hub.validate_host_path(home_notes, purpose="read", remote=True)
+                # ...while local caller can still read ~/notes.txt
+                self.assertEqual(hub.validate_host_path(home_notes, purpose="read", remote=False), os.path.realpath(home_notes))
+
+                # Project in a subdirectory deeper than $HOME admits its parent dir remotely
+                with hub.lock:
+                    hub.plates.append({"id": "p2", "file": sub_proj, "source_file": sub_proj, "plate_num": 1})
+                self.assertEqual(hub.validate_host_path(sub_guide, purpose="read", remote=True), os.path.realpath(sub_guide))
+
+                # Project in an ancestor of $HOME admits exact file only, NEVER the ancestor directory (which contains $HOME!)
+                anc_proj = os.path.join(td, "ancestor_part.3mf")
+                with open(anc_proj, "w", encoding="utf-8") as fh:
+                    fh.write("anc")
+                with hub.lock:
+                    hub.plates.append({"id": "p3", "file": anc_proj, "source_file": anc_proj, "plate_num": 1})
+                self.assertEqual(hub.validate_host_path(anc_proj, purpose="read", remote=True), os.path.realpath(anc_proj))
+                with self.assertRaises(http_routes.HostPathDeniedError):
+                    hub.validate_host_path(home_notes, purpose="read", remote=True)
+
+                # Remote fs_list with no path defaults to ~/.bambuild/uploads, NOT $HOME, and omits $HOME presets
+                res = hub.fs_list(None, remote=True)
+                self.assertEqual(res["path"], os.path.realpath(os.path.join(state_dir, "uploads")))
+                self.assertNotEqual(res["home"], os.path.realpath(fake_home))
+                preset_paths = [os.path.realpath(p["path"]) for p in res["presets"]]
+                self.assertNotIn(os.path.realpath(fake_home), preset_paths)
+                self.assertIsNone(res["parent"])
+
+    def test_forwarded_header_classifies_loopback_request_as_remote(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = os.path.join(td, "home")
+            state_dir = os.path.join(fake_home, ".bambuild")
+            os.makedirs(fake_home, exist_ok=True)
+            secret_note = os.path.join(fake_home, "notes.txt")
+            with open(secret_note, "w", encoding="utf-8") as fh:
+                fh.write("private")
+
+            env = {"HOME": fake_home, "USERPROFILE": fake_home, "BAM_STATE_DIR": state_dir}
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("BAM_ALLOWED_ROOTS", None)
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                handler_cls = http_routes.make_handler(hub=hub)
+                srv = ws_server.WorkspaceHTTPServer(("127.0.0.1", 0), handler_cls)
+                port = srv.server_address[1]
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                try:
+                    # Proxied GET /api/fs/list with no path -> defaults to uploads, not $HOME
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/fs/list", headers={"X-Forwarded-For": "100.64.0.9"})
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(data["path"], os.path.realpath(os.path.join(state_dir, "uploads")))
+                    conn.close()
+
+                    # Proxied GET /api/fs/list?path=$HOME -> 403
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request(
+                        "GET",
+                        "/api/fs/list?path=" + fake_home,
+                        headers={"X-Forwarded-For": "100.64.0.9"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403)
+                    conn.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

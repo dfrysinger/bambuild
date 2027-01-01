@@ -8,9 +8,9 @@ import os
 import re
 import threading
 
-from bambu_core import printer_specs
+from bambu_core import platform_paths, printer_specs
 
-DEFAULT_APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
+DEFAULT_APP_PATH = os.environ.get("BSGUI_APP") or platform_paths.default_slicer_app_path("bambu")
 
 # Keys MUST match Bambu Studio's exact internal C++ BedType enum serialization strings
 # ("Textured PEI Plate", "High Temp Plate", "Supertack Plate", "Engineering Plate").
@@ -140,10 +140,14 @@ def bambu_system_profile_dir(app_path=None):
                 return c
         return None
     ap = os.environ.get("BSGUI_APP") or DEFAULT_APP_PATH
+    ap_dir = os.path.dirname(ap) if (ap and os.path.isfile(ap)) else ap
     cands = [
+        os.path.join(platform_paths.bambu_studio_user_data_dir(), "system", "BBL"),
         os.path.join(os.path.expanduser("~"), "Library", "Application Support", "BambuStudio", "system", "BBL"),
         os.path.join(os.path.expanduser("~"), ".config", "BambuStudio", "system", "BBL"),
         os.path.join(ap, "Contents", "Resources", "profiles", "BBL"),
+        os.path.join(ap_dir, "resources", "profiles", "BBL"),
+        os.path.join(os.path.dirname(ap_dir), "share", "bambu-studio", "resources", "profiles", "BBL"),
     ]
     for c in cands:
         if os.path.isdir(c):

@@ -2,9 +2,9 @@
 
 - **Document revision:** `design-rev-5` *(final closure of `R2-02` externally-managed gate release & `R2-03` line-194 consistency)*
 - **Lane:** **Critical** *(crosses network-exposure boundary via opt-in `0.0.0.0:8012` binding on an unauthenticated local HTTP server, host path/slicer-root containment across OSes, and optional `ffmpeg` installation)*
-- **Decision record:** [cross-platform-tauri-decisions.json](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-decisions.json) (`rev-2`, events `ev-000`–`ev-005`)
-- **Pre-proposal evidence packet:** [cross-platform-tauri-evidence-packet.md](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-evidence-packet.md) (`pkt-rev-2`)
-- **Constraint challenge record:** [cross-platform-tauri-challenge.md](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-challenge.md)
+- **Decision record:** [cross-platform-tauri-decisions.json](./cross-platform-tauri-decisions.json) (`rev-2`, events `ev-000`–`ev-005`)
+- **Pre-proposal evidence packet:** [cross-platform-tauri-evidence-packet.md](./cross-platform-tauri-evidence-packet.md) (`pkt-rev-2`)
+- **Constraint challenge record:** [cross-platform-tauri-challenge.md](./cross-platform-tauri-challenge.md)
 - **Reframe status:** `CLEAR` *(evidence: Pass 1 independent challenger verified `cloud/`, `bambu_core/`, `workspace/`, and `gui/slicer.py` are pure Python stdlib + `Pillow`, `workspace/printers.py:send_print()` already isolates GUI automation behind HTTP `bsgui_url`, and Tauri v2 can point directly at `http://127.0.0.1:8012` without duplicating the frontend or widening CSRF)*
 
 ---

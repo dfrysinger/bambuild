@@ -1,8 +1,8 @@
 # Pre-Proposal Evidence Packet: Cross-Platform Port & Tauri Desktop App
 
 - **Packet revision:** `pkt-rev-2`
-- **Decision record:** [cross-platform-tauri-decisions.json](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-decisions.json) (`rev-2`)
-- **Repository:** `/Users/dfrysinger/code/bambuild` (branch `main`, HEAD `98b19c9`)
+- **Decision record:** [cross-platform-tauri-decisions.json](./cross-platform-tauri-decisions.json) (`rev-2`)
+- **Repository:** `bambuild` (branch `main`, HEAD `98b19c9`)
 - **Status:** Sealed architecture-neutral evidence packet (contains zero proposed mechanisms)
 
 ---

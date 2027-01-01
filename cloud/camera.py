@@ -48,8 +48,15 @@ def _token_path():
     return TOKEN_FILE if TOKEN_FILE != _DEFAULT_TOKEN_FILE else status_store.token_file()
 
 
-CAMERA_DIR = os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or os.path.expanduser(
-    "~/Library/Application Support/printer-gateway/camera"
+try:
+    from bambu_core import platform_paths as _platform_paths
+except ImportError:
+    _platform_paths = None
+
+CAMERA_DIR = (
+    _platform_paths.default_camera_dir()
+    if _platform_paths is not None
+    else (os.environ.get("PRINTER_GATEWAY_CAMERA_DIR") or os.path.expanduser("~/Library/Application Support/printer-gateway/camera"))
 )
 PORT = 6000
 RTSPS_PORT = 322
@@ -140,7 +147,7 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
     scheme = urllib.parse.urlsplit(clean_url).scheme.lower()
     if scheme not in ("rtsp", "rtsps"):
         raise ValueError("rtsp_url_frames requires rtsp:// or rtsps:// URL")
-    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    ffmpeg = ffmpeg_bin or (_platform_paths.find_ffmpeg() if _platform_paths is not None else shutil.which("ffmpeg"))
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found in PATH; install ffmpeg for RTSP/RTSPS camera streaming")
     cmd = [
@@ -162,7 +169,7 @@ def rtsp_url_frames(url, timeout=15, ffmpeg_bin=None, secret=None, verify_tls=Tr
         "-q:v", "5",
         "pipe:1",
     ])
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if on_proc is not None:
         on_proc(proc)
     err_tail = bytearray()

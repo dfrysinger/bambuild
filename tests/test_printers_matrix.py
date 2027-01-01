@@ -1538,7 +1538,7 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
                 camera.validate_camera_url(bad_url)
 
         # Graceful error when ffmpeg is unavailable
-        with mock.patch.object(camera.shutil, "which", return_value=None):
+        with mock.patch("bambu_core.platform_paths.find_ffmpeg", return_value=None):
             with self.assertRaises(RuntimeError) as ctx:
                 list(camera.rtsps_frames(ip="192.0.2.10", code=secret))
             self.assertNotIn(secret, str(ctx.exception))
@@ -1550,7 +1550,7 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
         seen_cmd = []
 
         class _FakeProcOk:
-            def __init__(self, cmd, stdout=None, stderr=None):
+            def __init__(self, cmd, stdin=None, stdout=None, stderr=None):
                 seen_cmd[:] = cmd
                 self.stdout = io.BytesIO(fake_jpg1 + fake_jpg2)
                 self.stderr = io.BytesIO(b"")
@@ -1572,7 +1572,7 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
 
         # Mocked ffmpeg failure with secret in stderr MUST redact secret before raising!
         class _FakeProcErr:
-            def __init__(self, cmd, stdout=None, stderr=None):
+            def __init__(self, cmd, stdin=None, stdout=None, stderr=None):
                 self.stdout = io.BytesIO(b"")
                 self.stderr = io.BytesIO(
                     ("Error opening input rtsps://bblp:AbC9%21xyz@192.0.2.10:322/streaming/live/1: 401 Unauthorized " + secret).encode("utf-8")

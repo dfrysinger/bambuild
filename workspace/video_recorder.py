@@ -34,10 +34,8 @@ _FRAME_RE = re.compile(r"^f_(\d+)\.jpg$")
 
 
 def _find_ffmpeg():
-    for cand in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
+    from bambu_core import platform_paths
+    return platform_paths.find_ffmpeg()
 
 
 def _safe_id(val):
@@ -414,13 +412,13 @@ class VideoRecorderManager:
                 proc = subprocess.run(
                     [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                      "-sseof", "-2", "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
-                    capture_output=True, text=True, timeout=15,
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
                 )
                 if proc.returncode != 0 or not os.path.isfile(tmp_jpg):
                     proc = subprocess.run(
                         [self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                          "-i", mp4, "-frames:v", "1", "-q:v", "4", tmp_jpg],
-                        capture_output=True, text=True, timeout=15,
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
                     )
                 if os.path.isfile(tmp_jpg) and os.path.getsize(tmp_jpg) > 0:
                     os.replace(tmp_jpg, jpg)
@@ -811,7 +809,7 @@ class VideoRecorderManager:
                         "-maxrate", "1800k", "-bufsize", "3600k",
                         tmp_mp4,
                     ]
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+                    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
                     if proc.returncode != 0 or not os.path.isfile(tmp_mp4):
                         raise RuntimeError(proc.stderr.strip() or ("ffmpeg exit %d" % proc.returncode))
                     os.replace(tmp_mp4, out_mp4)

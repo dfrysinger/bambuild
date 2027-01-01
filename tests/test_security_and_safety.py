@@ -454,10 +454,11 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertTrue(pr["has_access_code"])
         self.assertNotIn("access_code", pr)
 
-        # Persisted printers.json must be chmod 0o600
+        # Persisted printers.json must be chmod 0o600 on POSIX
         cfg_path = self.hub.printer_mgr.config_path
-        mode = os.stat(cfg_path).st_mode & 0o777
-        self.assertEqual(mode, 0o600, f"expected 0o600 permissions on {cfg_path}, got {oct(mode)}")
+        if os.name != "nt":
+            mode = os.stat(cfg_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600, f"expected 0o600 permissions on {cfg_path}, got {oct(mode)}")
 
         # Secret must NEVER appear in GET /api/printers, /api/printers/overview, or /api/state
         for ep in ("/api/printers", "/api/printers/overview", "/api/state"):

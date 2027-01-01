@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 
-from bambu_core import slicer_engines
+from bambu_core import platform_paths, slicer_engines
 from workspace import assembly, http_routes, plate_ops
 
 HostPathDeniedError = http_routes.HostPathDeniedError
@@ -341,7 +341,21 @@ def remove_recent_project(hub, path):
     return hub.list_recent_projects()
 
 
-def fs_presets():
+def fs_presets(remote=False):
+    if remote:
+        state_dir = platform_paths.bambuild_state_dir()
+        cands = [
+            ("Uploads", os.path.join(state_dir, "uploads")),
+            ("Handoff", os.path.join(state_dir, "handoff")),
+            ("Downloads", os.path.join(state_dir, "downloads")),
+        ]
+        env_roots = os.environ.get("BAM_ALLOWED_ROOTS") or ""
+        for raw_r in env_roots.split(os.pathsep):
+            raw_r = raw_r.strip()
+            if raw_r:
+                rp = os.path.abspath(os.path.expanduser(raw_r))
+                cands.append((os.path.basename(rp) or rp, rp))
+        return [{"label": lbl, "path": os.path.abspath(p)} for lbl, p in cands if os.path.isdir(p)]
     home = os.path.expanduser("~")
     cands = [
         ("Home", home),
@@ -352,25 +366,47 @@ def fs_presets():
     return [{"label": lbl, "path": os.path.abspath(p)} for lbl, p in cands if os.path.isdir(p)]
 
 
-def fs_list(hub, raw_path=None):
+def _filter_remote_favorites(hub, favs):
+    out = []
+    for fav in favs:
+        fp = fav.get("path")
+        if not fp:
+            continue
+        try:
+            hub.validate_host_path(fp, purpose="list", remote=True)
+            out.append(fav)
+        except (HostPathDeniedError, ValueError):
+            continue
+    return out
+
+
+def fs_list(hub, raw_path=None, remote=False):
     home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
+    if remote:
+        default_dir = os.path.realpath(os.path.join(platform_paths.bambuild_state_dir(), "uploads"))
+        os.makedirs(default_dir, exist_ok=True)
+    else:
+        default_dir = home
+
     if raw_path:
-        target = hub.validate_host_path(raw_path, purpose="list")
+        target = hub.validate_host_path(raw_path, purpose="list", remote=remote)
     else:
         with hub.lock:
             cand = hub.last_browse_dir
-        target = home
+        target = default_dir
         if cand and os.path.isdir(cand):
             try:
-                target = hub.validate_host_path(cand, purpose="list")
+                target = hub.validate_host_path(cand, purpose="list", remote=remote)
             except HostPathDeniedError:
-                target = home
+                target = default_dir
     if not os.path.isdir(target):
         raise FileNotFoundError("folder not found: %s" % target)
 
     with hub.lock:
         open_srcs = {hub.plate_source_file_locked(pl) for pl in hub.plates}
         favs = [dict(f) for f in hub.favorite_folders[:hub.MAX_FAVORITE_FOLDERS]]
+    if remote:
+        favs = _filter_remote_favorites(hub, favs)
 
     dirs = []
     files = []
@@ -412,9 +448,9 @@ def fs_list(hub, raw_path=None):
     t_scan = threading.Thread(target=_do_scan, daemon=True)
     t_scan.start()
     if not done_ev.wait(2.5):
-        scan_err[0] = "Waiting for macOS permission on %s — approve the access prompt on the host Mac or choose another folder." % target
+        scan_err[0] = "Waiting for folder permission on %s — approve the access prompt on the host computer or choose another folder." % target
 
-    if scan_err[0] is None:
+    if scan_err[0] is None and not remote:
         with hub.lock:
             hub.last_browse_dir = target
         hub.schedule_save_session(immediate=False)
@@ -424,13 +460,18 @@ def fs_list(hub, raw_path=None):
     parent = os.path.dirname(target)
     if parent == target:
         parent = None
+    if remote and parent:
+        try:
+            hub.validate_host_path(parent, purpose="list", remote=True)
+        except (HostPathDeniedError, ValueError):
+            parent = None
     fav_paths = {os.path.realpath(os.path.abspath(os.path.expanduser(f["path"]))) for f in favs}
     return {
         "ok": True,
         "path": target,
         "parent": parent,
-        "home": home,
-        "presets": fs_presets(),
+        "home": default_dir if remote else home,
+        "presets": fs_presets(remote=remote),
         "favorites": favs,
         "max_favorites": hub.MAX_FAVORITE_FOLDERS,
         "is_favorite": target in fav_paths,
@@ -440,14 +481,16 @@ def fs_list(hub, raw_path=None):
     }
 
 
-def fs_list_favorites(hub):
+def fs_list_favorites(hub, remote=False):
     with hub.lock:
         favs = [dict(f) for f in hub.favorite_folders[:hub.MAX_FAVORITE_FOLDERS]]
+    if remote:
+        favs = _filter_remote_favorites(hub, favs)
     return {"ok": True, "favorites": favs, "max_favorites": hub.MAX_FAVORITE_FOLDERS}
 
 
-def fs_add_favorite(hub, raw_path, label=None):
-    ap = hub.validate_host_path(raw_path, purpose="list")
+def fs_add_favorite(hub, raw_path, label=None, remote=False):
+    ap = hub.validate_host_path(raw_path, purpose="list", remote=remote)
     if not ap or not os.path.isdir(ap):
         raise FileNotFoundError("folder not found: %s" % (raw_path or ""))
     lbl = str(label or "").strip() or os.path.basename(ap) or ap

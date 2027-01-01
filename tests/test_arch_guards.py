@@ -3474,6 +3474,46 @@ class ArchGuardsTest(unittest.TestCase):
                 else:
                     os.environ["BAM_AMS_OVERRIDES"] = saved_env
 
+    def test_guard34_cross_platform_workspace_no_macos_frameworks_and_csrf_enforced(self):
+        """Guard 34: workspace/ never imports macOS-only frameworks at top level & _check_origin stays enforced."""
+        import ast
+
+        forbidden_macos = {"Quartz", "Vision", "AppKit", "ApplicationServices", "Foundation", "CoreGraphics", "objc"}
+        ws_dir = os.path.join(REPO_ROOT, "workspace")
+        offenders = []
+        for root, dirs, files in os.walk(ws_dir):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", "web")]
+            for fn in sorted(files):
+                if not fn.endswith(".py"):
+                    continue
+                fp = os.path.join(root, fn)
+                with open(fp, "r", encoding="utf-8") as fh:
+                    tree = ast.parse(fh.read(), filename=fp)
+                for node in tree.body:
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            top = (alias.name or "").split(".", 1)[0]
+                            if top in forbidden_macos:
+                                offenders.append((os.path.relpath(fp, REPO_ROOT), alias.name))
+                    elif isinstance(node, ast.ImportFrom):
+                        top = (node.module or "").split(".", 1)[0]
+                        if top in forbidden_macos:
+                            offenders.append((os.path.relpath(fp, REPO_ROOT), node.module))
+        self.assertEqual(
+            offenders,
+            [],
+            f"workspace/ must not import macOS-only frameworks at top level (breaks Windows/Linux): {offenders}",
+        )
+
+        # Ensure _check_origin() remains enforced on do_POST and do_DELETE without wildcard CORS
+        routes_path = os.path.join(ws_dir, "http_routes.py")
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            routes_src = fh.read()
+        self.assertIn("def _check_origin(self):", routes_src)
+        self.assertIn("if not self._check_origin():", routes_src)
+        self.assertNotIn('Access-Control-Allow-Origin", "*"', routes_src)
+        self.assertNotIn("Access-Control-Allow-Origin', '*'", routes_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BamBuild</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #11161f;
+      --panel: #18202c;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #e6edf7;
+      --muted: #93a4ba;
+      --accent: #38bdf8;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .card {
+      width: min(460px, 92vw);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 24px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .ring {
+      width: 34px; height: 34px; margin: 0 auto 14px;
+      border: 3px solid rgba(56, 189, 248, 0.22);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
+    .err-box {
+      margin-top: 14px; padding: 10px 12px; border-radius: 8px; text-align: left;
+      background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #fecaca; font-size: 12px; line-height: 1.45; word-break: break-word;
+    }
+    .acts {
+      margin-top: 16px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;
+    }
+    button {
+      border: 1px solid var(--border); background: rgba(255, 255, 255, 0.06);
+      color: var(--text); border-radius: 8px; padding: 8px 14px; font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #07131d; font-weight: 600; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div id="spinner" class="ring" aria-hidden="true"></div>
+    <h1 id="title">Starting BamBuild…</h1>
+    <p id="subtitle">Connecting to the local BamBuild workspace server.</p>
+    <div id="err-box" class="err-box hidden"></div>
+    <div id="acts" class="acts hidden">
+      <button id="btn-restart" class="primary" type="button">Restart Server</button>
+      <button id="btn-logs" type="button">Open Server Log</button>
+    </div>
+  </main>
+  <script>
+    const params = new URLSearchParams(window.location.search || '');
+    const err = params.get('error');
+    const detail = params.get('detail');
+    const canRestart = params.get('can_restart') !== '0';
+    if (err) {
+      document.getElementById('spinner').classList.add('hidden');
+      document.getElementById('title').textContent = err;
+      document.getElementById('subtitle').textContent = 'BamBuild could not connect to its local workspace server.';
+      const eb = document.getElementById('err-box');
+      if (detail) {
+        eb.textContent = detail;
+        eb.classList.remove('hidden');
+      }
+      document.getElementById('acts').classList.remove('hidden');
+      if (!canRestart) {
+        document.getElementById('btn-restart').classList.add('hidden');
+      }
+    }
+    const invoke = window.__TAURI__?.core?.invoke;
+    document.getElementById('btn-restart')?.addEventListener('click', async () => {
+      if (typeof invoke === 'function') {
+        document.getElementById('title').textContent = 'Restarting BamBuild…';
+        document.getElementById('spinner').classList.remove('hidden');
+        document.getElementById('acts').classList.add('hidden');
+        try { await invoke('restart_server'); } catch (e) { console.error(e); }
+      }
+    });
+    document.getElementById('btn-logs')?.addEventListener('click', async () => {
+      if (typeof invoke === 'function') {
+        try { await invoke('open_server_log'); } catch (e) { console.error(e); }
+      }
+    });
+  </script>
+</body>
+</html>

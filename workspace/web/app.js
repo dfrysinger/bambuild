@@ -10,6 +10,7 @@ import { createHistoryUI } from './history_ui.js';
 import { createOpenProjectUI } from './open_project_ui.js';
 import { createProjectDetailsModal } from './project_details.js';
 import { createSettingsUI } from './settings_ui.js';
+import { createRemoteAccessUI } from './remote_access_ui.js';
 import { installTouchScrollGuard } from './ui_motion.js';
 import { createProgressBarManager } from './progress_bar.js';
 import { initTelemetry, setTelemetryBreadcrumb } from './telemetry.js';
@@ -2958,6 +2959,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
         asmView.setCameraState(bootCam);
       }
       dismissLaunchCurtain();
+    } else if (!workspaceBooted && !st.restoring) {
+      await switchWorld(targetWorld, false, { skipLoad: true });
+      dismissLaunchCurtain();
     } else if (targetWorld === 'print') {
       if (st.bed_mm || st.exclude_mm || st.plate_family) {
         printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
@@ -4431,6 +4435,8 @@ printUI = createPrintUI({
 });
 
 // Boot
+const remoteAccessUI = createRemoteAccessUI({ $, toast });
+remoteAccessUI.init();
 initTelemetry();
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});

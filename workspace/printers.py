@@ -9,6 +9,10 @@ import json
 import math
 import os
 import re
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,7 +21,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from bambu_core import drying_gcode
+from bambu_core import drying_gcode, platform_paths
 from bambu_core.printer_specs import (  # noqa: F401
     AMS3H_UNIT_ID,
     AMS3P_UNIT_ID,
@@ -219,9 +223,168 @@ def validate_printer_config(p):
     return p
 
 
+_MACOS_DEFAULT_BSGUI_URL = "http://127.0.0.1:8011"
+MAX_HANDOFF_FILES = 20
+
+
+def _default_bsgui_url():
+    """Return default bsgui_url for the current OS (only synthesized on macOS unless BSGUI_URL is set)."""
+    env_bs = str(os.environ.get("BSGUI_URL") or "").strip()
+    if env_bs:
+        return _validate_http_url(env_bs, "bsgui_url")
+    if sys.platform == "darwin":
+        return _MACOS_DEFAULT_BSGUI_URL
+    return ""
+
+
+def _effective_bsgui_url(printer):
+    """Return the active bsgui_url for `printer`, ignoring legacy macOS :8011 defaults on Windows/Linux."""
+    raw = str((printer or {}).get("bsgui_url") or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if sys.platform != "darwin" and raw == _MACOS_DEFAULT_BSGUI_URL and not str(os.environ.get("BSGUI_URL") or "").strip():
+        return ""
+    return raw
+
+
+def _find_bambu_connect_binary():
+    """Locate Bambu Connect app/executable if installed on the current OS."""
+    return platform_paths.find_bambu_connect_binary()
+
+
+def _find_bambu_studio_opener():
+    """Locate Bambu Studio app/executable if installed on the current OS."""
+    cand = platform_paths.default_slicer_app_path("bambu")
+    if sys.platform == "darwin":
+        if cand and os.path.isdir(cand):
+            return cand
+        return None
+    if cand and os.path.isfile(cand):
+        return cand
+    return None
+
+
+def _is_loopback_bsgui_listening(url, timeout_s=0.35):
+    """Return True if the synthesized loopback bsgui TCP port is accepting connections."""
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _prune_handoff_dir(handoff_dir, max_files=MAX_HANDOFF_FILES, keep_path=None):
+    """Keep at most `max_files` newest `.3mf` files in `handoff_dir`, never deleting `keep_path`."""
+    keep_real = os.path.realpath(keep_path) if keep_path else None
+    try:
+        entries = []
+        for nm in os.listdir(handoff_dir):
+            if not nm.lower().endswith(".3mf"):
+                continue
+            fp = os.path.join(handoff_dir, nm)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                st = os.stat(fp)
+                entries.append((st.st_mtime, nm, fp))
+            except OSError:
+                continue
+        if len(entries) <= max_files:
+            return
+        entries.sort(key=lambda item: (item[0], item[1]))
+        to_drop = len(entries) - max_files
+        dropped = 0
+        for _, _, old_fp in entries:
+            if dropped >= to_drop:
+                break
+            if keep_real and os.path.realpath(old_fp) == keep_real:
+                continue
+            try:
+                os.unlink(old_fp)
+                dropped += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _open_handoff_file(file_path, target_app=None):
+    """Open `file_path` in the target slicer/Bambu Connect app or OS default handler (non-blocking)."""
+    plat = str(sys.platform).lower()
+    if plat == "darwin":
+        argv = ["open", "-a", target_app, file_path] if target_app else ["open", file_path]
+        try:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except OSError:
+            if target_app:
+                try:
+                    subprocess.Popen(
+                        ["open", file_path],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return True
+                except OSError:
+                    return False
+            return False
+    if plat.startswith("win"):
+        if target_app and os.path.isfile(target_app):
+            try:
+                subprocess.Popen(
+                    [target_app, file_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **platform_paths.popen_detached_kwargs("win32"),
+                )
+                return True
+            except OSError:
+                pass
+        startfile = getattr(os, "startfile", None)
+        if callable(startfile):
+            try:
+                startfile(file_path)
+                return True
+            except OSError:
+                return False
+        return False
+    # Linux / POSIX
+    if target_app and os.path.isfile(target_app):
+        try:
+            subprocess.Popen(
+                [target_app, file_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **platform_paths.popen_detached_kwargs("linux"),
+            )
+            return True
+        except OSError:
+            pass
+    opener = shutil.which("xdg-open")
+    if opener:
+        try:
+            subprocess.Popen(
+                [opener, file_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **platform_paths.popen_detached_kwargs("linux"),
+            )
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def default_printer_config():
     gw = os.environ.get("PRINTER_GATEWAY_URL") or "http://127.0.0.1:8010"
-    bs = os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011"
+    bs = _default_bsgui_url()
     vm = os.environ.get("BAM_VIDEO_MODE_FILE") or None
     return {
         "id": "p1s-default",
@@ -710,10 +873,7 @@ class PrinterManager:
         caps["preheat_soak"] = True
         pid = self._derive_unique_id_locked(name, norm_model)
         next_num = max((int(p.get("printer_num") or 0) for p in self.printers), default=0) + 1
-        bsgui_url = _validate_http_url(
-            os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011",
-            "bsgui_url",
-        )
+        bsgui_url = _default_bsgui_url()
         entry = {
             "id": pid,
             "name": name,
@@ -1317,10 +1477,7 @@ class PrinterManager:
             elif is_lan:
                 bsgui_url = ""
             else:
-                bsgui_url = _validate_http_url(
-                    os.environ.get("BSGUI_URL") or "http://127.0.0.1:8011",
-                    "bsgui_url",
-                )
+                bsgui_url = _default_bsgui_url()
             entry = {
                 "id": pid,
                 "name": name,
@@ -2561,11 +2718,85 @@ class PrinterManager:
         os.replace(tmp, vpath)
         return vpath
 
+    def resolve_print_transport(self, printer):
+        """Return the active print dispatch transport: 'lan', 'bsgui', or 'manual_handoff'."""
+        eff_bsgui = _effective_bsgui_url(printer)
+        if self._is_direct_lan(printer) and not eff_bsgui:
+            return "lan"
+        if eff_bsgui:
+            # On a fresh macOS install without a running local bsgui service (and no explicit BSGUI_URL
+            # override), resolve to manual_handoff up front so BamBuild skips bed preheat safely!
+            if (
+                sys.platform == "darwin"
+                and eff_bsgui == _MACOS_DEFAULT_BSGUI_URL
+                and not str(os.environ.get("BSGUI_URL") or "").strip()
+                and not _is_loopback_bsgui_listening(eff_bsgui)
+            ):
+                return "manual_handoff"
+            return "bsgui"
+        return "manual_handoff"
+
+    def _dispatch_manual_handoff(self, printer, file_path, plate_num, slicer_engine=None, dry_run=False):
+        """Stage a durable `.gcode.3mf` copy in `~/.bambuild/handoff/` and open it for manual Send."""
+        src = os.path.abspath(str(file_path))
+        if not os.path.isfile(src):
+            raise AdapterError("sliced print artifact missing: %s" % src)
+        handoff_dir = platform_paths.bambuild_handoff_dir()
+        os.makedirs(handoff_dir, exist_ok=True)
+
+        base = os.path.basename(src)
+        stem = re.sub(r"(\.gcode)?\.3mf$", "", base, flags=re.I)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:64] or ("plate_%d" % int(plate_num or 1))
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        ext = ".gcode.3mf" if base.lower().endswith(".gcode.3mf") else ".3mf"
+        dest = os.path.join(handoff_dir, "%s_%s%s" % (stamp, safe_stem, ext))
+        if os.path.exists(dest):
+            dest = os.path.join(handoff_dir, "%s_%s_%s%s" % (stamp, safe_stem, uuid.uuid4().hex[:6], ext))
+        # Use copyfile (fresh mtime) and pass keep_path=dest so pruning can never delete this handoff file!
+        shutil.copyfile(src, dest)
+        _prune_handoff_dir(handoff_dir, max_files=MAX_HANDOFF_FILES, keep_path=dest)
+
+        is_orca = "orca" in str(slicer_engine or "").strip().lower()
+        bc = _find_bambu_connect_binary() if is_orca else None
+        bs = _find_bambu_studio_opener()
+        if bc:
+            target_app = bc
+            app_label = "Bambu Connect"
+        elif bs:
+            target_app = bs
+            app_label = "Bambu Studio"
+        else:
+            target_app = None
+            app_label = "your slicer"
+
+        opened = False
+        if not dry_run:
+            opened = _open_handoff_file(dest, target_app=target_app)
+
+        if opened:
+            detail_msg = "Opened in %s — click Send there to start printing" % app_label
+        else:
+            detail_msg = (
+                "Saved %s (could not launch %s automatically) — click Reveal File and open it in Bambu Studio or Bambu Connect to print"
+                % (os.path.basename(dest), app_label)
+            )
+
+        return {
+            "ok": True,
+            "transport": "manual_handoff",
+            "handoff_file": dest,
+            "handoff_app": app_label,
+            "opened": opened,
+            "dry_run": bool(dry_run),
+            "job": detail_msg,
+        }
+
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
                    timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False,
                    slicer_engine=None):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
-        if self._is_direct_lan(printer) and not printer.get("bsgui_url"):
+        eff_bsgui = _effective_bsgui_url(printer)
+        if self._is_direct_lan(printer) and not eff_bsgui:
             lan = self._get_lan_client(printer)
             live = lan.get_status()
             ams_units = (live or {}).get("ams") or []
@@ -2583,6 +2814,14 @@ class PrinterManager:
                 )
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("LAN print failed: %s" % e)
+        if not eff_bsgui:
+            return self._dispatch_manual_handoff(
+                printer,
+                file_path=file_path,
+                plate_num=plate_num,
+                slicer_engine=slicer_engine,
+                dry_run=dry_run,
+            )
         args = {
             "file": os.path.abspath(file_path),
             "plate": int(plate_num) if plate_num is not None else None,
@@ -2598,12 +2837,30 @@ class PrinterManager:
             args["printer_name"] = printer["name"]
         if printer.get("model"):
             args["printer_model"] = printer["model"]
-        code, data = self.http.request_json(
-            "POST",
-            "%s/action" % printer["bsgui_url"],
-            body={"cmd": "print", "args": args, "dry_run": bool(dry_run)},
-            timeout=900.0,
-        )
+        try:
+            code, data = self.http.request_json(
+                "POST",
+                "%s/action" % eff_bsgui,
+                body={"cmd": "print", "args": args, "dry_run": bool(dry_run)},
+                timeout=900.0,
+            )
+        except AdapterError as exc:
+            # Fresh macOS desktop users without a local bsgui LaunchAgent fall back cleanly to manual_handoff
+            # (never masking explicit BSGUI_URL overrides or non-default bsgui endpoints!).
+            if (
+                sys.platform == "darwin"
+                and eff_bsgui == _MACOS_DEFAULT_BSGUI_URL
+                and not str(os.environ.get("BSGUI_URL") or "").strip()
+                and "connection refused" in str(exc).lower()
+            ):
+                return self._dispatch_manual_handoff(
+                    printer,
+                    file_path=file_path,
+                    plate_num=plate_num,
+                    slicer_engine=slicer_engine,
+                    dry_run=dry_run,
+                )
+            raise
         if not (200 <= code < 300) or not isinstance(data, dict) or not data.get("ok"):
             raise AdapterError("bsgui print failed (%s): %s" % (code, (data or {}).get("error") or data))
         return data

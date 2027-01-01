@@ -95,16 +95,17 @@ def is_running(port=None):
 
 
 def ensure_running(port=None, wait_s=6.0):
+    from bambu_core import platform_paths
     p = port or _default_port()
     if is_running(p):
         return base_url(p)
-    log_dir = os.path.expanduser("~/Library/Application Support/printer-gateway")
+    log_dir = platform_paths.gateway_data_dir()
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, "workspace.log"), "ab") as log_file:
         subprocess.Popen(
             [sys.executable, SERVER_SCRIPT, "--port", str(p)],
             stdout=log_file, stderr=log_file, stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **platform_paths.popen_detached_kwargs(),
         )
     deadline = time.time() + wait_s
     while time.time() < deadline:
@@ -116,4 +117,7 @@ def ensure_running(port=None, wait_s=6.0):
 
 def open_browser(url):
     if sys.platform == "darwin":
-        subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        import webbrowser
+        webbrowser.open(url)

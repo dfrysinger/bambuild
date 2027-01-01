@@ -1,7 +1,7 @@
 # Constraint Challenge Record: Cross-Platform Port & Tauri Desktop App
 
-- **Evidence packet:** [cross-platform-tauri-evidence-packet.md](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-evidence-packet.md) (`pkt-rev-2`)
-- **Decision record:** [cross-platform-tauri-decisions.json](file:///Users/dfrysinger/code/bambuild/docs/design/cross-platform-tauri-decisions.json) (`rev-2`)
+- **Evidence packet:** [cross-platform-tauri-evidence-packet.md](./cross-platform-tauri-evidence-packet.md) (`pkt-rev-2`)
+- **Decision record:** [cross-platform-tauri-decisions.json](./cross-platform-tauri-decisions.json) (`rev-2`)
 - **Challenger conversation:** `76427b26-865f-41aa-a9ec-81b2e4ef68f5` (`research`, fresh read-only context)
 
 ---

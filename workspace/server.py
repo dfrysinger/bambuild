@@ -58,14 +58,19 @@ from workspace import (
     threemf,
     video_recorder,
 )
-from bambu_core import slicer_engines
+from bambu_core import platform_paths, slicer_engines
 from gui import slicer as gui_slicer
 
 WEB_DIR = os.path.join(HERE, "web")
-DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or 8012)
+RESTART_EXIT_CODE = 75
+DEFAULT_PORT = int(os.environ.get("BAM_WORKSPACE_PORT") or platform_paths.DEFAULT_WORKSPACE_PORT)
 DEFAULT_SESSION_PATH = os.path.expanduser(
-    os.environ.get("BAM_WORKSPACE_SESSION") or "~/.bambuild/workspace_session.json"
+    os.environ.get("BAM_WORKSPACE_SESSION") or os.path.join(platform_paths.bambuild_state_dir(), "workspace_session.json")
 )
+
+
+class ServerLockError(RuntimeError):
+    """Raised when another BamBuild server instance already owns the state directory lock."""
 
 # Backwards-compatible aliases to extracted modules
 FEAT_LIST = slice_stream.FEAT_LIST
@@ -96,9 +101,9 @@ class WorkspaceHub:
         self.state = {
             "version": 1,
             "slice_version": 0,
-            "world": "assembly",            # "assembly" (Assembled World) | "print" (Print Plates World)
+            "world": "print",               # "assembly" (Assembled World) | "print" (Print Plates World)
             "plate_view": "3d_model",       # "3d_model" | "3d_sliced" | "overlay" | "2d"
-            "mode": "assembly",             # backward-compatible: "slice" iff world=="print" and plate_view=="2d"
+            "mode": "print",                # backward-compatible: "slice" iff world=="print" and plate_view=="2d"
             "file": None,
             "assembly_file": None,
             "print_file": None,
@@ -189,6 +194,11 @@ class WorkspaceHub:
         self.save_io_lock = threading.Lock()
         self.save_seq = 0
         self.last_saved_seq = 0
+        self.bind_host = "127.0.0.1"
+        self.bind_port = DEFAULT_PORT
+        self.managed_by = "tauri" if os.environ.get("BAM_MANAGED_BY") == "tauri" else "external"
+        self._exit_code = 0
+        self._http_server = None
         self.orchestrator = print_pipeline.PrintOrchestrator(
             self.printer_mgr,
             slice_runner=self._execute_slice_request,
@@ -1531,24 +1541,106 @@ class WorkspaceHub:
     def remove_recent_project(self, path):
         return session_store.remove_recent_project(self, path)
 
-    def _fs_presets(self):
-        return session_store.fs_presets()
+    def _fs_presets(self, remote=False):
+        return session_store.fs_presets(remote=remote)
 
-    def validate_host_path(self, path, purpose="read"):
+    def _remote_project_scope(self):
+        """Return `(allowed_roots, allowed_files)` for currently loaded projects/plates.
+
+        A loaded project's parent directory is admitted ONLY when it is strictly deeper
+        than `$HOME`, temp root, and filesystem root (never `$HOME` itself, so opening
+        `~/part.3mf` never exposes sibling files in `$HOME`).
+        """
+        home = os.path.realpath(os.path.abspath(os.path.expanduser("~")))
+        tmp_roots = {
+            os.path.realpath(os.path.abspath(p))
+            for p in (tempfile.gettempdir(), "/tmp", "/private/tmp")
+            if p
+        }
+        is_win = os.name == "nt" or str(sys.platform).lower().startswith("win")
+        norm = (lambda s: s.casefold()) if is_win else (lambda s: s)
+        excluded_parents = {norm(home)} | {norm(t) for t in tmp_roots}
+
+        raw_files = []
+        with self.lock:
+            for k in ("file", "assembly_file", "print_file"):
+                v = self.state.get(k)
+                if v:
+                    raw_files.append(v)
+            for pl in self.plates:
+                if pl.get("file"):
+                    raw_files.append(pl["file"])
+                src = self._plate_source_file_locked(pl)
+                if src:
+                    raw_files.append(src)
+
+        allowed_files = []
+        allowed_roots = []
+        seen_files = set()
+        seen_roots = set()
+        for rf in raw_files:
+            try:
+                canon_f = os.path.realpath(os.path.abspath(os.path.expanduser(str(rf))))
+            except OSError:
+                continue
+            nf = norm(canon_f)
+            if nf not in seen_files:
+                seen_files.add(nf)
+                allowed_files.append(canon_f)
+            parent = os.path.dirname(canon_f)
+            if not parent or os.path.dirname(parent) == parent:
+                continue
+            # Reject $HOME, any ancestor of $HOME (e.g. /Users), and temp roots or their ancestors
+            if http_routes._is_within_root(home, parent, case_insensitive=is_win):
+                continue
+            if any(http_routes._is_within_root(tr, parent, case_insensitive=is_win) for tr in tmp_roots):
+                continue
+            np_ = norm(parent)
+            if np_ in excluded_parents:
+                continue
+            if np_ not in seen_roots:
+                seen_roots.add(np_)
+                allowed_roots.append(parent)
+        return allowed_roots, allowed_files
+
+    def validate_host_path(self, path, purpose="read", remote=False):
         """Validate a host filesystem path against the strict allow/deny policy."""
-        return validate_host_path(path, purpose=purpose)
+        if not remote:
+            return validate_host_path(path, purpose=purpose, remote=False)
+        proj_roots, proj_files = self._remote_project_scope()
+        return validate_host_path(
+            path,
+            purpose=purpose,
+            allowed_roots=proj_roots,
+            remote=True,
+            allowed_files=proj_files,
+        )
 
-    def fs_list(self, raw_path=None):
-        return session_store.fs_list(self, raw_path=raw_path)
+    def fs_list(self, raw_path=None, remote=False):
+        return session_store.fs_list(self, raw_path=raw_path, remote=remote)
 
-    def fs_list_favorites(self):
-        return session_store.fs_list_favorites(self)
+    def fs_list_favorites(self, remote=False):
+        return session_store.fs_list_favorites(self, remote=remote)
 
-    def fs_add_favorite(self, raw_path, label=None):
-        return session_store.fs_add_favorite(self, raw_path, label=label)
+    def fs_add_favorite(self, raw_path, label=None, remote=False):
+        return session_store.fs_add_favorite(self, raw_path, label=label, remote=remote)
 
     def fs_remove_favorite(self, raw_path):
         return session_store.fs_remove_favorite(self, raw_path)
+
+    def request_restart(self, exit_code=RESTART_EXIT_CODE, delay_s=0.12):
+        """Schedule a clean HTTP server shutdown and exit with `exit_code` (75 for Tauri respawn)."""
+        self._exit_code = int(exit_code)
+        srv = self._http_server
+        if srv is not None:
+            def _do_shutdown():
+                if delay_s and delay_s > 0:
+                    time.sleep(delay_s)
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+            threading.Thread(target=_do_shutdown, name="desktop-restart-shutdown", daemon=True).start()
 
     def update_state(self, patch, source="agent"):
         req_plate = patch.get("plate_id")
@@ -4012,8 +4104,105 @@ class WorkspaceHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="127.0.0.1", persist_path=DEFAULT_SESSION_PATH):
-    srv = WorkspaceHTTPServer((host, port), Handler)
+def _acquire_server_lock(state_dir=None):
+    """Acquire non-blocking exclusive advisory lock on `<state_dir>/server.lock`."""
+    sdir = os.path.abspath(os.path.expanduser(state_dir or platform_paths.bambuild_state_dir()))
+    os.makedirs(sdir, exist_ok=True)
+    lock_path = os.path.join(sdir, "server.lock")
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise ServerLockError("another BamBuild server already owns %s" % lock_path) from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise ServerLockError("another BamBuild server already owns %s" % lock_path) from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()))
+        fh.flush()
+        return fh
+    except Exception:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        raise
+
+
+def _release_server_lock(fh):
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def _detach_stdin_for_eof_watch():
+    """Move fd 0 to a private non-inheritable fd and repoint fd 0 to os.devnull.
+
+    Prevents Windows child processes (`slicer`, `ffmpeg`) from deadlocking on an
+    inherited synchronous stdin pipe and avoids CPython BufferedReader aborts on
+    dedicated restart exit code 75.
+    """
+    priv_fd = os.dup(0)
+    os.set_inheritable(priv_fd, False)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
+    return priv_fd
+
+
+def run_server(
+    port=DEFAULT_PORT,
+    initial_file=None,
+    initial_mode=None,
+    host="127.0.0.1",
+    persist_path=DEFAULT_SESSION_PATH,
+    exit_on_stdin_eof=False,
+    use_server_lock=True,
+):
+    lock_fh = _acquire_server_lock() if use_server_lock else None
+    priv_stdin_fd = None
+    if exit_on_stdin_eof:
+        priv_stdin_fd = _detach_stdin_for_eof_watch()
+    try:
+        srv = WorkspaceHTTPServer((host, port), Handler)
+    except Exception:
+        if priv_stdin_fd is not None:
+            try:
+                os.close(priv_stdin_fd)
+            except OSError:
+                pass
+        _release_server_lock(lock_fh)
+        raise
+
+    HUB.bind_host = host
+    HUB.bind_port = int(srv.server_address[1])
+    HUB.managed_by = "tauri" if os.environ.get("BAM_MANAGED_BY") == "tauri" else "external"
+    HUB._exit_code = 0
+    HUB._http_server = srv
+
     if initial_file:
         if persist_path:
             HUB.set_persist_path(persist_path)
@@ -4039,12 +4228,34 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
     HUB.video_mgr.start()
     HUB.auto_power.start()
 
+    if priv_stdin_fd is not None:
+        def _stdin_eof_watcher(fd):
+            try:
+                while True:
+                    chunk = os.read(fd, 1)
+                    if not chunk:
+                        break
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_stdin_eof_watcher, args=(priv_stdin_fd,), name="stdin-eof-watcher", daemon=True).start()
+
     # Graceful SIGTERM/SIGHUP/SIGINT shutdown so `launchctl kickstart -k` flushes pending XML saves cleanly.
     # Uses an async-signal-safe 1-byte pipe write + pre-started daemon watcher (no locks/Event/Thread in handler).
     _sig_pipe = None
     if threading.current_thread() is threading.main_thread():
         _r_fd, _w_fd = os.pipe()
-        os.set_blocking(_w_fd, False)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(_w_fd, False)
         _sig_pipe = (_r_fd, _w_fd)
         _sig_sent = [False]
 
@@ -4078,12 +4289,13 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
             except Exception:
                 pass
 
-    print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, port), "pid": os.getpid()}), flush=True)
+    print(json.dumps({"ok": True, "url": "http://%s:%d" % (host, HUB.bind_port), "pid": os.getpid()}), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        HUB._http_server = None
         if _sig_pipe is not None:
             try:
                 os.write(_sig_pipe[1], b"0")
@@ -4098,16 +4310,37 @@ def run_server(port=DEFAULT_PORT, initial_file=None, initial_mode=None, host="12
         HUB.video_mgr.stop()
         HUB.printer_mgr.close()
         srv.server_close()
+        _release_server_lock(lock_fh)
+    return int(getattr(HUB, "_exit_code", 0) or 0)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; use tailscale serve for remote HTTPS)")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--host", default=None, help="bind host (default from desktop_settings.json or 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=None, help="bind port (default from BAM_WORKSPACE_PORT / desktop_settings.json / 8012)")
     ap.add_argument("--file", help="optional initial .3mf/.gcode.3mf/.stl/.glb file or directory to load")
     ap.add_argument("--mode", choices=["slice", "assembly"], help="initial view mode")
+    ap.add_argument("--exit-on-stdin-eof", action="store_true", help="shut down cleanly when parent stdin pipe closes")
     a = ap.parse_args()
-    run_server(port=a.port, initial_file=a.file, initial_mode=a.mode, host=a.host)
+
+    cfg = platform_paths.load_desktop_settings()
+    eff_host = a.host if a.host is not None else cfg["bind_host"]
+    if a.port is not None:
+        eff_port = a.port
+    elif os.environ.get("BAM_WORKSPACE_PORT"):
+        eff_port = int(os.environ["BAM_WORKSPACE_PORT"])
+    else:
+        eff_port = int(cfg.get("port") or platform_paths.DEFAULT_WORKSPACE_PORT)
+
+    code = run_server(
+        port=eff_port,
+        initial_file=a.file,
+        initial_mode=a.mode,
+        host=eff_host,
+        exit_on_stdin_eof=bool(a.exit_on_stdin_eof),
+    )
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

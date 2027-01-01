@@ -32,6 +32,61 @@ jobs:
           BAM_SKIP_LIVE_CLI: "1"
         run: python bin/run-tests
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run cross-platform Windows offline test suite
+        env:
+          BAM_SKIP_LIVE_CLI: "1"
+          PYTHONPATH: .
+        run: |
+          python -m unittest tests.test_platform_paths tests.test_desktop_network_and_handoff tests.test_server_windows_compat -v
+          python bin/run-tests
+
+  test-desktop-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Pillow for icon generation
+        run: pip install pillow
+
+      - name: Generate desktop icons and placeholder resources for tauri-build
+        run: |
+          python scripts/stage_python_runtime.py --icons-only
+          mkdir -p desktop/src-tauri/resources
+          printf '{"placeholder":true}\n' > desktop/src-tauri/resources/runtime-manifest.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Tauri Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
   macos-vision-ocr:
     runs-on: macos-latest
     steps:

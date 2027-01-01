@@ -64,6 +64,14 @@
         <circle cx="11" cy="18" r="2" fill="currentColor"/>
       </svg>
     </button>
+    <button id="btn-remote-access" class="tb-icon-btn tb-remote-btn" title="Remote Access & Desktop Settings" aria-label="Remote Access & Desktop Settings">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"/>
+        <line x1="2" y1="12" x2="22" y2="12"/>
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+      </svg>
+      <span class="ra-tb-dot" aria-hidden="true"></span>
+    </button>
     <span class="sync-ind reconnecting" id="sync-dot" title="Connecting…" aria-label="Connection status"></span>
   </header>
 
@@ -703,6 +711,18 @@
         <button id="slicer-code-cancel" type="button" class="mini">Cancel</button>
         <button id="slicer-code-save" type="button" class="mini active-btn">Save</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Remote Access & Desktop Settings Modal (Tailscale Serve guide, opt-in LAN toggle, ffmpeg status) -->
+  <div id="remote-access-scrim" class="print-scrim hidden"></div>
+  <div id="remote-access-modal" class="op-modal ra-modal hidden" role="dialog" aria-modal="true" aria-label="Remote Access & Desktop">
+    <div class="op-shell ra-shell">
+      <div class="op-head">
+        <strong>Remote Access &amp; Desktop</strong>
+        <button id="ra-modal-close" class="dup-ico-btn" title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div id="remote-access-body" class="op-body ra-body"></div>
     </div>
   </div>
 

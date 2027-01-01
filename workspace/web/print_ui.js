@@ -1303,6 +1303,16 @@ export function createPrintUI(ctx) {
         ],
       })}
 
+      ${activeJob?.state === 'handoff_ready' ? `
+        <div class="pd-inline-strip ok">
+          <span><strong>${esc(activeJob.handoff_opened === false ? 'Handoff file ready' : `Ready in ${activeJob.handoff_app || 'your slicer'}`)}:</strong> ${esc(activeJob.detail || 'Click Send there to start printing')}</span>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            ${activeJob.handoff_file ? `<button class="pd-strip-btn" id="pd-reveal-handoff" type="button">Reveal File</button>` : ''}
+            <button class="pd-strip-btn" id="pd-dismiss-err" title="Dismiss" aria-label="Dismiss">✕</button>
+          </div>
+        </div>
+      ` : ''}
+
       ${activeJob?.state === 'failed' ? `
         <div class="pd-inline-strip err">
           <span><strong>Last job failed:</strong> ${esc(activeJob.error || activeJob.error_code)}</span>
@@ -1930,6 +1940,15 @@ export function createPrintUI(ctx) {
     });
     el.querySelectorAll('[data-chmtemp]').forEach((b) => {
       b.onclick = () => { opts.preheat.touched = true; opts.preheat.chamber_temp_c = Number(b.dataset.chmtemp); renderDrawer(); };
+    });
+    el.querySelector('#pd-reveal-handoff')?.addEventListener('click', async () => {
+      const fp = activeJob?.handoff_file;
+      if (!fp) return;
+      try {
+        await apiPost('/api/desktop/reveal-handoff', { path: fp });
+      } catch (e) {
+        toast(`Could not reveal file: ${e.message}`, 3000);
+      }
     });
     el.querySelector('#pd-dismiss-err')?.addEventListener('click', async () => {
       const pid = printCtx?.printer?.id;
@@ -2836,6 +2855,12 @@ export function createPrintUI(ctx) {
           }
         });
         toast(`Started print on ${job.printer_name || 'printer'}`, 3000);
+      } else if (job.state === 'handoff_ready') {
+        progMgr.complete(pKey, () => {
+          progMgr.clear(pKey);
+        });
+        toast(job.detail || `Opened in ${job.handoff_app || 'Bambu Studio'} — click Send there to start printing`, 5000);
+        if (drawerOpen) renderDrawer();
       } else if (job.state === 'failed' || job.state === 'canceled') {
         progMgr.fail(pKey);
         progMgr.clear(pKey);

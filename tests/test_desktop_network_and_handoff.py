@@ -1,0 +1,362 @@
+"""Behavioral tests for desktop network API security, atomic restart gate, ffmpeg guard, and cloud manual_handoff (T2)."""
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from bambu_core import platform_paths
+from workspace import http_routes, print_pipeline, printers, server as ws_server
+
+
+class _FakeHttp:
+    """Stub HTTP client tracking POST /action calls without touching the network."""
+
+    def __init__(self, handler=None):
+        self.calls = []
+        self._handler = handler
+
+    def request_json(self, method, url, body=None, timeout=10.0):
+        self.calls.append((method, url, body))
+        if self._handler:
+            return self._handler(method, url, body)
+        return 200, {"ok": True, "transport": "bsgui", "job": "Sent via bsgui"}
+
+
+class TestDesktopNetworkAPIAndRestartGate(unittest.TestCase):
+    def _start_server(self, hub):
+        handler_cls = http_routes.make_handler(hub=hub)
+        srv = ws_server.WorkspaceHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        hub.bind_port = port
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, port
+
+    def _req(self, port, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        hdrs = dict(headers or {})
+        raw = None
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        status = resp.status
+        conn.close()
+        return status, data
+
+    def test_network_security_boundaries_and_atomic_restart_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            settings_p = os.path.join(td, "desktop_settings.json")
+            env = {
+                "BAM_STATE_DIR": td,
+                "BAM_DESKTOP_SETTINGS": settings_p,
+                "BAM_PRINTERS_CONFIG": os.path.join(td, "printers.json"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                hub.managed_by = "tauri"
+                restart_codes = []
+                hub.request_restart = lambda exit_code=75, delay_s=0.0: restart_codes.append(exit_code)
+                srv, port = self._start_server(hub)
+                try:
+                    # 1. GET /api/desktop/network defaults to 127.0.0.1
+                    st, data = self._req(port, "GET", "/api/desktop/network")
+                    self.assertEqual(st, 200)
+                    self.assertEqual(data["bind_host"], "127.0.0.1")
+                    self.assertTrue(data["can_edit"])
+                    self.assertIn("tailscale serve --bg", data["tailscale_cmd"])
+
+                    # 2. Unacknowledged 0.0.0.0 or non-integer port -> 400
+                    st, data = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": False},
+                    )
+                    self.assertEqual(st, 400)
+                    for bad_port in ("8012", 8012.5, True, 80):
+                        st_bp, _ = self._req(
+                            port, "POST", "/api/desktop/network",
+                            body={"bind_host": "127.0.0.1", "port": bad_port},
+                        )
+                        self.assertEqual(st_bp, 400, f"expected 400 for bad port {bad_port!r}")
+                    self.assertEqual(restart_codes, [])
+
+                    # 3. Proxied request (X-Forwarded-For / X-Forwarded-Host / X-Forwarded-Proto / X-Forwarded-Port / Forwarded) -> 403
+                    for hdr in (
+                        {"X-Forwarded-For": "100.64.0.5"},
+                        {"X-Forwarded-Host": "proxy.example.invalid"},
+                        {"X-Forwarded-Proto": "https"},
+                        {"X-Forwarded-Port": "443"},
+                        {"Forwarded": "for=100.64.0.5"},
+                    ):
+                        st, _ = self._req(
+                            port, "POST", "/api/desktop/network",
+                            body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                            headers=hdr,
+                        )
+                        self.assertEqual(st, 403, f"expected 403 for {hdr}")
+                        st_ff, _ = self._req(port, "POST", "/api/desktop/install-ffmpeg", body={}, headers=hdr)
+                        self.assertEqual(st_ff, 403, f"expected 403 on install-ffmpeg for {hdr}")
+                        # GET /api/desktop/network must redact lan_urls and set can_edit=False when proxied
+                        st_g, data_g = self._req(port, "GET", "/api/desktop/network", headers=hdr)
+                        self.assertEqual(st_g, 200)
+                        self.assertFalse(data_g["can_edit"])
+                        self.assertEqual(data_g["lan_urls"], [])
+
+                    # Cross-site Sec-Fetch-Site on GET /api/desktop/network -> 403
+                    st_cs, _ = self._req(port, "GET", "/api/desktop/network", headers={"Sec-Fetch-Site": "cross-site"})
+                    self.assertEqual(st_cs, 403)
+
+                    # 4. DNS-rebinding Host header from loopback -> 403 on BOTH network and install-ffmpeg
+                    st, _ = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                        headers={"Host": f"evil.example:{port}"},
+                    )
+                    self.assertEqual(st, 403)
+                    st_ff, _ = self._req(
+                        port, "POST", "/api/desktop/install-ffmpeg",
+                        body={},
+                        headers={"Host": f"evil.example:{port}"},
+                    )
+                    self.assertEqual(st_ff, 403)
+
+                    # 5. Cross-origin Origin header -> 403
+                    st, _ = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                        headers={"Origin": "http://evil.example:8012"},
+                    )
+                    self.assertEqual(st, 403)
+
+                    # 6. Active print job -> 409 Conflict
+                    with hub.orchestrator.lock:
+                        hub.orchestrator.jobs["p1"] = {"job_id": "j1", "state": "slicing"}
+                    st, data = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                    )
+                    self.assertEqual(st, 409)
+                    self.assertEqual(data["error"], "print_job_active")
+                    self.assertEqual(restart_codes, [])
+                    with hub.orchestrator.lock:
+                        hub.orchestrator.jobs.clear()
+
+                    # 7. Failed settings write releases restart gate (so subsequent prints are NOT blocked)
+                    with mock.patch.object(platform_paths, "save_desktop_settings", side_effect=OSError("disk full")):
+                        st, _ = self._req(
+                            port, "POST", "/api/desktop/network",
+                            body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                        )
+                        self.assertEqual(st, 500)
+                    self.assertFalse(hub.orchestrator._restarting)
+
+                    # 8. Valid Tauri-managed write sets restart gate, saves settings, schedules exit code 75,
+                    #    and blocks concurrent start_print() under PrintOrchestrator.lock
+                    st, data = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "0.0.0.0", "lan_warning_acknowledged": True},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(data["restarting"])
+                    self.assertEqual(restart_codes, [75])
+                    self.assertTrue(hub.orchestrator._restarting)
+
+                    # Overlapping POST while restart gate is already held -> 409 server_restarting and gate stays held!
+                    st_ov, data_ov = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "127.0.0.1", "lan_warning_acknowledged": True},
+                    )
+                    self.assertEqual(st_ov, 409)
+                    self.assertEqual(data_ov["error"], "server_restarting")
+                    self.assertTrue(hub.orchestrator._restarting)
+
+                    # Concurrent start_print must be rejected with server_restarting!
+                    pr_id = hub.printer_mgr.printers[0]["id"]
+                    with self.assertRaises(printers.PrinterBusyError) as ctx:
+                        hub.orchestrator.start_print({
+                            "printer_id": pr_id,
+                            "plate_num": 1,
+                            "mapping": [{"slot": "A1", "expected_material": "PLA"}],
+                        })
+                    self.assertIn("server_restarting", str(ctx.exception))
+
+                    # 9. Externally-managed write (e.g. launchd) does NOT hold restart gate!
+                    hub.orchestrator.release_restart_gate()
+                    hub.managed_by = "external"
+                    st, data = self._req(
+                        port, "POST", "/api/desktop/network",
+                        body={"bind_host": "127.0.0.1", "lan_warning_acknowledged": True},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(data["managed_externally"])
+                    self.assertFalse(data["restarting"])
+                    self.assertFalse(hub.orchestrator._restarting)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_install_ffmpeg_rejects_manual_method(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"BAM_STATE_DIR": td}, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                srv, port = self._start_server(hub)
+                try:
+                    with mock.patch.object(platform_paths, "detect_ffmpeg_install_method", return_value=("manual", None)):
+                        st, data = self._req(port, "POST", "/api/desktop/install-ffmpeg", body={})
+                        self.assertEqual(st, 400)
+                        self.assertEqual(data["error"], "automatic_install_unavailable")
+                        self.assertTrue(data.get("manual_hint"))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+
+class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
+    def _make_fake_sliced_file(self, folder, name="0123456789abcdef0123456789abcdef.gcode.3mf"):
+        fp = os.path.join(folder, name)
+        with open(fp, "wb") as fh:
+            fh.write(b"PK\x03\x04fake-gcode-3mf")
+        return fp
+
+    def test_non_macos_cloud_sync_skips_preheat_stages_durable_handoff_and_prunes(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            handoff_dir = os.path.join(td, "state", "handoff")
+            os.makedirs(handoff_dir, exist_ok=True)
+            # Pre-seed 21 old handoff files to verify pruning caps at MAX_HANDOFF_FILES (20)
+            base_t = time.time() - 3600
+            for idx in range(21):
+                old_p = os.path.join(handoff_dir, f"20260101_0000{idx:02d}_old.gcode.3mf")
+                with open(old_p, "wb") as fh:
+                    fh.write(b"old")
+                os.utime(old_p, (base_t + idx, base_t + idx))
+
+            env = {
+                "BAM_STATE_DIR": os.path.join(td, "state"),
+                "BAM_PRINTERS_CONFIG": cfg_path,
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("BSGUI_URL", None)
+                with mock.patch.object(sys, "platform", "win32"):
+                    fake_http = _FakeHttp()
+                    pm = printers.PrinterManager(config_path=cfg_path, http_client=fake_http)
+                    # Simulate real cloud printer discovery via _build_cloud_printer_entry_locked
+                    with pm._config_lock:
+                        cloud_pr = pm._build_cloud_printer_entry_locked({
+                            "dev_id": "01P00A000000001",
+                            "name": "Office P1S",
+                            "model": "P1S",
+                        })
+                        pm.printers = [cloud_pr]
+                        pm.by_id = {cloud_pr["id"]: cloud_pr}
+                    pm._persist_printers_config()
+
+                    # Verify cloud printer on Windows does NOT synthesize http://127.0.0.1:8011
+                    self.assertEqual(cloud_pr["bsgui_url"], "")
+                    # Reload from disk and verify transport is still manual_handoff
+                    pm2 = printers.PrinterManager(config_path=cfg_path, http_client=fake_http)
+                    reloaded = pm2.get(cloud_pr["id"])
+                    self.assertEqual(reloaded["bsgui_url"], "")
+                    self.assertEqual(pm2.resolve_print_transport(reloaded), "manual_handoff")
+
+                    # Run full PrintOrchestrator pipeline with preheat requested (ABS)
+                    bed_calls = []
+                    opened_calls = []
+                    sliced_fp = self._make_fake_sliced_file(td)
+
+                    pm2.get_status = lambda pr, include_plug=True: {
+                        "connected": True,
+                        "state": "IDLE",
+                        "busy": False,
+                        "drying": False,
+                        "ams_online": True,
+                        "ams_status_main": 0,
+                        "plug_state": "ON",
+                        "temperatures": {"bed": 25.0, "nozzle": 25.0},
+                        "trays": [{"slot": "A1", "material": "ABS", "raw_live_material": "ABS"}],
+                    }
+                    pm2.set_bed_temp = lambda pr, t: bed_calls.append(t) or {"ok": True, "target": t}
+
+                    def _slice_runner(req, progress_cb=None):
+                        return {"ok": True, "file": sliced_fp, "summary": {"blocking_errors": []}}
+
+                    orch = print_pipeline.PrintOrchestrator(
+                        pm2,
+                        slice_runner=_slice_runner,
+                        poll_interval_s=0.05,
+                        sleeper=lambda _s: None,
+                    )
+                    with mock.patch.object(printers, "_open_handoff_file", side_effect=lambda fp, target_app=None: opened_calls.append((fp, target_app)) or True):
+                        orch.start_print({
+                            "printer_id": reloaded["id"],
+                            "plate_num": 1,
+                            "plate_label": "Bracket",
+                            "source_3mf": sliced_fp,
+                            "mapping": [{"slot": "A1", "expected_material": "ABS"}],
+                            "options": {"preheat": {"enabled": True, "temp_c": 100, "duration_min": 15}},
+                        })
+                        job = orch.wait_for_job(reloaded["id"], timeout=10.0)
+
+                    # Preheat MUST have been skipped up front (zero bed heater commands!)
+                    self.assertEqual(bed_calls, [], "manual_handoff must never energize bed heater up front")
+                    # No dead :8011 HTTP calls
+                    self.assertEqual(fake_http.calls, [])
+                    # Terminal state is handoff_ready and has_active_job() is False
+                    self.assertEqual(job["state"], "handoff_ready")
+                    self.assertEqual(job["transport"], "manual_handoff")
+                    self.assertFalse(orch.has_active_job())
+                    # Durable handoff file survived stage_dir cleanup
+                    hf = job.get("handoff_file")
+                    self.assertTrue(hf and os.path.isfile(hf), f"handoff file missing: {hf}")
+                    self.assertTrue(os.path.realpath(hf).startswith(os.path.realpath(handoff_dir)))
+                    self.assertEqual(len(opened_calls), 1)
+                    # Pruned cleanly to <= 20 files
+                    remaining = [f for f in os.listdir(handoff_dir) if f.endswith(".3mf")]
+                    self.assertLessEqual(len(remaining), printers.MAX_HANDOFF_FILES)
+
+                    # Truthful handoff when opener fails (opened=False) AND old source mtime never pruned
+                    os.utime(sliced_fp, (base_t - 7200, base_t - 7200))
+                    with mock.patch.object(printers, "_open_handoff_file", return_value=False):
+                        res_fail_open = pm2.send_print(reloaded, sliced_fp, plate_num=1, mapping_slots=["A1"])
+                    self.assertTrue(res_fail_open["ok"])
+                    self.assertFalse(res_fail_open["opened"])
+                    self.assertNotIn("Opened in", res_fail_open["job"])
+                    self.assertIn("Reveal File", res_fail_open["job"])
+                    self.assertTrue(os.path.isfile(res_fail_open["handoff_file"]))
+
+    def test_explicit_bsgui_url_preserves_phase2_http_seam_on_windows_and_linux(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            sliced_fp = self._make_fake_sliced_file(td, "part.gcode.3mf")
+            env = {
+                "BAM_STATE_DIR": os.path.join(td, "state"),
+                "BAM_PRINTERS_CONFIG": cfg_path,
+                "BSGUI_URL": "http://127.0.0.1:8011",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.object(sys, "platform", "win32"):
+                    fake_http = _FakeHttp()
+                    pm = printers.PrinterManager(config_path=cfg_path, http_client=fake_http)
+                    with pm._config_lock:
+                        cloud_pr = pm._build_cloud_printer_entry_locked({
+                            "dev_id": "01P00A000000002",
+                            "name": "Phase2 P1S",
+                            "model": "P1S",
+                        })
+                    self.assertEqual(cloud_pr["bsgui_url"], "http://127.0.0.1:8011")
+                    self.assertEqual(pm.resolve_print_transport(cloud_pr), "bsgui")
+                    res = pm.send_print(cloud_pr, sliced_fp, plate_num=1, mapping_slots=["A1"])
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(len(fake_http.calls), 1)
+                    self.assertEqual(fake_http.calls[0][1], "http://127.0.0.1:8011/action")
+
+
+if __name__ == "__main__":
+    unittest.main()

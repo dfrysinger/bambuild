@@ -3694,4 +3694,19 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
   }
 }
 
+// Remote Access UI helpers (formatBindBadge + truthful LAN warning constant)
+{
+  const mod = await import('../workspace/web/remote_access_ui.js');
+  assert.deepEqual(mod.formatBindBadge({ bind_host: '127.0.0.1', port: 8012 }), {
+    kind: 'local',
+    label: 'Local Only (127.0.0.1:8012)',
+  });
+  assert.deepEqual(mod.formatBindBadge({ bind_host: '0.0.0.0', port: 8012 }), {
+    kind: 'lan',
+    label: 'LAN Exposed (0.0.0.0:8012)',
+  });
+  assert.match(mod.LAN_SECURITY_WARNING, /no login password/i);
+  assert.match(mod.LAN_SECURITY_WARNING, /Tailscale/i);
+}
+
   console.log('WEB_MODULES_TESTS_PASS');

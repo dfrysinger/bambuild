@@ -22,11 +22,15 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
-from bambu_core import slicer_engines
+from bambu_core import platform_paths, slicer_engines
 
 _LOG = logging.getLogger(__name__)
-APP_PATH = os.environ.get("BSGUI_APP") or "/Applications/BambuStudio.app"
-BINARY = os.environ.get("BSGUI_CLI") or os.path.join(APP_PATH, "Contents/MacOS/BambuStudio")
+APP_PATH = os.environ.get("BSGUI_APP") or platform_paths.default_slicer_app_path("bambu")
+BINARY = os.environ.get("BSGUI_CLI") or (
+    os.path.join(APP_PATH, "Contents", "MacOS", "BambuStudio")
+    if str(APP_PATH).lower().endswith(".app")
+    else APP_PATH
+)
 
 # Sentinel/schema normalizations when slicing Bambu Studio .3mf configs with OrcaSlicer (or Orca forks).
 _ORCA_NEG_ONE_AUTO_KEYS = (
@@ -224,7 +228,7 @@ def info(path, timeout=60, slicer_engine=None):
         "model": {},
     }
     if cli_bin and os.path.isfile(cli_bin):
-        p = subprocess.run([cli_bin, "--info", path], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([cli_bin, "--info", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         if p.returncode == 0:
             for line in (p.stdout or "").splitlines():
                 m = re.match(r"\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$", line)
@@ -2079,7 +2083,7 @@ def slice_file(path, plate=None, out_path=None, timelapse=False, min_save=True, 
             with open(out_log, "wb") as f_out, open(err_log, "wb") as f_err:
                 # Run slicer inside writable work_dir: OrcaSlicer writes relative log files (e.g. 00000.log)
                 # to cwd, which aborts with SIGABRT/EIO when hosted under launchd (cwd="/").
-                proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err, cwd=work_dir)
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f_out, stderr=f_err, cwd=work_dir)
                 deadline = time.monotonic() + float(timeout)
                 while True:
                     rc = proc.poll()
@@ -2210,7 +2214,7 @@ def arrange_file(path, out_path, timeout=120, slicer_engine=None):
     os.makedirs(out_dir, exist_ok=True)
     cmd = [cli_bin, "--arrange", "1", "--outputdir", out_dir, "--export-3mf", os.path.basename(out_abs), path]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise SlicerError("%s CLI arrange timed out after %ds" % (eng.get("name") or "Slicer", timeout), exit_code=6)
     if p.returncode != 0 or not os.path.isfile(out_abs):

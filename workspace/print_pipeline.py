@@ -25,7 +25,7 @@ import uuid
 from workspace import filaments, printers, slice_summary
 
 NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheating", "sending"})
-TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle"})
+TERMINAL_STATES = frozenset({"printing", "finished", "failed", "canceled", "idle", "handoff_ready"})
 HOT_PREHEAT_MATERIALS = frozenset({"ASA", "ABS", "PA", "PA-CF", "PAHT-CF", "PC"})
 MAX_SLICE_CACHE_ENTRIES = 4
 DEFAULT_SLICE_TIMEOUT_S = 300.0
@@ -175,6 +175,7 @@ class PrintOrchestrator:
         self._slice_timeout_s = DEFAULT_SLICE_TIMEOUT_S
         self.queue_boot_id = uuid.uuid4().hex[:12]
         self.queue_rev = 0
+        self._restarting = False
 
     # --- Persistence & Startup Orphan Recovery (I4 / §5.5) ---
 
@@ -227,6 +228,21 @@ class PrintOrchestrator:
                 str(j.get("state") or "") in NON_TERMINAL_STATES
                 for j in self.jobs.values()
             )
+
+    def begin_restart_gate(self):
+        """Atomically reserve server restart under `self.lock` iff idle and not already restarting."""
+        with self.lock:
+            if self._restarting:
+                return False
+            if any(str(j.get("state") or "") in NON_TERMINAL_STATES for j in self.jobs.values()):
+                return False
+            self._restarting = True
+            return True
+
+    def release_restart_gate(self):
+        """Release a previously reserved restart gate (e.g. if saving settings failed)."""
+        with self.lock:
+            self._restarting = False
 
     def active_jobs_snapshot(self):
         """Return a thread-safe shallow copy of all tracked jobs keyed by printer_id."""
@@ -1166,6 +1182,8 @@ class PrintOrchestrator:
             elif not self._pm_has_printer(pr["id"], locked=True):
                 raise ValueError("printer %s is no longer configured" % pr["name"])
             with self.lock:
+                if self._restarting:
+                    raise printers.PrinterBusyError("server_restarting")
                 if pr["id"] in self._powering_off:
                     raise ValueError("printer %s is powering off" % pr["name"])
                 existing = self.jobs.get(pr["id"])
@@ -1409,11 +1427,14 @@ class PrintOrchestrator:
                 return _fail(err_code, err_msg)
 
             # Step 4: Optional Bed Preheat Soak (fail-closed hold + plug monitor + strict heater persistence)
-            # Dry-run NEVER acquires queue holds, commands bed heaters, or writes video-mode files!
+            # Dry-run AND manual_handoff NEVER energize bed heaters up front (in manual_handoff,
+            # Bambu Studio / Bambu Connect owns heating once the user clicks Send!).
             with self.lock:
                 cur_job = dict(self.jobs[pid])
             slots = [m["slot"] for m in mapping]
-            if cur_job["preheat_enabled"] and not dry_run:
+            resolve_transport = getattr(self.pm, "resolve_print_transport", None)
+            planned_transport = resolve_transport(pr) if callable(resolve_transport) else "bsgui"
+            if cur_job["preheat_enabled"] and not dry_run and planned_transport != "manual_handoff":
                 if cancel_ev.is_set():
                     return _canceled()
                 # Create manual_start reservation FIRST — abort without heating if it fails!
@@ -1595,10 +1616,46 @@ class PrintOrchestrator:
                     detail=(
                         "Validated Bambu Connect dialog without printing"
                         if transport == "bambu_connect"
-                        else "Validated dialog without printing"
+                        else (
+                            "Prepared handoff file without launching app"
+                            if transport == "manual_handoff"
+                            else "Validated dialog without printing"
+                        )
                     ),
                     transport=transport,
+                    handoff_file=(send_res or {}).get("handoff_file"),
+                    handoff_app=(send_res or {}).get("handoff_app"),
                     heater_commanded=False, queue_hold_id=None, resume_req=None,
+                )
+                return
+
+            if (send_res or {}).get("transport") == "manual_handoff":
+                # Defensively clean up any preheat hold / heater target if one was ever set (e.g. macOS fallback)
+                with self.lock:
+                    cur_after = dict(self.jobs.get(pid) or {})
+                if cur_after.get("heater_commanded") or cur_after.get("queue_hold_id") is not None:
+                    self._cleanup_after_heat(pr, cur_after, reason="manual_handoff")
+                handoff_opened = bool((send_res or {}).get("opened", False))
+                handoff_app = str((send_res or {}).get("handoff_app") or "your slicer")
+                handoff_file = (send_res or {}).get("handoff_file")
+                if handoff_opened:
+                    verb = "Ready in %s" % handoff_app
+                    default_detail = "Opened in %s — click Send there to start printing" % handoff_app
+                else:
+                    verb = "Handoff file ready"
+                    default_detail = "Saved sliced file — click Reveal File and open it in Bambu Studio or Bambu Connect to print"
+                self._set_job_state(
+                    pid,
+                    state="handoff_ready",
+                    verb=verb,
+                    detail=str((send_res or {}).get("job") or default_detail),
+                    transport="manual_handoff",
+                    handoff_file=handoff_file,
+                    handoff_app=handoff_app,
+                    handoff_opened=handoff_opened,
+                    heater_commanded=False,
+                    queue_hold_id=None,
+                    resume_req=None,
                 )
                 return
 

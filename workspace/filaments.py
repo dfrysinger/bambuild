@@ -374,16 +374,15 @@ def _bambu_profile_dirs(data_dirs=None):
     if data_dirs is not None:
         return [(os.path.abspath(d), src) for d, src in data_dirs if d and os.path.isdir(d)]
 
+    from bambu_core import platform_paths
     out = []
-    env_dir = os.environ.get("BAM_STUDIO_DATA_DIR")
-    base_data = os.path.expanduser(env_dir) if env_dir else os.path.expanduser(
-        "~/Library/Application Support/BambuStudio"
-    )
+    env_dir = os.environ.get("BAM_STUDIO_DATA_DIR") or os.environ.get("BAMBU_STUDIO_DATA_DIR")
+    base_data = os.path.expanduser(env_dir) if env_dir else platform_paths.bambu_studio_user_data_dir()
     sys_dir = os.path.join(base_data, "system", "BBL", "filament")
     if os.path.isdir(sys_dir):
         out.append((sys_dir, "system"))
-    app_res = "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/filament"
-    if os.path.isdir(app_res) and not out:
+    app_res = platform_paths.bambu_studio_system_filament_dir()
+    if app_res and os.path.isdir(app_res) and not out:
         out.append((app_res, "system"))
 
     user_root = os.path.join(base_data, "user")
