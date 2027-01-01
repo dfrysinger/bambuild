@@ -22,6 +22,29 @@ WINDOWS_FIREWALL_RULE_NAME = "BamBuild Local Server"
 _CLOUD_PENDING_TTL_S = 600.0
 _CLOUD_PENDING_LOCK = threading.Lock()
 _CLOUD_PENDING_BY_HUB = weakref.WeakKeyDictionary()
+_CLOUD_AUTH_GEN_BY_HUB = weakref.WeakKeyDictionary()
+
+
+def _bump_cloud_auth_gen_locked(hub):
+    nxt = int(_CLOUD_AUTH_GEN_BY_HUB.get(hub, 0)) + 1
+    _CLOUD_AUTH_GEN_BY_HUB[hub] = nxt
+    return nxt
+
+
+def _get_cloud_auth_gen_locked(hub):
+    return int(_CLOUD_AUTH_GEN_BY_HUB.get(hub, 0))
+
+
+def _make_cloud_commit_guard(hub, expected_gen):
+    def _commit_guard(write_fn):
+        with _CLOUD_PENDING_LOCK:
+            if _get_cloud_auth_gen_locked(hub) != expected_gen:
+                return False
+            write_fn()
+            _CLOUD_PENDING_BY_HUB.pop(hub, None)
+            return True
+
+    return _commit_guard
 
 
 def _get_pending_cloud_login(hub):
@@ -36,15 +59,20 @@ def _get_pending_cloud_login(hub):
         return dict(st)
 
 
-def _set_pending_cloud_login(hub, email, verification_type, tfa_key=None):
+def _set_pending_cloud_login(hub, email, verification_type, tfa_key=None, auth_gen=None):
     """Hold pending 2FA/email verification metadata strictly in RAM with TTL (never written to disk)."""
     with _CLOUD_PENDING_LOCK:
+        if auth_gen is not None and _get_cloud_auth_gen_locked(hub) != auth_gen:
+            return False
+        cur_gen = _get_cloud_auth_gen_locked(hub) if auth_gen is None else int(auth_gen)
         _CLOUD_PENDING_BY_HUB[hub] = {
             "email": str(email or "").strip(),
             "verification_type": str(verification_type or "email_code").strip().lower(),
             "tfa_key": tfa_key,
+            "auth_gen": cur_gen,
             "expires_at": time.monotonic() + _CLOUD_PENDING_TTL_S,
         }
+        return True
 
 
 def _clear_pending_cloud_login(hub):
@@ -205,11 +233,11 @@ def handle_get_desktop_handoff(handler, path):
     if (
         not raw_seg
         or not fname
+        or fname in (".", "..")
         or "/" in raw_seg
         or "\\" in raw_seg
         or "/" in fname
         or "\\" in fname
-        or ".." in fname
         or "\x00" in fname
         or os.path.basename(fname) != fname
         or platform_paths.is_unc_or_device_path(fname)
@@ -267,6 +295,7 @@ def handle_post_desktop_network(handler, hub):
         "bind_host": raw_host,
         "port": port,
         "lan_warning_acknowledged": ack if raw_host == "0.0.0.0" else bool(cur_cfg.get("lan_warning_acknowledged", False)),
+        "allowed_hosts": list(cur_cfg.get("allowed_hosts") or ()),
     }
     managed_tauri = getattr(hub, "managed_by", "external") == "tauri"
     if managed_tauri:
@@ -316,15 +345,33 @@ def handle_post_cloud_login(handler, hub):
     if not email or not password:
         handler._send_json(400, {"ok": False, "error": "email and password are required"})
         return
-    res = bambu_cloud.start_login(email, password)
+    with _CLOUD_PENDING_LOCK:
+        auth_gen = _bump_cloud_auth_gen_locked(hub)
+        _CLOUD_PENDING_BY_HUB.pop(hub, None)
+    res = bambu_cloud.start_login(
+        email,
+        password,
+        commit_guard=_make_cloud_commit_guard(hub, auth_gen),
+    )
     password = None
     if not res.get("ok"):
-        _clear_pending_cloud_login(hub)
-        handler._send_json(401, {"ok": False, "error": res.get("error") or "Bambu Cloud login failed"})
+        with _CLOUD_PENDING_LOCK:
+            if _get_cloud_auth_gen_locked(hub) == auth_gen:
+                _CLOUD_PENDING_BY_HUB.pop(hub, None)
+        status_code = 409 if res.get("aborted") else 401
+        handler._send_json(status_code, {"ok": False, "signed_in": False, "error": res.get("error") or "Bambu Cloud login failed"})
         return
     if res.get("needs_verification"):
         vtype = res.get("verification_type") or "email_code"
-        _set_pending_cloud_login(hub, email=email, verification_type=vtype, tfa_key=res.get("tfa_key"))
+        if not _set_pending_cloud_login(
+            hub,
+            email=email,
+            verification_type=vtype,
+            tfa_key=res.get("tfa_key"),
+            auth_gen=auth_gen,
+        ):
+            handler._send_json(409, {"ok": False, "signed_in": False, "error": "Sign-in was superseded or signed out before completion"})
+            return
         handler._send_json(200, {
             "ok": True,
             "signed_in": False,
@@ -333,7 +380,11 @@ def handle_post_cloud_login(handler, hub):
             "message": res.get("message") or "Verification code required.",
         })
         return
-    _clear_pending_cloud_login(hub)
+    with _CLOUD_PENDING_LOCK:
+        if _get_cloud_auth_gen_locked(hub) != auth_gen:
+            handler._send_json(409, {"ok": False, "signed_in": False, "error": "Sign-in was superseded or signed out before completion"})
+            return
+        _CLOUD_PENDING_BY_HUB.pop(hub, None)
     hub.cloud_sync_enabled = True
     synced_count = 0
     try:
@@ -360,6 +411,10 @@ def handle_post_cloud_verify(handler, hub):
     if pending is None:
         handler._send_json(400, {"ok": False, "error": "No pending verification session — please sign in again"})
         return
+    with _CLOUD_PENDING_LOCK:
+        auth_gen = pending.get("auth_gen")
+        if auth_gen is None:
+            auth_gen = _get_cloud_auth_gen_locked(hub)
     email = str(pending.get("email") or (body or {}).get("email") or "").strip()
     vtype = pending.get("verification_type") or "email_code"
     tfa_key = pending.get("tfa_key")
@@ -368,12 +423,18 @@ def handle_post_cloud_verify(handler, hub):
         code,
         tfa_key=tfa_key,
         verification_type=vtype,
+        commit_guard=_make_cloud_commit_guard(hub, auth_gen),
     )
     code = None
     if not res.get("ok"):
-        handler._send_json(401, {"ok": False, "error": res.get("error") or "Verification failed"})
+        status_code = 409 if res.get("aborted") else 401
+        handler._send_json(status_code, {"ok": False, "signed_in": False, "error": res.get("error") or "Verification failed"})
         return
-    _clear_pending_cloud_login(hub)
+    with _CLOUD_PENDING_LOCK:
+        if _get_cloud_auth_gen_locked(hub) != auth_gen:
+            handler._send_json(409, {"ok": False, "signed_in": False, "error": "Sign-in was superseded or signed out before completion"})
+            return
+        _CLOUD_PENDING_BY_HUB.pop(hub, None)
     hub.cloud_sync_enabled = True
     synced_count = 0
     try:
@@ -392,8 +453,10 @@ def handle_post_cloud_verify(handler, hub):
 
 def handle_post_cloud_logout(handler, hub):
     handler._read_json()
-    _clear_pending_cloud_login(hub)
-    bambu_cloud.logout()
+    with _CLOUD_PENDING_LOCK:
+        _bump_cloud_auth_gen_locked(hub)
+        _CLOUD_PENDING_BY_HUB.pop(hub, None)
+        bambu_cloud.logout()
     if hasattr(hub, "printer_mgr") and hasattr(hub.printer_mgr, "close_cloud_hub"):
         hub.printer_mgr.close_cloud_hub()
     handler._send_json(200, {"ok": True, "signed_in": False})

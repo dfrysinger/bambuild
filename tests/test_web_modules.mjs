@@ -3843,6 +3843,26 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
     assert.equal(readyData?.pid, 2002);
     assert.equal(readyData?.bind_host, '0.0.0.0');
 
+    // A10: waitForServerBack() must abort a stalled /health request via AbortController signal
+    // so a hanging fetch never outlasts the deadline.
+    let abortObserved = 0;
+    const t0 = Date.now();
+    const stalledRes = await mod.waitForServerBack('0.0.0.0', 1001, {
+      pollIntervalMs: 5,
+      timeoutMs: 280,
+      fetchFn: (_url, opts) => new Promise((_resolve, reject) => {
+        assert.ok(opts?.signal, 'waitForServerBack must pass AbortController signal to fetchFn');
+        opts.signal.addEventListener('abort', () => {
+          abortObserved += 1;
+          reject(new Error('aborted'));
+        });
+      }),
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(stalledRes, false, 'stalled /health must resolve false after deadline');
+    assert.ok(abortObserved >= 1, 'stalled /health request must be aborted via AbortController signal');
+    assert.ok(elapsedMs < 1500, `stalled waitForServerBack should finish promptly after abort, took ${elapsedMs}ms`);
+
     // print_ui.js resolvePrintCtaTitle() honors manual_handoff local vs remote labels
     const printMod = await import('../workspace/web/print_ui.js');
     assert.equal(

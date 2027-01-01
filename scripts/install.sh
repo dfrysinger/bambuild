@@ -175,8 +175,18 @@ print(sys.argv[1])
       dest="${LAUNCH_DST_DIR}/com.bambuild.${base}.plist"
 
       if [[ -e "${dest}" && "${FORCE}" -eq 0 ]]; then
-        log "  [keep]   ${dest} (already exists; pass --force to overwrite)"
-        continue
+        if [[ "${base}" == "workspace" ]] \
+          && grep -qF "${HOME}/Applications/BamBuild.app/Contents/MacOS/BamBuild" "${dest}" 2>/dev/null \
+          && grep -qF "<string>com.bambuild.workspace</string>" "${dest}" 2>/dev/null; then
+          if [[ "${DRY_RUN}" -eq 1 ]]; then
+            log "  [dry-run] migrate legacy ${dest} (BamBuild.app -> BamBuildWorkspace.app)"
+            continue
+          fi
+          log "  [migrate] ${dest} (updating legacy BamBuild.app -> BamBuildWorkspace.app)"
+        else
+          log "  [keep]   ${dest} (already exists; pass --force to overwrite)"
+          continue
+        fi
       fi
 
       if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -275,6 +285,20 @@ PYEOF
       else
         mv -f "${tmp_plist}" "${dest}"
         log "  [write]  ${dest}"
+      fi
+    done
+
+    for svc in workspace bsgui; do
+      plist="${LAUNCH_DST_DIR}/com.bambuild.${svc}.plist"
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        log "  [dry-run] launchctl bootout gui/${UID} ${plist} 2>/dev/null || true"
+        log "  [dry-run] launchctl bootstrap gui/${UID} ${plist}"
+      elif [[ -f "${plist}" ]]; then
+        log "  [load]   ${plist}"
+        launchctl bootout "gui/${UID}" "${plist}" 2>/dev/null || true
+        if ! launchctl bootstrap "gui/${UID}" "${plist}"; then
+          echo "Warning: launchctl bootstrap failed for ${plist} (retry manually when logged into a GUI session)" >&2
+        fi
       fi
     done
   fi

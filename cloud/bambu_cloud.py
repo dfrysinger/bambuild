@@ -213,7 +213,7 @@ def _safe_login_error(code, resp, default="Bambu Cloud login failed"):
     return default
 
 
-def _finalize_login_token(tok, resp_payload=None, email=None):
+def _finalize_login_token(tok, resp_payload=None, email=None, commit_guard=None):
     """Fetch account profile & bound printers, persist token (0600), and return safe status."""
     r = resp_payload if isinstance(resp_payload, dict) else {}
     _, pref, _ = api("GET", "/v1/design-user-service/my/preference", token=tok)
@@ -239,7 +239,16 @@ def _finalize_login_token(tok, resp_payload=None, email=None):
         "dev_id": dev["dev_id"] if isinstance(dev, dict) and dev.get("dev_id") else None,
         "dev_name": dev.get("name") if isinstance(dev, dict) else None,
     }
-    save_token(token_doc)
+    if commit_guard is not None:
+        if not commit_guard(lambda: save_token(token_doc)):
+            return {
+                "ok": False,
+                "signed_in": False,
+                "aborted": True,
+                "error": "Sign-in was superseded or signed out before completion",
+            }
+    else:
+        save_token(token_doc)
     return {
         "ok": True,
         "signed_in": True,
@@ -251,7 +260,7 @@ def _finalize_login_token(tok, resp_payload=None, email=None):
     }
 
 
-def start_login(email, password):
+def start_login(email, password, commit_guard=None):
     """Begin non-interactive Bambu Cloud login; returns signed_in or needs_verification metadata.
 
     Never logs or returns passwords or cloud tokens.
@@ -275,14 +284,24 @@ def start_login(email, password):
     r = r if isinstance(r, dict) else {}
     tok = r.get("accessToken")
     if tok:
-        return _finalize_login_token(tok, r, email=acct)
+        return _finalize_login_token(tok, r, email=acct, commit_guard=commit_guard)
 
     ltype = str(r.get("loginType") or "").strip()
     if ltype == "verifyCode":
         try:
-            api("POST", "/v1/user-service/user/sendemail/code", {"email": acct, "type": "codeLogin"})
+            send_code, _send_data, _send_hdr = api(
+                "POST",
+                "/v1/user-service/user/sendemail/code",
+                {"email": acct, "type": "codeLogin"},
+            )
         except Exception as exc:
             return {"ok": False, "error": "Could not send verification email: %s" % str(exc)[:160]}
+        if send_code < 200 or send_code >= 300:
+            return {
+                "ok": False,
+                "signed_in": False,
+                "error": "Bambu Cloud rejected verification email delivery (HTTP %d)" % send_code,
+            }
         return {
             "ok": True,
             "signed_in": False,
@@ -303,7 +322,13 @@ def start_login(email, password):
     return {"ok": False, "error": _safe_login_error(code, r)}
 
 
-def complete_login_verification(email, code, tfa_key=None, verification_type="email_code"):
+def complete_login_verification(
+    email,
+    code,
+    tfa_key=None,
+    verification_type="email_code",
+    commit_guard=None,
+):
     """Complete Bambu Cloud email-code or authenticator TFA verification and persist token (0600).
 
     Never logs or returns verification codes or cloud tokens.
@@ -343,7 +368,7 @@ def complete_login_verification(email, code, tfa_key=None, verification_type="em
 
     if not tok:
         return {"ok": False, "error": _safe_login_error(http_code, r, default="Verification failed")}
-    return _finalize_login_token(tok, r, email=acct)
+    return _finalize_login_token(tok, r, email=acct, commit_guard=commit_guard)
 
 
 def logout(token_path=None):

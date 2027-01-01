@@ -3630,7 +3630,7 @@ class ArchGuardsTest(unittest.TestCase):
                 return True
             if route_val in ("/api/slicer/engines", "/api/slicer/engines/"):
                 return True
-            if method_name == "do_POST" and kind == "eq" and route_val == "/api/printers":
+            if method_name == "do_POST" and kind == "eq" and route_val in ("/api/printers", "/api/printers/sync"):
                 return True
             if method_name == "do_DELETE" and route_val in ("/api/printers", "/api/printers/"):
                 return True
@@ -4079,6 +4079,7 @@ class ArchGuardsTest(unittest.TestCase):
                 if not re.search(rf"(?m)^\s*!macro\s+{macro}\b", src_text):
                     violations.append(f"hooks.nsh missing !macro {macro}")
             exec_line_re = re.compile(r"^\s*(?:nsExec::Exec\w*|Exec(?:Wait|Shell|ShellWait)?)\b", re.I)
+            unescaped_ps_var_re = re.compile(r"(?<!\$)\$(?:root|_|p|procs|pids|id|deadline|alive)\b")
             for lineno, line in enumerate(src_text.splitlines(), 1):
                 code = line.split(";", 1)[0]
                 if not exec_line_re.search(code):
@@ -4087,6 +4088,15 @@ class ArchGuardsTest(unittest.TestCase):
                     violations.append(f"hooks.nsh:{lineno}: unqualified cmd.exe invocation")
                 if re.search(r"(?i)(?<![\\$])\bwinget(?:\.exe)?\b", code):
                     violations.append(f"hooks.nsh:{lineno}: unqualified winget invocation")
+                if "nsExec::" in code:
+                    if "''" in code:
+                        violations.append(
+                            f"hooks.nsh:{lineno}: doubled single-quote '' inside nsExec:: line (use NSIS $\\' escape)"
+                        )
+                    if unescaped_ps_var_re.search(code):
+                        violations.append(
+                            f"hooks.nsh:{lineno}: unescaped PowerShell $var inside nsExec:: line (use $$var)"
+                        )
             return violations
 
         # Self-checks for NSIS audit
@@ -4094,6 +4104,14 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertTrue(_audit_nsis_hooks(
             "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
             "  nsExec::ExecToLog 'winget install Gyan.FFmpeg'\n"
+        ))
+        self.assertTrue(_audit_nsis_hooks(
+            "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
+            "  nsExec::ExecToStack '\"$SYSDIR\\powershell.exe\" -Command \"$$p = ''foo''\"'\n"
+        ))
+        self.assertTrue(_audit_nsis_hooks(
+            "!macro NSIS_HOOK_PREINSTALL\n!macroend\n!macro NSIS_HOOK_PREUNINSTALL\n!macroend\n"
+            "  nsExec::ExecToStack '\"$SYSDIR\\powershell.exe\" -Command \"$root = 1; $_\"'\n"
         ))
 
         hooks_path = os.path.join(REPO_ROOT, "desktop", "src-tauri", "nsis", "hooks.nsh")
@@ -4119,11 +4137,24 @@ class ArchGuardsTest(unittest.TestCase):
                     violations.append(
                         f"release.yml:{idx + 1}: write to $GITHUB_ENV must use heredoc syntax (`<<`)"
                     )
+            if "Contents/Resources/python" in src_text:
+                violations.append(
+                    "release.yml must not hardcode Contents/Resources/python (Tauri bundles resources under Contents/Resources/resources/python)"
+                )
+            sign_pos = src_text.find("desktop/src-tauri/resources/python")
+            tauri_build_pos = src_text.find("npx tauri build")
+            if sign_pos < 0 or tauri_build_pos < 0 or sign_pos > tauri_build_pos:
+                violations.append(
+                    "release.yml must codesign staged Mach-O binaries in desktop/src-tauri/resources/python BEFORE `npx tauri build`"
+                )
             return violations
 
         # Self-checks for release workflow audit
         self.assertTrue(_audit_release_workflow(
             "permissions:\n  contents: write\njobs:\n  b:\n    run: echo FOO=$BAR >> \"$GITHUB_ENV\"\n"
+        ))
+        self.assertTrue(_audit_release_workflow(
+            "permissions:\n  contents: read\njobs:\n  b:\n    run: |\n      printf 'A<<EOF\\n' >> \"$GITHUB_ENV\"\n      npx tauri build\n      PY_ROOT=\"${APP}/Contents/Resources/python\"\n"
         ))
 
         rel_wf_path = os.path.join(REPO_ROOT, ".github", "workflows", "release.yml")

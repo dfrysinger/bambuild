@@ -21,9 +21,16 @@ export async function waitForServerBack(
 ) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, pollIntervalMs));
+    const remainingBeforeSleep = deadline - Date.now();
+    if (remainingBeforeSleep <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remainingBeforeSleep)));
+    if (Date.now() >= deadline) break;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const reqTimeoutMs = Math.min(4000, Math.max(250, deadline - Date.now()));
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), reqTimeoutMs) : null;
     try {
-      const res = await fetchFn('/health', { cache: 'no-store' });
+      const opts = ctrl ? { cache: 'no-store', signal: ctrl.signal } : { cache: 'no-store' };
+      const res = await fetchFn('/health', opts);
       if (!res || !res.ok) continue;
       const data = await res.json();
       if (!data || data.ok === false) continue;
@@ -33,7 +40,9 @@ export async function waitForServerBack(
         if (onReady) await onReady(data);
         return true;
       }
-    } catch (_) {}
+    } catch (_) {} finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
   return false;
 }

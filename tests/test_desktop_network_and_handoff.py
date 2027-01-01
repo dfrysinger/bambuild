@@ -842,7 +842,39 @@ class TestCloudPrintManualHandoffAndPhase2Seam(unittest.TestCase):
                     except OSError:
                         sym_escape = None
 
+                    # A8: Valid filename containing interior double dots (e.g. bracket..rev2.3mf) is allowed
+                    double_dot_fp = os.path.join(handoff_dir, "bracket..rev2.3mf")
+                    with open(double_dot_fp, "wb") as fh:
+                        fh.write(b"PK\x03\x04double-dot-ok")
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/desktop/handoff/bracket..rev2.3mf")
+                    r_dd = conn.getresponse()
+                    dd_blob = r_dd.read()
+                    self.assertEqual(r_dd.status, 200)
+                    self.assertEqual(dd_blob, b"PK\x03\x04double-dot-ok")
+                    conn.close()
+
+                    # A7: GET /api/printers/<id>/dashboard redacts job.handoff_file for remote callers
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", f"/api/printers/{cloud_pr['id']}/dashboard", headers={"X-Forwarded-For": "192.168.1.77"})
+                    r_dash_rem = conn.getresponse()
+                    dash_rem = json.loads(r_dash_rem.read().decode("utf-8"))
+                    self.assertEqual(r_dash_rem.status, 200)
+                    self.assertIsNone(dash_rem["job"]["handoff_file"])
+                    self.assertEqual(dash_rem["job"]["handoff_download_url"], dl_url)
+                    conn.close()
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", f"/api/printers/{cloud_pr['id']}/dashboard")
+                    r_dash_loc = conn.getresponse()
+                    dash_loc = json.loads(r_dash_loc.read().decode("utf-8"))
+                    self.assertEqual(r_dash_loc.status, 200)
+                    self.assertEqual(dash_loc["job"]["handoff_file"], job["handoff_file"])
+                    conn.close()
+
                     bad_urls = [
+                        "/api/desktop/handoff/..",
+                        "/api/desktop/handoff/.",
                         "/api/desktop/handoff/..%2F..%2Fsecret.3mf",
                         "/api/desktop/handoff/../secret.3mf",
                         "/api/desktop/handoff/sub%2Ffile.3mf",
@@ -1036,6 +1068,140 @@ class TestWindowsFirewallEndpoint(unittest.TestCase):
                         self.assertEqual(ctx_lan["resolved_transport"], "lan_ftps")
                 finally:
                     hub.printer_mgr.close()
+
+    def test_a5_sendemail_code_http_error_returns_failure_not_needs_verification(self):
+        """A5: HTTP 429/400 from sendemail/code must return ok=False, signed_in=False instead of needs_verification=True."""
+        from cloud import bambu_cloud
+
+        for err_code in (429, 400):
+            def _fake_api(method, path, body=None, token=None, base=None, _c=err_code):
+                if path == "/v1/user-service/user/login":
+                    return 200, {"loginType": "verifyCode"}, {}
+                if path == "/v1/user-service/user/sendemail/code":
+                    return _c, {"message": "rate limited"}, {}
+                return 404, {}, {}
+
+            with mock.patch.object(bambu_cloud, "api", side_effect=_fake_api):
+                res = bambu_cloud.start_login("user@example.com", "secret-pw")
+            self.assertFalse(res["ok"])
+            self.assertFalse(res.get("signed_in"))
+            self.assertFalse(res.get("needs_verification"))
+            self.assertIn(f"HTTP {err_code}", res.get("error", ""))
+
+    def test_a6_concurrent_logout_aborts_in_flight_cloud_verify_commit(self):
+        """A6: A concurrent POST /api/cloud/logout must fence off an in-flight /api/cloud/verify token write."""
+        from cloud import bambu_cloud
+
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = os.path.join(td, "cloud-token.json")
+            env = {
+                "BAM_STATE_DIR": td,
+                "BAM_PRINTERS_CONFIG": os.path.join(td, "printers.json"),
+                "BAMBU_CLOUD_TOKEN": tok_file,
+            }
+            verify_entered = threading.Event()
+            allow_verify_resume = threading.Event()
+
+            def _fake_api(method, path, body=None, token=None, base=None):
+                if path == "/v1/user-service/user/login" and "password" in (body or {}):
+                    return 200, {"loginType": "verifyCode"}, {}
+                if path == "/v1/user-service/user/sendemail/code":
+                    return 200, {"ok": True}, {}
+                if path == "/v1/user-service/user/login" and "code" in (body or {}):
+                    verify_entered.set()
+                    allow_verify_resume.wait(timeout=5.0)
+                    return 200, {"accessToken": "tok_raced_secret", "expiresIn": 3600}, {}
+                if path == "/v1/design-user-service/my/preference":
+                    return 200, {"uid": "u_race", "email": "race@example.com"}, {}
+                if path == "/v1/iot-service/api/user/bind":
+                    return 200, {"devices": []}, {}
+                return 404, {}, {}
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                hub = ws_server.WorkspaceHub(persist_path=None)
+                srv, port = self._start_server(hub)
+                try:
+                    with mock.patch.object(bambu_cloud, "api", side_effect=_fake_api):
+                        st_l, d_l = self._req(
+                            port, "POST", "/api/cloud/login",
+                            body={"email": "race@example.com", "password": "pw"},
+                        )
+                        self.assertEqual(st_l, 200)
+                        self.assertTrue(d_l["needs_verification"])
+
+                        verify_res = {}
+
+                        def _run_verify():
+                            verify_res["st"], verify_res["data"] = self._req(
+                                port, "POST", "/api/cloud/verify",
+                                body={"code": "123456"},
+                            )
+
+                        th = threading.Thread(target=_run_verify, daemon=True)
+                        th.start()
+                        self.assertTrue(verify_entered.wait(timeout=5.0), "verify did not enter network call")
+
+                        # Concurrent logout bumps auth_gen while verify is in flight
+                        st_out, d_out = self._req(port, "POST", "/api/cloud/logout", body={})
+                        self.assertEqual(st_out, 200)
+                        self.assertFalse(d_out["signed_in"])
+
+                        allow_verify_resume.set()
+                        th.join(timeout=5.0)
+
+                        self.assertFalse(th.is_alive())
+                        self.assertEqual(verify_res["st"], 409)
+                        self.assertFalse(verify_res["data"]["ok"])
+                        self.assertFalse(os.path.exists(tok_file), "raced verify must NOT write token after logout")
+
+                        st_chk, d_chk = self._req(port, "GET", "/api/cloud/status")
+                        self.assertEqual(st_chk, 200)
+                        self.assertFalse(d_chk["signed_in"])
+                        self.assertFalse(d_chk["pending_verification"])
+                finally:
+                    hub.printer_mgr.close()
+                    srv.shutdown()
+                    srv.server_close()
+
+    def test_a9_save_modes_excludes_auto_off_no_ffmpeg_printers_across_restart(self):
+        """A9: Saving one printer's mode while ffmpeg is absent must not persist another printer's implicit no-ffmpeg 'off'."""
+        from workspace import video_recorder
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "printers.json")
+            auto_path = os.path.join(td, "automation.json")
+            pm = printers.PrinterManager(
+                printers=[
+                    {"id": "p1", "name": "P1", "model": "P1S"},
+                    {"id": "p2", "name": "P2", "model": "X1C"},
+                ],
+                config_path=cfg_path,
+                ams_cache_path=os.path.join(td, "ams.json"),
+            )
+            try:
+                # Startup without ffmpeg: both p1 and p2 default to implicit "off"
+                with mock.patch.object(platform_paths, "find_ffmpeg", return_value=None):
+                    vm1 = video_recorder.VideoRecorderManager(
+                        pm, videos_dir=os.path.join(td, "videos"), config_path=auto_path,
+                    )
+                    self.assertEqual(vm1.get_mode("p1"), "off")
+                    self.assertEqual(vm1.get_mode("p2"), "off")
+                    # User explicitly sets p2 to "off" -> only p2 should be persisted!
+                    vm1.set_mode("p2", "off")
+
+                with open(auto_path, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                self.assertEqual(saved.get("video_mode"), {"p2": "off"})
+
+                # Restart with ffmpeg available: p1 gets default "hifps", p2 stays explicit "off"
+                with mock.patch.object(platform_paths, "find_ffmpeg", return_value="/usr/bin/ffmpeg"):
+                    vm2 = video_recorder.VideoRecorderManager(
+                        pm, videos_dir=os.path.join(td, "videos"), config_path=auto_path,
+                    )
+                    self.assertEqual(vm2.get_mode("p1"), "hifps")
+                    self.assertEqual(vm2.get_mode("p2"), "off")
+            finally:
+                pm.close()
 
 
 if __name__ == "__main__":

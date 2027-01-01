@@ -10,7 +10,8 @@
   Pop $0
   Pop $1
   ; Stop any bundled python.exe launched from this installation directory (never touch unrelated system Python)
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$root = (Join-Path \"$INSTDIR\" \"resources\python\"); Get-CimInstance Win32_Process -Filter \"Name=''python.exe''\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"'
+  ; and wait briefly (up to 3s) for matching processes to exit before overwriting/removing files.
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$root = (Join-Path $\'$INSTDIR$\' $\'resources\python$\'); $$procs = @(Get-CimInstance Win32_Process -Filter \"Name=$\'python.exe$\'\" -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$root, [System.StringComparison]::OrdinalIgnoreCase) }); $$pids = @($$procs | ForEach-Object { $$_.ProcessId }); foreach ($$id in $$pids) { Stop-Process -Id $$id -Force -ErrorAction SilentlyContinue }; $$deadline = (Get-Date).AddSeconds(3); while ($$pids.Count -gt 0 -and (Get-Date) -lt $$deadline) { $$alive = @($$pids | Where-Object { Get-Process -Id $$_ -ErrorAction SilentlyContinue }); if ($$alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 100 }"'
   Pop $0
   Pop $1
 !macroend
@@ -46,7 +47,7 @@ done_ffmpeg_check:
   ; --- 2. Strictly opt-in Windows Defender Firewall rule for Private LAN / Mobile access ---
   MessageBox MB_YESNO|MB_ICONQUESTION "Allow LAN / Mobile Remote Access through Windows Defender Firewall?$\r$\n$\r$\nOnly choose Yes if you plan to enable Local Network (LAN) access on a trusted private home Wi-Fi. You can leave this off (Local Only / Tailscale) and enable it later inside BamBuild's Remote Access settings." IDNO done_postinstall
 
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath ''$SYSDIR\netsh.exe'' -Verb RunAs -Wait -PassThru -ArgumentList @(''advfirewall'',''firewall'',''add'',''rule'',''name=\"BamBuild Local Server\"'',''dir=in'',''action=allow'',''program=\"$INSTDIR\resources\python\python.exe\"'',''profile=private'',''enable=yes''); exit $p.ExitCode"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$p = Start-Process -FilePath $\'$SYSDIR\netsh.exe$\' -Verb RunAs -Wait -PassThru -ArgumentList @($\'advfirewall$\',$\'firewall$\',$\'add$\',$\'rule$\',$\'name=\"BamBuild Local Server\"$\',$\'dir=in$\',$\'action=allow$\',$\'program=\"$INSTDIR\resources\python\python.exe\"$\',$\'profile=private$\',$\'enable=yes$\'); exit $$p.ExitCode"'
   Pop $0
   Pop $1
   StrCmp $0 "0" done_postinstall
@@ -65,7 +66,7 @@ done_postinstall:
 remove_firewall_rule:
   IfSilent done_firewall_cleanup
   MessageBox MB_YESNO|MB_ICONQUESTION "Remove the BamBuild Local Server Windows Defender Firewall rule created during installation?" IDNO done_firewall_cleanup
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath ''$SYSDIR\netsh.exe'' -Verb RunAs -Wait -PassThru -ArgumentList @(''advfirewall'',''firewall'',''delete'',''rule'',''name=\"BamBuild Local Server\"''); exit $p.ExitCode"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$p = Start-Process -FilePath $\'$SYSDIR\netsh.exe$\' -Verb RunAs -Wait -PassThru -ArgumentList @($\'advfirewall$\',$\'firewall$\',$\'delete$\',$\'rule$\',$\'name=\"BamBuild Local Server\"$\'); exit $$p.ExitCode"'
   Pop $0
   Pop $1
 

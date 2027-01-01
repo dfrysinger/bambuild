@@ -2344,6 +2344,7 @@ class PrinterManager:
             timelapse=False,
             pre_sliced=True,
             dry_run=bool(dry_run),
+            allow_manual_handoff=False,
         )
         return pkg, resp
 
@@ -2667,7 +2668,7 @@ class PrinterManager:
 
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
                    timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False,
-                   slicer_engine=None, remote=False):
+                   slicer_engine=None, remote=False, allow_manual_handoff=True):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
         eff_bsgui = _effective_bsgui_url(printer)
         if self._is_direct_lan(printer) and not eff_bsgui:
@@ -2689,6 +2690,8 @@ class PrinterManager:
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("LAN print failed: %s" % e)
         if not eff_bsgui:
+            if not allow_manual_handoff:
+                raise AdapterError("Bed drying requires direct LAN connection or bsgui")
             return self._dispatch_manual_handoff(
                 printer,
                 file_path=file_path,
@@ -2728,6 +2731,8 @@ class PrinterManager:
                 and not str(os.environ.get("BSGUI_URL") or "").strip()
                 and "connection refused" in str(exc).lower()
             ):
+                if not allow_manual_handoff:
+                    raise AdapterError("Bed drying requires bsgui on macOS (currently unreachable)")
                 return self._dispatch_manual_handoff(
                     printer,
                     file_path=file_path,

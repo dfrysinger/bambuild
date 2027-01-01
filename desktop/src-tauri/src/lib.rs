@@ -68,7 +68,16 @@ pub fn run() {
         .setup(move |app| {
             match setup_tray(app.handle(), state_for_setup.clone()) {
                 Ok(()) => {
-                    state_for_setup.tray_active.store(true, Ordering::SeqCst);
+                    #[cfg(target_os = "linux")]
+                    let active = tray::linux_tray_host_available();
+                    #[cfg(not(target_os = "linux"))]
+                    let active = true;
+                    if !active {
+                        eprintln!(
+                            "Warning: Linux StatusNotifierHost unavailable; window close will exit BamBuild"
+                        );
+                    }
+                    state_for_setup.tray_active.store(active, Ordering::SeqCst);
                 }
                 Err(err) => {
                     eprintln!(

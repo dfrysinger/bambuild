@@ -19,6 +19,71 @@ pub(crate) struct TrayHandles {
     pub restart_item: MenuItem<Wry>,
 }
 
+/// Parse `gdbus call` (`(<true>,)`) or `busctl --user get-property` (`b true`) output for
+/// `org.kde.StatusNotifierWatcher.IsStatusNotifierHostRegistered`.
+pub fn parse_status_notifier_host_registered(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `gdbus call ... Properties.Get ... IsStatusNotifierHostRegistered` -> `(<true>,)`
+    if trimmed.contains("<true>") {
+        return true;
+    }
+    if trimmed.contains("<false>") {
+        return false;
+    }
+    // `busctl --user get-property ... IsStatusNotifierHostRegistered` -> `b true`
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(kind), Some(val)) = (parts.next(), parts.next()) {
+        if kind == "b" && val.eq_ignore_ascii_case("true") && parts.next().is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_tray_host_available() -> bool {
+    if let Ok(out) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.kde.StatusNotifierWatcher",
+            "--object-path",
+            "/StatusNotifierWatcher",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ])
+        .stdin(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            return parse_status_notifier_host_registered(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    if let Ok(out) = Command::new("busctl")
+        .args([
+            "--user",
+            "get-property",
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ])
+        .stdin(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            return parse_status_notifier_host_registered(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    false
+}
+
 pub(crate) fn update_tray_status(state: &ServerState, status_text: &str, can_restart: bool) {
     let guard = state.tray_handles.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handles) = guard.as_ref() {
@@ -179,13 +244,11 @@ pub(crate) fn setup_tray(app: &AppHandle, state: Arc<ServerState>) -> tauri::Res
                 let _ = autostart_menu_item.set_checked(updated);
             }
             "restart" => {
-                if st_menu.owns_server.load(Ordering::SeqCst) {
-                    let st_clone = st_menu.clone();
-                    let app_clone = app.clone();
-                    thread::spawn(move || {
-                        st_clone.restart_managed_server(app_clone);
-                    });
-                }
+                let st_clone = st_menu.clone();
+                let app_clone = app.clone();
+                thread::spawn(move || {
+                    st_clone.restart_managed_server(app_clone);
+                });
             }
             "quit" => {
                 st_menu.app_exiting.store(true, Ordering::SeqCst);
@@ -201,4 +264,23 @@ pub(crate) fn setup_tray(app: &AppHandle, state: Arc<ServerState>) -> tauri::Res
         .build(app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_notifier_host_parser_handles_gdbus_busctl_and_errors() {
+        assert!(parse_status_notifier_host_registered("(<true>,)\n"));
+        assert!(parse_status_notifier_host_registered("(<true>,)"));
+        assert!(!parse_status_notifier_host_registered("(<false>,)\n"));
+        assert!(parse_status_notifier_host_registered("b true\n"));
+        assert!(!parse_status_notifier_host_registered("b false\n"));
+        assert!(!parse_status_notifier_host_registered(""));
+        assert!(!parse_status_notifier_host_registered(
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown"
+        ));
+        assert!(!parse_status_notifier_host_registered("b true extra"));
+    }
 }

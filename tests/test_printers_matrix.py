@@ -2111,6 +2111,45 @@ console.log('SLICE4_JS_OK');
         finally:
             pm.close()
 
+    def test_bed_dry_on_macos_refused_bsgui_fails_without_manual_handoff(self):
+        """A3: bed_dry() on macOS with refused 127.0.0.1:8011 fails with AdapterError and NEVER opens handoff."""
+        from unittest import mock
+
+        class _RefusedHttp:
+            def request_json(self, method, url, body=None, timeout=10.0):
+                raise printers.AdapterError("HTTP POST http://127.0.0.1:8011/action failed: [Errno 61] Connection refused")
+
+        mac_cloud_printer = {
+            "id": "p1s-mac-cloud",
+            "name": "Mac P1S",
+            "model": "P1S",
+            "connection_mode": "cloud",
+            "serial": "01P00A000000077",
+            "bsgui_url": "http://127.0.0.1:8011",
+            "gateway_url": "",
+        }
+        pm = printers.PrinterManager(printers=[mac_cloud_printer], http_client=_RefusedHttp())
+        try:
+            with mock.patch.object(printers.sys, "platform", "darwin"), \
+                 mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(pm, "get_status", return_value={
+                     "connected": True,
+                     "online": True,
+                     "busy": False,
+                     "state": "IDLE",
+                     "subtask_name": "",
+                 }), \
+                 mock.patch.object(printers, "_open_handoff_file") as spy_open, \
+                 mock.patch.object(pm, "_dispatch_manual_handoff") as spy_handoff:
+                os.environ.pop("BSGUI_URL", None)
+                with self.assertRaises(printers.AdapterError) as ctx:
+                    pm.bed_dry(mac_cloud_printer, start=True, temp_c=55, duration_h=6)
+                self.assertIn("bsgui", str(ctx.exception).lower())
+                spy_open.assert_not_called()
+                spy_handoff.assert_not_called()
+        finally:
+            pm.close()
+
 
 
 

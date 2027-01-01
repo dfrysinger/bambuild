@@ -5,8 +5,11 @@ Never imports `http_routes`, `desktop_routes`, or `server`.
 """
 import inspect
 import ipaddress
+import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,6 +31,13 @@ PROXY_HEADERS = (
 _LAN_HOSTS_CACHE_LOCK = threading.Lock()
 _LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": (0, 0), "hosts": frozenset()}
 _LAN_HOSTS_TTL_S = 15.0
+
+_TS_HOSTS_CACHE_LOCK = threading.Lock()
+_TS_HOSTS_CACHE = {"ts": 0.0, "loaded": False, "hosts": frozenset()}
+_TS_HOSTS_TTL_S = 60.0
+
+_SETTINGS_HOSTS_CACHE_LOCK = threading.Lock()
+_SETTINGS_HOSTS_CACHE = {"path": "", "sig": None, "hosts": frozenset()}
 
 
 class HostPathDeniedError(ValueError):
@@ -65,7 +75,8 @@ def _canonicalize_host_token(raw):
             return str(ipaddress.IPv6Address(s))
         except ValueError:
             return None
-    return s
+    s = s.rstrip(".")
+    return s or None
 
 
 def _parse_host_header(raw_host):
@@ -101,6 +112,89 @@ def _env_allowed_hosts():
 
 
 env_allowed_hosts = _env_allowed_hosts
+
+
+def _settings_allowed_hosts():
+    """Return owner-persisted `allowed_hosts` from `desktop_settings.json` (stat-cached)."""
+    p = platform_paths.desktop_settings_path()
+    try:
+        st = os.stat(p)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    with _SETTINGS_HOSTS_CACHE_LOCK:
+        if _SETTINGS_HOSTS_CACHE["path"] == p and _SETTINGS_HOSTS_CACHE["sig"] == sig:
+            return _SETTINGS_HOSTS_CACHE["hosts"]
+    if sig is None:
+        frozen = frozenset()
+    else:
+        raw_hosts = platform_paths.load_desktop_settings(p).get("allowed_hosts") or ()
+        out = set()
+        for item in raw_hosts:
+            tok = _canonicalize_host_token(item)
+            if tok:
+                out.add(tok)
+        frozen = frozenset(out)
+    with _SETTINGS_HOSTS_CACHE_LOCK:
+        _SETTINGS_HOSTS_CACHE["path"] = p
+        _SETTINGS_HOSTS_CACHE["sig"] = sig
+        _SETTINGS_HOSTS_CACHE["hosts"] = frozen
+    return frozen
+
+
+def _find_tailscale_bin():
+    hit = shutil.which("tailscale")
+    if hit:
+        return hit
+    if sys.platform == "darwin":
+        mac_app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if os.path.isfile(mac_app) and os.access(mac_app, os.X_OK):
+            return mac_app
+    return None
+
+
+def _get_tailscale_allowed_hosts():
+    """Return 60s-cached local Tailscale DNSName and TailscaleIPs for Tailscale Serve Host verification."""
+    now = time.monotonic()
+    with _TS_HOSTS_CACHE_LOCK:
+        if _TS_HOSTS_CACHE["loaded"] and (now - _TS_HOSTS_CACHE["ts"]) < _TS_HOSTS_TTL_S:
+            return _TS_HOSTS_CACHE["hosts"]
+    hosts = set()
+    ts_bin = _find_tailscale_bin()
+    if ts_bin:
+        try:
+            proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                stdin=subprocess.DEVNULL,
+                **platform_paths.popen_hidden_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict):
+                    self_info = data.get("Self")
+                    if isinstance(self_info, dict):
+                        dns_name = _canonicalize_host_token(self_info.get("DNSName"))
+                        if dns_name:
+                            hosts.add(dns_name)
+                        for ip in (self_info.get("TailscaleIPs") or ()):
+                            tok = _canonicalize_host_token(ip)
+                            if tok:
+                                hosts.add(tok)
+                    for ip in (data.get("TailscaleIPs") or ()):
+                        tok = _canonicalize_host_token(ip)
+                        if tok:
+                            hosts.add(tok)
+        except Exception:
+            pass
+    frozen = frozenset(hosts)
+    with _TS_HOSTS_CACHE_LOCK:
+        _TS_HOSTS_CACHE["ts"] = now
+        _TS_HOSTS_CACHE["loaded"] = True
+        _TS_HOSTS_CACHE["hosts"] = frozen
+    return frozen
 
 
 def _detect_lan_ipv4s():
@@ -411,7 +505,15 @@ def is_direct_loopback(client_address, headers):
     return bool(host_name and host_name in LOOPBACK_HOSTS)
 
 
-def check_host_header(headers, *, request_version="HTTP/1.1", bind_host="127.0.0.1", lan_hosts_fn=None):
+def check_host_header(
+    headers,
+    *,
+    request_version="HTTP/1.1",
+    bind_host="127.0.0.1",
+    lan_hosts_fn=None,
+    client_address=None,
+    tailscale_hosts_fn=None,
+):
     """Return True iff the HTTP Host header satisfies the DNS-rebinding allowlist."""
     raw_host = (headers.get("Host") or "").strip()
     if not raw_host:
@@ -424,6 +526,17 @@ def check_host_header(headers, *, request_version="HTTP/1.1", bind_host="127.0.0
         return True
     if host_name in _env_allowed_hosts():
         return True
+    if host_name in _settings_allowed_hosts():
+        return True
+    peer_is_loopback = (
+        peer_ip_from_address(client_address) in LOOPBACK_PEERS
+        if client_address is not None
+        else False
+    )
+    if peer_is_loopback or bind_host == "0.0.0.0":
+        ts_getter = _get_tailscale_allowed_hosts if tailscale_hosts_fn is None else tailscale_hosts_fn
+        if host_name in ts_getter():
+            return True
     if bind_host == "0.0.0.0":
         getter = _get_lan_allowed_hosts if lan_hosts_fn is None else lan_hosts_fn
         if host_name in getter():

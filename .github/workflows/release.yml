@@ -170,32 +170,83 @@ jobs:
             fi
           done
 
+      - name: Codesign staged macOS bundled Python Mach-O binaries (before Tauri build/notarization)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_ROOT="desktop/src-tauri/resources/python"
+          if [ ! -d "${PY_ROOT}" ]; then
+            echo "ERROR: staged Python runtime directory missing: ${PY_ROOT}" >&2
+            exit 1
+          fi
+          TMP_KC=""
+          TMP_P12=""
+          ORIG_KEYCHAINS=()
+          cleanup_sign_kc() {
+            if [ -n "${TMP_P12}" ] && [ -f "${TMP_P12}" ]; then
+              rm -f "${TMP_P12}"
+            fi
+            if [ -n "${TMP_KC}" ]; then
+              if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+                security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" 2>/dev/null || true
+              fi
+              security delete-keychain "${TMP_KC}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_sign_kc EXIT
+          SIGN_EXTRA_ARGS=()
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+            while IFS= read -r kc; do
+              kc_clean="$(echo "$kc" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+              [ -n "$kc_clean" ] && ORIG_KEYCHAINS+=("$kc_clean")
+            done < <(security list-keychains -d user)
+            TMP_KC="${RUNNER_TEMP}/bambuild-py-sign.keychain-db"
+            TMP_P12="${RUNNER_TEMP}/bambuild-py-sign.p12"
+            KC_PASS="$(uuidgen)"
+            printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${TMP_P12}"
+            security create-keychain -p "${KC_PASS}" "${TMP_KC}"
+            security set-keychain-settings -lut 21600 "${TMP_KC}"
+            security unlock-keychain -p "${KC_PASS}" "${TMP_KC}"
+            security import "${TMP_P12}" -k "${TMP_KC}" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign -A
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${TMP_KC}"
+            security list-keychains -d user -s "${TMP_KC}" "${ORIG_KEYCHAINS[@]}"
+            SIGN_EXTRA_ARGS+=(--keychain "${TMP_KC}")
+          fi
+          SIGNED_COUNT=0
+          while IFS= read -r -d '' bin_path; do
+            if file -b "${bin_path}" | grep -q "Mach-O"; then
+              codesign --force --options runtime --timestamp "${SIGN_EXTRA_ARGS[@]}" --sign "${APPLE_SIGNING_IDENTITY}" "${bin_path}"
+              SIGNED_COUNT=$((SIGNED_COUNT + 1))
+            fi
+          done < <(find "${PY_ROOT}" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'python3*' \) -print0)
+          echo "Signed ${SIGNED_COUNT} staged Mach-O binaries under ${PY_ROOT}"
+          if [ "${SIGNED_COUNT}" -eq 0 ]; then
+            echo "ERROR: signed 0 Mach-O binaries under ${PY_ROOT}" >&2
+            exit 1
+          fi
+
       - name: Build Tauri v2 desktop installers
         working-directory: desktop
         run: npx tauri build --bundles ${{ matrix.bundles }}
 
-      - name: Codesign nested macOS bundled Python Mach-O binaries (when signing identity is set)
+      - name: Verify signed macOS app bundle & nested bundled Python (when signing identity is set)
         if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != ''
         shell: bash
         run: |
           set -euo pipefail
           APP_BUNDLE="desktop/src-tauri/target/release/bundle/macos/BamBuild.app"
-          PY_ROOT="${APP_BUNDLE}/Contents/Resources/python"
-          if [ -d "${PY_ROOT}" ]; then
-            find "${PY_ROOT}" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'python3*' \) -print0 | \
-              while IFS= read -r -d '' bin_path; do
-                if file -b "${bin_path}" | grep -q "Mach-O"; then
-                  codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${bin_path}"
-                fi
-              done
-            codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${APP_BUNDLE}"
-            codesign --verify --deep --strict "${APP_BUNDLE}"
-            DMG_PATH="$(ls desktop/src-tauri/target/release/bundle/dmg/*.dmg | head -n 1 || true)"
-            if [ -n "${DMG_PATH}" ]; then
-              hdiutil create -volname "BamBuild" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
-              codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG_PATH}"
-            fi
+          MANIFEST_PATH="${APP_BUNDLE}/Contents/Resources/resources/runtime-manifest.json"
+          if [ ! -f "${MANIFEST_PATH}" ]; then
+            echo "ERROR: bundled runtime-manifest.json missing: ${MANIFEST_PATH}" >&2
+            exit 1
           fi
+          PY_ROOT="${APP_BUNDLE}/Contents/Resources/resources/python"
+          if [ ! -d "${PY_ROOT}" ]; then
+            echo "ERROR: bundled Python runtime directory missing: ${PY_ROOT}" >&2
+            exit 1
+          fi
+          codesign --verify --deep --strict "${APP_BUNDLE}"
 
       - name: Packaged launch & clean-exit smoke test (macOS — workspace + bundled bsgui)
         if: runner.os == 'macOS'

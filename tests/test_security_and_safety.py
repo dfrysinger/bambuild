@@ -2,6 +2,7 @@
 thermal fail-closed validation, and slicer settings write validation.
 """
 import concurrent.futures
+import http.client
 import http.server
 import json
 import os
@@ -1110,6 +1111,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
             ("POST", "/api/slicer/engines", {"id": "rem-eng", "name": "Rem", "app_path": "/Applications/OrcaSlicer.app"}),
             ("DELETE", "/api/slicer/engines/rem-eng", None),
             ("POST", "/api/printers", {"name": "RemP1S", "model": "P1S"}),
+            ("POST", "/api/printers/sync", {}),
             ("DELETE", "/api/printers/p1s", None),
         ):
             code, raw = self._req(method, path, body=body, headers=remote_hdrs)
@@ -1194,6 +1196,116 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertTrue(h_ts._check_origin())
         self.assertEqual(sent_ts, [])
         self.assertTrue(h_ts._is_remote_request())
+
+    def test_a1_tailscale_serve_preserved_host_and_desktop_settings_allowed_hosts(self):
+        """A1: Tailscale Serve loopback proxy preserving Tailscale MagicDNS Host succeeds (200)
+        and is treated as remote, while arbitrary DNS-rebinding Host still returns 403."""
+        import email.message
+        from bambu_core import platform_paths
+        from workspace import http_security
+
+        ts_suffix = "ts" + ".net"
+        ts_host = f"my-mac.tail1234.{ts_suffix}"
+        ts_hdrs = {
+            "Host": ts_host,
+            "X-Forwarded-Proto": "https",
+            "Origin": f"https://{ts_host}",
+        }
+        rebind_hdrs = {
+            "Host": "rebind.evil.example",
+            "X-Forwarded-Proto": "https",
+            "Origin": "https://rebind.evil.example",
+        }
+
+        with mock.patch.object(
+            http_security,
+            "_get_tailscale_allowed_hosts",
+            return_value=frozenset({ts_host, "100.64.0.42"}),
+        ):
+            # Default 127.0.0.1 bind allows detected local Tailscale DNSName over loopback peer
+            c_ok, raw_ok = self._req("GET", "/api/state", headers=ts_hdrs)
+            self.assertEqual(c_ok, 200, raw_ok.decode("utf-8", "replace"))
+            c_post_ok, raw_post_ok = self._req("POST", "/api/state", body={"show_seams": True}, headers=ts_hdrs)
+            self.assertEqual(c_post_ok, 200, raw_post_ok.decode("utf-8", "replace"))
+
+            # Arbitrary DNS-rebinding domain is STILL rejected with 403
+            c_evil, _ = self._req("GET", "/api/state", headers=rebind_hdrs)
+            self.assertEqual(c_evil, 403)
+
+            # Tailscale request is STILL treated as remote (cannot access direct-loopback-only routes)
+            c_sync_rem, _ = self._req("POST", "/api/printers/sync", body={}, headers=ts_hdrs)
+            self.assertEqual(c_sync_rem, 403)
+            h = http_routes.Handler.__new__(http_routes.Handler)
+            h.client_address = ("127.0.0.1", 55555)
+            h.headers = email.message.Message()
+            h.headers["Host"] = ts_host
+            h.headers["X-Forwarded-Proto"] = "https"
+            self.assertTrue(h._is_remote_request())
+            self.assertFalse(h._is_direct_loopback())
+
+        # Owner-persisted allowed_hosts in desktop_settings.json is also honored (and rejects invalid entries)
+        settings_p = os.path.join(self.td, "ts_desktop_settings.json")
+        with mock.patch.dict(os.environ, {"BAM_DESKTOP_SETTINGS": settings_p}, clear=False):
+            platform_paths.save_desktop_settings(
+                {
+                    "bind_host": "127.0.0.1",
+                    "port": 8012,
+                    "lan_warning_acknowledged": False,
+                    "allowed_hosts": ["custom.proxy.internal."],
+                },
+                path=settings_p,
+            )
+            c_cfg, _ = self._req("GET", "/api/state", headers={"Host": "custom.proxy.internal"})
+            self.assertEqual(c_cfg, 200)
+            c_bad, _ = self._req("GET", "/api/state", headers={"Host": "rebind.evil.example"})
+            self.assertEqual(c_bad, 403)
+
+        # Verify _get_tailscale_allowed_hosts() parses `tailscale status --json` (Self.DNSName + TailscaleIPs)
+        import subprocess
+        with http_security._TS_HOSTS_CACHE_LOCK:
+            http_security._TS_HOSTS_CACHE["loaded"] = False
+            http_security._TS_HOSTS_CACHE["ts"] = 0.0
+            http_security._TS_HOSTS_CACHE["hosts"] = frozenset()
+        fake_ts_out = json.dumps({
+            "Self": {"DNSName": f"My-Mac.Tail1234.{ts_suffix.upper()}.", "TailscaleIPs": ["100.64.0.42", "fd7a:115c:a1e0::1"]},
+        })
+        with mock.patch.object(http_security, "_find_tailscale_bin", return_value="/usr/local/bin/tailscale"), \
+             mock.patch.object(http_security.subprocess, "run", return_value=subprocess.CompletedProcess(["tailscale"], 0, fake_ts_out, "")):
+            ts_hosts = http_security._get_tailscale_allowed_hosts()
+        self.assertIn(ts_host, ts_hosts)
+        self.assertIn("100.64.0.42", ts_hosts)
+        self.assertIn("fd7a:115c:a1e0::1", ts_hosts)
+        with http_security._TS_HOSTS_CACHE_LOCK:
+            http_security._TS_HOSTS_CACHE["loaded"] = False
+
+    def test_a2_serve_static_rejects_unc_and_backslash_paths_before_realpath(self):
+        """A2: GET /\\\\attacker\\share\\x returns 404 and NEVER calls os.path.realpath with any UNC/backslash path."""
+        for raw_path in (
+            r"/\\attacker\share\x",
+            r"/\attacker\share\x",
+            "/C:/Windows/win.ini",
+        ):
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request("GET", raw_path)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 404, f"expected 404 for {raw_path!r}, got {resp.status}")
+                finally:
+                    conn.close()
+                self.assertEqual(spy_rp.call_count, 0, f"os.path.realpath called for {raw_path!r}: {spy_rp.call_args_list}")
+
+        # Direct _serve_static check for UNC / device / NUL inputs (independent of stdlib http.server slash folding)
+        for bad_rel in ("//attacker/share/x", r"\\attacker\share\x", r"\\?\C:\Windows\win.ini", "/ok\x00.js"):
+            h = http_routes.Handler.__new__(http_routes.Handler)
+            sent = []
+            h._send_json = lambda code, obj, **kw: sent.append((code, obj))
+            with mock.patch("os.path.realpath", wraps=os.path.realpath) as spy_rp:
+                h._serve_static(bad_rel)
+                self.assertEqual(spy_rp.call_count, 0, f"_serve_static called realpath for {bad_rel!r}")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], 404)
 
 
 if __name__ == "__main__":

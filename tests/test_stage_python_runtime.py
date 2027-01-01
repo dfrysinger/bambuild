@@ -170,14 +170,18 @@ class TestStagePythonRuntime(unittest.TestCase):
                 self.assertIsNone(manifest["bsgui_relpath"])
 
             # Verify non-darwin manifest sets bsgui_relpath to None
-            res_win = os.path.join(td, "resources_win")
-            with mock.patch.object(stage_mod.sys, "platform", "linux"):
-                win_manifest = stage_mod.stage_all(
-                    resources_dir=res_win,
-                    icons_dir=icons_dir,
-                    mode="host-dev",
-                )
-            self.assertIsNone(win_manifest["bsgui_relpath"])
+            if sys.platform != "win32":
+                res_linux = os.path.join(td, "resources_linux")
+                with mock.patch.object(stage_mod.sys, "platform", "linux"):
+                    linux_manifest = stage_mod.stage_all(
+                        resources_dir=res_linux,
+                        icons_dir=icons_dir,
+                        mode="host-dev",
+                    )
+                self.assertIsNone(linux_manifest["bsgui_relpath"])
+            else:
+                # On Windows CI, native stage_all above already exercises non-darwin layout (Scripts/python.exe)
+                self.assertIsNone(manifest["bsgui_relpath"])
 
     @unittest.skipUnless(sys.platform == "darwin", "bsgui server is macOS-only")
     def test_bsgui_no_eager_launch_and_exit_on_stdin_eof(self):

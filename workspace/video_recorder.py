@@ -166,7 +166,12 @@ class VideoRecorderManager:
         }
 
     def _save_modes_locked(self):
-        update_automation_store("video_mode", dict(self._modes), path=self.config_path)
+        persisted = {
+            pid: mode
+            for pid, mode in self._modes.items()
+            if pid not in self._auto_off_no_ffmpeg
+        }
+        update_automation_store("video_mode", persisted, path=self.config_path)
 
     def _printer_dir(self, printer_id):
         return os.path.join(self.videos_dir, _safe_id(printer_id))

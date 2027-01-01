@@ -65,6 +65,11 @@ def _get_lan_allowed_hosts():
     )
 
 
+def _get_tailscale_allowed_hosts():
+    """Return cached local Tailscale Host allowlist, honoring monkeypatches on either module."""
+    return http_security._get_tailscale_allowed_hosts()
+
+
 def _sanitize_job_for_caller(job, remote=False):
     """Redact host filesystem handoff_file paths for remote callers while preserving download URL."""
     if not remote or not isinstance(job, dict):
@@ -128,6 +133,8 @@ class Handler(BaseHTTPRequestHandler):
             request_version=getattr(self, "request_version", "HTTP/1.1"),
             bind_host=bind_host,
             lan_hosts_fn=_get_lan_allowed_hosts,
+            client_address=getattr(self, "client_address", None),
+            tailscale_hosts_fn=_get_tailscale_allowed_hosts,
         )
         if ok:
             return True
@@ -414,7 +421,24 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _serve_static(self, rel_path):
-        rel = rel_path.lstrip("/") or "index.html"
+        raw = str(rel_path or "")
+        if (
+            "\\" in raw
+            or "\x00" in raw
+            or ":" in raw
+            or platform_paths.is_unc_or_device_path(raw)
+        ):
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        rel = raw.lstrip("/") or "index.html"
+        if (
+            "\\" in rel
+            or "\x00" in rel
+            or ":" in rel
+            or platform_paths.is_unc_or_device_path(rel)
+        ):
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
         web_root = os.path.realpath(self._web_dir())
         target = os.path.realpath(os.path.join(web_root, rel))
         try:
@@ -988,7 +1012,13 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/api/printers/") and p.endswith("/dashboard"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/dashboard")])
             try:
-                self._send_json(200, hub.get_printer_dashboard(pr_id))
+                dash = hub.get_printer_dashboard(pr_id)
+                if isinstance(dash, dict):
+                    dash = dict(dash)
+                    dash["job"] = _sanitize_job_for_caller(
+                        dash.get("job"), remote=self._is_remote_request()
+                    )
+                self._send_json(200, dash)
             except KeyError as e:
                 self._send_json(404, {"ok": False, "error": str(e)})
             return
@@ -1171,6 +1201,9 @@ class Handler(BaseHTTPRequestHandler):
             pr_id = (qs.get("printer_id", [""])[0] or None)
             job = _sanitize_job_for_caller(hub.orchestrator.get_job(pr_id), remote=self._is_remote_request())
             self._send_json(200, {"ok": True, "job": job})
+            return
+        if u.netloc or platform_paths.is_unc_or_device_path(self.path):
+            self._send_json(404, {"ok": False, "error": "not found"})
             return
         self._serve_static(p)
 
@@ -1493,6 +1526,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(201, res)
                 return
             if p == "/api/printers/sync":
+                if not self._require_direct_loopback():
+                    return
                 self._read_json()
                 res = hub.sync_cloud_printers(force=True)
                 self._send_json(200 if res.get("ok") else 503, res)

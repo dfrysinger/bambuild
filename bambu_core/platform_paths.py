@@ -5,9 +5,11 @@ and `workspace/`. Preserves exact legacy macOS (`darwin`) paths while supporting
 Windows (`win32`) and Linux (`linux`) cleanly.
 """
 import glob
+import ipaddress
 import json
 import ntpath
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -441,6 +443,62 @@ def desktop_settings_path():
     return os.path.join(bambuild_state_dir(), "desktop_settings.json")
 
 
+_HOSTNAME_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+
+
+def _normalize_allowed_host(raw):
+    """Validate and normalize a single hostname or IP literal for `allowed_hosts`, or return None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s or len(s) > 255:
+        return None
+    if any(ch in s for ch in ("/", "\\", "?", "#", "@", "*", " ", "\t", "\r", "\n", "\x00")):
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    if "%" in s or not s:
+        return None
+    if ":" in s:
+        try:
+            return str(ipaddress.IPv6Address(s))
+        except ValueError:
+            return None
+    s = s.rstrip(".")
+    if not s:
+        return None
+    try:
+        return str(ipaddress.IPv4Address(s))
+    except ValueError:
+        pass
+    if _HOSTNAME_LABEL_RE.fullmatch(s):
+        return s
+    return None
+
+
+def _normalize_allowed_hosts(raw_hosts, *, strict=False):
+    if raw_hosts is None:
+        return []
+    if not isinstance(raw_hosts, (list, tuple)):
+        if strict:
+            raise ValueError("allowed_hosts must be a list of hostnames")
+        return []
+    out = []
+    seen = set()
+    for item in raw_hosts:
+        norm = _normalize_allowed_host(item)
+        if norm is None:
+            if strict:
+                raise ValueError(f"invalid hostname in allowed_hosts: {item!r}")
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
 def load_desktop_settings(path=None):
     """Load desktop network settings fail-closed (always defaults to `127.0.0.1:8012`).
 
@@ -451,6 +509,7 @@ def load_desktop_settings(path=None):
         "bind_host": _LOOPBACK_BIND,
         "port": DEFAULT_WORKSPACE_PORT,
         "lan_warning_acknowledged": False,
+        "allowed_hosts": [],
     }
     p = _expand(path) if path else desktop_settings_path()
     try:
@@ -474,10 +533,12 @@ def load_desktop_settings(path=None):
             port = DEFAULT_WORKSPACE_PORT
     if not (1024 <= port <= 65535):
         port = DEFAULT_WORKSPACE_PORT
+    allowed_hosts = _normalize_allowed_hosts(raw.get("allowed_hosts"), strict=False)
     return {
         "bind_host": bind_host,
         "port": port,
         "lan_warning_acknowledged": bool(ack and bind_host == _LAN_BIND),
+        "allowed_hosts": allowed_hosts,
     }
 
 
@@ -501,12 +562,15 @@ def save_desktop_settings(settings, path=None):
         raise ValueError("port must be an integer between 1024 and 65535")
     if not (1024 <= port <= 65535):
         raise ValueError("port must be between 1024 and 65535")
+    allowed_hosts = _normalize_allowed_hosts(settings.get("allowed_hosts"), strict=True)
 
     clean = {
         "bind_host": raw_host,
         "port": port,
         "lan_warning_acknowledged": bool(ack and raw_host == _LAN_BIND),
     }
+    if allowed_hosts:
+        clean["allowed_hosts"] = allowed_hosts
     p = _expand(path) if path else desktop_settings_path()
     parent = os.path.dirname(p) or "."
     os.makedirs(parent, exist_ok=True)
@@ -522,6 +586,7 @@ def save_desktop_settings(settings, path=None):
         except OSError:
             pass
         raise
+    clean["allowed_hosts"] = allowed_hosts
     return clean
 
 

@@ -171,12 +171,30 @@ pub fn load_desktop_settings() -> DesktopSettings {
 }
 
 pub fn rotate_log_if_needed(log_path: &Path) {
+    let rotated = log_path.with_extension("log.1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if rotated.exists() {
+            let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+        }
+    }
     if let Ok(meta) = fs::metadata(log_path) {
         if meta.len() > MAX_LOG_BYTES {
-            let rotated = log_path.with_extension("log.1");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(log_path, fs::Permissions::from_mode(0o600));
+            }
             let _ = fs::remove_file(&rotated);
             if fs::rename(log_path, &rotated).is_err() {
                 let _ = OpenOptions::new().write(true).truncate(true).open(log_path);
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+                }
             }
         }
     }
@@ -299,21 +317,39 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
         let log_p = tmp_dir.join("desktop-server.log");
+        let rotated_p = log_p.with_extension("log.1");
         {
             let f = fs::File::create(&log_p).unwrap();
             f.set_len(MAX_LOG_BYTES + 128).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&log_p, fs::Permissions::from_mode(0o644)).unwrap();
         }
         let mut f = open_rotated_log(&log_p).expect("open_rotated_log must succeed");
         writeln!(f, "fresh line").unwrap();
         drop(f);
 
-        assert!(log_p.with_extension("log.1").is_file(), "oversized log must rotate to .log.1");
+        assert!(rotated_p.is_file(), "oversized log must rotate to .log.1");
         assert!(fs::metadata(&log_p).unwrap().len() < 1024, "fresh log must be small after rotation");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&log_p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "log file must be 0600 on Unix");
+            assert_eq!(mode, 0o600, "active log file must be 0600 on Unix");
+            let rot_mode = fs::metadata(&rotated_p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                rot_mode, 0o600,
+                "rotated .log.1 archive must be 0600 even when pre-existing log had 0644"
+            );
+
+            // Also verify pre-existing 0644 .log.1 is tightened even when active log is below threshold
+            fs::set_permissions(&rotated_p, fs::Permissions::from_mode(0o644)).unwrap();
+            let f2 = open_rotated_log(&log_p).expect("second open_rotated_log must succeed");
+            drop(f2);
+            let rot_mode2 = fs::metadata(&rotated_p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(rot_mode2, 0o600, "pre-existing .log.1 archive must be tightened to 0600");
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     }

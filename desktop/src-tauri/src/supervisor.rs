@@ -549,8 +549,29 @@ pub(crate) fn spawn_bsgui_server(
 }
 
 #[cfg(target_os = "macos")]
-fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>) {
-    if state.is_stopping() {
+pub(crate) fn publish_bsgui_if_current(
+    state: &ServerState,
+    expected_gen: u64,
+    managed: &Arc<ManagedChild>,
+) -> bool {
+    let published = {
+        let mut guard = state.active_bsgui.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
+            false
+        } else {
+            *guard = Some(managed.clone());
+            true
+        }
+    };
+    if !published {
+        terminate_managed_child(managed);
+    }
+    published
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>, expected_gen: u64) {
+    if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
         return;
     }
     // Skip if we already own a live bundled bsgui child
@@ -573,6 +594,9 @@ fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>) {
     if probe_bsgui_health(port) {
         return;
     }
+    if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
 
     let resources_root = match resolve_resources_root(app) {
         Ok(r) => r,
@@ -590,18 +614,7 @@ fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>) {
         }
     };
 
-    let published = {
-        let mut guard = state.active_bsgui.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_stopping() {
-            false
-        } else {
-            *guard = Some(managed.clone());
-            true
-        }
-    };
-    if !published {
-        terminate_managed_child(&managed);
-    }
+    let _ = publish_bsgui_if_current(state, expected_gen, &managed);
 }
 
 fn url_encode_query(s: &str) -> String {
@@ -654,7 +667,7 @@ pub(crate) fn start_or_attach_supervisor(app: AppHandle, state: Arc<ServerState>
                 StartupDecision::AttachExternal => {
                     state.owns_server.store(false, Ordering::SeqCst);
                     #[cfg(target_os = "macos")]
-                    ensure_macos_bsgui(&app, &state);
+                    ensure_macos_bsgui(&app, &state, my_gen);
                     state.update_tray_status("Attached to external server", false);
                     navigate_main_window(&app, &format!("http://127.0.0.1:{}", cfg.port));
                     return;
@@ -711,7 +724,7 @@ pub(crate) fn start_or_attach_supervisor(app: AppHandle, state: Arc<ServerState>
                     }
 
                     #[cfg(target_os = "macos")]
-                    ensure_macos_bsgui(&app, &state);
+                    ensure_macos_bsgui(&app, &state, my_gen);
 
                     match wait_for_bambuild_health(
                         cfg.port,
@@ -989,5 +1002,38 @@ mod tests {
 
         let no_delim = b"HTTP/1.1 200 OK\r\nContent-Length: 2";
         assert_eq!(decode_http_body(no_delim), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsgui_stale_generation_cannot_overwrite_active_bsgui() {
+        let st = ServerState::new(DEFAULT_PORT);
+        st.supervisor_gen.store(2, Ordering::SeqCst);
+
+        let current_managed = Arc::new(ManagedChild {
+            child: Mutex::new(None),
+            stdin: Mutex::new(None),
+        });
+        assert!(publish_bsgui_if_current(&st, 2, &current_managed));
+
+        let stale_managed = Arc::new(ManagedChild {
+            child: Mutex::new(None),
+            stdin: Mutex::new(None),
+        });
+        assert!(!publish_bsgui_if_current(&st, 1, &stale_managed));
+
+        // Verify current_managed is still the published entry (never overwritten by stale gen)
+        let guard = st.active_bsgui.lock().unwrap();
+        let active = guard.as_ref().expect("current active_bsgui must remain");
+        assert!(Arc::ptr_eq(active, &current_managed));
+        drop(guard);
+
+        // When stopping, even matching generation must refuse to publish
+        st.restarting.store(true, Ordering::SeqCst);
+        let stopping_managed = Arc::new(ManagedChild {
+            child: Mutex::new(None),
+            stdin: Mutex::new(None),
+        });
+        assert!(!publish_bsgui_if_current(&st, 2, &stopping_managed));
     }
 }
