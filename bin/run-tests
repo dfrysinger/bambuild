@@ -200,25 +200,55 @@ def _resolve_playwright_candidate(path):
     return None
 
 
+def _playwright_has_chromium(node_bin, module_path):
+    """Return True when `module_path` loads in Node and its Chromium browser binary exists on disk."""
+    if not node_bin or not module_path:
+        return False
+    probe = (
+        "const fs = require('fs'); "
+        "const pw = require(process.argv[1]); "
+        "const exe = pw && pw.chromium && typeof pw.chromium.executablePath === 'function' "
+        "? pw.chromium.executablePath() : ''; "
+        "process.exit(exe && fs.existsSync(exe) ? 0 : 1);"
+    )
+    try:
+        r = subprocess.run([node_bin, "-e", probe, module_path], capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _discover_playwright_module(node_bin):
-    """Discover a usable local Playwright module path in deterministic priority order, or None."""
-    # 1. Explicit PLAYWRIGHT_MODULE env var (file or package dir with index.js)
+    """Discover a usable local Playwright module path in deterministic priority order, or None.
+
+    Explicit `PLAYWRIGHT_MODULE` overrides remain strict (returned directly without skipping).
+    Auto-discovered candidates are verified to have an installed Chromium binary on disk so stale
+    `~/.npm/_npx` caches without browsers fall through to a working install or `optional_skipped`.
+    """
+    # 1. Explicit PLAYWRIGHT_MODULE env var (file or package dir with index.js) — kept strict
     env_pw = str(os.environ.get("PLAYWRIGHT_MODULE") or "").strip()
     if env_pw:
         hit = _resolve_playwright_candidate(env_pw)
         if hit:
             return hit
 
+    seen = set()
+
+    def _usable(cand_path):
+        hit = _resolve_playwright_candidate(cand_path)
+        if not hit or hit in seen:
+            return None
+        seen.add(hit)
+        return hit if _playwright_has_chromium(node_bin, hit) else None
+
     # 2. Repo-local node_modules/playwright
-    hit = _resolve_playwright_candidate(os.path.join(REPO, "node_modules", "playwright"))
+    hit = _usable(os.path.join(REPO, "node_modules", "playwright"))
     if hit:
         return hit
 
     # 3. User BamBuild playwright install (~/.bambuild/playwright/node_modules/playwright)
     home = os.path.expanduser("~")
-    hit = _resolve_playwright_candidate(
-        os.path.join(home, ".bambuild", "playwright", "node_modules", "playwright")
-    )
+    hit = _usable(os.path.join(home, ".bambuild", "playwright", "node_modules", "playwright"))
     if hit:
         return hit
 
@@ -230,13 +260,13 @@ def _discover_playwright_module(node_bin):
             if r_npm.returncode == 0:
                 groot = (r_npm.stdout or "").strip()
                 if groot:
-                    hit = _resolve_playwright_candidate(os.path.join(groot, "playwright"))
+                    hit = _usable(os.path.join(groot, "playwright"))
                     if hit:
                         return hit
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    # 5. Cached ~/.npm/_npx/*/node_modules/playwright (newest mtime first, verifying index.js exists)
+    # 5. Cached ~/.npm/_npx/*/node_modules/playwright (newest mtime first, verifying Chromium exists)
     npx_cands = []
     for pkg_dir in glob.glob(os.path.join(home, ".npm", "_npx", "*", "node_modules", "playwright")):
         idx = os.path.join(pkg_dir, "index.js")
@@ -248,7 +278,10 @@ def _discover_playwright_module(node_bin):
             npx_cands.append((mtime, idx))
     if npx_cands:
         npx_cands.sort(key=lambda pair: pair[0], reverse=True)
-        return npx_cands[0][1]
+        for _mtime, idx in npx_cands:
+            hit = _usable(idx)
+            if hit:
+                return hit
 
     # 6. Node module resolution (`require.resolve('playwright')`)
     if node_bin:
@@ -262,7 +295,7 @@ def _discover_playwright_module(node_bin):
             if r_pw.returncode == 0:
                 lines = [ln.strip() for ln in (r_pw.stdout or "").splitlines() if ln.strip()]
                 if lines:
-                    hit = _resolve_playwright_candidate(lines[-1])
+                    hit = _usable(lines[-1])
                     if hit:
                         return hit
         except (OSError, subprocess.TimeoutExpired):

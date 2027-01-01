@@ -371,20 +371,30 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     loader = importlib.machinery.SourceFileLoader("bam_run_tests_p03", run_tests)
     rt = loader.load_module()
 
-    # 1. Cached ~/.npm/_npx/*/node_modules/playwright discovery picks newest mtime with index.js
+    # 1. Cached ~/.npm/_npx/*/node_modules/playwright discovery picks newest mtime WITH Chromium binary
+    #    and skips newer cached entries whose Chromium executable does not exist (R8-6).
     fake_home = tmp_path / "home_npx"
+    fake_chrome = tmp_path / "fake-chromium"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    missing_chrome = tmp_path / "missing-chromium"
     old_pw = fake_home / ".npm" / "_npx" / "aaaa" / "node_modules" / "playwright"
     new_pw = fake_home / ".npm" / "_npx" / "bbbb" / "node_modules" / "playwright"
+    nobrowser_pw = fake_home / ".npm" / "_npx" / "bbbb2" / "node_modules" / "playwright"
     broken_pw = fake_home / ".npm" / "_npx" / "cccc" / "node_modules" / "playwright"
     old_pw.mkdir(parents=True)
     new_pw.mkdir(parents=True)
+    nobrowser_pw.mkdir(parents=True)
     broken_pw.mkdir(parents=True)
-    (old_pw / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
-    (new_pw / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
+    valid_js = f"module.exports = {{ chromium: {{ executablePath: () => {json.dumps(str(fake_chrome))} }} }};\n"
+    nobrowser_js = f"module.exports = {{ chromium: {{ executablePath: () => {json.dumps(str(missing_chrome))} }} }};\n"
+    (old_pw / "index.js").write_text(valid_js, encoding="utf-8")
+    (new_pw / "index.js").write_text(valid_js, encoding="utf-8")
+    (nobrowser_pw / "index.js").write_text(nobrowser_js, encoding="utf-8")
     now = time.time()
     os.utime(old_pw, (now - 100, now - 100))
-    os.utime(new_pw, (now - 10, now - 10))
-    os.utime(broken_pw, (now, now))  # newer, but lacks index.js
+    os.utime(new_pw, (now - 20, now - 20))
+    os.utime(nobrowser_pw, (now - 5, now - 5))  # newer than new_pw, but Chromium binary missing!
+    os.utime(broken_pw, (now, now))  # newest, but lacks index.js
 
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.delenv("PLAYWRIGHT_MODULE", raising=False)
@@ -397,10 +407,31 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     found = rt._discover_playwright_module(orig_which("node"))
     assert found == str(new_pw / "index.js")
 
-    # Also verify PLAYWRIGHT_MODULE accepts a package directory
+    # Explicit PLAYWRIGHT_MODULE remains strict (returned directly even without Chromium executable)
+    monkeypatch.setenv("PLAYWRIGHT_MODULE", str(nobrowser_pw))
+    assert rt._discover_playwright_module(orig_which("node")) == str(nobrowser_pw / "index.js")
     monkeypatch.setenv("PLAYWRIGHT_MODULE", str(old_pw))
     assert rt._discover_playwright_module(orig_which("node")) == str(old_pw / "index.js")
     monkeypatch.delenv("PLAYWRIGHT_MODULE", raising=False)
+
+    # When ONLY browser-less npx cache exists (and no other candidate has Chromium), fall back to optional_skipped
+    nobrowser_home = tmp_path / "home_nobrowser"
+    only_nb = nobrowser_home / ".npm" / "_npx" / "dddd" / "node_modules" / "playwright"
+    only_nb.mkdir(parents=True)
+    (only_nb / "index.js").write_text(nobrowser_js, encoding="utf-8")
+    monkeypatch.setenv("HOME", str(nobrowser_home))
+    orig_resolve = rt._resolve_playwright_candidate
+    monkeypatch.setattr(
+        rt, "_resolve_playwright_candidate",
+        lambda p: orig_resolve(p) if str(nobrowser_home) in str(p) else None,
+    )
+    assert rt._discover_playwright_module(orig_which("node")) is None
+    plan_nb, skipped_nb, opt_nb = rt._build_tier_plan(sys.executable, merge=True)
+    assert not any("(Playwright)" in lbl for lbl, _, _ in plan_nb)
+    assert len(opt_nb) == 2
+    assert not any("playwright" in s.lower() for s in skipped_nb)
+    monkeypatch.setattr(rt, "_resolve_playwright_candidate", orig_resolve)
+    monkeypatch.setenv("HOME", str(fake_home))
 
     # Discovered Playwright passes PLAYWRIGHT_MODULE + PYTHON_BIN to both .mjs scripts
     plan_found, skipped_found, opt_found = rt._build_tier_plan(sys.executable, merge=True)
@@ -466,8 +497,8 @@ def test_install_hooks_backs_up_foreign_hooks_and_is_idempotent(tmp_path):
     subprocess.run(["git", "-C", str(gdir), "init", "-q"], check=True)
     hooks_dir = gdir / ".git" / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
-    (hooks_dir / "pre-commit").write_text("#!/bin/sh\necho foreign pre-commit\n", encoding="utf-8")
-    (hooks_dir / "pre-push").write_text("#!/bin/sh\necho foreign pre-push\n", encoding="utf-8")
+    (hooks_dir / "pre-commit").write_text("#!/bin/sh\n# custom user hook running tests/test_arch_guards.py\necho foreign pre-commit\n", encoding="utf-8")
+    (hooks_dir / "pre-push").write_text("#!/bin/sh\n# custom user hook mentioning bambuild-merge-gate.json\necho foreign pre-push\n", encoding="utf-8")
 
     subprocess.run(["bash", install_hooks, str(gdir)], check=True)
     pc_baks = sorted(hooks_dir.glob("pre-commit.bak.*"))
@@ -559,28 +590,34 @@ def test_daily_selftest_nightly_preflight_exit_2_busy_canary_and_pg_timeout(tmp_
     assert len(latest["skipped_checks"]) == 1
     assert latest["skipped_checks"][0]["name"] == "real_studio_nightly_matrix"
 
-    # 3. Process-group timeout kills child AND grandchild on POSIX
+    # 3. Process-group timeout kills child AND grandchild on POSIX — including when the leader exits
+    #    cleanly on SIGTERM while a child ignores SIGTERM (R8-5: unconditional SIGKILL to pgid).
     monkeypatch.undo()
     if os.name == "posix":
         import time
         pid_file = tmp_path / "grandchild.pid"
-        script = (
-            "import subprocess, sys, time; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-            f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        child_code = (
+            "import os, signal, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
             "time.sleep(60)"
         )
-        r_to = ds.run_cmd([sys.executable, "-c", script], timeout=1)
+        leader_code = (
+            "import signal, subprocess, sys, time; "
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+            "time.sleep(60)"
+        )
+        r_to = ds.run_cmd([sys.executable, "-c", leader_code], timeout=1)
         assert r_to["ok"] is False and r_to["exit_code"] == 124
-        if pid_file.is_file():
-            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            # Give OS a brief moment to reap the killed grandchild
-            dead = False
-            for _ in range(20):
-                try:
-                    os.kill(gc_pid, 0)
-                    time.sleep(0.05)
-                except ProcessLookupError:
-                    dead = True
-                    break
-            assert dead, f"Grandchild process {gc_pid} survived process-group timeout kill!"
+        assert pid_file.is_file(), "Expected SIGTERM-ignoring descendant to start before timeout"
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        dead = False
+        for _ in range(30):
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        assert dead, f"SIGTERM-ignoring descendant {gc_pid} survived process-group timeout kill!"

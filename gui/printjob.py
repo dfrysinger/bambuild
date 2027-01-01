@@ -56,13 +56,15 @@ def _is_vortek_printer(printer_name=None, printer_model=None, dialog_printer=Non
     return False
 
 
-def _slot_labels_match(want, observed, vortek=False):
-    """Compare canonical slot labels; on Vortek printers match rack labels `R1..R9` with bare-digit `A1..A9`."""
+def _slot_labels_match(want, observed, *, vortek=False, observed_bare=False):
+    """Compare canonical slot labels; on Vortek printers match `R1..R9` with `A1..A9` ONLY when
+    the observed label came from a bare Vortek rack digit (`1..9`, `observed_bare=True`), never
+    when the Send dialog showed an explicit prefixed `A1..A9` from a coexisting regular AMS."""
     if not want or not observed:
         return False
     if want == observed:
         return True
-    if vortek:
+    if vortek and observed_bare:
         mw = re.fullmatch(r"[AR]([1-9])", want)
         mo = re.fullmatch(r"[AR]([1-9])", observed)
         if mw and mo and mw.group(1) == mo.group(1):
@@ -134,12 +136,15 @@ def _read_filament_chips(im, fallback_words=()):
     """Read AMS slot chips (A1..A9, B1..D4, R1..R9, HT1..HT8, Ext) from a single-pass upscaled crop.
 
     Covers both single-row (1-4 colors) and wrapped multi-row strips (5-9 colors on P3C/H3C).
+    Returns `[(x, label, (cx, cy), is_bare), ...]` preserving whether each label came from a bare
+    Vortek rack digit (`1..9`) vs an explicit prefixed tag (`A1`, `R1`, `B2`, `HT1`, `Ext`).
     """
     region = (im.width * 0.03, im.height * 0.50, im.width * 0.97, im.height * 0.74)
     raw_chips = ocr_ui.extract_slot_chips(
         im, region, scales=(1, 2, 3), row_bucket_px=36.0, dedup_px=28.0, full_words=fallback_words,
+        include_bare=True,
     )
-    return [(xy[0], lbl, xy) for lbl, xy in raw_chips]
+    return [(xy[0], lbl, xy, bool(is_bare)) for lbl, xy, is_bare in raw_chips]
 
 
 def _read_send_dialog_printer_info(im, words, cat):
@@ -268,6 +273,7 @@ def read_send_dialog(w, catalog=None):
             "printer": printer_name,
             "printer_xy": printer_xy,
             "mapping": [c[1] for c in chips],
+            "mapping_bare": [bool(c[3]) if len(c) > 3 else False for c in chips],
             "chip_xy": [c[2] for c in chips],
             "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
             "timelapse": tl_info["state"] if tl_info else None,
@@ -574,8 +580,12 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 )
             is_vortek = _is_vortek_printer(printer_name, printer_model, state.get("printer"))
             norm_mapping = [normalize_slot_label(s) for s in (mapping or [])]
+            mapping_bare = state.get("mapping_bare") or []
             for i, slot in enumerate(norm_mapping):
-                if i < len(state["mapping"]) and _slot_labels_match(slot, state["mapping"][i], vortek=is_vortek):
+                obs_bare = bool(mapping_bare[i]) if i < len(mapping_bare) else False
+                if i < len(state["mapping"]) and _slot_labels_match(
+                    slot, state["mapping"][i], vortek=is_vortek, observed_bare=obs_bare,
+                ):
                     continue
                 if i >= len(state["chip_xy"]):
                     shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-chips")
@@ -653,11 +663,17 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     bad.append("plate")
             evidence.shot("send dialog", bsapp.capture(w["id"]))
             is_vortek = _is_vortek_printer(printer_name, printer_model, state.get("printer"))
+            mapping_bare = state.get("mapping_bare") or []
             if norm_mapping and (
                 len(state["mapping"]) < len(norm_mapping)
                 or any(
-                    not _slot_labels_match(w_slot, o_slot, vortek=is_vortek)
-                    for w_slot, o_slot in zip(norm_mapping, state["mapping"])
+                    not _slot_labels_match(
+                        w_slot,
+                        o_slot,
+                        vortek=is_vortek,
+                        observed_bare=bool(mapping_bare[idx]) if idx < len(mapping_bare) else False,
+                    )
+                    for idx, (w_slot, o_slot) in enumerate(zip(norm_mapping, state["mapping"]))
                 )
             ):
                 bad.append("mapping")

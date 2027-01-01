@@ -1508,6 +1508,7 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                     "printer": "Workshop P3C",
                     "printer_xy": (180.0, 210.0),
                     "mapping": [ui_state["mapped"]],
+                    "mapping_bare": [True],
                     "chip_xy": [(120.0, 360.0)],
                     "toggle_xy": {
                         "timelapse": {"on": (240.0, 480.0), "off": (280.0, 480.0)},
@@ -1556,9 +1557,246 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             self.assertEqual(len(dclicks), 1)
             self.assertEqual(dclicks[0], (225.0, 232.0, (top_pop["x"], top_pop["y"])))
             self.assertGreaterEqual(keys.count("escape"), 2)
-            # Sanity: on non-Vortek printer, R3 MUST NOT match A3
-            self.assertFalse(printjob._slot_labels_match("R3", "A3", vortek=False))
-            self.assertTrue(printjob._slot_labels_match("R3", "A3", vortek=True))
+            # Sanity: on non-Vortek printer or explicit prefixed A3 on coexisting Vortek, R3 MUST NOT match A3
+            self.assertFalse(printjob._slot_labels_match("R3", "A3", vortek=False, observed_bare=True))
+            self.assertFalse(printjob._slot_labels_match("R3", "A3", vortek=True, observed_bare=False))
+            self.assertTrue(printjob._slot_labels_match("R3", "A3", vortek=True, observed_bare=True))
+            self.assertTrue(printjob._slot_labels_match("A3", "A3", vortek=True, observed_bare=False))
+            self.assertTrue(printjob._slot_labels_match("R3", "R3", vortek=True, observed_bare=False))
+
+    def test_r8_1_vortek_coexisting_explicit_a1_does_not_match_r1_while_bare_1_matches(self):
+        """R8-1: On a coexisting H3C (regular AMS + Vortek rack), explicit prefixed 'A1' (mapping_bare=[False])
+        MUST NOT match requested mapping=['R1'] (fails closed), while bare digit '1' (mapping_bare=[True]) DOES."""
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "h3c_coexist.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=False)
+            dlg_im = Image.new("RGB", (700, 692), (34, 36, 40))
+
+            def _run_h3c_with_chip(chip_word):
+                dlg_win = {"id": 501, "x": 100, "y": 50, "w": 700, "h": 692, "layer": 0}
+                pop_win = {"id": 502, "x": 140, "y": 300, "w": 420, "h": 260, "layer": 101}
+                st_ui = {"popup_open": False, "dialog_open": True, "popup_opened": False}
+
+                d = object.__new__(device.Device)
+                d.pid = 777
+                d.wid = 888
+                d.printer_name = "Lab H3C"
+                d.printer_model = "H3C"
+                d._catalog = i18n.Catalog("Bambu Studio", "en", {})
+                d.im = _make_studio_image()
+                d.words = [("Print plate", (1730.0, 48.0, 1840.0, 72.0))]
+                d.show_device_tab = lambda **kw: d
+                d.verify_selected_printer = lambda *a, **kw: "Lab H3C"
+                d.find = lambda pat: {"x": 1785.0, "y": 60.0, "box": (1730, 48, 1840, 72)}
+                d.dialog = lambda name, timeout=5.0: dlg_win if st_ui["dialog_open"] else None
+                d.all_windows = lambda: ([dlg_win, pop_win] if st_ui["popup_open"] else [dlg_win])
+
+                def _fake_ocr_window(_wid, **_kw):
+                    return (
+                        dlg_im,
+                        [
+                            ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                            ("h3c_coexist.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+                            ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                            ("Lab H3C", (130.0, 208.0, 240.0, 232.0)),
+                        ],
+                    )
+
+                def _fake_ocr_crop(_im, region, **_kw):
+                    # Filament strip region returns the single chip word (either explicit "A1" or bare "1")
+                    if region[1] >= dlg_im.height * 0.45:
+                        return [(chip_word, (110.0, 390.0, 138.0, 412.0))]
+                    return []
+
+                def _fake_click(x, y, origin=None, **_kw):
+                    if origin == (dlg_win["x"], dlg_win["y"]) and 100 <= x <= 150 and 380 <= y <= 425:
+                        st_ui["popup_open"] = True
+                        st_ui["popup_opened"] = True
+                    elif origin == (pop_win["x"], pop_win["y"]):
+                        st_ui["popup_open"] = False
+
+                def _fake_key(name, **_kw):
+                    if name == "escape":
+                        if st_ui["popup_open"]:
+                            st_ui["popup_open"] = False
+                        else:
+                            st_ui["dialog_open"] = False
+
+                with mock.patch.object(printjob.device, "Device", return_value=d), \
+                     mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                     mock.patch.object(printjob.cloud, "read_for_printer", return_value={"state": "IDLE", "subtask_name": ""}), \
+                     mock.patch.object(printjob, "open_file", return_value={"opened": f3mf}), \
+                     mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                     mock.patch.object(printjob, "_ocr_window", side_effect=_fake_ocr_window), \
+                     mock.patch.object(ocr_ui, "ocr_crop", side_effect=_fake_ocr_crop), \
+                     mock.patch.object(ocr_ui, "find_binary_toggle", return_value={"state": "off", "on": (200, 520), "off": (240, 520)}), \
+                     mock.patch.object(printjob, "_find_popup_slot_in_image", return_value=(200.0, 120.0)), \
+                     mock.patch.object(printjob.bsapp, "Foreground"), \
+                     mock.patch.object(printjob.bsapp, "capture", return_value=dlg_im), \
+                     mock.patch.object(printjob.bsapp, "click", side_effect=_fake_click), \
+                     mock.patch.object(printjob.bsapp, "double_click"), \
+                     mock.patch.object(printjob.bsapp, "key", side_effect=_fake_key), \
+                     mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/s.png"), \
+                     mock.patch.object(printjob.time, "sleep"):
+                    return printjob.send(
+                        f3mf, plate=1, mapping=["R1"], timelapse=False, bed_leveling=False,
+                        dry_run=True, pre_sliced=True, printer_name="Lab H3C", printer_model="H3C",
+                    ), st_ui
+
+            # 1. Explicit prefixed "A1" on coexisting H3C MUST NOT match "R1": tries to switch, and fails closed!
+            with self.assertRaises(bsapp.GuiError) as cm_exp:
+                _run_h3c_with_chip("A1")
+            self.assertEqual(cm_exp.exception.exit_code, 6)
+            self.assertIn("mapping", str(cm_exp.exception).lower())
+
+            # 2. Bare Vortek digit "1" normalized to "A1" with mapping_bare=[True] DOES match "R1" without popup!
+            res_bare, st_bare = _run_h3c_with_chip("1")
+            self.assertTrue(res_bare["dry_run"])
+            self.assertEqual(res_bare["dialog"]["mapping"], ["A1"])
+            self.assertEqual(res_bare["dialog"]["mapping_bare"], [True])
+            self.assertFalse(st_bare["popup_opened"])
+
+    def test_r8_2_send_dialog_preserves_custom_parenthesized_qualifier_and_fails_closed(self):
+        """R8-2: Custom parenthesized qualifiers like 'Workshop P3C (West)' are NEVER stripped as status suffixes,
+        while known status suffixes like '(Idle)' / '(Offline)' ARE stripped; targeting 'Workshop P3C' fails closed."""
+        cat_en = i18n.studio("en")
+        dlg_im = Image.new("RGB", (700, 692), (34, 36, 40))
+
+        # 1. Direct preservation & status-only stripping checks
+        for raw, expected in (
+            ("Workshop P3C (West) ▾", "Workshop P3C (West)"),
+            ("Workshop P3C (West) (Idle) v", "Workshop P3C (West)"),
+            ("Workshop P3C (West) (Offline)", "Workshop P3C (West)"),
+            ("Workshop P3C (West) Idle ▾", "Workshop P3C (West)"),
+            ("Workshop P3C (Idle) ▾", "Workshop P3C"),
+            ("Bambu Lab P3C (Online)", "Bambu Lab P3C"),
+        ):
+            words = [
+                ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                (raw, (130.0, 208.0, 340.0, 232.0)),
+            ]
+            got, _ = printjob._read_send_dialog_printer_info(dlg_im, words, cat_en)
+            self.assertEqual(got, expected, f"raw={raw!r}")
+
+        # 2. Send dialog showing "Workshop P3C (West)" MUST fail closed (exit 4) when caller targets "Workshop P3C"
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "west_part.gcode.3mf")
+            _make_min_save_3mf(f3mf, plate_name="Plate 1", orca=False)
+            dlg_win = {"id": 601, "x": 100, "y": 50, "w": 700, "h": 692, "layer": 0}
+            fake_dev = mock.MagicMock()
+            fake_dev.pid = 111
+            fake_dev.wid = 222
+            fake_dev.im = dlg_im
+            fake_dev.words = [("Total time: 10m", (500, 90, 640, 110))]
+            fake_dev._cat.return_value = cat_en
+            fake_dev.find.return_value = {"x": 500, "y": 50, "box": (460, 35, 540, 65)}
+            fake_dev.dialog.side_effect = [dlg_win, None]
+            fake_dev.all_windows.return_value = []
+
+            def _fake_ocr_window(_w, **_kw):
+                return (
+                    dlg_im,
+                    [
+                        ("Send print job", (20.0, 12.0, 180.0, 32.0)),
+                        ("west_part.gcode_Plate 1", (220.0, 95.0, 480.0, 115.0)),
+                        ("Printer", (30.0, 210.0, 95.0, 230.0)),
+                        ("Workshop P3C (West) (Idle) ▾", (130.0, 208.0, 360.0, 232.0)),
+                    ],
+                )
+
+            with mock.patch.object(printjob.device, "Device", return_value=fake_dev), \
+                 mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
+                 mock.patch.object(printjob, "open_file", return_value={"opened": f3mf}), \
+                 mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                 mock.patch.object(printjob, "_ocr_window", side_effect=_fake_ocr_window), \
+                 mock.patch.object(printjob, "_read_filament_chips", return_value=[]), \
+                 mock.patch.object(ocr_ui, "ocr_crop", return_value=[]), \
+                 mock.patch.object(ocr_ui, "find_binary_toggle", return_value={"state": "off", "on": (200, 520), "off": (240, 520)}), \
+                 mock.patch.object(printjob.bsapp, "Foreground"), \
+                 mock.patch.object(printjob.bsapp, "click"), \
+                 mock.patch.object(printjob.bsapp, "key"), \
+                 mock.patch.object(printjob.bsapp, "capture", return_value=dlg_im), \
+                 mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/s.png"), \
+                 mock.patch.object(printjob.time, "sleep"):
+                with self.assertRaises(bsapp.GuiError) as cm_west:
+                    printjob.send(
+                        f3mf, plate=1, mapping=[], timelapse=False, bed_leveling=False,
+                        dry_run=True, pre_sliced=True, printer_name="Workshop P3C", printer_model="P3C",
+                    )
+            self.assertEqual(cm_west.exception.exit_code, 4)
+            self.assertIn("Workshop P3C (West)", str(cm_west.exception))
+
+    def test_r8_4_watch_queued_idle_report_cannot_overwrite_bind_offline(self):
+        """R8-4: A stale queued IDLE MQTT report MUST NOT overwrite a bind-derived OFFLINE / connected=False state;
+        only /user/bind online=True (or an explicit active state) clears bind_offline_serials."""
+        with tempfile.TemporaryDirectory() as td:
+            vcloud = vc.VirtualBambuCloud(uid="900033344", access_token="sim_watch_r84_tok", cert_dir=os.path.join(td, "certs"))
+            dev_on = vcloud.add_printer(model="H2D", name="Online H2D", serial="09400R840000001", online=True)
+            dev_off = vcloud.add_printer(model="P3C", name="Offline P3C", serial="33100R840000002", online=False)
+            dev_on.state.gcode_state = "IDLE"
+            dev_off.state.gcode_state = "IDLE"
+            vcloud.start()
+            try:
+                tok_path = vcloud.write_token_file(os.path.join(td, "cloud-token.json"))
+                status_path = os.path.join(td, "cloud-status.json")
+                stop_ev = threading.Event()
+                env_patch = dict(
+                    vcloud.env_vars(token_path=tok_path),
+                    BAMBU_CLOUD_STATUS=status_path,
+                    BAMBU_CLOUD_BIND_REFRESH_S="0.4",
+                )
+                with mock.patch.dict(os.environ, env_patch):
+                    t = threading.Thread(target=bambu_cloud.watch, kwargs={"stop_event": stop_ev, "max_runtime_s": 8.0}, daemon=True)
+                    t.start()
+                    # Wait for initial sync (dev_on IDLE, dev_off OFFLINE)
+                    deadline = time.time() + 5.0
+                    while time.time() < deadline:
+                        doc = status_store.read_status_json(status_path)
+                        devs = (doc or {}).get("devices") or {}
+                        on_st = ((devs.get(dev_on.serial) or {}).get("print") or {}).get("gcode_state")
+                        off_e = devs.get(dev_off.serial) or {}
+                        if on_st == "IDLE" and off_e.get("connected") is False and (off_e.get("print") or {}).get("gcode_state") == "OFFLINE":
+                            break
+                        time.sleep(0.08)
+
+                    # Inject a stale queued IDLE report for offline dev_off, followed by a sentinel delta on dev_on
+                    vcloud.inject_raw_mqtt_delta(dev_off.serial, {"command": "push_status", "gcode_state": "IDLE"})
+                    vcloud.inject_raw_mqtt_delta(dev_on.serial, {"spd_lvl": 4})
+
+                    deadline_sent = time.time() + 4.0
+                    doc_after = None
+                    while time.time() < deadline_sent:
+                        doc_after = status_store.read_status_json(status_path)
+                        p_on = (((doc_after or {}).get("devices") or {}).get(dev_on.serial) or {}).get("print") or {}
+                        if p_on.get("spd_lvl") == 4:
+                            break
+                        time.sleep(0.08)
+
+                    off_after = ((doc_after or {}).get("devices") or {}).get(dev_off.serial) or {}
+                    self.assertFalse(off_after.get("connected"), "Queued IDLE must NOT flip bind-offline device to connected=True")
+                    self.assertEqual((off_after.get("print") or {}).get("gcode_state"), "OFFLINE")
+
+                    # Now bring dev_off back online via /user/bind -> next bind refresh clears offline and restores IDLE!
+                    vcloud.set_online(dev_off.serial, True, broadcast=False)
+                    deadline_rec = time.time() + 5.0
+                    doc_rec = None
+                    while time.time() < deadline_rec:
+                        doc_rec = status_store.read_status_json(status_path)
+                        off_rec = ((doc_rec or {}).get("devices") or {}).get(dev_off.serial) or {}
+                        if off_rec.get("connected") is True and (off_rec.get("print") or {}).get("gcode_state") == "IDLE":
+                            break
+                        time.sleep(0.08)
+
+                    stop_ev.set()
+                    t.join(timeout=4.0)
+
+                off_final = ((doc_rec or {}).get("devices") or {}).get(dev_off.serial) or {}
+                self.assertTrue(off_final.get("connected"))
+                self.assertEqual((off_final.get("print") or {}).get("gcode_state"), "IDLE")
+            finally:
+                vcloud.stop()
 
     def test_r8_slice2_device_multi_ams_vortek_ht_select_load_unload(self):
         """P2: device.py _select_slot / load / unload work with string labels ('B2', 'R5', 'HT1'),

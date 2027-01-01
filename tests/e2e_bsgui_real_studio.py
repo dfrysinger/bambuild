@@ -267,6 +267,8 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
                 "BSGUI_PID",
                 "BSGUI_STUDIO_CONF",
                 "BAMBUILD_HOME",
+                "BAM_PRINTERS_CONFIG",
+                "BAM_STATE_DIR",
                 "BAMBU_CLOUD_STATUS",
             )
         }
@@ -299,6 +301,8 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             os.environ["BSGUI_PID"] = str(studio_proc.pid)
             os.environ["BSGUI_STUDIO_CONF"] = str(datadir / "BambuStudio.conf")
             os.environ["BAMBUILD_HOME"] = str(bambuild_home)
+            os.environ["BAM_PRINTERS_CONFIG"] = str(bambuild_home / "printers.json")
+            os.environ["BAM_STATE_DIR"] = str(bambuild_home)
             os.environ["BAMBU_CLOUD_STATUS"] = str(cloud_status_path)
 
             # Wait for cloned Studio main window (+ cold-start settle matching bsapp.ensure_running)

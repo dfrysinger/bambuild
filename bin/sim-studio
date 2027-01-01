@@ -507,8 +507,8 @@ async def start_virtual_studio_farm(
                 camera_rtsps_port=None,
                 enable_ssdp=False,
             )
-            await vp.start()
             try:
+                await vp.start()
                 ctl = start_control_http(state, vp, loop, host="127.0.0.1", port=s["ctl_port"])
             except Exception:
                 try:
@@ -647,7 +647,6 @@ def main(argv=None):
             pass
         return
 
-    datadir = prepare_isolated_datadir(Path(a.datadir), serial, a.access_code, a.bind_ip, a.model)
     cmd = _build_single_printer_cmd(a, serial)
 
     prev_sigterm = None
@@ -658,8 +657,11 @@ def main(argv=None):
 
     try:
         with contextlib.ExitStack() as stack:
-            if a.launch_studio:
+            touches_shared_datadir = Path(a.datadir).resolve() == DEFAULT_DATADIR.resolve()
+            if a.launch_studio or touches_shared_datadir:
                 stack.enter_context(acquire_clone_lock())
+            datadir = prepare_isolated_datadir(Path(a.datadir), serial, a.access_code, a.bind_ip, a.model)
+            if a.launch_studio:
                 prepare_studio_clone(ca_crt, clone_app=Path(a.clone_app))
             sim_proc = subprocess.Popen(cmd)
             studio_proc = None

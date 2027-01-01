@@ -792,6 +792,7 @@ def watch(stop_event=None, max_runtime_s=None):
             time.sleep(300)
             continue
         primary_dev, serials, online_by_serial, _ = _watch_bound_devices(t)
+        bind_offline_serials = {sid for sid, is_on in online_by_serial.items() if is_on is False}
         dev = primary_dev or (serials[0] if serials else None)
         now_init = time.time()
         state = {
@@ -888,6 +889,10 @@ def watch(stop_event=None, max_runtime_s=None):
                         now_wall = time.time()
                         for sid in new_serials:
                             is_off = new_online.get(sid) is False
+                            if is_off:
+                                bind_offline_serials.add(sid)
+                            elif new_online.get(sid) is True:
+                                bind_offline_serials.discard(sid)
                             if sid not in serials:
                                 serials.append(sid)
                                 sub_pid = (sub_pid % 60000) + 1
@@ -956,6 +961,14 @@ def watch(stop_event=None, max_runtime_s=None):
                     cmd = str(p.get("command") or "")
                     if cmd != "push_status" and str(p.get("result") or "").upper() == "FAILED":
                         continue
+                    if msg_dev in bind_offline_serials:
+                        # Do not let stale/queued IDLE MQTT reports overwrite a bind-derived OFFLINE
+                        # state; only clear on /user/bind online=True or an explicit active print state.
+                        incoming_state = str(p.get("gcode_state") or "").upper()
+                        if incoming_state in ("RUNNING", "PREPARE", "PAUSE"):
+                            bind_offline_serials.discard(msg_dev)
+                        else:
+                            continue
                     now_wall = time.time()
                     d_entry = state["devices"].setdefault(
                         msg_dev,

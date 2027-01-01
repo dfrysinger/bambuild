@@ -4535,31 +4535,125 @@ class ArchGuardsTest(unittest.TestCase):
             doc_ids = _docstring_const_ids(tree)
             violations = []
             checked_fns = 0
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    continue
-                has_usr_bin_open = any(
+
+            def _is_pins_call(expr):
+                return isinstance(expr, ast.Call) and (
+                    (isinstance(expr.func, ast.Name) and expr.func.id == "_studio_isolation_pins")
+                    or (isinstance(expr.func, ast.Attribute) and expr.func.attr == "_studio_isolation_pins")
+                )
+
+            def _target_names(tgt):
+                if isinstance(tgt, ast.Name):
+                    return {tgt.id}
+                if isinstance(tgt, (ast.Tuple, ast.List)):
+                    names = set()
+                    for elt in tgt.elts:
+                        names.update(_target_names(elt))
+                    return names
+                if isinstance(tgt, ast.Starred):
+                    return _target_names(tgt.value)
+                return set()
+
+            def _expr_uses_any(expr, names):
+                if not names or expr is None:
+                    return False
+                return any(isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(expr))
+
+            def _has_open_literal(expr):
+                if expr is None:
+                    return False
+                return any(
                     isinstance(sub, ast.Constant)
                     and isinstance(sub.value, str)
                     and id(sub) not in doc_ids
                     and "/usr/bin/open" in sub.value
-                    for sub in ast.walk(node)
+                    for sub in ast.walk(expr)
                 )
-                if not has_usr_bin_open:
+
+            def _always_exits(stmts):
+                for s in stmts:
+                    if isinstance(s, (ast.Return, ast.Raise)):
+                        return True
+                    if isinstance(s, ast.If) and s.orelse and _always_exits(s.body) and _always_exits(s.orelse):
+                        return True
+                return False
+
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if not _has_open_literal(node):
                     continue
                 checked_fns += 1
-                calls_pins = any(
-                    isinstance(sub, ast.Call)
-                    and (
-                        (isinstance(sub.func, ast.Name) and sub.func.id == "_studio_isolation_pins")
-                        or (isinstance(sub.func, ast.Attribute) and sub.func.attr == "_studio_isolation_pins")
-                    )
-                    for sub in ast.walk(node)
-                )
-                if not calls_pins:
+
+                # Collect variables bound from _studio_isolation_pins(...) and derived pin flags
+                pin_vars = set()
+                assigns = []
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assign):
+                        if _is_pins_call(sub.value):
+                            for tgt in sub.targets:
+                                pin_vars.update(_target_names(tgt))
+                        else:
+                            assigns.append((sub.targets, sub.value))
+                    elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                        if _is_pins_call(sub.value):
+                            pin_vars.update(_target_names(sub.target))
+                        else:
+                            assigns.append(([sub.target], sub.value))
+
+                changed = True
+                while changed:
+                    changed = False
+                    for targets, val in assigns:
+                        if _expr_uses_any(val, pin_vars):
+                            for tgt in targets:
+                                new_names = _target_names(tgt) - pin_vars
+                                if new_names:
+                                    pin_vars.update(new_names)
+                                    changed = True
+
+                if not pin_vars:
                     violations.append(
-                        f"{filename}:{node.lineno}: {node.name}() references '/usr/bin/open' without calling _studio_isolation_pins(...)"
+                        f"{filename}:{node.lineno}: {node.name}() references '/usr/bin/open' without binding _studio_isolation_pins(...)"
                     )
+                    continue
+
+                def _walk_block(stmts, gated):
+                    block_gated = gated
+                    for s in stmts:
+                        if isinstance(s, ast.If):
+                            if _has_open_literal(s.test) and not block_gated:
+                                violations.append(
+                                    f"{filename}:{s.lineno}: {node.name}() reaches '/usr/bin/open' without an isolation pin guard"
+                                )
+                            checks_pins = _expr_uses_any(s.test, pin_vars)
+                            _walk_block(s.body, block_gated or checks_pins)
+                            _walk_block(s.orelse, block_gated or checks_pins)
+                            if checks_pins and (_always_exits(s.body) or _always_exits(s.orelse)):
+                                block_gated = True
+                        elif isinstance(s, ast.Try):
+                            _walk_block(s.body, block_gated)
+                            for h in s.handlers:
+                                _walk_block(h.body, block_gated)
+                            _walk_block(s.orelse, block_gated)
+                            _walk_block(s.finalbody, block_gated)
+                        elif isinstance(s, (ast.With, ast.AsyncWith)):
+                            for item in s.items:
+                                if _has_open_literal(item.context_expr) and not block_gated:
+                                    violations.append(
+                                        f"{filename}:{s.lineno}: {node.name}() reaches '/usr/bin/open' without an isolation pin guard"
+                                    )
+                            _walk_block(s.body, block_gated)
+                        elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+                            _walk_block(s.body, block_gated)
+                            _walk_block(s.orelse, block_gated)
+                        elif _has_open_literal(s) and not block_gated:
+                            violations.append(
+                                f"{filename}:{s.lineno}: {node.name}() reaches '/usr/bin/open' without an isolation pin guard"
+                            )
+
+                _walk_block(node.body, gated=False)
+
             if checked_fns < 1:
                 violations.append(f"{filename}: expected >= 1 function containing '/usr/bin/open'")
             return violations
@@ -4666,10 +4760,47 @@ class ArchGuardsTest(unittest.TestCase):
                 "<self-test-bsapp>",
             )
         )
-        self.assertEqual(
+        # Unused _studio_isolation_pins(app) statement MUST fail (not merely presence of call!)
+        self.assertTrue(
             _audit_bsapp_open_isolation(
                 "def launch(app):\n    _studio_isolation_pins(app)\n    subprocess.run(['/usr/bin/open', '-a', app])\n",
-                "<self-test-bsapp-ok>",
+                "<self-test-bsapp-unused-pins>",
+            )
+        )
+        # Bound pins without conditional guard MUST fail
+        self.assertTrue(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    pinned_pid, datadir = _studio_isolation_pins(app)\n    subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp-unguarded-pins>",
+            )
+        )
+        # Non-exiting if guard before unconditional /usr/bin/open MUST fail
+        self.assertTrue(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    pinned_pid, datadir = _studio_isolation_pins(app)\n"
+                "    if pinned_pid is not None:\n        pass\n"
+                "    subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp-non-exiting-if>",
+            )
+        )
+        # Properly gated inside conditional check on pins MUST pass
+        self.assertEqual(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    pinned_pid, datadir = _studio_isolation_pins(app)\n"
+                "    if pinned_pid is None and datadir is None:\n"
+                "        subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp-ok-branch>",
+            ),
+            [],
+        )
+        # Properly gated by early-return guard on pins MUST pass
+        self.assertEqual(
+            _audit_bsapp_open_isolation(
+                "def launch(app):\n    pinned_pid, datadir = _studio_isolation_pins(app)\n"
+                "    if pinned_pid is not None or datadir is not None:\n"
+                "        return None\n"
+                "    subprocess.run(['/usr/bin/open', '-a', app])\n",
+                "<self-test-bsapp-ok-early-return>",
             ),
             [],
         )

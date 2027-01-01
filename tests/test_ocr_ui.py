@@ -1838,12 +1838,33 @@ class TestOcrUiRobustness(unittest.TestCase):
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A5", words_p3c_missing_a3, region=p3c_region))
         words_h3c_missing_a5 = [w for w in words_h3c_bot if abs(ocr_ui.box_center(w[1])[0] - 780.0) > 1.0]
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "R5", words_h3c_missing_a5, region=h3c_region))
+        # R8-3: Dropping leftmost bottom footer (A1) leaves uniform 3/3 on P3C or 4/4 on H3C -> MUST fail closed!
+        words_p3c_missing_a1 = [w for w in words_p3c_bot if abs(ocr_ui.box_center(w[1])[0] - 600.0) > 1.0]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A1", words_p3c_missing_a1, region=p3c_region))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "R3", words_p3c_missing_a1, region=p3c_region))
+        words_h3c_missing_a1 = [w for w in words_h3c_bot if abs(ocr_ui.box_center(w[1])[0] - 500.0) > 1.0]
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A1", words_h3c_missing_a1, region=h3c_region))
+        self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "R3", words_h3c_missing_a1, region=h3c_region))
         # Missing top footer causing row imbalance (len(top)=2, len(bot)=4) -> fail closed
         words_p3c_missing_a4 = [w for w in words_p3c_bot if abs(ocr_ui.box_center(w[1])[0] - 790.0) > 1.0]
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A4", words_p3c_missing_a4, region=p3c_region))
         # Single-row footers (max_y - min_y < 40) -> fail closed
         single_row = [("0.4 mm", _footer_box(500.0 + i * 140.0, 700.0)) for i in range(6)]
         self.assertIsNone(ocr_ui._find_vortek_popup_slot(im_full, "A1", single_row, region=p3c_region))
+
+        # (b2) R8-1: extract_slot_chips(include_bare=True) distinguishes explicit prefixed tags vs bare Vortek digits
+        strip_im = Image.new("RGB", (600, 200), (30, 32, 36))
+        with mock.patch.object(ocr_ui, "ocr_crop", return_value=[("A1", (80.0, 90.0, 110.0, 110.0))]):
+            prefixed_chips = ocr_ui.extract_slot_chips(strip_im, (0, 0, 600, 200), scales=(1,), include_bare=True)
+        self.assertEqual(len(prefixed_chips), 1)
+        self.assertEqual(prefixed_chips[0][0], "A1")
+        self.assertFalse(prefixed_chips[0][2])
+
+        with mock.patch.object(ocr_ui, "ocr_crop", return_value=[("1", (80.0, 90.0, 98.0, 110.0))]):
+            bare_chips = ocr_ui.extract_slot_chips(strip_im, (0, 0, 600, 200), scales=(1,), include_bare=True)
+        self.assertEqual(len(bare_chips), 1)
+        self.assertEqual(bare_chips[0][0], "A1")
+        self.assertTrue(bare_chips[0][2])
 
         # (c) find_popup_slot passes region to _find_vortek_popup_slot AND avoids +32/+35 shift on small sub-regions
         with mock.patch.object(ocr_ui, "ocr_crop", return_value=[("3", (580.0, 620.0, 596.0, 636.0))]):

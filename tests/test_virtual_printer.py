@@ -481,6 +481,34 @@ def test_sim_studio_single_printer_cli_partial_farm_cleanup_and_clean_conf(tmp_p
     assert st_argv[0] == str(clone_app / "Contents" / "MacOS" / "BambuStudio")
     assert str(sim_studio.STUDIO_APP) not in st_argv[0]
 
+    # 3b. R8-7: single-printer --launch-studio acquires acquire_clone_lock() BEFORE prepare_isolated_datadir()
+    dd_locked = tmp_path / "locked-dd"
+    dd_locked.mkdir(parents=True)
+    sentinel_conf = dd_locked / "BambuStudio.conf"
+    sentinel_conf.write_text('{"sentinel": true}\n', encoding="utf-8")
+    prep_called = []
+
+    @_cl.contextmanager
+    def _failing_lock(lock_path=None):
+        raise RuntimeError("lock busy")
+        yield
+
+    monkeypatch.setattr(sim_studio, "acquire_clone_lock", _failing_lock)
+    monkeypatch.setattr(sim_studio, "prepare_isolated_datadir", lambda *a, **kw: prep_called.append(a))
+    try:
+        sim_studio.main([
+            "--model", "P1S",
+            "--cert-dir", str(tmp_path / "single-certs"),
+            "--datadir", str(dd_locked),
+            "--clone-app", str(clone_app),
+            "--launch-studio",
+        ])
+        raise AssertionError("Expected RuntimeError when clone lock is held")
+    except RuntimeError as exc:
+        assert "lock busy" in str(exc)
+    assert prep_called == [], "prepare_isolated_datadir must NOT run before acquire_clone_lock succeeds"
+    assert json.loads(sentinel_conf.read_text(encoding="utf-8")) == {"sentinel": True}
+
     # 4. _terminate_process escalates terminate -> wait(timeout) -> kill + wait
     class _HungProc:
         def __init__(self):
@@ -552,6 +580,41 @@ def test_sim_studio_partial_farm_cleanup_on_bind_error(tmp_path, monkeypatch):
     assert len(stopped_batches) == 1
     assert len(stopped_batches[0]) == 1
     assert stopped_batches[0][0]["serial"] == specs[0]["serial"]
+
+    # R8-7: Failing mid-way inside vp.start() (e.g. mqtt_port=0 succeeds, bind_plain_port fails)
+    # MUST still call vp.stop() on the failing printer so its partially opened MQTT listener is closed!
+    blocker2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker2.bind(("127.0.0.1", 0))
+    blocker2.listen(1)
+    taken_bind_port = blocker2.getsockname()[1]
+    vp_stops = []
+    orig_vp_stop = sim_studio.VirtualBambuPrinter.stop
+
+    async def _spy_vp_stop(self):
+        vp_stops.append((self.state.serial, dict(self.actual_ports)))
+        return await orig_vp_stop(self)
+
+    monkeypatch.setattr(sim_studio.VirtualBambuPrinter, "stop", _spy_vp_stop)
+    single_spec = [dict(specs[0], ip="127.0.0.1", ctl_port=0)]
+
+    async def _check_partial_vp_start_cleanup():
+        try:
+            await sim_studio.start_virtual_studio_farm(
+                single_spec, tmp_path / "pfcerts2", tmp_path / "pfdd2",
+                real_profile=fake_real_profile, mqtt_port=0, bind_plain_port=taken_bind_port, bind_tls_port=0,
+            )
+            raise AssertionError("Expected vp.start() to fail on conflicting bind_plain_port")
+        except OSError:
+            pass
+
+    try:
+        asyncio.run(_check_partial_vp_start_cleanup())
+    finally:
+        blocker2.close()
+
+    assert len(vp_stops) == 1
+    assert vp_stops[0][0] == specs[0]["serial"]
+    assert "mqtt" in vp_stops[0][1], f"Expected partially bound mqtt port to be cleaned up: {vp_stops!r}"
 
 
 def test_virtual_printer_fake_gateway_multicam_and_print_sim(tmp_path):

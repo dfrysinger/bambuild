@@ -327,7 +327,8 @@ def _vortek_card_chips(im, word_list, region):
     return out
 
 
-def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0, allow_bare_digits=False):
+def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0, allow_bare_digits=False,
+                      include_bare=False):
     x0, y0, x1, y1 = region
     raw = []
     seen = []
@@ -341,17 +342,19 @@ def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0, allo
         if m:
             raw_lbl = re.sub(r"[\s-]+", "", m.group(1))
             lbl = "Ext" if raw_lbl.lower() == "ext" else raw_lbl.upper()
+            is_bare = False
         elif allow_bare_digits:
             dm = _BARE_RACK_SLOT_RE.fullmatch(ts)
             if not dm:
                 continue
             lbl = "A" + dm.group(1)
+            is_bare = True
         else:
             continue
         if any(abs(cx - px) < dedup_px and abs(cy - py) < dedup_px for px, py in seen):
             continue
         seen.append((cx, cy))
-        raw.append((cy, b[0], lbl, (cx, cy)))
+        raw.append((cy, b[0], lbl, (cx, cy), is_bare))
     if not raw:
         return []
     # Cluster into visual rows by vertical proximity (avoids round(cy/bucket) .5 cliff-edge misordering)
@@ -366,12 +369,15 @@ def _chips_from_words(word_list, region, row_bucket_px=48.0, dedup_px=30.0, allo
     out = []
     for _, items in rows:
         items.sort(key=lambda item: item[1])
-        out.extend((lbl, xy) for _, _, lbl, xy in items)
+        if include_bare:
+            out.extend((lbl, xy, is_bare) for _, _, lbl, xy, is_bare in items)
+        else:
+            out.extend((lbl, xy) for _, _, lbl, xy, _ in items)
     return out
 
 
 def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_px=30.0, full_words=None,
-                       allow_bare_digits=True):
+                       allow_bare_digits=True, include_bare=False):
     """Extract ordered `[(slot_label, (cx, cy)), ...]` from a filament strip region.
 
     Prioritizes `en-US` cropped single-pass OCR hits (most accurate for ASCII slot tags
@@ -379,33 +385,42 @@ def extract_slot_chips(im, region, scales=(1, 2, 3), row_bucket_px=48.0, dedup_p
     full-window Vision pass), then merges `full_words` to fill in any missed chip positions.
     When no prefixed slot tags (`A1..D4`/`HT1..HT8`/`Ext`) are present and `allow_bare_digits`
     is True, falls back to bare rack slot numbers (`1..9` -> `A1..A9`, used by P3C/H3C Vortek).
+    When `include_bare=True`, returns `[(slot_label, (cx, cy), is_bare), ...]` where `is_bare`
+    is True only for bare Vortek rack digits (`1..9`) and False for explicit prefixed tags.
     """
     crop_words = []
     best = []
     for sc in scales:
         crop_w = ocr_crop(im, region, scale=sc, languages=("en-US",))
-        cand = _chips_from_words(crop_w, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
+        cand = _chips_from_words(
+            crop_w, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px, include_bare=include_bare,
+        )
         if len(cand) > len(best):
             best = cand
         if crop_w:
             crop_words.extend(crop_w)
-            union = _chips_from_words(crop_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px)
+            union = _chips_from_words(
+                crop_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px, include_bare=include_bare,
+            )
             if len(union) > len(best):
                 best = union
     if full_words:
         # Append full_words AFTER crop_words so en-US crop readings win deduplication over CJK full-frame reads
         union_all = _chips_from_words(
             crop_words + list(full_words), region, row_bucket_px=row_bucket_px, dedup_px=dedup_px,
+            include_bare=include_bare,
         )
         if len(union_all) > len(best):
             best = union_all
     if not best and allow_bare_digits:
         all_words = crop_words + list(full_words or ())
         best = _chips_from_words(
-            all_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px, allow_bare_digits=True,
+            all_words, region, row_bucket_px=row_bucket_px, dedup_px=dedup_px,
+            allow_bare_digits=True, include_bare=include_bare,
         )
         if not best:
-            best = _vortek_card_chips(im, all_words, region)
+            card_chips = _vortek_card_chips(im, all_words, region)
+            best = [(lbl, xy, True) for lbl, xy in card_chips] if include_bare else card_chips
     return best
 
 
@@ -452,7 +467,7 @@ def _find_vortek_popup_slot(im, want, words, region=None):
     mid_y = (min_y + max_y) / 2.0
     top_row = sorted([pt for pt in footers if pt[1] < mid_y], key=lambda p: p[0])
     bot_row = sorted([pt for pt in footers if pt[1] >= mid_y], key=lambda p: p[0])
-    if len(top_row) < 2 or len(bot_row) not in (len(top_row), len(top_row) + 1):
+    if (len(top_row), len(bot_row)) not in ((3, 4), (4, 5)):
         return None
     row_dxs = []
     for r in (top_row, bot_row):

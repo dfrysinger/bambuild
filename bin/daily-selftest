@@ -128,6 +128,7 @@ def run_cmd(argv, timeout=180, env=None):
         except OSError as e:
             return {"ok": False, "exit_code": 127, "seconds": round(time.time() - t0, 1),
                     "stdout": "", "stderr": str(e)}
+        pgid = proc.pid
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
             return {
@@ -138,14 +139,9 @@ def run_cmd(argv, timeout=180, env=None):
                 "stderr": (stderr or "")[-2000:],
             }
         except subprocess.TimeoutExpired:
-            pgid = None
             try:
-                pgid = os.getpgid(proc.pid)
                 os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pgid = None
-            except OSError:
-                pgid = None
+            except (ProcessLookupError, PermissionError, OSError):
                 try:
                     proc.terminate()
                 except OSError:
@@ -153,16 +149,18 @@ def run_cmd(argv, timeout=180, env=None):
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                if pgid is not None:
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                pass
+            # Always SIGKILL the entire process group even if the leader already exited on SIGTERM,
+            # so descendants ignoring SIGTERM cannot survive as orphans.
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
