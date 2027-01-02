@@ -1098,6 +1098,186 @@ def test_history_slice3d_capture_prune_and_http_serving():
     print("PASS test_history_slice3d_capture_prune_and_http_serving")
 
 
+def test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4():
+    """Phase 0 E2E: Real VirtualBambuPrinter (:6000 TLS JPEG) -> VideoRecorderManager + real ffmpeg -> HTTP 206 Range MP4."""
+    import asyncio
+    import json
+    import pathlib
+    import shutil
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from sim import virtual_printer as vp
+    from workspace import http_routes, printers, server as ws_server
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("SKIP test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4 (ffmpeg not in PATH)")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="bam_real_mp4_e2e_") as td:
+        td_p = pathlib.Path(td)
+        vstate = vp.VirtualPrinterState(model="P1S", ams_preset="ams_1", access_code="11223344")
+        _, crt, key = vp.ensure_sim_certs(td_p / "certs", vstate.serial)
+
+        ready = threading.Event()
+        stop_ev = threading.Event()
+        ports_box = {}
+        printer_box = [None]
+        err_box = []
+
+        def _run_vp():
+            async def _main():
+                printer = vp.VirtualBambuPrinter(
+                    vstate, crt, key, bind_ip="127.0.0.1",
+                    mqtt_port=0, bind_plain_port=None, bind_tls_port=None,
+                    ftps_port=None, camera_tls_port=0, camera_fps=12.0,
+                    enable_ssdp=False, upload_dir=td_p / "uploads",
+                )
+                await printer.start()
+                printer_box[0] = printer
+                ports_box.update(printer.actual_ports)
+                ready.set()
+                while not stop_ev.is_set():
+                    await asyncio.sleep(0.05)
+                await printer.stop()
+
+            try:
+                asyncio.run(_main())
+            except Exception as exc:
+                err_box.append(exc)
+                ready.set()
+
+        vp_thread = threading.Thread(target=_run_vp, daemon=True)
+        vp_thread.start()
+        assert ready.wait(timeout=10.0), "VirtualBambuPrinter failed to start"
+        assert not err_box, f"VirtualBambuPrinter error: {err_box[0]}"
+
+        pr = {
+            "id": "p1s-mp4-e2e",
+            "name": "P1S MP4 E2E",
+            "model": "P1S",
+            "ip": "127.0.0.1",
+            "serial": vstate.serial,
+            "access_code": "11223344",
+            "mqtt_port": ports_box["mqtt"],
+            "camera_port": ports_box["camera_tls"],
+            "gateway_url": "",
+            "bsgui_url": "",
+        }
+        pm = printers.PrinterManager(printers=[pr], ams_cache_path=os.path.join(td, "ams.json"))
+        vr = video_recorder.VideoRecorderManager(
+            pm,
+            videos_dir=os.path.join(td, "videos"),
+            config_path=os.path.join(td, "automation.json"),
+        )
+        vr.ffmpeg = ffmpeg_bin
+        vr.set_mode(pr["id"], "hifps")
+        httpd = None
+        try:
+            # Wait for MQTT connection & enter RUNNING print state
+            vstate.gcode_state = "RUNNING"
+            vstate.subtask_name = "RangeCheckPrint.gcode"
+            vstate.layer_num = 1
+            vstate.total_layer_num = 5
+            vstate.mc_percent = 20
+
+            connected_deadline = time.monotonic() + 8.0
+            while time.monotonic() < connected_deadline:
+                st_live = pm.get_status(pr, include_plug=False)
+                if st_live.get("connected") and str(st_live.get("state") or "").upper() == "RUNNING":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Direct LAN MQTT client did not observe RUNNING state from VirtualBambuPrinter")
+
+            # Tick printer across distinct 1s camera timestamps so real :6000 TLS JPEG frames land in the ring buffer
+            frame_deadline = time.monotonic() + 6.0
+            tick_i = 0
+            while time.monotonic() < frame_deadline:
+                vstate.layer_num = min(5, tick_i + 1)
+                vstate.mc_percent = min(100, (tick_i + 1) * 16)
+                vr.tick_printer(pr)
+                tick_i += 1
+                if vr.get_status(pr["id"])["frame_count"] >= 3:
+                    break
+                time.sleep(0.35)
+
+            st_rec = vr.get_status(pr["id"])
+            assert st_rec["frame_count"] >= 2, f"Expected >=2 captured TLS JPEG frames, got {st_rec}"
+
+            # Transition to FINISH & broadcast push_status over MQTT -> triggers real ffmpeg MP4 render
+            vstate.gcode_state = "FINISH"
+            asyncio.run_coroutine_threadsafe(
+                printer_box[0].broadcast_status(), printer_box[0]._loop
+            ).result(timeout=3.0)
+            finish_deadline = time.monotonic() + 5.0
+            while time.monotonic() < finish_deadline:
+                st_live = pm.get_status(pr, include_plug=False)
+                if str(st_live.get("state") or "").upper() == "FINISH":
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(f"LAN MQTT client did not observe FINISH state: {pm.get_status(pr, include_plug=False)}")
+            vr.tick_printer(pr)
+
+            # Wait for async ffmpeg render to finish and publish clip
+            clip = None
+            render_deadline = time.monotonic() + 20.0
+            while time.monotonic() < render_deadline:
+                clips = vr.list_clips(pr["id"], limit=5)
+                if clips and clips[0].get("url"):
+                    clip = clips[0]
+                    break
+                time.sleep(0.15)
+            assert clip is not None, f"ffmpeg clip did not appear in list_clips; status={vr.get_status(pr['id'])}"
+
+            mp4_path = vr.resolve_clip_path(pr["id"], clip["clip_id"])
+            assert mp4_path and os.path.isfile(mp4_path), f"MP4 file missing: {mp4_path}"
+            mp4_bytes = pathlib.Path(mp4_path).read_bytes()
+            assert len(mp4_bytes) > 1024, f"MP4 unexpectedly small: {len(mp4_bytes)} bytes"
+            assert b"ftyp" in mp4_bytes[:32], f"MP4 missing ISO-BMFF ftyp header: {mp4_bytes[:32]!r}"
+
+            ffprobe_bin = shutil.which("ffprobe")
+            if ffprobe_bin:
+                prb = subprocess.run(
+                    [ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=codec_name,width,height", "-of", "json", mp4_path],
+                    capture_output=True, text=True, timeout=10,
+                )
+                assert prb.returncode == 0, f"ffprobe failed: {prb.stderr}"
+                streams = json.loads(prb.stdout).get("streams") or []
+                assert len(streams) == 1 and streams[0].get("codec_name") == "h264", f"unexpected ffprobe streams: {streams}"
+
+            # Serve MP4 via real Workspace HTTP handler and verify HTTP 206 Partial Content + Accept-Ranges
+            hub = ws_server.WorkspaceHub()
+            hub.printer_mgr = pm
+            hub.video_mgr = vr
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(hub))
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+            url = f"http://127.0.0.1:{port}{clip['url']}"
+            req = urllib.request.Request(url, headers={"Range": "bytes=0-1023"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 206, f"Expected HTTP 206, got {resp.status}"
+                assert resp.headers.get("Accept-Ranges") == "bytes"
+                assert resp.headers.get("Content-Range") == f"bytes 0-1023/{len(mp4_bytes)}"
+                chunk = resp.read()
+                assert len(chunk) == 1024
+                assert chunk == mp4_bytes[:1024]
+        finally:
+            if httpd is not None:
+                httpd.shutdown()
+                httpd.server_close()
+            pm.close()
+            stop_ev.set()
+            vp_thread.join(timeout=5.0)
+    print("PASS test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -1113,3 +1293,4 @@ if __name__ == "__main__":
     test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache()
     test_hub_start_print_preserves_video_mode_and_records_job_mode()
     test_history_slice3d_capture_prune_and_http_serving()
+    test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4()

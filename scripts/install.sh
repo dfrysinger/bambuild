@@ -184,6 +184,35 @@ print(sys.argv[1])
             continue
           fi
           log "  [migrate] ${dest} (updating legacy BamBuild.app -> BamBuildWorkspace.app)"
+        elif "${PYTHON_BIN}" - "${dest}" <<'PYEOF'
+import os, plistlib, subprocess, sys
+
+dest = sys.argv[1]
+try:
+    with open(dest, "rb") as fh:
+        data = plistlib.load(fh)
+    prog = data.get("ProgramArguments") or []
+    exe = str(prog[0]) if prog else ""
+    base_name = os.path.basename(exe).lower()
+    if exe and ("python" in base_name) and os.path.isfile(exe) and os.access(exe, os.X_OK):
+        r = subprocess.run(
+            [exe, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if r.returncode != 0:
+            sys.exit(0)  # Needs automatic upgrade from Python < 3.10
+except Exception:
+    pass
+sys.exit(1)
+PYEOF
+        then
+          if [[ "${DRY_RUN}" -eq 1 ]]; then
+            log "  [dry-run] upgrade ${dest} (Python < 3.10 -> ${VENV_PYTHON})"
+            continue
+          fi
+          log "  [upgrade] ${dest} (upgrading Python < 3.10 -> ${VENV_PYTHON})"
         else
           log "  [keep]   ${dest} (already exists; pass --force to overwrite)"
           continue
@@ -293,7 +322,7 @@ PYEOF
       fi
     done
 
-    for svc in workspace bsgui; do
+    for svc in workspace bsgui cloud-status camera sim-farm daily-selftest; do
       plist="${LAUNCH_DST_DIR}/com.bambuild.${svc}.plist"
       label="gui/${UID}/com.bambuild.${svc}"
       if [[ "${DRY_RUN}" -eq 1 ]]; then

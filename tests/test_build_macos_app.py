@@ -678,6 +678,32 @@ class BuildMacosAppTest(unittest.TestCase):
         self.assertIn("xcrun --find clang", src)
         self.assertIn('--update-launchagent "${tmp_plist}"', src)
         self.assertIn("preserving existing wrapped", src)
+        self.assertIn("for svc in workspace bsgui cloud-status camera sim-farm daily-selftest; do", src)
+
+        if sys.platform == "darwin":
+            # Verify install.sh --dry-run flags a LaunchAgent pointing to a Python < 3.10 binary for automatic upgrade without --force
+            with tempfile.TemporaryDirectory(prefix="bam_inst_py39_") as td:
+                fake_py39 = os.path.join(td, "python3")
+                with open(fake_py39, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 1\n")
+                os.chmod(fake_py39, 0o755)
+                la_dir = os.path.join(td, "Library", "LaunchAgents")
+                os.makedirs(la_dir, exist_ok=True)
+                plist_path = os.path.join(la_dir, "com.bambuild.cloud-status.plist")
+                with open(plist_path, "wb") as fh:
+                    plistlib.dump({
+                        "Label": "com.bambuild.cloud-status",
+                        "ProgramArguments": [fake_py39, "/tmp/bambu_cloud.py", "watch"],
+                    }, fh)
+                env = dict(os.environ, HOME=td)
+                r_dry = subprocess.run(
+                    ["bash", install_sh, "--dry-run", "--venv", os.path.join(td, "venv")],
+                    capture_output=True, text=True, env=env, timeout=20,
+                )
+                self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+                self.assertIn("[dry-run] upgrade", r_dry.stdout)
+                self.assertIn("com.bambuild.cloud-status.plist", r_dry.stdout)
+                self.assertIn("com.bambuild.daily-selftest", r_dry.stdout)
 
 
 if __name__ == "__main__":

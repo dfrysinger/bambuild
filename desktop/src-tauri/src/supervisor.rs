@@ -574,6 +574,87 @@ pub(crate) fn publish_bsgui_if_current(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn bsgui_respawn_backoff_ms(consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.min(5);
+    1000u64.saturating_mul(1u64 << shift).min(30_000)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reap_exited_managed_bsgui(state: &ServerState) -> Option<Option<i32>> {
+    let mut guard = state.active_bsgui.lock().unwrap_or_else(|e| e.into_inner());
+    let exited_code = if let Some(existing) = guard.as_ref() {
+        let mut cg = existing.child.lock().unwrap_or_else(|e| e.into_inner());
+        match cg.as_mut() {
+            Some(c) => match c.try_wait() {
+                Ok(Some(st)) => Some(st.code()),
+                Ok(None) => None,
+                Err(_) => Some(None),
+            },
+            None => Some(Some(0)),
+        }
+    } else {
+        return None;
+    };
+    if exited_code.is_some() {
+        *guard = None;
+    }
+    exited_code
+}
+
+#[cfg(target_os = "macos")]
+struct BsguiWatchState {
+    consecutive_failures: u32,
+    next_respawn_at: Option<Instant>,
+    last_spawn_at: Instant,
+}
+
+#[cfg(target_os = "macos")]
+impl BsguiWatchState {
+    fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            next_respawn_at: None,
+            last_spawn_at: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, app: &AppHandle, state: &Arc<ServerState>, expected_gen: u64) {
+        if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        if let Some(code) = reap_exited_managed_bsgui(state) {
+            if self.last_spawn_at.elapsed() >= Duration::from_secs(30) {
+                self.consecutive_failures = 0;
+            }
+            let delay_ms = bsgui_respawn_backoff_ms(self.consecutive_failures);
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.next_respawn_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+            eprintln!(
+                "Warning: managed bsgui exited unexpectedly (code={:?}); scheduling respawn in {}ms",
+                code, delay_ms
+            );
+            return;
+        }
+        if let Some(when) = self.next_respawn_at {
+            if Instant::now() >= when {
+                self.next_respawn_at = None;
+                self.last_spawn_at = Instant::now();
+                ensure_macos_bsgui(app, state, expected_gen);
+                let has_live = {
+                    let guard = state.active_bsgui.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.is_some()
+                };
+                if !has_live && !probe_bsgui_health(bsgui_port()) {
+                    let delay_ms = bsgui_respawn_backoff_ms(self.consecutive_failures);
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    self.next_respawn_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn ensure_macos_bsgui(app: &AppHandle, state: &Arc<ServerState>, expected_gen: u64) {
     if state.is_stopping() || state.supervisor_gen.load(Ordering::SeqCst) != expected_gen {
         return;
@@ -776,6 +857,9 @@ pub(crate) fn start_or_attach_supervisor(app: AppHandle, state: Arc<ServerState>
                         }
                     }
 
+                    #[cfg(target_os = "macos")]
+                    let mut bsgui_watch = BsguiWatchState::new();
+
                     // Wait for child exit (blocking on try_wait poll so shutdown can also lock child)
                     let exit_code = loop {
                         let maybe_status = {
@@ -793,6 +877,8 @@ pub(crate) fn start_or_attach_supervisor(app: AppHandle, state: Arc<ServerState>
                         {
                             return;
                         }
+                        #[cfg(target_os = "macos")]
+                        bsgui_watch.tick(&app, &state, my_gen);
                         thread::sleep(Duration::from_millis(120));
                     };
 
@@ -1048,5 +1134,41 @@ mod tests {
             stdin: Mutex::new(None),
         });
         assert!(!publish_bsgui_if_current(&st, 2, &stopping_managed));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsgui_supervision_backoff_and_exit_reaping() {
+        assert_eq!(bsgui_respawn_backoff_ms(0), 1_000);
+        assert_eq!(bsgui_respawn_backoff_ms(1), 2_000);
+        assert_eq!(bsgui_respawn_backoff_ms(2), 4_000);
+        assert_eq!(bsgui_respawn_backoff_ms(3), 8_000);
+        assert_eq!(bsgui_respawn_backoff_ms(4), 16_000);
+        assert_eq!(bsgui_respawn_backoff_ms(5), 30_000);
+        assert_eq!(bsgui_respawn_backoff_ms(9), 30_000);
+
+        let st = ServerState::new(DEFAULT_PORT);
+        st.supervisor_gen.store(1, Ordering::SeqCst);
+        // Spawn a short-lived process that exits immediately with status 0
+        let child = Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let managed = Arc::new(ManagedChild {
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(None),
+        });
+        assert!(publish_bsgui_if_current(&st, 1, &managed));
+
+        // Poll briefly until the child finishes and reap_exited_managed_bsgui clears active_bsgui
+        let mut reaped = None;
+        for _ in 0..40 {
+            if let Some(code) = reap_exited_managed_bsgui(&st) {
+                reaped = Some(code);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(reaped, Some(Some(0)));
+        assert!(st.active_bsgui.lock().unwrap().is_none());
     }
 }

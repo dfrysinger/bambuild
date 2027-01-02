@@ -1204,6 +1204,63 @@ class TestWindowsFirewallEndpoint(unittest.TestCase):
             finally:
                 pm.close()
 
+    def test_workspace_and_bsgui_health_include_cached_freshness_fields(self):
+        """Slice 5: GET /health in workspace and bsgui expose git_sha, started_at, python_version with zero per-request subprocess."""
+        from gui import server as gui_server
+        from http.server import ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory(prefix="bam_health_fresh_") as td:
+            old_env = {k: os.environ.get(k) for k in ("BAM_WORK_DIR", "BAM_STATE_DIR", "BAM_PRINTERS_CONFIG")}
+            os.environ["BAM_WORK_DIR"] = os.path.join(td, "work")
+            os.environ["BAM_STATE_DIR"] = os.path.join(td, "state")
+            cfg_p = os.path.join(td, "printers.json")
+            with open(cfg_p, "w", encoding="utf-8") as fh:
+                json.dump({"printers": []}, fh)
+            os.environ["BAM_PRINTERS_CONFIG"] = cfg_p
+            ws_srv = None
+            bs_srv = None
+            try:
+                hub = ws_server.WorkspaceHub()
+                ws_srv = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(hub))
+                ws_port = ws_srv.server_address[1]
+                threading.Thread(target=ws_srv.serve_forever, daemon=True).start()
+
+                bs_srv = gui_server.Server(("127.0.0.1", 0), gui_server.Handler)
+                bs_port = bs_srv.server_address[1]
+                threading.Thread(target=bs_srv.serve_forever, daemon=True).start()
+
+                # Prime cache once, then assert zero subprocess.run calls on repeated /health hits
+                _ = platform_paths.process_build_info()
+                with mock.patch.object(platform_paths.subprocess, "run", side_effect=AssertionError("per-request subprocess forbidden")), \
+                     mock.patch.object(gui_server.bsapp, "app_pid", return_value=None):
+                    st_w, dw = self._req(ws_port, "GET", "/health")
+                    self.assertEqual(st_w, 200)
+                    self.assertTrue(dw["ok"])
+                    self.assertEqual(dw["app"], "bambuild")
+                    self.assertIn("git_sha", dw)
+                    self.assertIsInstance(dw["started_at"], (int, float))
+                    self.assertEqual(dw["python_version"], ".".join(str(x) for x in sys.version_info[:3]))
+
+                    st_b, db = self._req(bs_port, "GET", "/health")
+                    self.assertEqual(st_b, 200)
+                    self.assertTrue(db["ok"])
+                    self.assertEqual(db["app"], "bsgui")
+                    self.assertEqual(db["git_sha"], dw["git_sha"])
+                    self.assertEqual(db["started_at"], dw["started_at"])
+                    self.assertEqual(db["python_version"], dw["python_version"])
+            finally:
+                if ws_srv is not None:
+                    ws_srv.shutdown()
+                    ws_srv.server_close()
+                if bs_srv is not None:
+                    bs_srv.shutdown()
+                    bs_srv.server_close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

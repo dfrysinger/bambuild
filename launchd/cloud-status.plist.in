@@ -16,6 +16,8 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>PYTHONPATH</key>
+    <string>@@REPO@@</string>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>

@@ -84,7 +84,7 @@ def test_run_all_wires_cloud_e2e_and_live_cli_slice_matrix(tmp_path, monkeypatch
     latest = json.loads((tmp_path / "selftest-latest.json").read_text())
     check_names = [c["name"] for c in latest["checks"]]
     assert "offline_tests" in check_names
-    assert "cloud_multi_model_e2e" in check_names
+    assert "cloud_multi_model_e2e" not in check_names  # covered once by bin/run-tests (no redundant rerun)
     assert "bambu_cli_slice_matrix" in check_names
     assert latest["ok"] is True
 
@@ -92,8 +92,7 @@ def test_run_all_wires_cloud_e2e_and_live_cli_slice_matrix(tmp_path, monkeypatch
     assert "run-tests" in by_script
     assert by_script["run-tests"][1].get("BAM_SKIP_LIVE_CLI") == "1"
     assert "BAM_REQUIRE_LIVE_CLI" not in by_script["run-tests"][1]
-    assert "test_cloud_multi_model_e2e.py" in by_script
-    assert ds.REPO in by_script["test_cloud_multi_model_e2e.py"][1].get("PYTHONPATH", "")
+    assert "test_cloud_multi_model_e2e.py" not in by_script
     assert "test_filament_profiles.py" in by_script
     assert "BAM_SKIP_LIVE_CLI" not in by_script["test_filament_profiles.py"][1]
     assert by_script["test_filament_profiles.py"][1].get("BAM_REQUIRE_LIVE_CLI") == "1"
@@ -346,6 +345,7 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
     assert "canary:Desk H2D:bambu_studio" in check_names
     assert "canary:Desk H2D:bambu_connect" in check_names
     assert "real_studio_nightly_matrix" in check_names
+    assert "real_studio_chaos_studio" in check_names
     assert latest["skipped_checks"] == []
 
     # Assert multi-printer dry_run canary was actually invoked with fresh_devices
@@ -356,6 +356,23 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
     nightly_cmds = [a for a in invocations if len(a) >= 2 and os.path.basename(a[1]) == "e2e_bsgui_real_studio.py"]
     assert any("--mode" in a and "nightly" in a and "--preflight-only" in a for a in nightly_cmds), f"missing preflight in {nightly_cmds!r}"
     assert any("--mode" in a and "nightly" in a and "--preflight-only" not in a for a in nightly_cmds), f"missing nightly run in {nightly_cmds!r}"
+
+    # Assert chaos real-Studio preflight and run were also invoked
+    chaos_cmds = [a for a in invocations if len(a) >= 2 and os.path.basename(a[1]) == "e2e_bsgui_chaos_studio.py"]
+    assert any("--preflight-only" in a for a in chaos_cmds), f"missing chaos preflight in {chaos_cmds!r}"
+    assert any("--preflight-only" not in a for a in chaos_cmds), f"missing chaos run in {chaos_cmds!r}"
+
+    # Verify bin/run-tests --chaos --plan-only wires e2e_bsgui_chaos_studio.py
+    import subprocess
+    p_chaos = subprocess.run(
+        [sys.executable, os.path.join(ds.REPO, "bin/run-tests"), "--chaos", "--plan-only"],
+        capture_output=True, text=True, timeout=30,
+        env={k: v for k, v in os.environ.items() if k != "BAM_SKIP_REAL_STUDIO"},
+    )
+    assert p_chaos.returncode == 0, p_chaos.stderr
+    plan_d = json.loads(p_chaos.stdout)
+    assert plan_d["chaos"] is True
+    assert any("e2e_bsgui_chaos_studio.py" in s for s in plan_d["steps"]), plan_d
 
 
 def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path, monkeypatch):

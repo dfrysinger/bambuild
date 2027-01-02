@@ -428,14 +428,6 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
     record("offline_tests", r_tests["ok"],
            "%.1fs" % r_tests["seconds"] if r_tests["ok"] else (r_tests["stderr"] or r_tests["stdout"]).strip()[-240:])
 
-    r_cloud_e2e = run_cmd(
-        [py, os.path.join(REPO, "tests/test_cloud_multi_model_e2e.py")],
-        timeout=180,
-        env=offline_env,
-    )
-    record("cloud_multi_model_e2e", r_cloud_e2e["ok"],
-           "%.1fs" % r_cloud_e2e["seconds"] if r_cloud_e2e["ok"] else (r_cloud_e2e["stderr"] or r_cloud_e2e["stdout"]).strip()[-240:])
-
     r_cli_slice = run_cmd(
         [py, os.path.join(REPO, "tests/test_filament_profiles.py")],
         timeout=180,
@@ -562,6 +554,33 @@ def run_all(skip_gui=False, force_gui=False, min_idle=30, notify_service=None, n
                             "preflight failed (exit %s): %s" % (
                                 r_pre["exit_code"],
                                 (r_pre["stderr"] or r_pre["stdout"]).strip()[-240:],
+                            ),
+                        )
+
+                chaos_studio_script = os.path.join(REPO, "tests/e2e_bsgui_chaos_studio.py")
+                if os.path.isfile(chaos_studio_script):
+                    r_cpre = run_cmd([py, chaos_studio_script, "--preflight-only"], timeout=30, env=base_env)
+                    if r_cpre["ok"]:
+                        r_cs = run_cmd([py, chaos_studio_script], timeout=900, env=base_env)
+                        record("real_studio_chaos_studio", r_cs["ok"],
+                               "%.1fs" % r_cs["seconds"] if r_cs["ok"] else (r_cs["stderr"] or r_cs["stdout"]).strip()[-240:])
+                    elif r_cpre["exit_code"] == 2:
+                        pre_json = {}
+                        try:
+                            pre_json = json.loads((r_cpre["stdout"] or "").strip())
+                        except Exception:   # noqa: BLE001
+                            pre_json = {}
+                        err = str(pre_json.get("error") or (r_cpre["stdout"] or r_cpre["stderr"]).strip()[:180])
+                        setup_cmd = str(pre_json.get("setup_cmd") or "").strip()
+                        detail = f"skipped (preflight exit 2): {err}; run: {setup_cmd}" if setup_cmd else f"skipped (preflight exit 2): {err}"
+                        record("real_studio_chaos_studio", True, detail, skipped=True)
+                    else:
+                        record(
+                            "real_studio_chaos_studio",
+                            False,
+                            "preflight failed (exit %s): %s" % (
+                                r_cpre["exit_code"],
+                                (r_cpre["stderr"] or r_cpre["stdout"]).strip()[-240:],
                             ),
                         )
 

@@ -87,16 +87,28 @@ def _run_scenario(name, fn):
     return out
 
 
-def run_chaos_suite(selected=None):
+def preflight_chaos():
     sim_studio = real_e2e._load_sim_studio()
     lb = sim_studio.check_loopback_aliases(
         sim_studio.farm_loopback_ips(len(CHAOS_FARM_MODELS))
     )
     if not lb.get("ok"):
-        return {"ok": False, "error": f"Loopback aliases missing: {lb.get('missing')}", "exit_code": 2}
+        return {
+            "ok": False,
+            "error": f"Loopback aliases missing: {lb.get('missing')}",
+            "setup_cmd": "sudo bin/setup-sim-loopback",
+            "exit_code": 2,
+        }
     tcc_ok, tcc_err = real_e2e.check_macos_tcc()
     if not tcc_ok:
         return {"ok": False, "error": tcc_err, "exit_code": 2}
+    return {"ok": True, "models": len(CHAOS_FARM_MODELS), "exit_code": 0}
+
+
+def run_chaos_suite(selected=None):
+    pre = preflight_chaos()
+    if not pre.get("ok"):
+        return pre
 
     want = set(selected) if selected else {"1", "2", "3", "4", "5", "6a", "6b"}
     results = []
@@ -314,7 +326,12 @@ def run_chaos_suite(selected=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--scenarios", default="all", help="all, core (1-5), i18n (6a,6b), or comma-separated ids like 1,2,6a")
+    ap.add_argument("--preflight-only", action="store_true", help="check loopback aliases & macOS TCC only (exit 0 or 2)")
     a = ap.parse_args()
+    if a.preflight_only:
+        res = preflight_chaos()
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("ok") else int(res.get("exit_code") or 2))
     if a.scenarios == "all":
         sel = None
     elif a.scenarios == "core":

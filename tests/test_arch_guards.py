@@ -5411,6 +5411,54 @@ class ArchGuardsTest(unittest.TestCase):
         self.assertIn('"devices"', disc_src)
         self.assertIn('"connected"] = False', disc_src)
 
+    # ==================== GUARD 54: DAEMON FRESHNESS & LAUNCHAGENT UNIFICATION ====================
+
+    def test_guard54_slice5_daemon_freshness_and_launchagent_lifecycle(self):
+        """Guard 54: Verify /health in workspace/http_routes.py and gui/server.py exposes cached
+        git_sha/started_at/python_version via platform_paths.process_build_info(), LaunchAgent plists
+        include @@REPO@@ in PYTHONPATH, and scripts/install.sh reloads all 6 LaunchAgents and upgrades
+        < 3.10 Python plists without --force."""
+        from bambu_core import platform_paths
+
+        binfo = platform_paths.process_build_info()
+        for k in ("git_sha", "started_at", "python_version"):
+            self.assertIn(k, binfo, f"process_build_info() missing {k}")
+        self.assertIsInstance(binfo["started_at"], (int, float))
+        self.assertIsInstance(binfo["python_version"], str)
+        self.assertTrue(binfo["python_version"])
+
+        # Both workspace/http_routes.py and gui/server.py /health handlers must expose git_sha, started_at, python_version
+        for rel in ("workspace/http_routes.py", "gui/server.py"):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("process_build_info", src, f"{rel} must call process_build_info() for /health")
+            for field in ('"git_sha"', '"started_at"', '"python_version"'):
+                self.assertIn(field, src, f"{rel} /health must include {field}")
+
+        # LaunchAgent plist templates for cloud-status and bsgui must include @@REPO@@ in PYTHONPATH
+        for rel in ("launchd/cloud-status.plist.in", "launchd/bsgui.plist.in"):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                plist_src = fh.read()
+            self.assertRegex(
+                plist_src,
+                r"<key>PYTHONPATH</key>\s*<string>[^<]*@@REPO@@[^<]*</string>",
+                f"{rel} must include @@REPO@@ in PYTHONPATH",
+            )
+
+        # scripts/install.sh must upgrade Python < 3.10 plists without --force and reload all 6 services
+        with open(os.path.join(REPO_ROOT, "scripts", "install.sh"), "r", encoding="utf-8") as fh:
+            inst_src = fh.read()
+        self.assertIn("sys.version_info >= (3, 10)", inst_src)
+        self.assertIn("plistlib.load", inst_src, "scripts/install.sh must inspect existing plists for Python < 3.10 upgrade")
+        m_loop = re.search(r"for\s+svc\s+in\s+([^;]+);\s*do", inst_src)
+        self.assertIsNotNone(m_loop, "scripts/install.sh missing LaunchAgent reload loop")
+        reloaded = set(m_loop.group(1).split())
+        expected_svcs = {"workspace", "bsgui", "cloud-status", "camera", "sim-farm", "daily-selftest"}
+        self.assertTrue(
+            expected_svcs.issubset(reloaded),
+            f"scripts/install.sh must reload all {sorted(expected_svcs)}, found {sorted(reloaded)}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

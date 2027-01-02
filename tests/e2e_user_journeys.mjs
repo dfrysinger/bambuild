@@ -1279,6 +1279,150 @@ try {
   });
   if (r7) journeyResults.push(r7);
 
+  // ---------------------------------------------------------------------------
+  // J8: Multi-Printer Switch Bleed + Calibration & Preheat Isolation + Reload
+  // ---------------------------------------------------------------------------
+  const r8 = await runJourney('J8_multi_printer_switch_isolation_and_calib_reload', async (page) => {
+    await openFreshApp(page);
+    await clickPlateCard(page, ALPINE_P1);
+    await page.waitForSelector('#canvas-progress', { state: 'hidden', timeout: 12000 });
+
+    // 1. Select Printer A (sim-h2d) and open Print Dialog
+    await selectPrinterViaSidebar(page, 'sim-h2d');
+    await page.waitForTimeout(400);
+    await page.click('#btn-top-print');
+    await page.waitForSelector('#print-drawer.open:not(.hidden) #pd-opt-calib', { timeout: 10000 });
+    await page.waitForTimeout(350);
+
+    // Toggle Calibration on H2D: bed_leveling_mode = off, flow_calibration_mode = on
+    await page.click('#pd-opt-calib');
+    await page.waitForSelector('[data-copt-mode="bed_leveling_mode"][data-cval="off"]', { timeout: 6000 });
+    await page.click('[data-copt-mode="bed_leveling_mode"][data-cval="off"]');
+    await page.waitForFunction(
+      () => document.querySelector('[data-copt-mode="bed_leveling_mode"][data-cval="off"]')?.classList.contains('on'),
+      { timeout: 6000 }
+    );
+    await page.click('[data-copt-mode="flow_calibration_mode"][data-cval="on"]');
+    await page.waitForFunction(
+      () => document.querySelector('[data-copt-mode="flow_calibration_mode"][data-cval="on"]')?.classList.contains('on'),
+      { timeout: 6000 }
+    );
+    await page.waitForTimeout(300);
+
+    // Toggle Preheat on H2D: enabled + 110C bed + 55C chamber
+    await page.click('#pd-opt-preheat');
+    await page.waitForSelector('#pd-heat-tog', { timeout: 5000 });
+    const h2dHeatAlreadyOn = await page.locator('#pd-heat-tog').evaluate((el) => el.classList.contains('on'));
+    if (!h2dHeatAlreadyOn) {
+      await page.click('#pd-heat-tog');
+    }
+    await page.waitForFunction(() => document.getElementById('pd-heat-tog')?.classList.contains('on'), { timeout: 5000 });
+    await page.click('[data-htemp="110"]');
+    await page.waitForFunction(() => document.querySelector('[data-htemp="110"]')?.classList.contains('on'), { timeout: 5000 });
+    if (await page.locator('[data-chmtemp="55"]').count()) {
+      await page.click('[data-chmtemp="55"]');
+      await page.waitForFunction(() => document.querySelector('[data-chmtemp="55"]')?.classList.contains('on'), { timeout: 5000 });
+    }
+    await page.waitForTimeout(300);
+
+    // Toggle Printer Timelapse ON for H2D
+    await page.click('#pd-opt-video');
+    await page.waitForSelector('[data-og-timelapse="1"]', { timeout: 5000 });
+    const h2dTlAlreadyOn = await page.locator('[data-og-timelapse="1"] .pl-chk').evaluate((el) => el.classList.contains('on'));
+    if (!h2dTlAlreadyOn) {
+      await page.click('[data-og-timelapse="1"]');
+    }
+    await page.waitForFunction(() => document.querySelector('[data-og-timelapse="1"] .pl-chk')?.classList.contains('on'), { timeout: 5000 });
+    await page.waitForTimeout(300);
+
+    await page.click('#pd-close');
+    await page.waitForSelector('#print-drawer.hidden', { state: 'attached', timeout: 6000 });
+
+    // 2. Switch to Printer B (sim-a1m) -> verify ZERO bleed from H2D's timelapse, preheat, or calibration!
+    await selectPrinterViaSidebar(page, 'sim-a1m');
+    await page.waitForTimeout(400);
+    await page.click('#btn-top-print');
+    await page.waitForSelector('#print-drawer.open:not(.hidden) #pd-opt-calib', { timeout: 10000 });
+    await page.waitForTimeout(350);
+
+    // Check Timelapse on A1m: MUST NOT inherit H2D's timelapse=true
+    await page.click('#pd-opt-video');
+    await page.waitForSelector('[data-og-timelapse="1"]', { timeout: 5000 });
+    const a1mTimelapseOn = await page.locator('[data-og-timelapse="1"] .pl-chk').evaluate((el) => el.classList.contains('on'));
+    assert(!a1mTimelapseOn, 'J8: Printer B (sim-a1m) inherited Printer A (sim-h2d) timelapse=true!');
+
+    // Check Preheat on A1m: MUST NOT inherit H2D's preheat enabled=true
+    await page.click('#pd-opt-preheat');
+    await page.waitForSelector('#pd-heat-tog', { timeout: 5000 });
+    const a1mPreheatOn = await page.locator('#pd-heat-tog').evaluate((el) => el.classList.contains('on'));
+    assert(!a1mPreheatOn, 'J8: Printer B (sim-a1m) inherited Printer A (sim-h2d) preheat enabled=true!');
+
+    // Check Calibration on A1m: MUST NOT inherit H2D's bed_leveling_mode=off (A1m default bed_leveling=true)
+    await page.click('#pd-opt-calib');
+    await page.waitForSelector('[data-copt="bed_leveling"]', { timeout: 6000 });
+    const a1mBedLevelOn = await page.locator('[data-copt="bed_leveling"] .pl-chk').evaluate((el) => el.classList.contains('on'));
+    assert(a1mBedLevelOn, 'J8: Printer B (sim-a1m) inherited Printer A (sim-h2d) bed_leveling=off!');
+
+    await page.click('#pd-close');
+    await page.waitForSelector('#print-drawer.hidden', { state: 'attached', timeout: 6000 });
+
+    // 3. Switch back to Printer A (sim-h2d) -> verify H2D preheat (110C) & timelapse stayed intact (unclamped by A1m's 80C!)
+    await selectPrinterViaSidebar(page, 'sim-h2d');
+    await page.waitForTimeout(400);
+    await page.click('#btn-top-print');
+    await page.waitForSelector('#print-drawer.open:not(.hidden) #pd-opt-preheat', { timeout: 10000 });
+    await page.click('#pd-opt-preheat');
+    await page.waitForSelector('#pd-heat-tog', { timeout: 5000 });
+    const h2dPreheatKept = await page.evaluate(() => ({
+      on: Boolean(document.getElementById('pd-heat-tog')?.classList.contains('on')),
+      temp110: Boolean(document.querySelector('[data-htemp="110"]')?.classList.contains('on')),
+    }));
+    assert(h2dPreheatKept.on && h2dPreheatKept.temp110, `J8: H2D preheat bled or clamped after visiting A1m: ${JSON.stringify(h2dPreheatKept)}`);
+
+    await page.click('#pd-opt-video');
+    await page.waitForSelector('[data-og-timelapse="1"]', { timeout: 5000 });
+    const h2dTimelapseKept = await page.locator('[data-og-timelapse="1"] .pl-chk').evaluate((el) => el.classList.contains('on'));
+    assert(h2dTimelapseKept, 'J8: H2D timelapse did not stay enabled after switching to A1m and back!');
+    await page.click('#pd-close');
+    await page.waitForSelector('#print-drawer.hidden', { state: 'attached', timeout: 6000 });
+
+    // 4. Full page.reload() -> verify H2D calibration persisted intact!
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('#loading-overlay', { state: 'hidden', timeout: 20000 });
+    await page.waitForSelector('.proj-group', { timeout: 10000 });
+    await clickPlateCard(page, ALPINE_P1);
+    await page.waitForSelector('#canvas-progress', { state: 'hidden', timeout: 12000 });
+    await selectPrinterViaSidebar(page, 'sim-h2d');
+    await page.waitForTimeout(400);
+
+    await page.click('#btn-top-print');
+    await page.waitForSelector('#print-drawer.open:not(.hidden) #pd-opt-calib', { timeout: 10000 });
+    await page.click('#pd-opt-calib');
+    await page.waitForSelector('[data-copt-mode="bed_leveling_mode"][data-cval="off"]', { timeout: 6000 });
+    const h2dCalibAfterReload = await page.evaluate(() => ({
+      bedLevelOff: Boolean(document.querySelector('[data-copt-mode="bed_leveling_mode"][data-cval="off"]')?.classList.contains('on')),
+      flowOn: Boolean(document.querySelector('[data-copt-mode="flow_calibration_mode"][data-cval="on"]')?.classList.contains('on')),
+    }));
+    assert(
+      h2dCalibAfterReload.bedLevelOff && h2dCalibAfterReload.flowOn,
+      `J8: H2D calibration did not persist after reload: ${JSON.stringify(h2dCalibAfterReload)}`
+    );
+    await page.click('#pd-close');
+    await page.waitForSelector('#print-drawer.hidden', { state: 'attached', timeout: 6000 });
+
+    // Restore sim-p1s for cleanliness
+    await selectPrinterViaSidebar(page, 'sim-p1s');
+    return {
+      a1mTimelapseOn,
+      a1mPreheatOn,
+      a1mBedLevelOn,
+      h2dPreheatKept,
+      h2dTimelapseKept,
+      h2dCalibAfterReload,
+    };
+  });
+  if (r8) journeyResults.push(r8);
+
   if (JOURNEY_FILTER) {
     const unmatched = [...JOURNEY_FILTER].filter((t) => !matchedJourneyFilters.has(t));
     assert(unmatched.length === 0, `JOURNEYS filter matched nothing for: ${unmatched.join(', ')}`);

@@ -28,6 +28,9 @@ if __package__:
     from . import bambu_connect, bsapp, device, evidence, i18n, printjob
 else:
     _d = os.path.dirname(os.path.abspath(__file__))
+    _repo = os.path.dirname(_d)
+    if _repo not in sys.path:
+        sys.path.insert(0, _repo)
     if _d not in sys.path:
         sys.path.insert(0, _d)
     import bambu_connect  # noqa: E402
@@ -36,6 +39,8 @@ else:
     import i18n           # noqa: E402
     import printjob       # noqa: E402
     import evidence       # noqa: E402
+
+from bambu_core import platform_paths as _platform_paths  # noqa: E402
 
 PORT = int(os.environ.get("BSGUI_PORT") or 8011)
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB cap for /action JSON payloads
@@ -205,9 +210,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
+            binfo = _platform_paths.process_build_info()
             return self.send_json(
                 200,
-                {"ok": True, "app": "bsgui", "pid": os.getpid(), "app_pid": bsapp.app_pid(), "busy": state["busy"]},
+                {
+                    "ok": True,
+                    "app": "bsgui",
+                    "pid": os.getpid(),
+                    "app_pid": bsapp.app_pid(),
+                    "busy": state["busy"],
+                    "git_sha": binfo["git_sha"],
+                    "started_at": binfo["started_at"],
+                    "python_version": binfo["python_version"],
+                },
             )
         self.send_json(404, {"ok": False, "error": "not found"})
 

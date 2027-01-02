@@ -487,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/health":
             st = hub.snapshot_state()
+            binfo = platform_paths.process_build_info()
             self._send_json(200, {
                 "ok": True,
                 "app": "bambuild",
@@ -498,6 +499,9 @@ class Handler(BaseHTTPRequestHandler):
                 "port": getattr(hub, "bind_port", platform_paths.DEFAULT_WORKSPACE_PORT),
                 "platform": sys.platform,
                 "managed_by": getattr(hub, "managed_by", "external"),
+                "git_sha": binfo["git_sha"],
+                "started_at": binfo["started_at"],
+                "python_version": binfo["python_version"],
             })
             return
         if p == "/api/desktop/network":

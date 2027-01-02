@@ -304,7 +304,7 @@ def _discover_playwright_module(node_bin):
     return None
 
 
-def _build_tier_plan(py, merge=False):
+def _build_tier_plan(py, merge=False, chaos=False):
     """Return `(steps_with_env, skipped, optional_skipped)` where each step is `(label, argv, extra_env_or_None)`."""
     plan = [(rel, cmd, None) for rel, cmd in _build_plan(py)]
     skipped = []
@@ -358,6 +358,20 @@ def _build_tier_plan(py, merge=False):
                 plan.append((
                     "tests/e2e_bsgui_real_studio.py --mode merge (real Studio farm)",
                     [py, real_studio, "--mode", "merge"],
+                    None,
+                ))
+
+    if chaos:
+        chaos_studio = os.path.join(TESTS_DIR, "e2e_bsgui_chaos_studio.py")
+        if os.path.isfile(chaos_studio):
+            if os.environ.get("BAM_SKIP_REAL_STUDIO") == "1":
+                skipped.append("tests/e2e_bsgui_chaos_studio.py (BAM_SKIP_REAL_STUDIO=1)")
+            elif sys.platform != "darwin":
+                skipped.append(f"tests/e2e_bsgui_chaos_studio.py (platform={sys.platform})")
+            else:
+                plan.append((
+                    "tests/e2e_bsgui_chaos_studio.py (real Studio chaos suite)",
+                    [py, chaos_studio],
                     None,
                 ))
     return plan, skipped, optional_skipped
@@ -447,17 +461,19 @@ def main():
         return _run_pytest_style_file(sys.argv[2])
 
     merge = "--merge" in sys.argv[1:]
+    chaos = "--chaos" in sys.argv[1:]
     plan_only = "--plan-only" in sys.argv[1:]
 
     py = _pick_python()
     env = dict(os.environ)
     env["PYTHONPATH"] = REPO + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    plan, skipped, optional_skipped = _build_tier_plan(py, merge=merge)
+    plan, skipped, optional_skipped = _build_tier_plan(py, merge=merge, chaos=chaos)
 
     if plan_only:
         import json
         print(json.dumps({
-            "tier": "merge" if merge else "commit",
+            "tier": "merge" if merge else ("chaos" if chaos else "commit"),
+            "chaos": chaos,
             "steps": [rel for rel, _, _ in plan],
             "skipped": skipped,
             "optional_skipped": optional_skipped,
