@@ -4883,7 +4883,7 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   border: 1px solid rgba(255, 255, 255, 0.14); cursor: pointer;
 }
 .ph-glass-chip.sky { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.42); }
-.ph-play-ctrl { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.ph-vid-bot { gap: 10px; }
 .ph-play-btn {
   width: 30px; height: 30px; padding: 0; border-radius: 50%; flex-shrink: 0;
   background: rgba(56, 189, 248, 0.24); border: 1px solid rgba(56, 189, 248, 0.5);
@@ -4891,17 +4891,39 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
   display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 }
 .ph-play-btn svg { display: block; flex-shrink: 0; }
+.ph-vid-scrubber {
+  -webkit-appearance: none; appearance: none;
+  flex: 1; min-width: 0; height: 26px; margin: 0; padding: 0;
+  background: transparent; cursor: pointer; touch-action: none;
+  --prog: 0%;
+}
+.ph-vid-scrubber::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 999px;
+  background: linear-gradient(to right, #38bdf8 var(--prog), rgba(255, 255, 255, 0.24) var(--prog));
+}
+.ph-vid-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 13px; height: 13px; border-radius: 50%; margin-top: -4.5px;
+  background: #f8fafc; border: 2px solid #38bdf8;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.ph-vid-scrubber::-moz-range-track {
+  height: 4px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+.ph-vid-scrubber::-moz-range-progress {
+  height: 4px; border-radius: 999px; background: #38bdf8;
+}
+.ph-vid-scrubber::-moz-range-thumb {
+  width: 13px; height: 13px; border-radius: 50%;
+  background: #f8fafc; border: 2px solid #38bdf8;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
 .ph-vid-fs-btn {
   min-width: 36px; min-height: 32px; padding: 5px 9px; line-height: 0;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .ph-vid-fs-btn svg { display: block; flex-shrink: 0; }
-.ph-vid-time {
-  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #e2e8f0;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.ph-vid-time span { color: #94a3b8; font-weight: 500; }
-.ph-vid-time .ph-vid-real { color: #7dd3fc; font-weight: 600; }
 .ph-3d-slider { flex: 1; accent-color: #38bdf8; height: 4px; cursor: pointer; }
 
 /* Unified Dual-Axis Telemetry Card + Docked Readout + Playhead Tooltip */

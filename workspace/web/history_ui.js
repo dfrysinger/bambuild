@@ -123,6 +123,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
   let hoverIdx = null;
   let rafId = null;
   let draggingChart = false;
+  let draggingVideoScrubber = false;
   let stageLayout = prefs.layout === 'stack' ? 'stack' : 'split';
   let hiddenSeries = new Set(prefs.hiddenSeries || []);
   let playbackSpeed = 1;
@@ -628,7 +629,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
   function updateVideoClockUi() {
     const vid = $('ph-video');
     const playBtn = $('ph-vid-play-btn');
-    const timeEl = $('ph-vid-time');
+    const scrubber = $('ph-vid-scrubber');
     if (playBtn && vid) {
       const nextState = vid.paused ? 'play' : 'pause';
       if (playBtn.dataset.iconState !== nextState) {
@@ -636,13 +637,14 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
         playBtn.innerHTML = vid.paused ? ICON_PLAY_SVG : ICON_PAUSE_SVG;
       }
     }
-    if (timeEl && vid) {
+    if (scrubber && vid && !draggingVideoScrubber) {
       const cur = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
-      const dur = Number.isFinite(vid.duration) ? vid.duration : (activeDetail?.duration_s || 0);
-      const samples = samplesList();
-      const s = samples.length ? samples[Math.max(0, Math.min(samples.length - 1, cursorIdx))] : null;
-      const realTxt = s?.t != null ? ` <span class="ph-vid-extra">· <span class="ph-vid-real">${esc(fmtDuration(s.t))}</span></span>` : '';
-      timeEl.innerHTML = `${esc(fmtClipClock(cur))}<span class="ph-vid-extra"> <span>/ ${esc(fmtClipClock(dur))}</span></span>${realTxt}`;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0
+        ? vid.duration
+        : (Number(activeDetail?.duration_s) || 0);
+      const frac = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+      scrubber.value = String(Math.round(frac * 1000));
+      scrubber.style.setProperty('--prog', `${(frac * 100).toFixed(2)}%`);
     }
   }
 
@@ -789,7 +791,10 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     const activeToolLbl = formatActiveToolheadLabel(s, detailNozzleCount || null);
     const footBits = [];
     if (s.sl) footBits.push(`<span>Slot <b>${esc(s.sl)}</b></span>`);
-    if (activeToolLbl) footBits.push(`<span>${esc(activeToolLbl)}</span>`);
+    if (activeToolLbl) {
+      const prefix = /^T\d+$/i.test(activeToolLbl) ? 'Tool' : 'Nozzle';
+      footBits.push(`<span>${prefix} <b>${esc(activeToolLbl)}</b></span>`);
+    }
     const amsTxt = formatAmsSummary(s);
     if (amsTxt) footBits.push(`<span>${esc(amsTxt)}</span>`);
     if (s.sp != null) footBits.push(`<span>${Math.round(s.sp)}% spd</span>`);
@@ -1292,15 +1297,12 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
               ${hasVideo ? `
                 <div class="ph-media-box ph-video-box">
                   <video id="ph-video" class="ph-video" src="${esc(it.url)}" ${it.poster_url ? `poster="${esc(it.poster_url)}"` : ''} playsinline preload="metadata"></video>
-                  <div class="ph-ov-top-left"><span class="ph-glass-chip">Camera<span class="ph-vid-extra"> · ${Number(it.fps || 12)}fps</span></span></div>
                   <div class="ph-ov-top-right">
                     <button type="button" class="ph-glass-chip" id="ph-vid-speed-btn" data-act="cycle-speed">${playbackSpeed}×</button>
                   </div>
-                  <div class="ph-ov-bot">
-                    <div class="ph-play-ctrl">
-                      <button type="button" class="ph-play-btn" id="ph-vid-play-btn" data-act="toggle-play" data-icon-state="play" aria-label="Play or pause">${ICON_PLAY_SVG}</button>
-                      <span class="ph-vid-time" id="ph-vid-time">0:00 <span>/ ${esc(fmtClipClock(it.duration_s || 0))}</span></span>
-                    </div>
+                  <div class="ph-ov-bot ph-vid-bot">
+                    <button type="button" class="ph-play-btn" id="ph-vid-play-btn" data-act="toggle-play" data-icon-state="play" aria-label="Play or pause">${ICON_PLAY_SVG}</button>
+                    <input type="range" id="ph-vid-scrubber" class="ph-vid-scrubber" min="0" max="1000" value="0" step="1" aria-label="Video scrubber" />
                     <button type="button" class="ph-glass-chip ph-vid-fs-btn" data-act="video-fs" title="Native Fullscreen Video" aria-label="Fullscreen video">${ICON_FS_SVG}</button>
                   </div>
                 </div>
@@ -1330,7 +1332,6 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
               <div class="ph-tele-head">
                 <div class="ph-tele-titles">
                   <span class="db-sec-title">Temps &amp; Fans</span>
-                  <span class="db-sec-hint">${hasVideo || has3d ? 'Hover or drag to inspect &amp; scrub' : 'Drag to inspect'}</span>
                 </div>
                 <div class="ph-series-toggles">
                   ${temps.map((ts) => `
@@ -1610,6 +1611,56 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
         applyPendingResumeToVideo();
         syncFromVideo();
       });
+
+      const vidScrubber = $('ph-vid-scrubber');
+      if (vidScrubber) {
+        const scrubToFrac = (frac) => {
+          const clamped = Math.max(0, Math.min(1, frac));
+          vidScrubber.style.setProperty('--prog', `${(clamped * 100).toFixed(2)}%`);
+          const dur = Number.isFinite(vid.duration) && vid.duration > 0
+            ? vid.duration
+            : (Number(activeDetail?.duration_s) || 0);
+          if (dur > 0) {
+            const targetT = clamped * dur;
+            if (Math.abs(vid.currentTime - targetT) > 0.02) {
+              vid.currentTime = targetT;
+            }
+          }
+          const samples = samplesList();
+          if (samples.length) {
+            const idx = dur > 0
+              ? sampleIdxForVideoTime(clamped * dur, dur)
+              : Math.round(clamped * (samples.length - 1));
+            if (idx !== cursorIdx) {
+              cursorIdx = idx;
+              drawChart();
+              updateReadout();
+              sync3DToCursor();
+            }
+          } else if (histView?.slice3d) {
+            sync3DToCursor();
+          }
+        };
+        vidScrubber.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          draggingVideoScrubber = true;
+        });
+        vidScrubber.addEventListener('input', (e) => {
+          e.stopPropagation();
+          draggingVideoScrubber = true;
+          scrubToFrac(Number(vidScrubber.value) / 1000);
+        });
+        const endVidScrub = () => {
+          if (draggingVideoScrubber) {
+            draggingVideoScrubber = false;
+            updateVideoClockUi();
+            emitNavState({ force: true });
+          }
+        };
+        vidScrubber.addEventListener('change', endVidScrub);
+        vidScrubber.addEventListener('pointerup', endVidScrub);
+        vidScrubber.addEventListener('pointercancel', endVidScrub);
+      }
     }
 
     const stage = $('ph-chart-stage');
