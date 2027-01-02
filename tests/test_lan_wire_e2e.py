@@ -479,6 +479,11 @@ def test_lan_device_controls_drying_motion_fans_and_rack_batch_load_unload(tmp_p
             await asyncio.to_thread(pm.set_fan, cfg_h3c, "aux", 40)
             await asyncio.to_thread(pm.set_fan, cfg_h3c, "chamber", 60)
             s_h = await asyncio.to_thread(pm.get_status, cfg_h3c, False, {})
+            for _ in range(20):
+                if abs(s_h["fans"]["chamber"] - 60.0) <= 7.0:
+                    break
+                await asyncio.sleep(0.05)
+                s_h = await asyncio.to_thread(pm.get_status, cfg_h3c, False, {})
             assert abs(s_h["fans"]["part"] - 80.0) <= 7.0
             assert abs(s_h["fans"]["aux"] - 40.0) <= 7.0
             assert abs(s_h["fans"]["chamber"] - 60.0) <= 7.0
