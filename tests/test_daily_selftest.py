@@ -397,6 +397,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     os.utime(broken_pw, (now, now))  # newest, but lacks index.js
 
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.delenv("PLAYWRIGHT_MODULE", raising=False)
     monkeypatch.delenv("BAM_REQUIRE_PLAYWRIGHT", raising=False)
     monkeypatch.delenv("BAM_SKIP_RUST_TESTS", raising=False)
@@ -420,6 +421,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     only_nb.mkdir(parents=True)
     (only_nb / "index.js").write_text(nobrowser_js, encoding="utf-8")
     monkeypatch.setenv("HOME", str(nobrowser_home))
+    monkeypatch.setenv("USERPROFILE", str(nobrowser_home))
     orig_resolve = rt._resolve_playwright_candidate
     monkeypatch.setattr(
         rt, "_resolve_playwright_candidate",
@@ -432,6 +434,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     assert not any("playwright" in s.lower() for s in skipped_nb)
     monkeypatch.setattr(rt, "_resolve_playwright_candidate", orig_resolve)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
 
     # Discovered Playwright passes PLAYWRIGHT_MODULE + PYTHON_BIN to both .mjs scripts
     plan_found, skipped_found, opt_found = rt._build_tier_plan(sys.executable, merge=True)
@@ -446,6 +449,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     empty_home = tmp_path / "home_empty"
     empty_home.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
     monkeypatch.setattr(rt, "_discover_playwright_module", lambda _node: None)
     plan_abs, skipped_abs, opt_abs = rt._build_tier_plan(sys.executable, merge=True)
     assert not any("(Playwright)" in lbl for lbl, _, _ in plan_abs)

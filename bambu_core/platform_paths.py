@@ -169,7 +169,7 @@ def slicer_tooltip_images_dir(app_path, platform=None):
     if not ap:
         return None
     plat = _norm_platform(platform)
-    if plat == "darwin":
+    if plat == "darwin" or ap.rstrip("/\\").lower().endswith(".app"):
         return os.path.join(ap, "Contents", "Resources", "tooltip")
     if plat.startswith("win"):
         if "\\" in ap and "/" not in ap:

@@ -349,7 +349,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
         # Even when $HOME itself lives under /tmp (CI / isolated sandboxes), $HOME denylists take precedence
         tmp_home = os.path.join(self.td, "fake_home")
         os.makedirs(tmp_home, exist_ok=True)
-        with mock.patch.dict(os.environ, {"HOME": tmp_home}):
+        with mock.patch.dict(os.environ, {"HOME": tmp_home, "USERPROFILE": tmp_home}):
             for bad_write in (
                 os.path.join(tmp_home, ".zshrc"),
                 os.path.join(tmp_home, ".env"),
@@ -612,7 +612,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write("SECRET_OR_DATA")
 
-        with mock.patch.dict(os.environ, {"HOME": tmp_home}):
+        with mock.patch.dict(os.environ, {"HOME": tmp_home, "USERPROFILE": tmp_home}):
             for blocked in (
                 os.path.join(tmp_home, ".bambuild", "printers.json"),
                 os.path.join(tmp_home, ".bambuild", "ams_cache.json"),
@@ -911,6 +911,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {
             "HOME": tmp_home,
+            "USERPROFILE": tmp_home,
             "BAM_HA_CREDS": ha_creds,
             "BAM_SENSORS_CONFIG": sensors_cfg,
         }):
@@ -1066,6 +1067,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {
             "HOME": fake_home,
+            "USERPROFILE": fake_home,
             "USERPROFILE": fake_home,
             "BAM_STATE_DIR": state_dir,
             "BAM_ALLOWED_ROOTS": "",
