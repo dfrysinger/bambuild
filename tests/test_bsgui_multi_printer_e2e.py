@@ -2175,6 +2175,169 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
                     bsapp.open_studio_file(100, "/tmp/demo.gcode.3mf", app_path="/Applications/BambuStudio.app")
             self.assertIn("single_instance", str(octx.exception))
 
+    def test_r9_slice3_p3c_vortek_device_geom_downloading_and_ams(self):
+        """R9 Slice 3 (P0-7, P0-8, P1-8): Device.geom() clamps progress bar strictly left of
+        Control header, dynamically locates P3C Lamp/Nozzle/Bed below Unclamped row, Device.read()
+        classifies Downloading...(87%) as PREPARE with subtask_name preserved, and Device.read_ams()
+        reads P3C Vortek R1..R7 slots without Auto-refill."""
+        # Cross-platform unit checks (synthetic + _pair)
+        self.assertEqual(device.Device._pair("22 /0"), (22, 0))
+        self.assertEqual(device.Device._pair("25 -"), (25, 0))
+        self.assertEqual(device.Device._pair("25 /_"), (25, 0))
+        self.assertTrue(ocr_ui.slot_labels_match("R3", "A3", vortek=True, observed_bare=True))
+        self.assertFalse(ocr_ui.slot_labels_match("R3", "A3", vortek=True, observed_bare=False))
+
+        # Synthetic P3C layout check (works on Linux/Windows without macOS Vision)
+        from PIL import Image, ImageDraw
+        syn = Image.new("RGB", (1920, 963), (41, 41, 41))
+        draw = ImageDraw.Draw(syn)
+        # Draw white progress bar from x=390..1150 at y=850 and bright Vortek rack graphic at x=1360..1450
+        draw.rectangle((390, 845, 1150, 855), fill=(210, 210, 210))
+        draw.rectangle((1360, 820, 1450, 880), fill=(230, 230, 230))
+        dev = object.__new__(device.Device)
+        dev.im = syn
+        dev._cat = lambda: i18n.Catalog("Bambu Studio", "en", {})
+        dev.words = [
+            ("Control", (1325.0, 89.0, 1376.0, 103.0)),
+            ("Unclamped", (1358.0, 152.0, 1428.0, 166.0)),
+            ("22 /0", (1350.0, 212.0, 1403.0, 226.0)),
+            ("°C", (1425.0, 212.0, 1442.0, 226.0)),
+            ("25 -", (1350.0, 274.0, 1403.0, 288.0)),
+            ("°C", (1425.0, 274.0, 1442.0, 288.0)),
+            ("100%", (1339.0, 410.0, 1381.0, 424.0)),
+            ("Lamp", (1409.0, 411.0, 1451.0, 425.0)),  # +322px below Control (P3C offset!)
+            ("Printing Progress", (245.0, 742.0, 355.0, 759.0)),
+            ("Plate 1.gcode_Fluted Dispenser", (380.0, 795.0, 690.0, 811.0)),
+            ("Downloading...(87%)", (380.0, 862.0, 495.0, 878.0)),
+        ]
+        g = dev.geom()
+        # Control left is 1325 -> progress_region & bar_end MUST stay strictly left of Control panel
+        self.assertLess(g["progress_region"][2], 1325.0 - 20.0)
+        self.assertLess(g["pause"][0], 1325.0)
+        # Nozzle/Bed targets MUST land on P3C's 219 / 281 rows (NOT P1S's 156 / 212)
+        self.assertAlmostEqual(g["nozzle_target"][1], 219.0, delta=6.0)
+        self.assertAlmostEqual(g["bed_target"][1], 281.0, delta=6.0)
+        with mock.patch.object(dev, "read_ams", return_value={"humidity_pct": 31, "slots": []}):
+            r = dev.read()
+        self.assertEqual(r["state"], "PREPARE")
+        self.assertEqual(r["subtask_name"], "Plate 1.gcode_Fluted Dispenser")
+        self.assertEqual(r["progress"], 87)
+        self.assertEqual(r["temperatures"]["nozzle"], 22)
+        self.assertEqual(r["temperatures"]["bed"], 25)
+
+        # Real P3C Vortek screenshot test (when macOS Vision OCR is available)
+        p3c_fixture = os.path.join(os.path.dirname(__file__), "screens", "p3c-vortek-downloading.png")
+        if sys.platform == "darwin" and os.path.isfile(p3c_fixture):
+            im = Image.open(p3c_fixture)
+            d_real = object.__new__(device.Device)
+            d_real.im = im
+            d_real.words = ocr_ui.call_ocr(im, scale=2)
+            d_real._cat = lambda: i18n.Catalog("Bambu Studio", "en", {})
+            ctl = d_real.control_header()
+            g_real = d_real.geom()
+            self.assertIsNotNone(ctl)
+            self.assertLess(g_real["progress_region"][2], ctl["box"][0] - 20.0)
+            r_real = d_real.read()
+            self.assertEqual(r_real["state"], "PREPARE")
+            self.assertIn("Fluted Dispenser", r_real["subtask_name"])
+            self.assertEqual(r_real["progress"], 87)
+            self.assertEqual(r_real["temperatures"]["nozzle"], 22)
+            self.assertEqual(r_real["temperatures"]["bed"], 25)
+            self.assertEqual(r_real["ams"]["humidity_pct"], 31)
+            slots = r_real["ams"]["slots"]
+            self.assertEqual([s["slot"] for s in slots], [f"R{i}" for i in range(1, 8)])
+            self.assertEqual([s["exists"] for s in slots], [True, True, True, True, True, False, False])
+
+    def test_r9_slice3_printjob_disabled_send_aborts_printer_model_and_localized_confirm(self):
+        """R9 Slice 3 (Kills M5 + P1-4 + P2-1):
+        1. printjob.send(dry_run=False) aborts fail-closed (exit_code=4) when send_enabled is False.
+        2. printjob.send(pre_sliced=False, printer_model='P3C') forwards printer_model to slicer.slice_file.
+        3. printjob.confirm_sent() detects non-English upload errors via i18n.upload_error_re().
+        4. printjob.send(dry_run=False) rejects a printer in PREPARE/Downloading as busy."""
+        from PIL import Image
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "part.3mf")
+            with open(f3mf, "wb") as fh:
+                fh.write(b"PK\x05\x06" + b"\x00" * 18)
+
+            # 1 & 2. Fake Device + disabled Send button (dry_run=False) -> MUST abort exit_code=4,
+            # AND slicer.slice_file MUST have received printer_model="P3C"!
+            slice_calls = []
+            clicked = []
+
+            class _FakeDev:
+                pid = 1234
+                wid = 5678
+                im = Image.new("RGB", (1920, 964), (40, 40, 40))
+                words = []
+                def _cat(self): return cat_en
+                def show_device_tab(self, **_kw): return self
+                def verify_selected_printer(self, *_a, **_kw): return "P3C"
+                def icon_state(self, *_a): return "idle"
+                def read(self): return {"state": "IDLE", "subtask_name": "", "layer_num": 0, "total_layers": 0}
+                def find(self, *_a, **_kw): return {"x": 1800.0, "y": 80.0, "box": (1750, 70, 1850, 90)}
+                def dialog(self, *_a, **_kw): return {"id": 999, "x": 400, "y": 100, "w": 700, "h": 692}
+                def all_windows(self): return []
+                def _find_in_window(self, *_a, **_kw):
+                    raise AssertionError("MUST NOT look up or click Send when send_enabled is False!")
+
+            fake_state = {
+                "job": "part", "time": "1h0m", "printer": "P3C", "printer_xy": (350, 225),
+                "mapping": ["R1"], "mapping_bare": [True], "chip_xy": [(100, 380)],
+                "toggle_xy": {"timelapse": {"on": (1, 1), "off": (2, 2)}, "bed_leveling": {"on": (3, 3), "off": (4, 4)}},
+                "timelapse": "off", "bed_leveling": "on", "send_enabled": False, "error_banner": None,
+            }
+
+            def _fake_slice(path, **kw):
+                slice_calls.append(kw)
+                return {"file": path, "plate": 1, "plate_name": "Plate 1", "layers": 10,
+                        "estimated_time": "10m", "filaments": [], "warnings": [], "temp_dir": None}
+
+            with mock.patch.object(printjob.device, "Device", return_value=_FakeDev()), \
+                 mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
+                 mock.patch.object(printjob.slicer, "plate_names", return_value={1: "Plate 1"}), \
+                 mock.patch.object(printjob.slicer, "is_min_save", return_value=False), \
+                 mock.patch.object(printjob.slicer, "slice_file", side_effect=_fake_slice), \
+                 mock.patch.object(printjob, "open_file", return_value={"opened": True}), \
+                 mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                 mock.patch.object(printjob, "read_send_dialog", return_value=fake_state), \
+                 mock.patch.object(printjob.bsapp, "Foreground"), \
+                 mock.patch.object(printjob.bsapp, "click", side_effect=lambda *a, **k: clicked.append(a)), \
+                 mock.patch.object(printjob.bsapp, "key"), \
+                 mock.patch.object(printjob.bsapp, "capture", return_value=Image.new("RGB", (700, 692), (40, 40, 40))), \
+                 mock.patch.object(printjob.bsapp, "save_shot", return_value="/tmp/send-disabled.png"), \
+                 mock.patch.object(printjob.time, "sleep"):
+                with self.assertRaises(bsapp.GuiError) as ctx:
+                    printjob.send(f3mf, dry_run=False, printer_name="P3C", printer_model="P3C")
+            self.assertEqual(ctx.exception.exit_code, 4)
+            self.assertIn("disabled", str(ctx.exception).lower())
+            self.assertEqual(len(slice_calls), 1)
+            self.assertEqual(slice_calls[0].get("printer_model"), "P3C")
+
+            # 3. confirm_sent() detects localized Chinese upload error via i18n.upload_error_re()
+            class _FakeConfirmDev(_FakeDev):
+                def _cat(self): return i18n.Catalog("Bambu Studio", "zh_CN", {"Send print job": "发送打印任务"})
+            with mock.patch.object(printjob.bsapp, "capture", return_value=Image.new("RGB", (700, 692), (40, 40, 40))), \
+                 mock.patch.object(printjob.ocr_ui, "call_ocr", return_value=[("上传失败，请检查网络", (100, 100, 300, 120))]), \
+                 mock.patch.object(printjob.time, "sleep"):
+                with self.assertRaises(bsapp.GuiError) as cctx:
+                    printjob.confirm_sent(_FakeConfirmDev(), {"id": 999}, f3mf, 1, "Plate 1", None, timeout=5)
+            self.assertEqual(cctx.exception.exit_code, 6)
+
+            # 4. Pre-send busy check rejects a printer currently Downloading... (PREPARE) even when icon_state=="idle"
+            class _BusyPrepDev(_FakeDev):
+                def read(self): return {"state": "PREPARE", "subtask_name": "other.gcode", "layer_num": 0, "total_layers": 0}
+            with mock.patch.object(printjob.device, "Device", return_value=_BusyPrepDev()), \
+                 mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(printjob.cloud, "read_for_printer", return_value=None):
+                with self.assertRaises(bsapp.GuiError) as bctx:
+                    printjob.send(f3mf, dry_run=False, printer_name="P3C", printer_model="P3C")
+            self.assertEqual(bctx.exception.exit_code, 4)
+            self.assertIn("busy", str(bctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

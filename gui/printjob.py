@@ -46,31 +46,12 @@ def normalize_slot_label(slot):
 
 def _is_vortek_printer(printer_name=None, printer_model=None, dialog_printer=None):
     """True when the target or Send-dialog printer is a Vortek rack model (P3C / H3C)."""
-    for cand in (printer_model, printer_name, dialog_printer):
-        if not cand:
-            continue
-        m = printer_specs.canonical_bambu_model(cand)
-        if m in ("P3C", "H3C"):
-            return True
-        if re.search(r"\b(?:P3C|H3C)\b", str(cand), re.I):
-            return True
-    return False
+    return ocr_ui.is_vortek_printer(printer_name=printer_name, printer_model=printer_model, dialog_printer=dialog_printer)
 
 
 def _slot_labels_match(want, observed, *, vortek=False, observed_bare=False):
-    """Compare canonical slot labels; on Vortek printers match `R1..R9` with `A1..A9` ONLY when
-    the observed label came from a bare Vortek rack digit (`1..9`, `observed_bare=True`), never
-    when the Send dialog showed an explicit prefixed `A1..A9` from a coexisting regular AMS."""
-    if not want or not observed:
-        return False
-    if want == observed:
-        return True
-    if vortek and observed_bare:
-        mw = re.fullmatch(r"[AR]([1-9])", want)
-        mo = re.fullmatch(r"[AR]([1-9])", observed)
-        if mw and mo and mw.group(1) == mo.group(1):
-            return True
-    return False
+    """Compare canonical slot labels; delegates to `ocr_ui.slot_labels_match` SSOT."""
+    return ocr_ui.slot_labels_match(want, observed, vortek=vortek, observed_bare=observed_bare)
 
 
 def _find_popup_slot_in_image(im, slot):
@@ -429,11 +410,12 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=N
     send_titles = cat.dialog_titles("Send print job")
     send_arg = send_titles[0] if len(send_titles) == 1 else send_titles
     end = time.time() + timeout
+    err_re = i18n.upload_error_re(cat=cat)
     while d.dialog(send_arg, 0.1) and time.time() < end:
         im = bsapp.capture(w["id"])
         if im is not None:
             txt = " ".join(t for t, _ in ocr_ui.call_ocr(im, scale=2, languages=cat.vision_languages))
-            err = re.search(r"(fail\w*|error|timed? ?out|disconnect\w*|not (connected|ready)|insufficient)[^.]*", txt, re.I)
+            err = err_re.search(txt) or err_re.search(i18n._strip_accents(txt))
             evidence.expect(not err, "the send dialog shows no error while sending", expected="no error",
                             observed=err.group(0) if err else None, im=im, exit_code=6)
         time.sleep(2)
@@ -484,8 +466,9 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=N
     else:
         evidence.step("layer total not checked: file is not pre-sliced", observed=r.get("total_layers"))
     evidence.expect(r.get("state") == "PREPARE" or (r.get("layer_num") or 0) <= 1,
-                    "it is a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
-                    observed=r.get("layer_num"), im=d.im, box=box, exit_code=6, soft=use_cloud)
+                    "it is a fresh start (preparing, or layer <= 1)", expected="PREPARE or layer <= 1",
+                    observed="PREPARE" if r.get("state") == "PREPARE" else r.get("layer_num"),
+                    im=d.im, box=box, exit_code=6, soft=use_cloud)
     if use_cloud:
         evidence.expect(c is not None and c.get("state") in ("RUNNING", "PREPARE"),
                         "cloud report confirms the printer started a job after Send",
@@ -498,8 +481,9 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=N
                             "cloud report layer total matches the sliced plate", expected=layers,
                             observed=c.get("total_layers") if c else None, exit_code=6)
         evidence.expect(c is not None and (c.get("state") == "PREPARE" or (c.get("layer_num") or 0) <= 1),
-                        "cloud report confirms a fresh start (preparing, or layer <= 1)", expected="layer <= 1",
-                        observed=c.get("layer_num") if c else None, exit_code=6)
+                        "cloud report confirms a fresh start (preparing, or layer <= 1)", expected="PREPARE or layer <= 1",
+                        observed=("PREPARE" if c and c.get("state") == "PREPARE" else (c.get("layer_num") if c else None)),
+                        exit_code=6)
         state_out = c
     else:
         evidence.step("cloud report unavailable; print start verified on screen only")
@@ -532,10 +516,11 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
     use_cloud = c_pre is not None
     if not dry_run:
         c = c_pre
-        if d.icon_state() != "idle" or (c is not None and c["state"] in cloud.BUSY_STATES):
-            raise bsapp.GuiError("printer is busy (%s)" % (c["state"] if c and c["state"] in cloud.BUSY_STATES
-                                                           else d.icon_state()), exit_code=4)
         before = d.read()
+        screen_busy = d.icon_state() != "idle" or before.get("state") in cloud.BUSY_STATES
+        if screen_busy or (c is not None and c["state"] in cloud.BUSY_STATES):
+            raise bsapp.GuiError("printer is busy (%s)" % (c["state"] if c and c["state"] in cloud.BUSY_STATES
+                                                           else (before.get("state") if before.get("state") in cloud.BUSY_STATES else d.icon_state())), exit_code=4)
         out["before"] = {k: before.get(k) for k in ("state", "subtask_name", "layer_num", "total_layers")}
 
     requested_plate = plate
@@ -573,7 +558,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
         else:
             try:
                 cli_info = slicer.slice_file(path, plate=plate, timelapse=timelapse, min_save=True,
-                                             skip_objects=skip_objects)
+                                             skip_objects=skip_objects, printer_model=printer_model)
             except slicer.SlicerError as e:
                 raise bsapp.GuiError(str(e), exit_code=e.exit_code)
             temp_dir = cli_info.get("temp_dir")
@@ -619,7 +604,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     for _attempt in range(2):
                         bsapp.click(*pxy, origin=(w["x"], w["y"]))
                         pops = []
-                        for _ in range(10):
+                        for _ in range(15):
                             time.sleep(0.2)
                             pops = [
                                 x for x in d.all_windows()
@@ -637,6 +622,22 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                                 break
                         if picked_xy is not None:
                             break
+                        if not pops:
+                            # Rescan once for a late-opening popup right after initial poll window
+                            time.sleep(0.3)
+                            late_pops = [
+                                x for x in d.all_windows()
+                                if x["id"] not in (d.wid, w["id"]) and x["w"] >= 120 and x["h"] >= 40
+                            ]
+                            for pop in sorted(late_pops, key=lambda x: -x["layer"]):
+                                hit, _, _ = printer_picker._find_printer_in_popup(
+                                    pop, printer_name, expected_model=printer_model, vlangs=cat.vision_languages,
+                                )
+                                if hit is not None:
+                                    picked_xy, picked_origin = hit, (pop["x"], pop["y"])
+                                    break
+                            if picked_xy is not None:
+                                break
                         dlg_im = bsapp.capture(w["id"])
                         if dlg_im is not None:
                             dd_reg = (0, max(0, pxy[1] + 8), dlg_im.width, min(dlg_im.height, pxy[1] + 320))

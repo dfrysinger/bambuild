@@ -5001,6 +5001,7 @@ class ArchGuardsTest(unittest.TestCase):
             r"drucken|impression|imprimiendo|fehler|fehlgeschlagen|erreur|besch[äa]ftigt)\b",
             re.I,
         )
+        hardcoded_upload_err_re = re.compile(r"fail\\w\*\|error\|timed\?", re.I)
 
         def _docstring_const_ids(tree):
             ids = set()
@@ -5032,6 +5033,10 @@ class ArchGuardsTest(unittest.TestCase):
                     elif multi_lang_status_re.search(val):
                         violations.append(
                             f"{filename}:{node.lineno}: hardcoded foreign UI word {val[:60]!r} — use gui/i18n.py"
+                        )
+                    elif hardcoded_upload_err_re.search(val):
+                        violations.append(
+                            f"{filename}:{node.lineno}: hardcoded upload error regex {val[:60]!r} — use gui/i18n.upload_error_re()"
                         )
             return violations
 
@@ -5138,6 +5143,41 @@ class ArchGuardsTest(unittest.TestCase):
             "Frontend JS must drive calibration options from server calib_schema without destructive clamping:\n"
             + "\n".join(js_violations),
         )
+
+    # ==================== GUARD 49: MODEL-AGNOSTIC BSGUI DEVICE GEOMETRY & PRINTER_MODEL SLICE ====================
+
+    def test_guard49_bsgui_device_panel_boundary_and_printer_model_slice(self):
+        """Guard 49: Device.geom() must clamp progress-bar scanning strictly left of Control
+        header (never raw `int(lx) - 60` which overshoots into P3C/Vortek Filament), Device.read()
+        must use i18n.preparing_status_re(), and printjob.send() must pass printer_model to
+        slicer.slice_file()."""
+        with open(os.path.join(REPO_ROOT, "gui", "device.py"), "r", encoding="utf-8") as fh:
+            dev_src = fh.read()
+        self.assertNotIn(
+            "int(lx) - 60",
+            dev_src,
+            "gui/device.py must not use P1S-only `int(lx) - 60` (overshoots into P3C Vortek Filament panel)",
+        )
+        self.assertIn("i18n.preparing_status_re", dev_src, "gui/device.py must use i18n.preparing_status_re() for Downloading/PREPARE")
+        self.assertIn("_discover_temp_rows", dev_src, "gui/device.py must dynamically discover Nozzle/Bed temp rows")
+
+        with open(os.path.join(REPO_ROOT, "gui", "printjob.py"), "r", encoding="utf-8") as fh:
+            pj_src = fh.read()
+        tree = ast.parse(pj_src, filename="gui/printjob.py")
+        slice_calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "slice_file"
+        ]
+        self.assertTrue(slice_calls, "Expected slicer.slice_file call in gui/printjob.py")
+        for call in slice_calls:
+            kw_names = {kw.arg for kw in call.keywords}
+            self.assertIn(
+                "printer_model",
+                kw_names,
+                f"gui/printjob.py:{call.lineno} calls slicer.slice_file without printer_model= (defaults to P1S!)",
+            )
 
 
 if __name__ == "__main__":

@@ -328,12 +328,26 @@ class Device:
     CONTROL_REGION = (1300, 75, 1500, 120)
     LAMP_FROM_CONTROL_LEFT = (105, 293)
     ANCHOR_AGREE_PX = 12
+    # Vortek/Swaptek printers (P3C/H2D/H3C) insert an "Unclamped" toolhead row above the
+    # Nozzle/Bed rows, shifting Lamp ~25-45px lower than classic P1S/X1/A1 (+293px).
+    LAMP_DY_RANGE = (180, 390)
+    LAMP_DX_RANGE = (45, 175)
+
+    @staticmethod
+    def _ui_scale(ctl):
+        """Estimate screenshot downscale factor (1.0 for native 1:1 Studio windows of ANY size,
+        ~0.73 for evidence.shot() captures resized to 1400px wide) from Control header text height."""
+        if not ctl or "box" not in ctl:
+            return 1.0
+        h = max(1.0, float(ctl["box"][3] - ctl["box"][1]))
+        # Native Studio Control header is ~13.5-16px tall; 1400px downscaled evidence is ~10px.
+        return 1.0 if h >= 12.2 else max(0.60, min(1.0, h / 14.0))
 
     def control_region(self):
         """Window-width proportional search band for the Device > Status 'Control' panel header."""
         if self.im is None:
             return self.CONTROL_REGION
-        return (int(self.im.width * 0.40), 70, int(self.im.width * 0.92), 130)
+        return (int(self.im.width * 0.40), 50, int(self.im.width * 0.92), 140)
 
     def control_header(self):
         cat = self._cat()
@@ -347,26 +361,80 @@ class Device:
         return ocr_ui.find_word(cw, pat, region=reg)
 
     def lamp_label(self):
-        """The Lamp label's centre: from the Control header left edge, confirmed by the Lamp label when read."""
+        """The Lamp label's centre: dynamically located by OCR in the Control column across all
+        printer layouts (P1S/X1/A1 as well as P3C/H2D/H3C with extra toolhead rows), falling back
+        to Control-header offset only when Lamp OCR is unreadable (e.g. faint light-mode captures)."""
         cat = self._cat()
         ctl = self.control_header()
         if not ctl:
             return None
-        x = ctl["box"][0] + self.LAMP_FROM_CONTROL_LEFT[0]
-        y = ctl["y"] + self.LAMP_FROM_CONTROL_LEFT[1]
-        seen = self.find(cat.suffix_re("Lamp"), (x - 60, y - 30, x + 60, y + 30))
+        sc = self._ui_scale(ctl)
+        exp_x = ctl["box"][0] + self.LAMP_FROM_CONTROL_LEFT[0] * sc
+        exp_y = ctl["y"] + self.LAMP_FROM_CONTROL_LEFT[1] * sc
+        search_reg = (
+            max(0, ctl["box"][0] + 20 * sc),
+            ctl["y"] + self.LAMP_DY_RANGE[0] * sc,
+            min(self.im.width, ctl["box"][0] + 200 * sc) if self.im is not None else ctl["box"][0] + 200,
+            min(self.im.height, ctl["y"] + self.LAMP_DY_RANGE[1] * sc) if self.im is not None else ctl["y"] + self.LAMP_DY_RANGE[1],
+        )
+        pat = cat.suffix_re("Lamp")
+        seen = self.find(pat, search_reg)
+        if not seen and self.im is not None:
+            cw = ocr_ui.ocr_crop(self.im, search_reg, scale=2, languages=cat.vision_languages)
+            seen = ocr_ui.find_word(cw, pat, region=search_reg)
         if seen:
-            off = max(abs(seen["x"] - x), abs(seen["y"] - y))
-            evidence.expect(off <= self.ANCHOR_AGREE_PX, "Lamp label sits where the Control header predicts",
-                            expected=(round(x), round(y)), observed=(round(seen["x"]), round(seen["y"])),
+            dx = seen["x"] - ctl["box"][0]
+            dy = seen["y"] - ctl["y"]
+            in_bounds = (
+                self.LAMP_DX_RANGE[0] * sc <= dx <= self.LAMP_DX_RANGE[1] * sc
+                and self.LAMP_DY_RANGE[0] * sc <= dy <= self.LAMP_DY_RANGE[1] * sc
+            )
+            evidence.expect(in_bounds, "Lamp label sits inside the Control column",
+                            expected=(round(exp_x), round(exp_y)), observed=(round(seen["x"]), round(seen["y"])),
                             im=self.im, box=seen["box"], exit_code=3,
                             consts={"Device.LAMP_FROM_CONTROL_LEFT": self.LAMP_FROM_CONTROL_LEFT})
             return seen
         evidence.step("Lamp label not read; placed from the Control header", control=(ctl["box"][0], ctl["y"]))
-        return {"x": x, "y": y, "text": "Lamp (from Control)", "box": (x - 20, y - 8, x + 20, y + 8)}
+        return {"x": exp_x, "y": exp_y, "text": "Lamp (from Control)",
+                "box": (exp_x - 20, exp_y - 8, exp_x + 20, exp_y + 8)}
+
+    def _discover_temp_rows(self, ctl, ly):
+        """Locate Nozzle and Bed temperature row Y centres dynamically inside the Control column.
+
+        P3C/H2D/H3C shift the Nozzle/Bed rows lower than P1S because of the toolhead clamp status
+        row above them. Scanning for degree units (°C/°F) or `N / M` temp pairs avoids clicking
+        Unclamped/Nozzle by mistake on non-P1S models."""
+        if ctl is None or self.im is None:
+            return None, None
+        sc = self._ui_scale(ctl)
+        x0 = max(0, ctl["box"][0] - 10 * sc)
+        x1 = min(self.im.width, ctl["box"][0] + 190 * sc)
+        y0 = ctl["y"] + 20 * sc
+        y1 = ly - 35 * sc
+        temp_re = re.compile(r"(?:°\s*[CF]|\b\d{1,3}\s*(?:/\s*(?:\d{1,3}|[-_])|-\s*$))", re.I)
+        ys = []
+        for t, b in self.words:
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            if x0 <= cx <= x1 and y0 <= cy <= y1 and temp_re.search(t):
+                ys.append(cy)
+        if not ys:
+            return None, None
+        ys.sort()
+        clusters = []
+        for cy in ys:
+            if not clusters or cy - clusters[-1][-1] > 18 * sc:
+                clusters.append([cy])
+            else:
+                clusters[-1].append(cy)
+        centers = [sum(c) / len(c) for c in clusters]
+        if len(centers) >= 2:
+            # First temp row is Nozzle (top), second is Bed (below Nozzle).
+            return centers[0], centers[1]
+        return None, None
 
     def geom(self):
         cat = self._cat()
+        ctl = self.control_header()
         lamp = self.lamp_label()
         if not lamp:
             lamp = self.need(cat.exact_re("Control"), self.control_region(), what="the Control panel header")
@@ -388,37 +456,50 @@ class Device:
         if not prog:
             prog = self.need(cat.pattern("Printing Progress"), what="the Printing Progress header")
         lx, ly = lamp["x"], lamp["y"]
-        bar_y = int(prog["y"] + 99)
+        sc = self._ui_scale(ctl)
+        bar_y = min(self.im.height - 10, int(prog["y"] + 99 * sc))
         # Theme-independent (light mode broke "max(p) > 150" at 11:41 on 2026-12-17: the whole light panel is
         # bright, so the bar "ended" at the panel edge and pause/stop were looked for in empty space).
-        # 1) the red stop square, present whenever a job is shown, identical in both themes;
-        # 2) else the bar's right end by contrast with the panel background just below it.
-        x_lo, x_hi = int(prog["x"]) + 100, min(self.im.width - 1, int(lx) - 60)
-        reds = [x for x in range(x_lo, x_hi) for y in range(bar_y - 10, bar_y + 6, 2)
+        # Clamp x_hi strictly left of the Control/Filament panel border so P3C/Vortek rack icons
+        # can NEVER pollute the Printing Progress bar scan.
+        panel_left = int(ctl["box"][0] - 35 * sc) if ctl is not None else int(lx - 140 * sc)
+        x_lo = int(prog["x"] + 100 * sc)
+        x_hi = min(self.im.width - 1, max(x_lo + 40, panel_left))
+        reds = [x for x in range(x_lo, x_hi) for y in range(max(0, bar_y - 10), min(self.im.height, bar_y + 6), 2)
                 if (lambda q: q[0] > 170 and q[1] < 90 and q[2] < 90)(self.im.getpixel((x, y)))]
         if reds:
             stop_x = (min(reds) + max(reds)) / 2
-            bar_end = stop_x - 79
+            bar_end = stop_x - 79 * sc
             evidence.step("progress anchors from the red stop square", stop_x=round(stop_x))
         else:
-            bg = sum(self.im.getpixel((x_lo, bar_y + 25))[:3]) / 3
-            ends = [x for x in range(x_lo, x_hi) if abs(sum(self.im.getpixel((x, bar_y))[:3]) / 3 - bg) > 12]
+            # Sample median panel background across the row below the bar so status text like
+            # "Downloading...(87%)" at x_lo never corrupts the background luminance baseline.
+            bg_y = min(self.im.height - 1, int(bar_y + 25 * sc))
+            sample_xs = [x_lo + int((x_hi - x_lo) * f) for f in (0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.92)]
+            lums = sorted(sum(self.im.getpixel((sx, bg_y))[:3]) / 3.0 for sx in sample_xs if 0 <= sx < self.im.width)
+            bg = lums[len(lums) // 2] if lums else sum(self.im.getpixel((x_lo, bg_y))[:3]) / 3.0
+            ends = [x for x in range(x_lo, x_hi) if abs(sum(self.im.getpixel((x, bar_y))[:3]) / 3.0 - bg) > 12]
             bar_end = max(ends) if ends else None
             evidence.step("progress bar end by contrast", background=round(bg), bar_end=bar_end)
         if bar_end is None:
             raise bsapp.GuiError("could not find the progress bar", exit_code=3, shot=bsapp.save_shot(self.im, "bar"))
+        noz_y, bed_y = self._discover_temp_rows(ctl, ly)
+        if noz_y is None or bed_y is None:
+            noz_y = ly - 232 * sc
+            bed_y = ly - 177 * sc
         g = {
-            "lamp": (lx, ly - 17),
-            "nozzle_target": (lx - 33, ly - 232),
-            "bed_target": (lx - 33, ly - 177),
-            "speed": (lx - 68, ly - 12),
-            "pause": (bar_end + 44, prog["y"] + 97),
-            "stop": (bar_end + 79, prog["y"] + 97),
-            "temps_region": (lx - 110, ly - 260, lx + 60, ly - 150),
-            "nozzle_region": (lx - 110, ly - 250, lx + 60, ly - 215),
-            "bed_region": (lx - 110, ly - 195, lx + 60, ly - 160),
-            "speed_region": (lx - 110, ly - 10, lx - 30, ly + 12),
-            "progress_region": (prog["x"] - 80, prog["y"] + 20, bar_end + 20, prog["y"] + 160),
+            "lamp": (lx, ly - 17 * sc),
+            "nozzle_target": (lx - 33 * sc, noz_y),
+            "bed_target": (lx - 33 * sc, bed_y),
+            "speed": (lx - 68 * sc, ly - 12 * sc),
+            "pause": (bar_end + 44 * sc, prog["y"] + 97 * sc),
+            "stop": (bar_end + 79 * sc, prog["y"] + 97 * sc),
+            "temps_region": (lx - 110 * sc, min(noz_y, bed_y) - 28 * sc, lx + 60 * sc, max(noz_y, bed_y) + 28 * sc),
+            "nozzle_region": (lx - 110 * sc, noz_y - 18 * sc, lx + 60 * sc, noz_y + 18 * sc),
+            "bed_region": (lx - 110 * sc, bed_y - 18 * sc, lx + 60 * sc, bed_y + 18 * sc),
+            "speed_region": (lx - 110 * sc, ly - 10 * sc, lx - 30 * sc, ly + 12 * sc),
+            "progress_region": (prog["x"] - 80 * sc, prog["y"] + 20 * sc,
+                                min(panel_left, bar_end + 20 * sc), prog["y"] + 160 * sc),
         }
         return g
 
@@ -445,7 +526,11 @@ class Device:
     @staticmethod
     def _pair(s):
         m = re.search(r"(-?\d+)\s*/\s*(-?\d+)", s)
-        return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+        if m:
+            return (int(m.group(1)), int(m.group(2)))
+        # P3C/H2D/H3C display `25 /_` (OCR'd as `25 - °C` or `25 /_`) when target temp is unset (0°C).
+        m2 = re.search(r"(-?\d+)\s*(?:/\s*[-_—]+|[-_—]+(?=\s*(?:°|$)))", s)
+        return (int(m2.group(1)), 0) if m2 else (None, None)
 
     def _read_temp_pair(self, region):
         """Read `current / target` temperature pair, falling back to a 3x crop on low-contrast light-mode misses."""
@@ -665,18 +750,31 @@ class Device:
         state = {"running": "RUNNING", "paused": "PAUSE"}.get(icon, "IDLE")
         if icon == "running" and not layer:
             state = "PREPARE"
+        # During job download / initial prep (e.g. "Downloading...(87%)" on P3C/H2D/P1S),
+        # Bambu Studio renders the job name and progress text while pause/stop buttons are still
+        # grayed out (icon == "idle"). Treat localized Downloading/Preparing/Sending with a job
+        # title as PREPARE instead of discarding subtask_name and misreporting IDLE.
+        prep_re = i18n.preparing_status_re(cat=cat)
+        is_downloading = bool(
+            icon == "idle"
+            and job
+            and (prep_re.search(prog) or prep_re.search(i18n._strip_accents(prog)))
+        )
+        if is_downloading:
+            state = "PREPARE"
         # The app has no "finished" display: at the end the pause/stop icons vanish, as when idle, but the layer
         # count stays at N/N (seen 11:55 on 2026-12-17, 28/28). A stopped print shows N/A instead (00:35).
-        if icon == "idle" and layer and int(layer.group(1)) == int(layer.group(2)) > 0:
+        if icon == "idle" and not is_downloading and layer and int(layer.group(1)) == int(layer.group(2)) > 0:
             state = "FINISH"
+        active_job = (icon != "idle") or is_downloading
         return {
             "source": "official-app-screen", "state": state,
-            "subtask_name": job if icon != "idle" else "",
+            "subtask_name": job if active_job else "",
             "layer_num": int(layer.group(1)) if layer else 0,
             "total_layers": int(layer.group(2)) if layer else 0,
-            "progress": int(pct.group(1)) if pct and icon != "idle" else 0,
-            "remaining_time": (int(remain.group(1) or 0) * 60 + int(remain.group(2))) if remain and icon != "idle" else 0,
-            "finish_time": finish.group(1) if finish and icon != "idle" else None,
+            "progress": int(pct.group(1)) if pct and active_job else 0,
+            "remaining_time": (int(remain.group(1) or 0) * 60 + int(remain.group(2))) if remain and active_job else 0,
+            "finish_time": finish.group(1) if finish and active_job else None,
             "temperatures": {"nozzle": noz, "nozzle_target": noz_t, "bed": bed, "bed_target": bed_t},
             "speed_pct": int(sp.group(1)) if sp else None,
             "chamber_light": self.lamp_on(g),
@@ -700,12 +798,163 @@ class Device:
         ordered = sorted(found.items(), key=lambda kv: (round(kv[1][1] / 40.0), kv[1][0]))
         return ordered
 
+    def _read_vortek_ams(self, cat):
+        """Read P3C/H3C Vortek Filament-tab rack slots (circled bare digits `1..9`, no Auto-refill row)."""
+        if self.im is None:
+            return {"humidity_pct": None, "slots": []}
+        ctl = self.control_header()
+        lamp = self.lamp_label()
+        if not ctl or not lamp:
+            return {"humidity_pct": None, "slots": []}
+        sc = self._ui_scale(ctl)
+        scale_x = sc
+        scale_y = sc
+        tab_reg = (
+            max(0, ctl["box"][0] - 10 * scale_x),
+            lamp["y"] + 10 * scale_y,
+            min(self.im.width, ctl["box"][0] + 220 * scale_x),
+            min(self.im.height, lamp["y"] + 110 * scale_y),
+        )
+        fil_tab = self.find(cat.exact_re("Filament"), tab_reg)
+        if not fil_tab:
+            cw = ocr_ui.ocr_crop(self.im, tab_reg, scale=2, languages=cat.vision_languages)
+            fil_tab = ocr_ui.find_word(cw, cat.exact_re("Filament"), region=tab_reg)
+        if not fil_tab:
+            return {"humidity_pct": None, "slots": []}
+
+        rack_y0 = fil_tab["y"] + 18 * scale_y
+        # Stop above the bottom nozzle-size/cutter row (~82% down the window).
+        rack_y1 = min(self.im.height - 10, max(rack_y0 + 100 * scale_y, self.im.height * 0.84))
+        rack_reg = (max(0, ctl["box"][0] - 15 * scale_x), rack_y0, self.im.width - 8, rack_y1)
+        rack_words = ocr_ui.ocr_crop(self.im, rack_reg, scale=2, languages=cat.vision_languages)
+        all_rack = list(rack_words)
+        for t, b in self.words:
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            if rack_reg[0] <= cx <= rack_reg[2] and rack_reg[1] <= cy <= rack_reg[3]:
+                all_rack.append((t, b))
+
+        badges = {}
+        for t, b in all_rack:
+            tok = re.sub(r"[^A-Za-z0-9]", "", t.strip().upper())
+            m = re.fullmatch(r"R?([1-9])", tok)
+            if not m:
+                continue
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            # Skip digits in the right-hand humidity/temp readout strip (>93% width)
+            if cx > self.im.width * 0.94:
+                continue
+            num = int(m.group(1))
+            lbl = "R%d" % num
+            if lbl not in badges:
+                badges[lbl] = (cx, cy)
+
+        # Build slot targets: either from explicitly OCR'd circled badges (1..9 / R1..R9),
+        # or (when dark-theme circled digits are below Vision contrast) from the evenly-spaced
+        # bottom hotend columns (0.4/Std/Cutter/TPU) + staggered 2-row material label Y bands.
+        slot_targets = []  # list of (slot_lbl, spool_cx, spool_cy, label_cy)
+        if badges:
+            for lbl in sorted(badges, key=lambda k: int(k[1:])):
+                bx, by = badges[lbl]
+                sx = min(self.im.width - 15, bx + 26 * scale_x)
+                sy = min(self.im.height - 15, by + 32 * scale_y)
+                slot_targets.append((lbl, sx, sy, sy + 35 * scale_y))
+        else:
+            # Discover column X centers from bottom hotend labels (0.4/Std/Cutter/TPU...) under the rack
+            hotend_xs = []
+            for t, b in self.words:
+                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+                if cx >= rack_reg[0] and rack_y1 <= cy <= self.im.height - 20:
+                    hotend_xs.append(cx)
+            hotend_xs.sort()
+            col_clusters = []
+            for cx in hotend_xs:
+                if not col_clusters or cx - col_clusters[-1][-1] > 28 * scale_x:
+                    col_clusters.append([cx])
+                else:
+                    col_clusters[-1].append(cx)
+            col_xs = [sum(c) / len(c) for c in col_clusters]
+            # Discover staggered top-row (even slots) and bottom-row (odd slots) material label Y centers
+            mat_ys = []
+            for t, b in all_rack:
+                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+                if cx < self.im.width * 0.90 and not re.search(r"%|°", t):
+                    mat_ys.append(cy)
+            mat_ys.sort()
+            y_clusters = []
+            for cy in mat_ys:
+                if not y_clusters or cy - y_clusters[-1][-1] > 40 * scale_y:
+                    y_clusters.append([cy])
+                else:
+                    y_clusters[-1].append(cy)
+            row_ys = [sum(c) / len(c) for c in y_clusters]
+            if len(row_ys) >= 2:
+                top_lbl_y, bot_lbl_y = row_ys[0], row_ys[-1]
+            else:
+                top_lbl_y = fil_tab["y"] + 128 * scale_y
+                bot_lbl_y = fil_tab["y"] + 266 * scale_y
+            # Infer any missing middle columns if OCR dropped one hotend label (e.g. uniform step)
+            if len(col_xs) >= 3:
+                diffs = sorted(col_xs[i + 1] - col_xs[i] for i in range(len(col_xs) - 1))
+                step = diffs[len(diffs) // 2]
+                if step >= 35 * scale_x:
+                    filled = [col_xs[0]]
+                    for cx in col_xs[1:]:
+                        while cx - filled[-1] > step * 1.55:
+                            filled.append(filled[-1] + step)
+                        filled.append(cx)
+                    col_xs = filled
+            for idx, cx in enumerate(col_xs[:9]):
+                slot_num = idx + 1
+                lbl_y = bot_lbl_y if (slot_num % 2 == 1) else top_lbl_y
+                sy = max(rack_y0 + 12, lbl_y - 44 * scale_y)
+                slot_targets.append(("R%d" % slot_num, cx, sy, lbl_y))
+
+        slots = []
+        for idx, (lbl, sx, sy, lbl_y) in enumerate(slot_targets):
+            lbl_reg = (
+                max(0, sx - 42 * scale_x),
+                max(0, lbl_y - 16 * scale_y),
+                min(self.im.width, sx + 42 * scale_x),
+                min(self.im.height, lbl_y + 18 * scale_y),
+            )
+            body_parts = [
+                t.strip() for t, b in sorted(all_rack, key=lambda e: (e[1][1], e[1][0]))
+                if lbl_reg[0] <= (b[0] + b[2]) / 2.0 <= lbl_reg[2]
+                and lbl_reg[1] <= (b[1] + b[3]) / 2.0 <= lbl_reg[3]
+                and not re.fullmatch(r"R?[1-9]", re.sub(r"[^A-Za-z0-9]", "", t.strip().upper()))
+                and not re.search(r"%|°", t)
+            ]
+            label = body_parts[0] if body_parts else ""
+            sx_i = max(10, min(self.im.width - 11, int(sx)))
+            sy_i = max(10, min(self.im.height - 11, int(sy)))
+            # Sample the filament ring slightly right of the center hole for accurate spool color.
+            ring_x = min(self.im.width - 1, int(sx + 16 * scale_x))
+            col = self.im.getpixel((ring_x, sy_i))
+            is_empty = (label.strip() in ("", "?")) or bool(re.fullmatch(cat.exact_re("Empty"), label.strip(), re.I))
+            edge = [
+                self.im.getpixel((max(0, sx_i - int(26 * scale_x)), y))[:3]
+                for y in range(max(0, sy_i - int(24 * scale_y)), min(self.im.height, sy_i + int(24 * scale_y)), 2)
+            ]
+            active = sum(1 for p in edge if ocr_ui.is_green_accent(p)) >= 6
+            slots.append({
+                "id": idx, "slot": lbl, "label": label, "exists": not is_empty,
+                "colour": "%02X%02X%02X" % col[:3], "xy": (sx, sy), "active": active,
+            })
+
+        hum_txt = " ".join(
+            t for t, b in all_rack
+            if (b[0] + b[2]) / 2.0 >= self.im.width * 0.88
+            and rack_y0 <= (b[1] + b[3]) / 2.0 <= rack_y0 + 180 * scale_y
+        )
+        hum = re.search(r"(\d+)\s*%", hum_txt)
+        return {"humidity_pct": int(hum.group(1)) if hum else None, "slots": slots}
+
     def read_ams(self):
         cat = self._cat()
         slots = []
         ar = self.find(cat.pattern("Auto-refill"))
         if not ar:
-            return {"humidity_pct": None, "slots": []}
+            return self._read_vortek_ams(cat)
         discovered = self._discover_ams_badges(ar)
         discovered_map = dict(discovered)
         # Keep deterministic 4-slot fallback for classic P1S/X1/A1 captures where one badge OCR is missed,

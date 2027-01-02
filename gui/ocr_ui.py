@@ -65,6 +65,35 @@ def normalize_slot_label(slot):
         )
 
 
+def is_vortek_printer(printer_name=None, printer_model=None, dialog_printer=None):
+    """True when the target or Send-dialog printer is a Vortek rack model (P3C / H3C)."""
+    for cand in (printer_model, printer_name, dialog_printer):
+        if not cand:
+            continue
+        m = printer_specs.canonical_bambu_model(cand)
+        if m in ("P3C", "H3C"):
+            return True
+        if re.search(r"\b(?:P3C|H3C)\b", str(cand), re.I):
+            return True
+    return False
+
+
+def slot_labels_match(want, observed, *, vortek=False, observed_bare=False):
+    """Compare canonical slot labels; on Vortek printers match `R1..R9` with `A1..A9` ONLY when
+    the observed label came from a bare Vortek rack digit (`1..9`, `observed_bare=True`), never
+    when the Send dialog showed an explicit prefixed `A1..A9` from a coexisting regular AMS."""
+    if not want or not observed:
+        return False
+    if want == observed:
+        return True
+    if vortek and observed_bare:
+        mw = re.fullmatch(r"[AR]([1-9])", want)
+        mo = re.fullmatch(r"[AR]([1-9])", observed)
+        if mw and mo and mw.group(1) == mo.group(1):
+            return True
+    return False
+
+
 def call_ocr(im, scale=1, languages=None):
     """Invoke `screen_status.ocr`, falling back cleanly if a test monkeypatched a 1-arg lambda."""
     try:

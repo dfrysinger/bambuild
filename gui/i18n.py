@@ -656,13 +656,21 @@ _ROW_STATUS_I18N_KEYS = (
     "Connected", "Disconnected", "Preparing", "Running", "Failed", "Finish", "Finished", "Ready",
 )
 _UPLOAD_ERROR_FALLBACK = (
-    r"fail\w*", r"error", r"timed?\s*out", r"disconnect\w*", r"not\s+(?:connected|ready)", r"offline",
+    r"fail\w*", r"error", r"timed?\s*out", r"disconnect\w*", r"not\s+(?:connected|ready)", r"offline", r"insufficient",
     "失败", "错误", "超时", "断开", "离线", "無法連接", "失敗", "錯誤", "超時",
     "fehler", "fehlgeschlagen", "échec", "erreur", "エラー", "실패", "오류", "ล้มเหลว", "ผิดพลาด",
 )
 _UPLOAD_ERROR_I18N_KEYS = ("Failed", "Error", "Offline", "Disconnected")
+_PREPARING_STATUS_FALLBACK = (
+    r"download\w*", r"prepar\w*", r"send(?:ing|…|\.\.\.)", r"upload\w*",
+    "下载", "下載", "准备", "準備", "发送", "發送",
+    "herunterladen", "vorbereit", "téléchargement", "préparation", "descargando", "preparando",
+    "ダウンロード", "準備中", "다운로드", "준비",
+)
+_PREPARING_STATUS_I18N_KEYS = ("Downloading", "Preparing", "Sending")
 _ROW_STATUS_RE_CACHE = {}
 _UPLOAD_ERROR_RE_CACHE = {}
+_PREPARING_STATUS_RE_CACHE = {}
 
 
 def _is_nonspaced_script(text):
@@ -771,4 +779,42 @@ def upload_error_re(cat=None):
     compiled = re.compile(r"(?:" + "|".join(raw_pats) + r")[^.\n]*", re.I)
     with _CACHE_LOCK:
         _UPLOAD_ERROR_RE_CACHE[cache_key] = compiled
+    return compiled
+
+
+def preparing_status_re(cat=None):
+    """Return a compiled regex matching localized Downloading/Preparing/Sending progress text across locales."""
+    avail = tuple(studio_available_languages())
+    extra_lang = getattr(cat, "lang", None) if cat is not None else None
+    cache_key = (avail, extra_lang)
+    with _CACHE_LOCK:
+        cached = _PREPARING_STATUS_RE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    raw_pats = list(_PREPARING_STATUS_FALLBACK)
+    seen = {p.lower() for p in raw_pats}
+    cats = [cat] if cat is not None else []
+    for lang in avail:
+        try:
+            cats.append(studio(lang=lang))
+        except Exception:
+            continue
+    for c in cats:
+        for k in _PREPARING_STATUS_I18N_KEYS:
+            try:
+                for v in c.variants(k):
+                    tok = str(v or "").strip().rstrip(".…")
+                    if tok and 2 <= len(tok) <= 32 and tok.lower() not in seen:
+                        seen.add(tok.lower())
+                        raw_pats.append(re.escape(tok))
+                        plain = _strip_accents(tok)
+                        if plain and plain.lower() not in seen:
+                            seen.add(plain.lower())
+                            raw_pats.append(re.escape(plain))
+            except Exception:
+                continue
+    compiled = re.compile(r"(?:" + "|".join(raw_pats) + r")", re.I)
+    with _CACHE_LOCK:
+        _PREPARING_STATUS_RE_CACHE[cache_key] = compiled
     return compiled

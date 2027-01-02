@@ -361,6 +361,31 @@ def read_send_modal(im, words=None, catalog=None):
     ]
     job_title = " ".join(title_words).rstrip(" v∨~").strip() or None
 
+    send_enabled = None
+    if send_btn is not None:
+        sb = send_btn["box"]
+        pad_x, pad_y = max(12.0, (sb[2] - sb[0]) * 0.5), max(8.0, (sb[3] - sb[1]) * 0.6)
+        sx0, sy0 = max(0, int(sb[0] - pad_x)), max(0, int(sb[1] - pad_y))
+        sx1, sy1 = min(im.width, int(sb[2] + pad_x)), min(im.height, int(sb[3] + pad_y))
+        g_cnt = sum(
+            1
+            for x in range(sx0, sx1, 2)
+            for y in range(sy0, sy1, 2)
+            if ocr_ui.is_green_accent(im.getpixel((x, y))[:3])
+        )
+        send_enabled = g_cnt >= 8
+
+    err_re = i18n.upload_error_re(cat=cat)
+    error_banner = None
+    mx0, my0, mx1, my1 = mbox
+    for t, b in words:
+        cx, cy = ocr_ui.box_center(b)
+        if mx0 <= cx <= mx1 and my0 <= cy <= my1:
+            m = err_re.search(t) or err_re.search(i18n._strip_accents(t))
+            if m:
+                error_banner = m.group(0).strip()
+                break
+
     return {
         "job": job_title,
         "time": tm.group(1).strip() if tm else None,
@@ -369,6 +394,7 @@ def read_send_modal(im, words=None, catalog=None):
         "printer_xy": printer_xy,
         "modal_box": mbox,
         "mapping": [c[0] for c in chips],
+        "mapping_bare": [bool(c[2]) if len(c) > 2 else False for c in chips],
         "chip_xy": [c[1] for c in chips],
         "toggle_xy": {
             "timelapse": {"on": tl_info["on"], "off": tl_info["off"]} if tl_info else None,
@@ -378,6 +404,8 @@ def read_send_modal(im, words=None, catalog=None):
         "bed_leveling": bl_info["state"] if bl_info else None,
         "cancel_xy": (cancel_btn["x"], cancel_btn["y"]) if cancel_btn else None,
         "send_xy": (send_btn["x"], send_btn["y"]) if send_btn else None,
+        "send_enabled": send_enabled,
+        "error_banner": error_banner,
     }
 
 
@@ -606,9 +634,14 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     shot=shot,
                 )
 
-            # Apply AMS filament slot mappings dynamically via OCR
+            # Apply AMS filament slot mappings dynamically via OCR (with Vortek R1..R9 bare-digit equivalence)
+            is_vortek = ocr_ui.is_vortek_printer(printer_name, printer_model, state.get("printer"))
+            mapping_bare = state.get("mapping_bare") or []
             for i, slot in enumerate(norm_mapping):
-                if i < len(state["mapping"]) and state["mapping"][i] == slot:
+                obs_bare = bool(mapping_bare[i]) if i < len(mapping_bare) else False
+                if i < len(state["mapping"]) and ocr_ui.slot_labels_match(
+                    slot, state["mapping"][i], vortek=is_vortek, observed_bare=obs_bare,
+                ):
                     continue
                 if i >= len(state["chip_xy"]):
                     shot = bsapp.save_shot(modal_im, "connect-chips")
@@ -661,7 +694,18 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             }
 
             bad = [o for o, v in want.items() if state.get(o) != v]
-            if norm_mapping and state["mapping"][:len(norm_mapping)] != norm_mapping:
+            is_vortek = ocr_ui.is_vortek_printer(printer_name, printer_model, state.get("printer"))
+            mapping_bare = state.get("mapping_bare") or []
+            if norm_mapping and (
+                len(state["mapping"]) < len(norm_mapping)
+                or any(
+                    not ocr_ui.slot_labels_match(
+                        w_slot, o_slot, vortek=is_vortek,
+                        observed_bare=bool(mapping_bare[idx]) if idx < len(mapping_bare) else False,
+                    )
+                    for idx, (w_slot, o_slot) in enumerate(zip(norm_mapping, state["mapping"]))
+                )
+            ):
                 bad.append("mapping")
             evidence.shot("bambu connect send dialog", modal_im)
             if bad:
@@ -671,6 +715,15 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 raise bsapp.GuiError(
                     "Bambu Connect send dialog did not take %s (state=%s, shot=%s)" % (bad, out["dialog"], shot),
                     exit_code=6,
+                    shot=shot,
+                )
+            if state.get("error_banner"):
+                shot = bsapp.save_shot(modal_im, "connect-send-error")
+                if state.get("cancel_xy"):
+                    bsapp.click(*state["cancel_xy"], pid=pid)
+                raise bsapp.GuiError(
+                    "Bambu Connect send dialog reported error: %s" % state["error_banner"],
+                    exit_code=4,
                     shot=shot,
                 )
 
@@ -700,6 +753,15 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
             if not state.get("send_xy"):
                 raise bsapp.GuiError("Send button not found in Bambu Connect Send modal", exit_code=6)
+            if state.get("send_enabled") is False:
+                shot = bsapp.save_shot(modal_im, "connect-send-disabled")
+                if state.get("cancel_xy"):
+                    bsapp.click(*state["cancel_xy"], pid=pid)
+                raise bsapp.GuiError(
+                    "Send button is disabled in Bambu Connect Send modal (printer offline or mapping issue)",
+                    exit_code=4,
+                    shot=shot,
+                )
             bsapp.click(*state["send_xy"], pid=pid)
 
         # Wait for Send modal to close and verify upload has no error (fail closed if still open after 120s)
