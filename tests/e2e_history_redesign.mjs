@@ -6,13 +6,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 const PLAYWRIGHT_MOD = process.env.PLAYWRIGHT_MODULE || 'playwright';
 const PYTHON_BIN = process.env.PYTHON_BIN || 'python3';
-const SHOT_DIR = process.env.SHOT_DIR || path.join(process.cwd(), '.e2e-history-shots');
+const TEMP_SHOT_DIR = !process.env.SHOT_DIR;
+const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'bambuild-e2e-history-'));
 const RECORD_VIDEO_DIR = process.env.RECORD_VIDEO_DIR || '';
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 if (RECORD_VIDEO_DIR) fs.mkdirSync(RECORD_VIDEO_DIR, { recursive: true });
@@ -230,4 +232,7 @@ try {
 } finally {
   if (browser) await browser.close().catch(() => {});
   harness.proc.kill('SIGTERM');
+  if (TEMP_SHOT_DIR) {
+    try { fs.rmSync(SHOT_DIR, { recursive: true, force: true }); } catch (_) {}
+  }
 }
