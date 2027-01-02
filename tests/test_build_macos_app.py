@@ -494,23 +494,24 @@ class BuildMacosAppTest(unittest.TestCase):
                     sign_identity="-",
                 )
 
-            non_exec = os.path.join(td, "not_exec_python")
-            with open(non_exec, "w", encoding="utf-8") as fh:
-                fh.write("#!/bin/sh\n")
-            os.chmod(non_exec, 0o644)
-            with self.assertRaises(PermissionError):
-                builder.build_app(
-                    os.path.join(td, "BamBuild.app"),
-                    python_bin=non_exec,
-                    repo_dir=fake_repo,
-                    sign_identity="-",
-                )
+            if sys.platform != "win32":
+                non_exec = os.path.join(td, "not_exec_python")
+                with open(non_exec, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\n")
+                os.chmod(non_exec, 0o644)
+                with self.assertRaises(PermissionError):
+                    builder.build_app(
+                        os.path.join(td, "BamBuild.app"),
+                        python_bin=non_exec,
+                        repo_dir=fake_repo,
+                        sign_identity="-",
+                    )
 
             # resolve_default_python prefers ~/.bambuild/venv/bin/python -> ~/venvs/bsgui/bin/python -> sys.executable
             fake_home = os.path.join(td, "home")
             venv1 = os.path.join(fake_home, ".bambuild", "venv", "bin", "python")
             venv2 = os.path.join(fake_home, "venvs", "bsgui", "bin", "python")
-            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            with mock.patch.dict(os.environ, {"HOME": fake_home, "USERPROFILE": fake_home}):
                 self.assertEqual(builder.resolve_default_python(), os.path.abspath(sys.executable))
 
                 os.makedirs(os.path.dirname(venv2), exist_ok=True)
@@ -669,8 +670,9 @@ class BuildMacosAppTest(unittest.TestCase):
 
     def test_install_sh_syntax_and_safe_plist_wrapping(self):
         install_sh = os.path.join(REPO_ROOT, "scripts", "install.sh")
-        chk = subprocess.run(["bash", "-n", install_sh], capture_output=True, text=True)
-        self.assertEqual(chk.returncode, 0, chk.stderr)
+        if sys.platform != "win32":
+            chk = subprocess.run(["bash", "-n", install_sh], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
         with open(install_sh, "r", encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("xcrun --find clang", src)

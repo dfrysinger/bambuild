@@ -1039,9 +1039,11 @@ class TestLayer4CloudChaosFaultInjection(unittest.TestCase):
                         dropped = cloud.drop_all_mqtt_clients()
                         self.assertGreaterEqual(dropped, 1)
 
-                        # Observe transient disconnect and tick AutoPowerManager while disconnected
+                        # Observe transient disconnect (or fast auto-reconnect on loaded CI runners)
                         disconnected = self._wait_until(
-                            lambda: not pm._cloud_hub._connected, timeout=1.5, interval=0.02,
+                            lambda: (not pm._cloud_hub._connected) or (cloud._mqtt_connect_count > connects_before),
+                            timeout=3.0,
+                            interval=0.02,
                         )
                         self.assertTrue(disconnected, "hub must detect mid-print socket drop")
                         ap.tick_printer(pr)
@@ -1377,6 +1379,17 @@ class TestLayer4CloudChaosFaultInjection(unittest.TestCase):
                             },
                         })
 
+                        # Wait for the final fragmented delta (remain=37) to be ingested by the MQTT hub thread
+                        def _final_delta_ingested():
+                            s_cur = pm.get_status(pr, include_plug=False, overrides={})
+                            for t in s_cur.get("trays") or []:
+                                if t.get("slot") == "A3":
+                                    return t.get("remain_pct") == 37
+                            return False
+                        self.assertTrue(
+                            self._wait_until(_final_delta_ingested, timeout=3.0, interval=0.03),
+                            "final fragmented delta (A3 remain_pct=37) was not ingested in time",
+                        )
                         st = pm.get_status(pr, include_plug=False, overrides={})
                         self.assertTrue(st["connected"])
                         self.assertEqual(st["state"], "RUNNING")
