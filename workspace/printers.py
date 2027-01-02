@@ -4,6 +4,7 @@ Public-repo clean: all printer endpoints, plug IDs, capabilities, and optional
 external video-mode file paths come from BAM_PRINTERS_CONFIG (or localhost
 defaults). Never hardcodes personal hostnames, entity IDs, paths, or secrets.
 """
+import hashlib
 import ipaddress
 import json
 import math
@@ -2612,10 +2613,11 @@ class PrinterManager:
         if not aid or "/" in aid or "\\" in aid or ".." in aid or not _SAFE_ARCHIVE_ID_RE.fullmatch(aid):
             return None
         raw_pid = str((printer or {}).get("id") or "default")
-        safe_pid = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_pid).strip("_")[:48] or "default"
+        safe_pid = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_pid).strip("_")[:32] or "default"
+        pid_hash = hashlib.sha256(raw_pid.encode("utf-8")).hexdigest()[:8]
         cache_root = os.path.realpath(cache_dir)
         os.makedirs(cache_root, exist_ok=True)
-        dest = os.path.realpath(os.path.join(cache_root, "archive_%s_%s.gcode.3mf" % (safe_pid, aid)))
+        dest = os.path.realpath(os.path.join(cache_root, "archive_%s_%s_%s.gcode.3mf" % (safe_pid, pid_hash, aid)))
         try:
             if os.path.commonpath([cache_root, dest]) != cache_root:
                 return None

@@ -171,9 +171,25 @@ def test_watch_disconnect_preserves_secondary_devices_with_connected_false(tmp_p
     assert set(after["devices"].keys()) == {"SER_PRIMARY_01", "SER_SECONDARY_02"}
     for sid in ("SER_PRIMARY_01", "SER_SECONDARY_02"):
         assert after["devices"][sid]["connected"] is False
-        assert after["devices"][sid]["at"] > old_ts
+        assert after["devices"][sid]["at"] == old_ts
+        assert after["devices"][sid]["disconnected_at"] > old_ts
+        assert status_store.is_device_explicitly_offline(
+            sid, path=str(status_path), now=old_ts + status_store.DEFAULT_FRESH_S + 10.0,
+        ) is False
     # Secondary device's prior print payload is preserved across transient disconnect
     assert after["devices"]["SER_SECONDARY_02"]["print"]["layer_num"] == 12
+
+
+def test_camera_safe_id_collision_resistance():
+    """Fix 18: Clean IDs stay verbatim while sanitized IDs append an 8-char sha256 digest."""
+    assert camera._safe_id("lab") == "lab"
+    assert camera._safe_id("p1s_01") == "p1s_01"
+    s1 = camera._safe_id("lab-")
+    s2 = camera._safe_id("lab")
+    s3 = camera._safe_id("lab/")
+    assert s1 != s2
+    assert s1 != s3
+    assert s1.startswith("lab_") and len(s1) == len("lab_") + 8
 
 
 def test_camera_watch_device_id_isolates_per_printer_dir(tmp_path, monkeypatch):

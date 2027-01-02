@@ -800,9 +800,10 @@ class CliBridgeTest(unittest.TestCase):
                 self.assertEqual(ag_d["slot"], "A5")
                 self.assertEqual(ag_d["type"], "PETG")
 
-                # Extended slots & --printer forwarding to bsgui (A2 -> legacy 1, R5 -> "R5", HT2 -> "HT2", Ext -> "Ext")
+                # Extended slots & --printer forwarding to bsgui (canonical labels A2, R5, HT2, Ext + ID -> name/model)
                 for argv, exp_slot in (
-                    (["--dry-run", "load", "A2", "--printer", "Lab P3C"], 1),
+                    (["--dry-run", "load", "A2", "--printer", "Lab P3C"], "A2"),
+                    (["--dry-run", "load", "A2", "--printer", "p3c-lab"], "A2"),
                     (["--dry-run", "load", "r5", "--printer", "Lab P3C"], "R5"),
                     (["--dry-run", "unload", "ht2", "--printer", "Lab P3C"], "HT2"),
                     (["--dry-run", "ams-set", "ext", "--colour", "112233", "--printer", "Lab P3C"], "Ext"),
@@ -812,7 +813,39 @@ class CliBridgeTest(unittest.TestCase):
                     self.assertEqual(p_act.returncode, 0, f"{argv}: {p_act.stdout} {p_act.stderr}")
                     last = bsgui_reqs[-1]
                     self.assertEqual(last["args"]["printer_name"], "Lab P3C")
+                    self.assertEqual(last["args"]["printer_model"], "P3C")
                     self.assertEqual(last["args"]["slot"], exp_slot)
+
+                # fleet print start calibration options:
+                # 1) Plain print start omits options.calib so printer's saved prefs stay intact
+                p_plain = subprocess.run(
+                    [sys.executable, AGENTCTL, "fleet", "print", "start", "--printer-id", "p3c-lab", "--port", str(ws_port)],
+                    capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(p_plain.returncode, 0, p_plain.stderr)
+                plain_echo = json.loads(p_plain.stdout)["echo"]
+                self.assertNotIn("calib", plain_echo["options"])
+
+                # 2) --no-level sends explicit {"bed_leveling": False}
+                p_nolev = subprocess.run(
+                    [sys.executable, AGENTCTL, "fleet", "print", "start", "--printer-id", "p3c-lab",
+                     "--no-level", "--port", str(ws_port)],
+                    capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(p_nolev.returncode, 0, p_nolev.stderr)
+                nolev_echo = json.loads(p_nolev.stdout)["echo"]
+                self.assertEqual(nolev_echo["options"]["calib"], {"bed_leveling": False})
+
+                # 3) --no-level combined with bed_leveling_mode in --calib returns exit_code 64
+                p_conflict = subprocess.run(
+                    [sys.executable, AGENTCTL, "fleet", "print", "start", "--printer-id", "p3c-lab",
+                     "--no-level", "--calib", '{"bed_leveling_mode":"auto"}', "--port", str(ws_port)],
+                    capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(p_conflict.returncode, 64, p_conflict.stdout)
+                conf_d = json.loads(p_conflict.stdout)
+                self.assertFalse(conf_d["ok"])
+                self.assertIn("Cannot combine --no-level", conf_d["error"])
 
                 # fleet printer calibration GET and POST
                 p_cget = subprocess.run(

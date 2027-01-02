@@ -86,7 +86,7 @@ def _stage_clean_send_file(sliced_file, slice_req):
 
 
 def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_filament_profiles,
-                    printer_model=None, slicer_engine=None):
+                    printer_model=None, slicer_engine=None, printer_id=None):
     """Immutable cache/join identity covering every input that alters sliced G-code."""
     base = (
         str(print_sig or ""),
@@ -101,6 +101,9 @@ def build_slice_key(print_sig, plate_num, bed_type, timelapse, skip_objects, res
     se = str(slicer_engine or "").strip().lower()
     if se and se != "bambu_studio":
         out = out + ("eng:" + se,)
+    pid_s = str(printer_id or "").strip()
+    if pid_s:
+        out = out + ("pid:" + pid_s,)
     return out
 
 
@@ -365,10 +368,13 @@ class PrintOrchestrator:
                     extra = sk[6:] if len(sk) > 6 else []
                     sk_pm = None
                     sk_eng = None
+                    sk_pid = None
                     for tok in extra:
                         ts = str(tok or "")
                         if ts.startswith("eng:"):
                             sk_eng = ts[4:]
+                        elif ts.startswith("pid:"):
+                            sk_pid = ts[4:]
                         elif ts and sk_pm is None:
                             sk_pm = ts
                     slice_req["slice_key"] = build_slice_key(
@@ -380,6 +386,7 @@ class PrintOrchestrator:
                         sk[5] if len(sk) > 5 else (),
                         printer_model=(sk_pm or slice_req.get("printer_model")),
                         slicer_engine=(sk_eng or slice_req.get("slicer_engine")),
+                        printer_id=(sk_pid or slice_req.get("printer_id")),
                     )
                 mapping = list(rreq.get("mapping") or job.get("mapping") or [])
                 with self.lock:
@@ -1106,7 +1113,7 @@ class PrintOrchestrator:
         slicer_engine = str(req.get("slicer_engine") or "").strip() or None
         pinned_key = build_slice_key(
             print_sig, plate_num, bed_type, timelapse, skip_objects, resolved_profiles,
-            printer_model=printer_model, slicer_engine=slicer_engine,
+            printer_model=printer_model, slicer_engine=slicer_engine, printer_id=pr["id"],
         )
 
         raw_excl = req.get("exclude_mm") if req.get("exclude_mm") is not None else pr.get("exclude_mm")

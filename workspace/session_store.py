@@ -260,20 +260,39 @@ def restore_session(hub):
                 hub.pin_seq = max(hub.pin_seq, data["pin_seq"])
             if isinstance(data.get("manual_ams_picks"), dict):
                 valid_pids = {x["id"] for x in hub.plates}
+                plate_by_id = {x["id"]: x for x in hub.plates}
+                pr_list = list(getattr(hub.printer_mgr, "printers", None) or ()) if hasattr(hub, "printer_mgr") else []
+                sole_pid = (
+                    (getattr(hub.orchestrator, "selected_printer_id", None) if hasattr(hub, "orchestrator") else None)
+                    or (pr_list[0]["id"] if len(pr_list) == 1 else None)
+                ) if len(pr_list) == 1 else None
                 restored_picks = {}
                 for raw_key, slot_map in data["manual_ams_picks"].items():
                     if not isinstance(slot_map, dict):
                         continue
                     key_s = str(raw_key)
+                    clean_map = {str(k): str(v).upper() for k, v in slot_map.items()}
                     if "::" in key_s:
                         raw_pl, raw_pr = key_s.split("::", 1)
                         mapped_pl = old_plate_id_map.get(raw_pl, raw_pl)
                         if mapped_pl in valid_pids and raw_pr:
-                            restored_picks[f"{mapped_pl}::{raw_pr}"] = {str(k): str(v).upper() for k, v in slot_map.items()}
+                            restored_picks[f"{mapped_pl}::{raw_pr}"] = clean_map
                     else:
-                        mapped_pid = old_plate_id_map.get(key_s, key_s)
-                        if mapped_pid in valid_pids:
-                            restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
+                        mapped_pl = old_plate_id_map.get(key_s, key_s)
+                        if mapped_pl in valid_pids:
+                            pl_obj = plate_by_id.get(mapped_pl)
+                            owner_pid = (pl_obj.get("printer_id") if pl_obj else None) or None
+                            if not owner_pid and pl_obj is not None and hasattr(hub, "plate_project_id_locked"):
+                                proj_id = hub.plate_project_id_locked(pl_obj)
+                                owner_pid = hub.project_printers.get(proj_id) if proj_id else None
+                            if not owner_pid and sole_pid:
+                                owner_pid = sole_pid
+                            if owner_pid:
+                                restored_picks.setdefault(f"{mapped_pl}::{owner_pid}", clean_map)
+                            elif len(pr_list) == 0:
+                                restored_picks.setdefault(mapped_pl, clean_map)
+                            # Ambiguous legacy unscoped pick across multiple printers with no owner:
+                            # leave inactive rather than leaking across every printer.
                 hub.manual_ams_picks = restored_picks
             hub.enforce_nav_invariants_locked()
             hub.sync_active_world_fields()

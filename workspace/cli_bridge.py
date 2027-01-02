@@ -1642,21 +1642,27 @@ def _handle_fleet_impl(a):
                 body["filament_id"] = a.filament_id
             return _call_json("POST", "/api/print/manual-pick", body, port=port)
         if pc == "start":
-            calib_opt = {"bed_leveling": not a.no_level}
+            calib_opt = {}
+            if a.no_level:
+                calib_opt["bed_leveling"] = False
             raw_calib = getattr(a, "calib", None)
             if raw_calib:
                 parsed_cal = _parse_json_arg(raw_calib, "calib")
                 if not isinstance(parsed_cal, dict):
                     return {"ok": False, "error": "--calib must be a JSON object", "exit_code": 64}
+                if a.no_level and ("bed_leveling" in parsed_cal or "bed_leveling_mode" in parsed_cal):
+                    return {"ok": False, "error": "Cannot combine --no-level with bed_leveling in --calib", "exit_code": 64}
                 calib_opt.update(parsed_cal)
+            options = (
+                {"calib": calib_opt, "video": {"timelapse": bool(a.timelapse)}}
+                if calib_opt
+                else {"video": {"timelapse": bool(a.timelapse)}}
+            )
             body = {
                 "plate_id": a.plate_id,
                 "printer_id": a.printer_id,
                 "dry_run": bool(getattr(a, "dry_run", False)),
-                "options": {
-                    "calib": calib_opt,
-                    "video": {"timelapse": bool(a.timelapse)},
-                },
+                "options": options,
             }
             if a.mapping:
                 m = _parse_json_arg(a.mapping, "mapping")

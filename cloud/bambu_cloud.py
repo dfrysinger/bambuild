@@ -776,7 +776,7 @@ def _disconnect_status_payload(state=None, dev=None, error="", now=None):
                 continue
             d_copy = dict(entry)
             d_copy["connected"] = False
-            d_copy["at"] = ts
+            d_copy["disconnected_at"] = ts
             devices[sid] = d_copy
     if isinstance(state, dict) and isinstance(state.get("devices"), dict):
         for sid, entry in state["devices"].items():
@@ -785,8 +785,12 @@ def _disconnect_status_payload(state=None, dev=None, error="", now=None):
             d_copy = dict(entry)
             if not d_copy.get("print") and sid in devices and isinstance(devices[sid].get("print"), dict):
                 d_copy["print"] = dict(devices[sid]["print"])
+                if "at" in devices[sid]:
+                    d_copy["at"] = devices[sid]["at"]
+            elif "at" not in d_copy and sid in devices and "at" in devices[sid]:
+                d_copy["at"] = devices[sid]["at"]
             d_copy["connected"] = False
-            d_copy["at"] = ts
+            d_copy["disconnected_at"] = ts
             devices[sid] = d_copy
     payload = {
         "connected": False,

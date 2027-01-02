@@ -764,6 +764,25 @@ pub(crate) fn start_or_attach_supervisor(app: AppHandle, state: Arc<ServerState>
                     ensure_macos_bsgui(&app, &state, my_gen);
                     state.update_tray_status("Attached to external server", false);
                     navigate_main_window(&app, &format!("http://127.0.0.1:{}", cfg.port));
+                    #[cfg(target_os = "macos")]
+                    {
+                        let owns_bsgui = {
+                            let guard = state.active_bsgui.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.is_some()
+                        };
+                        if owns_bsgui {
+                            let mut bsgui_watch = BsguiWatchState::new();
+                            loop {
+                                if state.is_stopping()
+                                    || state.supervisor_gen.load(Ordering::SeqCst) != my_gen
+                                {
+                                    return;
+                                }
+                                bsgui_watch.tick(&app, &state, my_gen);
+                                thread::sleep(Duration::from_millis(500));
+                            }
+                        }
+                    }
                     return;
                 }
                 StartupDecision::PortOccupiedByForeign => {

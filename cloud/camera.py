@@ -14,6 +14,7 @@ redacted from all logs/errors), or with any external RTSP/RTSPS/HTTP MJPEG/JPEG 
     camera.py watch                             # on-demand watcher (com.bambuild.camera)
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -707,6 +708,9 @@ def _safe_id(device_id):
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
     if not safe:
         raise ValueError("invalid camera device_id: %r" % (device_id,))
+    if safe != raw:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        safe = "%s_%s" % (safe, digest)
     return safe
 
 

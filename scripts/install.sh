@@ -118,6 +118,10 @@ VENV_PIP="${VENV_DIR}/bin/pip"
 if [[ ! -x "${VENV_PYTHON}" ]]; then
   log "Creating Python virtual environment at ${VENV_DIR}..."
   run_cmd "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+elif ! "${VENV_PYTHON}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+  OLD_VENV_VER="$("${VENV_PYTHON}" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "unknown")"
+  log "Existing virtual environment at ${VENV_DIR} uses Python ${OLD_VENV_VER} (< 3.10); rebuilding with ${PYTHON_BIN} (${PY_VER})..."
+  run_cmd "${PYTHON_BIN}" -m venv --clear "${VENV_DIR}"
 else
   log "Using existing virtual environment at ${VENV_DIR}"
 fi
@@ -238,19 +242,20 @@ PYEOF
 
       tmp_plist="$(mktemp "${LAUNCH_DST_DIR}/.com.bambuild.${base}.plist.XXXXXX")"
       if ! "${PYTHON_BIN}" - "${tpl}" "${tmp_plist}" "${VENV_PYTHON}" "${REPO_ROOT}" "${HOME}" "${VENV_SITE_PACKAGES}" "${PYTHON_APP_EXECUTABLE}" <<'PYEOF'
-import re, sys
+import plistlib, re, sys
+from xml.sax.saxutils import escape as xml_escape
 
 src, tmp_dst, venv_py, repo, home, site_pkgs, py_app = sys.argv[1:8]
 with open(src, "r", encoding="utf-8") as fh:
     text = fh.read()
 
 replacements = {
-    "@@PYTHON@@": venv_py,
-    "@@VENV_PYTHON@@": venv_py,
-    "@@REPO@@": repo,
-    "@@HOME@@": home,
-    "@@VENV_SITE_PACKAGES@@": site_pkgs,
-    "@@PYTHON_APP_EXECUTABLE@@": py_app,
+    "@@PYTHON@@": xml_escape(venv_py),
+    "@@VENV_PYTHON@@": xml_escape(venv_py),
+    "@@REPO@@": xml_escape(repo),
+    "@@HOME@@": xml_escape(home),
+    "@@VENV_SITE_PACKAGES@@": xml_escape(site_pkgs),
+    "@@PYTHON_APP_EXECUTABLE@@": xml_escape(py_app),
 }
 for k, v in replacements.items():
     text = text.replace(k, v)
@@ -258,6 +263,11 @@ for k, v in replacements.items():
 leftover = re.findall(r"@@[A-Z0-9_]+@@", text)
 if leftover:
     raise SystemExit(f"Unrendered template placeholders in {src}: {sorted(set(leftover))}")
+
+try:
+    plistlib.loads(text.encode("utf-8"))
+except Exception as exc:
+    raise SystemExit(f"Rendered plist {src} is invalid XML/plist: {exc}")
 
 with open(tmp_dst, "w", encoding="utf-8") as fh:
     fh.write(text)

@@ -2591,10 +2591,9 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         } else {
           openDryUnitId = uid;
           const unit = (dash?.status?.ams_units || []).find((u) => Number(u.id) === uid);
-          // Preserve raw per-printer dryDraft without destructive clamping across AMS HT <-> AMS 2 Pro!
-          if (!dryDraftByPrinter.has(printerId || '')) {
-            setDryDraft({ rotate_tray: Boolean(unit?.rotates_tray) });
-          }
+          // Preserve raw per-printer temp_c/duration_h without destructive clamping across AMS HT <-> AMS 2 Pro,
+          // while always resetting rotate_tray to the opened unit's capability default.
+          setDryDraft({ rotate_tray: Boolean(unit?.rotates_tray) });
         }
         render();
       });
@@ -2624,8 +2623,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         const cur = getDryDraft();
         const t = Number(el.querySelector('#db-dry-temp')?.value || cur.temp_c || 55);
         const h = Number(el.querySelector('#db-dry-hours')?.value || cur.duration_h || 8);
-        const rot = Boolean(el.querySelector('#db-dry-rotate')?.checked);
-        setDryDraft({ temp_c: t, duration_h: h, rotate_tray: rot });
+        const rotEl = el.querySelector('#db-dry-rotate');
+        const rot = rotEl ? Boolean(rotEl.checked) : false;
+        const patch = { temp_c: t, duration_h: h };
+        if (rotEl) patch.rotate_tray = rot;
+        setDryDraft(patch);
         runControl('ams_dry', { ams_id: uid, start: true, temp_c: t, duration_h: h, rotate_tray: rot }, `AMS drying started (${t}°C · ${h}h)`);
       });
     });

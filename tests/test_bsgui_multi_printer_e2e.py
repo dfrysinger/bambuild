@@ -2438,6 +2438,83 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             self.assertIn((276, 564), clicks)  # clicked Flow Dynamics -> On
             self.assertIn((658, 564), clicks)  # clicked Nozzle Offset -> Off
 
+    def test_find_binary_toggle_retries_crop_when_auto_missing_from_full_words(self):
+        """Fix 2: find_binary_toggle(allow_auto=True) must retry ocr_crop when full words only has On/Off."""
+        im = Image.new("RGB", (700, 692), (40, 40, 40))
+        # Paint green highlight over the Auto pill at (571, 531)
+        for dx in range(-12, 13):
+            for dy in range(-6, 7):
+                im.putpixel((571 + dx, 531 + dy), (0, 174, 66))
+        full_words = [
+            ("Auto Bed Leveling", (390.0, 523.0, 520.0, 539.0)),
+            ("On", (608.0, 523.0, 628.0, 539.0)),
+            ("Off", (646.0, 523.0, 670.0, 539.0)),
+        ]
+        crop_calls = []
+
+        def _fake_crop(_im, _reg, scale=1, **_kw):
+            crop_calls.append(scale)
+            return [
+                ("Auto", (555.0, 523.0, 587.0, 539.0)),
+                ("On", (608.0, 523.0, 628.0, 539.0)),
+                ("Off", (646.0, 523.0, 670.0, 539.0)),
+            ]
+
+        with mock.patch.object(ocr_ui, "ocr_crop", side_effect=_fake_crop):
+            res = ocr_ui.find_binary_toggle(
+                im, full_words, r"Auto Bed Leveling", region=(0, 500, 700, 600), allow_auto=True,
+            )
+        self.assertIsNotNone(res)
+        self.assertTrue(crop_calls, "expected ocr_crop retry when Auto was absent in full words")
+        self.assertIn("auto", res)
+        self.assertEqual(res["state"], "auto")
+
+    def test_device_read_does_not_misclassify_job_titles_as_prepare(self):
+        """Fix 3: Job titles containing Downloaded/Preparation/upload never misclassify FINISH/IDLE as PREPARE."""
+        im = Image.new("RGB", (1400, 900), (35, 35, 35))
+        fake_geom = {
+            "nozzle_region": (1000, 100, 1100, 130),
+            "bed_region": (1000, 150, 1100, 180),
+            "progress_region": (200, 650, 700, 820),
+            "speed_region": (1000, 200, 1100, 230),
+        }
+
+        def _run_read(prog_words):
+            dev = device.Device.__new__(device.Device)
+            dev.im = im
+            dev.words = list(prog_words)
+            dev._printer_model = "P3C"
+            dev._printer_name = "Lab P3C"
+            dev._lang = "en"
+            dev.printer_offline = lambda: False
+            dev.geom = lambda: fake_geom
+            dev._read_temp_pair = lambda _reg: (25, 0)
+            dev.icon_state = lambda _g: "idle"
+            dev.lamp_on = lambda _g: False
+            dev.read_ams = lambda: {"humidity_pct": None, "slots": []}
+            return dev.read()
+
+        # 1) Finished job named "Downloaded_bracket" at 42/42 -> FINISH
+        r1 = _run_read([
+            ("Downloaded_bracket", (220.0, 680.0, 420.0, 700.0)),
+            ("Layer: 42/42", (220.0, 730.0, 340.0, 750.0)),
+        ])
+        self.assertEqual(r1["state"], "FINISH")
+
+        # 2) Finished job named "Preparation_jig" at 42/42 -> FINISH
+        r2 = _run_read([
+            ("Preparation_jig", (220.0, 680.0, 420.0, 700.0)),
+            ("Layer: 42/42", (220.0, 730.0, 340.0, 750.0)),
+        ])
+        self.assertEqual(r2["state"], "FINISH")
+
+        # 3) Idle N/A job named "upload_test" with no status text -> IDLE
+        r3 = _run_read([
+            ("upload_test", (220.0, 680.0, 360.0, 700.0)),
+            ("Layer: N/A", (220.0, 730.0, 340.0, 750.0)),
+        ])
+        self.assertEqual(r3["state"], "IDLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

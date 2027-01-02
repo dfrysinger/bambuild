@@ -410,6 +410,11 @@ def test_stable_plate_ids_and_cache_keys(tmp_path):
 
     # Attach pin + manual AMS pick to Plate B, delete Plate A, save & restart into a brand new hub
     hub1.add_pin({"mode": "print", "plate_id": pid_b, "point": [1.0, 2.0, 3.0], "title": "On B"})
+    sel_pid = hub1.orchestrator.selected_printer_id
+    if sel_pid:
+        for pl in hub1.plates:
+            if pl["id"] == pid_b:
+                pl["printer_id"] = sel_pid
     hub1._manual_ams_picks[pid_a] = {"1": "A1"}
     hub1._manual_ams_picks[pid_b] = {"1": "A3"}
     hub1.remove_plate(pid_a)
@@ -423,7 +428,10 @@ def test_stable_plate_ids_and_cache_keys(tmp_path):
     assert st_restored["plates"][0]["id"] == pid_b
     assert st_restored["active_plate_id"] == pid_b
     assert st_restored["pins"][0]["plate_id"] == pid_b
-    assert hub2._manual_ams_picks.get(pid_b) == {"1": "A3"}
+    assert hub2.get_manual_ams_picks_locked(pid_b, sel_pid) == {"1": "A3"}
+    if sel_pid:
+        assert f"{pid_b}::{sel_pid}" in hub2._manual_ams_picks
+        assert pid_b not in hub2._manual_ams_picks
 
     # Re-opening Plate A gives it its own stable ID (never colliding with pid_b)
     st_reopen = hub2.open_file(f1, world="print", append_plate=True)
@@ -431,9 +439,12 @@ def test_stable_plate_ids_and_cache_keys(tmp_path):
 
     # Legacy numeric pl_20 session migrates cleanly to stable IDs and remaps pins + AMS picks
     legacy_path = str(tmp_path / "legacy_session.json")
+    legacy_plate = {"id": "pl_20", "file": f2, "plate_num": 1}
+    if sel_pid:
+        legacy_plate["printer_id"] = sel_pid
     with open(legacy_path, "w", encoding="utf-8") as lf:
         json.dump({
-            "plates": [{"id": "pl_20", "file": f2, "plate_num": 1}],
+            "plates": [legacy_plate],
             "active_plate_file": f2,
             "active_plate_num": 1,
             "world": "print",
@@ -445,7 +456,7 @@ def test_stable_plate_ids_and_cache_keys(tmp_path):
     st3 = hub3.snapshot_state()
     assert st3["active_plate_id"] == pid_b
     assert st3["pins"][0]["plate_id"] == pid_b
-    assert hub3._manual_ams_picks.get(pid_b) == {"1": "A4"}
+    assert hub3.get_manual_ams_picks_locked(pid_b, sel_pid) == {"1": "A4"}
 
 
 def test_video_recording_auto_recovery(tmp_path):
@@ -1291,14 +1302,23 @@ def test_r9_slice1_multi_printer_ams_picks_sidecar_cleanup_and_archive_cache(tmp
             def __exit__(self, *a):
                 return False
 
+        import hashlib
         pr_a = {"id": "p1s-a", "gateway_url": "http://127.0.0.1:9999"}
         pr_b = {"id": "p1s-b", "gateway_url": "http://127.0.0.1:9998"}
+        long_prefix = "printer_" + ("x" * 44)
+        pr_long1 = {"id": long_prefix + "_alpha", "gateway_url": "http://127.0.0.1:9997"}
+        pr_long2 = {"id": long_prefix + "_beta", "gateway_url": "http://127.0.0.1:9996"}
         with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **kw: _FakeResp(payload)):
             pa = hub.printer_mgr.fetch_archive_source(pr_a, "42", arch_dir)
             pb = hub.printer_mgr.fetch_archive_source(pr_b, "42", arch_dir)
+            pl1 = hub.printer_mgr.fetch_archive_source(pr_long1, "42", arch_dir)
+            pl2 = hub.printer_mgr.fetch_archive_source(pr_long2, "42", arch_dir)
             assert pa and pb and pa != pb
-            assert os.path.basename(pa) == "archive_p1s-a_42.gcode.3mf"
-            assert os.path.basename(pb) == "archive_p1s-b_42.gcode.3mf"
+            assert pl1 and pl2 and pl1 != pl2, "long printer IDs sharing a prefix must not collide"
+            ha = hashlib.sha256(b"p1s-a").hexdigest()[:8]
+            hb = hashlib.sha256(b"p1s-b").hexdigest()[:8]
+            assert os.path.basename(pa) == f"archive_p1s-a_{ha}_42.gcode.3mf"
+            assert os.path.basename(pb) == f"archive_p1s-b_{hb}_42.gcode.3mf"
             for i in range(28):
                 hub.printer_mgr.fetch_archive_source(pr_a, str(100 + i), arch_dir)
         cached_files = [f for f in os.listdir(arch_dir) if f.endswith(".gcode.3mf")]

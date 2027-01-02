@@ -372,7 +372,10 @@ def test_run_all_gui_invokes_multi_printer_canary_and_nightly_real_studio_matrix
     assert p_chaos.returncode == 0, p_chaos.stderr
     plan_d = json.loads(p_chaos.stdout)
     assert plan_d["chaos"] is True
-    assert any("e2e_bsgui_chaos_studio.py" in s for s in plan_d["steps"]), plan_d
+    if sys.platform == "darwin":
+        assert any("e2e_bsgui_chaos_studio.py" in s for s in plan_d["steps"]), plan_d
+    else:
+        assert any("e2e_bsgui_chaos_studio.py" in s for s in plan_d.get("skipped", [])), plan_d
 
 
 def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path, monkeypatch):

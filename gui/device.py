@@ -23,6 +23,8 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from bambu_core import printer_specs
+
 if __package__:
     from . import bsapp, cloud, evidence, i18n, ocr_ui, printer_picker, screen_status, tabs
 else:
@@ -427,9 +429,18 @@ class Device:
             else:
                 clusters[-1].append(cy)
         centers = [sum(c) / len(c) for c in clusters]
+        nozzle_count = int(
+            printer_specs.printer_capabilities_for_model(getattr(self, "_printer_model", None)).get("nozzle_count", 1)
+            or 1
+        )
+        if len(centers) >= 3 and nozzle_count >= 2:
+            # Dual-nozzle models (H2D/H2C) show top nozzle, second nozzle, then Bed below both.
+            return centers[0], centers[2]
         if len(centers) >= 2:
-            # First temp row is Nozzle (top), second is Bed (below Nozzle).
-            return centers[0], centers[1]
+            # Confirm top row sits in upper nozzle band and Bed spacing is realistic before trusting.
+            if (ctl["y"] + 20 * sc <= centers[0] <= ly - 95 * sc
+                    and 25 * sc <= (centers[1] - centers[0]) <= 95 * sc):
+                return centers[0], centers[1]
         return None, None
 
     def geom(self):
@@ -739,12 +750,14 @@ class Device:
             re.I,
         )
         job = ""
+        job_box = None
         for t, b in sorted(self.words, key=lambda e: (e[1][1], e[1][0])):
             cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
             if x0 <= cx <= x1 and y0 <= cy <= y1 and not (
                 job_skip.search(t) or job_skip.search(i18n._strip_accents(t))
             ):
                 job = t
+                job_box = b
                 break
         icon = self.icon_state(g)
         state = {"running": "RUNNING", "paused": "PAUSE"}.get(icon, "IDLE")
@@ -752,19 +765,28 @@ class Device:
             state = "PREPARE"
         # During job download / initial prep (e.g. "Downloading...(87%)" on P3C/H2D/P1S),
         # Bambu Studio renders the job name and progress text while pause/stop buttons are still
-        # grayed out (icon == "idle"). Treat localized Downloading/Preparing/Sending with a job
-        # title as PREPARE instead of discarding subtask_name and misreporting IDLE.
+        # grayed out (icon == "idle"). Match preparing/downloading keywords ONLY against status lines
+        # inside progress_region (excluding the matched job title line) and never on finished N/N layers.
         prep_re = i18n.preparing_status_re(cat=cat)
+        status_txt = " ".join(
+            t for t, b in sorted(self.words, key=lambda e: (e[1][1], e[1][0]))
+            if x0 <= (b[0] + b[2]) / 2 <= x1
+            and y0 <= (b[1] + b[3]) / 2 <= y1
+            and b != job_box
+            and t != job
+        )
+        is_finished_layers = bool(layer and int(layer.group(1)) == int(layer.group(2)) > 0)
         is_downloading = bool(
             icon == "idle"
             and job
-            and (prep_re.search(prog) or prep_re.search(i18n._strip_accents(prog)))
+            and not is_finished_layers
+            and (prep_re.search(status_txt) or prep_re.search(i18n._strip_accents(status_txt)))
         )
         if is_downloading:
             state = "PREPARE"
         # The app has no "finished" display: at the end the pause/stop icons vanish, as when idle, but the layer
         # count stays at N/N (seen 11:55 on 2026-12-17, 28/28). A stopped print shows N/A instead (00:35).
-        if icon == "idle" and not is_downloading and layer and int(layer.group(1)) == int(layer.group(2)) > 0:
+        if icon == "idle" and not is_downloading and is_finished_layers:
             state = "FINISH"
         active_job = (icon != "idle") or is_downloading
         return {
@@ -835,79 +857,80 @@ class Device:
 
         badges = {}
         for t, b in all_rack:
+            if "%" in t or "°" in t:
+                continue
             tok = re.sub(r"[^A-Za-z0-9]", "", t.strip().upper())
             m = re.fullmatch(r"R?([1-9])", tok)
             if not m:
                 continue
             cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-            # Skip digits in the right-hand humidity/temp readout strip (>93% width)
-            if cx > self.im.width * 0.94:
+            # Skip digits in the upper-right humidity/temp readout strip without clipping R7 on 1400px captures
+            if cx >= self.im.width * 0.88 and cy < rack_y0 + 180 * scale_y:
                 continue
             num = int(m.group(1))
             lbl = "R%d" % num
             if lbl not in badges:
                 badges[lbl] = (cx, cy)
 
-        # Build slot targets: either from explicitly OCR'd circled badges (1..9 / R1..R9),
-        # or (when dark-theme circled digits are below Vision contrast) from the evenly-spaced
-        # bottom hotend columns (0.4/Std/Cutter/TPU) + staggered 2-row material label Y bands.
-        slot_targets = []  # list of (slot_lbl, spool_cx, spool_cy, label_cy)
-        if badges:
-            for lbl in sorted(badges, key=lambda k: int(k[1:])):
-                bx, by = badges[lbl]
-                sx = min(self.im.width - 15, bx + 26 * scale_x)
-                sy = min(self.im.height - 15, by + 32 * scale_y)
-                slot_targets.append((lbl, sx, sy, sy + 35 * scale_y))
-        else:
-            # Discover column X centers from bottom hotend labels (0.4/Std/Cutter/TPU...) under the rack
-            hotend_xs = []
-            for t, b in self.words:
-                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-                if cx >= rack_reg[0] and rack_y1 <= cy <= self.im.height - 20:
-                    hotend_xs.append(cx)
-            hotend_xs.sort()
-            col_clusters = []
-            for cx in hotend_xs:
-                if not col_clusters or cx - col_clusters[-1][-1] > 28 * scale_x:
-                    col_clusters.append([cx])
-                else:
-                    col_clusters[-1].append(cx)
-            col_xs = [sum(c) / len(c) for c in col_clusters]
-            # Discover staggered top-row (even slots) and bottom-row (odd slots) material label Y centers
-            mat_ys = []
-            for t, b in all_rack:
-                cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
-                if cx < self.im.width * 0.90 and not re.search(r"%|°", t):
-                    mat_ys.append(cy)
-            mat_ys.sort()
-            y_clusters = []
-            for cy in mat_ys:
-                if not y_clusters or cy - y_clusters[-1][-1] > 40 * scale_y:
-                    y_clusters.append([cy])
-                else:
-                    y_clusters[-1].append(cy)
-            row_ys = [sum(c) / len(c) for c in y_clusters]
-            if len(row_ys) >= 2:
-                top_lbl_y, bot_lbl_y = row_ys[0], row_ys[-1]
+        # Always run bottom hotend-column discovery so partial OCR'd badge subsets (e.g. 1..4 of 7)
+        # still keep the complete slot roster while merging any explicitly OCR'd badge coordinates.
+        hotend_xs = []
+        for t, b in self.words:
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            if cx >= rack_reg[0] and rack_y1 <= cy <= self.im.height - 20:
+                hotend_xs.append(cx)
+        hotend_xs.sort()
+        col_clusters = []
+        for cx in hotend_xs:
+            if not col_clusters or cx - col_clusters[-1][-1] > 28 * scale_x:
+                col_clusters.append([cx])
             else:
-                top_lbl_y = fil_tab["y"] + 128 * scale_y
-                bot_lbl_y = fil_tab["y"] + 266 * scale_y
-            # Infer any missing middle columns if OCR dropped one hotend label (e.g. uniform step)
-            if len(col_xs) >= 3:
-                diffs = sorted(col_xs[i + 1] - col_xs[i] for i in range(len(col_xs) - 1))
-                step = diffs[len(diffs) // 2]
-                if step >= 35 * scale_x:
-                    filled = [col_xs[0]]
-                    for cx in col_xs[1:]:
-                        while cx - filled[-1] > step * 1.55:
-                            filled.append(filled[-1] + step)
-                        filled.append(cx)
-                    col_xs = filled
-            for idx, cx in enumerate(col_xs[:9]):
-                slot_num = idx + 1
-                lbl_y = bot_lbl_y if (slot_num % 2 == 1) else top_lbl_y
-                sy = max(rack_y0 + 12, lbl_y - 44 * scale_y)
-                slot_targets.append(("R%d" % slot_num, cx, sy, lbl_y))
+                col_clusters[-1].append(cx)
+        col_xs = [sum(c) / len(c) for c in col_clusters]
+        # Discover staggered top-row (even slots) and bottom-row (odd slots) material label Y centers
+        mat_ys = []
+        for t, b in all_rack:
+            cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+            if cx < self.im.width * 0.90 and not re.search(r"%|°", t):
+                mat_ys.append(cy)
+        mat_ys.sort()
+        y_clusters = []
+        for cy in mat_ys:
+            if not y_clusters or cy - y_clusters[-1][-1] > 40 * scale_y:
+                y_clusters.append([cy])
+            else:
+                y_clusters[-1].append(cy)
+        row_ys = [sum(c) / len(c) for c in y_clusters]
+        if len(row_ys) >= 2:
+            top_lbl_y, bot_lbl_y = row_ys[0], row_ys[-1]
+        else:
+            top_lbl_y = fil_tab["y"] + 128 * scale_y
+            bot_lbl_y = fil_tab["y"] + 266 * scale_y
+        # Infer any missing middle columns if OCR dropped one hotend label (e.g. uniform step)
+        if len(col_xs) >= 3:
+            diffs = sorted(col_xs[i + 1] - col_xs[i] for i in range(len(col_xs) - 1))
+            step = diffs[len(diffs) // 2]
+            if step >= 35 * scale_x:
+                filled = [col_xs[0]]
+                for cx in col_xs[1:]:
+                    while cx - filled[-1] > step * 1.55:
+                        filled.append(filled[-1] + step)
+                    filled.append(cx)
+                col_xs = filled
+
+        # Merge full hotend column roster with any OCR'd circled badge coordinates
+        merged_targets = {}  # slot_num -> (slot_lbl, spool_cx, spool_cy, label_cy)
+        for idx, cx in enumerate(col_xs[:9]):
+            slot_num = idx + 1
+            lbl_y = bot_lbl_y if (slot_num % 2 == 1) else top_lbl_y
+            sy = max(rack_y0 + 12, lbl_y - 44 * scale_y)
+            merged_targets[slot_num] = ("R%d" % slot_num, cx, sy, lbl_y)
+        for lbl, (bx, by) in badges.items():
+            slot_num = int(lbl[1:])
+            sx = min(self.im.width - 15, bx + 26 * scale_x)
+            sy = min(self.im.height - 15, by + 32 * scale_y)
+            merged_targets[slot_num] = (lbl, sx, sy, sy + 35 * scale_y)
+        slot_targets = [merged_targets[k] for k in sorted(merged_targets)]
 
         slots = []
         for idx, (lbl, sx, sy, lbl_y) in enumerate(slot_targets):

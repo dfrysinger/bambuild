@@ -485,7 +485,7 @@ def default_slice_key_for_plate(hub, pl):
     slicer_eng = str(hub.state.get("slicer_engine") or slicer_engines.DEFAULT_ENGINE_ID).strip()
     return print_pipeline.build_slice_key(
         print_sig, pn, bed_type, False, skip_objs, prof_paths,
-        printer_model=printer_model, slicer_engine=slicer_eng,
+        printer_model=printer_model, slicer_engine=slicer_eng, printer_id=printer_id,
     )
 
 
@@ -816,13 +816,19 @@ def execute_slice_request(hub, slice_req, progress_cb):
                     "part_bbox": None,
                 }
             if getattr(exc, "violation", None) and pl_c is not None:
+                req_pid = pr_id_c
+                wrote_viol = False
                 with hub.lock:
-                    cur_rev = hub.plate_layout_rev_locked(pl_c)
-                    pl_c["_cli_violations"] = (cur_rev, model_c, [exc.violation])
-                    pl_c["_viol_cache"] = None
-                    hub.state["plates"] = hub.public_plates()
-                    hub.bump_state_rev_locked()
-                hub.broadcast("state", hub.snapshot_state())
+                    sel_pid = getattr(hub.orchestrator, "selected_printer_id", None) if hasattr(hub, "orchestrator") else None
+                    if not req_pid or not sel_pid or str(sel_pid) == str(req_pid):
+                        cur_rev = hub.plate_layout_rev_locked(pl_c)
+                        pl_c["_cli_violations"] = (cur_rev, model_c, req_pid, [exc.violation])
+                        pl_c["_viol_cache"] = None
+                        hub.state["plates"] = hub.public_plates()
+                        hub.bump_state_rev_locked()
+                        wrote_viol = True
+                if wrote_viol:
+                    hub.broadcast("state", hub.snapshot_state())
             raise
         gui_slicer.verify_sliced_bed_type(out_path, want_bed, plate_num=plate_num)
         saved_g = save_disk_slice_cache(req_key, out_path, cli_res, plate_num)
@@ -933,11 +939,15 @@ def publish_slice_result_if_current(
             )
             if not still_current:
                 return False
-            hub.slice_summaries[(live_src, plate_num)] = summary
+            sum_to_store = dict(summary)
+            if eff_req_pid:
+                sum_to_store["printer_id"] = eff_req_pid
+            hub.slice_summaries[(live_src, plate_num)] = sum_to_store
             if pl is not None:
                 was_unsliced = not bool(pl.get("has_gcode"))
                 pl["_cli_violations"] = None
                 pl["_viol_cache"] = None
+                pl["_slice_printer_id"] = eff_req_pid
                 pl["_parsed_slice"] = parsed
                 pl["_lint_report"] = lint_rep
                 pl["_cached_gcode_path"] = result_pkg.get("file") or pl.get("_cached_gcode_path")
@@ -1147,7 +1157,7 @@ def start_background_slice(hub, body):
     prof_paths = resolve_profile_paths_for_mapping(hub, mapping, printer_id, project_cfg=proj_cfg)
     skey = print_pipeline.build_slice_key(
         print_sig, pn, bed_type, timelapse, skip_objs, prof_paths,
-        printer_model=printer_model, slicer_engine=slicer_eng,
+        printer_model=printer_model, slicer_engine=slicer_eng, printer_id=printer_id,
     )
     req = {
         "plate_id": pl_id,

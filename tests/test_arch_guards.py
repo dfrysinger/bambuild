@@ -5279,10 +5279,11 @@ class ArchGuardsTest(unittest.TestCase):
         )
         self.assertIn('"printer_id": pr["id"]', ast.get_source_segment(pp_src, sp_fn) or "")
 
-        # 51e. printers.py: printer-scoped active_print_cache filename + pruning
+        # 51e. printers.py: printer-scoped active_print_cache filename (with sha256 digest) + pruning
         with open(os.path.join(REPO_ROOT, "workspace", "printers.py"), "r", encoding="utf-8") as fh:
             pr_src = fh.read()
-        self.assertIn("archive_%s_%s.gcode.3mf", pr_src)
+        self.assertIn("archive_%s_%s_%s.gcode.3mf", pr_src)
+        self.assertIn("hashlib.sha256", pr_src)
         self.assertNotIn('"archive_%s.gcode.3mf"', pr_src)
         self.assertIn("_prune_active_print_cache", pr_src)
 

@@ -300,11 +300,13 @@ def read_send_modal(im, words=None, catalog=None):
     # Filament mapping strip sits in the middle band of the modal
     chip_region = (mx0 + mw * 0.01, my0 + mh * 0.30, mx1 - mw * 0.01, my0 + mh * 0.64)
     chips = ocr_ui.extract_slot_chips(
-        im, chip_region, scales=(1, 2, 3), row_bucket_px=42.0, dedup_px=35.0, full_words=words,
+        im, chip_region, scales=(1, 2, 3), row_bucket_px=42.0, dedup_px=35.0,
+        full_words=words, include_bare=True,
     )
 
     # Print Options toggles sit in the lower-middle band of the modal
     opt_region = (mx0, my0 + mh * 0.55, mx1, my0 + mh * 0.86)
+    auto_re = cat.pattern("Auto")
     on_re = cat.pattern("On")
     off_re = cat.pattern("Off")
     tl_info = ocr_ui.find_binary_toggle(
@@ -312,8 +314,24 @@ def read_send_modal(im, words=None, catalog=None):
         sibling_dx=38.0, on_re=on_re, off_re=off_re, languages=vlangs,
     )
     bl_info = ocr_ui.find_binary_toggle(
-        im, words, cat.pattern("Bed leveling", "Bed level"), region=opt_region, x_max=mx1,
-        sibling_dx=38.0, on_re=on_re, off_re=off_re, languages=vlangs,
+        im, words, cat.prefix_re("Auto Bed Leveling", "Bed Leveling", "Bed leveling", "Bed level"),
+        region=opt_region, x_max=mx1, sibling_dx=38.0,
+        auto_re=auto_re, on_re=on_re, off_re=off_re, allow_auto=True, languages=vlangs,
+    )
+    flow_info = ocr_ui.find_binary_toggle(
+        im, words, cat.prefix_re("Flow Dynamics Calibration", "Flow Dynamics", "Flow Calibration"),
+        region=opt_region, x_max=mx1, sibling_dx=38.0,
+        auto_re=auto_re, on_re=on_re, off_re=off_re, allow_auto=True, languages=vlangs,
+    )
+    offset_info = ocr_ui.find_binary_toggle(
+        im, words, cat.prefix_re("Nozzle Offset Calibration", "Nozzle Offset"),
+        region=opt_region, x_max=mx1, sibling_dx=38.0,
+        auto_re=auto_re, on_re=on_re, off_re=off_re, allow_auto=True, languages=vlangs,
+    )
+    lidar_info = ocr_ui.find_binary_toggle(
+        im, words, cat.prefix_re("First Layer Inspection", "First Layer"),
+        region=opt_region, x_max=mx1, sibling_dx=38.0,
+        auto_re=auto_re, on_re=on_re, off_re=off_re, allow_auto=True, languages=vlangs,
     )
 
     # Footer Cancel and Send buttons in the bottom-right quadrant of the modal
@@ -384,13 +402,27 @@ def read_send_modal(im, words=None, catalog=None):
     err_re = i18n.upload_error_re(cat=cat)
     error_banner = None
     mx0, my0, mx1, my1 = mbox
+    err_y0 = my0 + (my1 - my0) * 0.25
+    err_y1 = my0 + (my1 - my0) * 0.78
+    pr_low = (printer_name or "").strip().lower()
     for t, b in words:
         cx, cy = ocr_ui.box_center(b)
-        if mx0 <= cx <= mx1 and my0 <= cy <= my1:
+        if mx0 <= cx <= mx1 and err_y0 <= cy <= err_y1:
+            t_low = t.strip().lower()
+            if pr_low and t_low and (t_low in pr_low or pr_low in t_low):
+                continue
             m = err_re.search(t) or err_re.search(i18n._strip_accents(t))
             if m:
                 error_banner = m.group(0).strip()
                 break
+
+    def _toggle_coords(info):
+        if not info:
+            return None
+        res = {"on": info["on"], "off": info["off"]}
+        if "auto" in info:
+            res["auto"] = info["auto"]
+        return res
 
     return {
         "job": job_title,
@@ -403,11 +435,17 @@ def read_send_modal(im, words=None, catalog=None):
         "mapping_bare": [bool(c[2]) if len(c) > 2 else False for c in chips],
         "chip_xy": [c[1] for c in chips],
         "toggle_xy": {
-            "timelapse": {"on": tl_info["on"], "off": tl_info["off"]} if tl_info else None,
-            "bed_leveling": {"on": bl_info["on"], "off": bl_info["off"]} if bl_info else None,
+            "timelapse": _toggle_coords(tl_info),
+            "bed_leveling": _toggle_coords(bl_info),
+            "flow_calibration": _toggle_coords(flow_info),
+            "nozzle_offset_calibration": _toggle_coords(offset_info),
+            "first_layer_inspect": _toggle_coords(lidar_info),
         },
         "timelapse": tl_info["state"] if tl_info else None,
         "bed_leveling": bl_info["state"] if bl_info else None,
+        "flow_calibration": flow_info["state"] if flow_info else None,
+        "nozzle_offset_calibration": offset_info["state"] if offset_info else None,
+        "first_layer_inspect": lidar_info["state"] if lidar_info else None,
         "cancel_xy": (cancel_btn["x"], cancel_btn["y"]) if cancel_btn else None,
         "send_xy": (send_btn["x"], send_btn["y"]) if send_btn else None,
         "send_enabled": send_enabled,
@@ -679,11 +717,17 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
 
             # Apply Timelapse & Calibration toggles (respecting tri-mode 'auto' -> 'on' on binary modals)
             cal_targets = printer_specs.calib_to_studio_targets(calib, bed_leveling=bed_leveling)
-            bl_want = cal_targets.get("bed_leveling", "on" if bed_leveling else "off")
-            bl_coords = (state.get("toggle_xy") or {}).get("bed_leveling")
-            if bl_want == "auto" and bl_coords and "auto" not in bl_coords:
-                bl_want = "on"
-            want = {"timelapse": "on" if timelapse else "off", "bed_leveling": bl_want}
+            want = {"timelapse": "on" if timelapse else "off"}
+            for opt in ("bed_leveling", "flow_calibration", "nozzle_offset_calibration", "first_layer_inspect"):
+                if opt not in cal_targets:
+                    continue
+                coords = (state.get("toggle_xy") or {}).get(opt)
+                if opt != "bed_leveling" and not coords:
+                    continue
+                v = cal_targets[opt]
+                if v == "auto" and coords and "auto" not in coords:
+                    v = "on"
+                want[opt] = v
             for opt, v in want.items():
                 coords = (state.get("toggle_xy") or {}).get(opt)
                 if coords and v in coords and state.get(opt) != v:
@@ -719,6 +763,15 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
             ):
                 bad.append("mapping")
             evidence.shot("bambu connect send dialog", modal_im)
+            if not dry_run and state.get("send_enabled") is False:
+                shot = bsapp.save_shot(modal_im, "connect-send-disabled")
+                if state.get("cancel_xy"):
+                    bsapp.click(*state["cancel_xy"], pid=pid)
+                raise bsapp.GuiError(
+                    "Send button is disabled in Bambu Connect Send modal (printer offline or mapping issue)",
+                    exit_code=4,
+                    shot=shot,
+                )
             if bad:
                 shot = bsapp.save_shot(modal_im, "connect-senddlg")
                 if state.get("cancel_xy"):

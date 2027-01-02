@@ -292,7 +292,7 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     autos, ons, offs = _extract_auto_on_off(
         words, x_min, right_bound, cy, auto_re=auto_re, on_re=on_re, off_re=off_re,
     )
-    if not (ons and offs):
+    if not (ons and offs and (not allow_auto or autos)):
         for sc in (1, 2):
             crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=sc, languages=languages)
             c_autos, c_ons, c_offs = _extract_auto_on_off(
@@ -304,7 +304,7 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
                 ons = c_ons
             if not offs:
                 offs = c_offs
-            if ons and offs:
+            if ons and offs and (not allow_auto or autos):
                 break
 
     coords = None

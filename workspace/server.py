@@ -606,6 +606,8 @@ class WorkspaceHub:
             prefix = f"{pl}::"
             if any(str(k).startswith(prefix) for k in self._manual_ams_picks):
                 return {}
+            if hasattr(self, "printer_mgr") and len(getattr(self.printer_mgr, "printers", None) or ()) > 1:
+                return {}
         legacy = self._manual_ams_picks.get(pl)
         return dict(legacy) if isinstance(legacy, dict) else {}
 
@@ -854,21 +856,31 @@ class WorkspaceHub:
             return int(getattr(sess, "layout_rev", 0) or 0)
         return int(pl.get("layout_rev") or 0)
 
-    def _get_cli_violations_locked(self, pl, printer_model=None):
-        """Return persisted CLI slice violations for `pl` if layout_rev & printer_model still match."""
+    def _get_cli_violations_locked(self, pl, printer_model=None, printer_id=None):
+        """Return persisted CLI slice violations for `pl` if layout_rev, printer_model, and printer_id still match."""
         if not pl:
             return []
         rec = pl.get("_cli_violations")
-        if not isinstance(rec, tuple) or len(rec) != 3:
+        if not isinstance(rec, tuple) or len(rec) not in (3, 4):
             return []
-        rec_rev, rec_model, rec_viols = rec
+        if len(rec) == 4:
+            rec_rev, rec_model, rec_pid, rec_viols = rec
+        else:
+            rec_rev, rec_model, rec_viols = rec
+            rec_pid = None
         cur_rev = self._plate_layout_rev_locked(pl)
+        cur_pid = printer_id or (getattr(self.orchestrator, "selected_printer_id", None) if hasattr(self, "orchestrator") else None)
         cur_model = str(printer_model or "").strip().upper()
         if not cur_model and hasattr(self, "printer_mgr") and hasattr(self, "orchestrator"):
-            pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            try:
+                pr_sel = self.printer_mgr.get(cur_pid)
+            except KeyError:
+                pr_sel = None
             cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
         if rec_rev != cur_rev or (rec_model and cur_model and rec_model != cur_model):
             pl["_cli_violations"] = None
+            return []
+        if rec_pid and cur_pid and str(rec_pid) != str(cur_pid):
             return []
         return list(rec_viols or ())
 
@@ -1050,6 +1062,9 @@ class WorkspaceHub:
             raise printers.PrinterBusyError("cannot remove printer %r while it is busy or printing" % pid)
 
         removed = self.printer_mgr.remove_printer(pid)
+        sel_changed = False
+        new_sel_id = None
+        new_model = None
         with self.orchestrator.lock:
             self.orchestrator.owned_wake_printers.discard(pid)
             self.orchestrator.wake_started_at.pop(pid, None)
@@ -1057,12 +1072,22 @@ class WorkspaceHub:
             if existing_job and existing_job.get("state") not in busy_job_states:
                 self.orchestrator.jobs.pop(pid, None)
             if self.orchestrator.selected_printer_id == pid:
-                self.orchestrator.selected_printer_id = (
-                    self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
-                )
+                new_sel_id = self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
+                self.orchestrator.selected_printer_id = new_sel_id
+                sel_changed = True
         self._cleanup_deleted_printer_sidecars(pid)
+        if sel_changed:
+            self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
+            if new_sel_id:
+                try:
+                    new_pr = self.printer_mgr.get(new_sel_id)
+                    new_model = str((new_pr or {}).get("model") or "").strip().upper() or None
+                except KeyError:
+                    new_model = None
         self.orchestrator.persist()
         with self.lock:
+            if sel_changed:
+                self.invalidate_slices_for_printer_change_locked(new_model)
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
         snap = self.snapshot_state()
@@ -1350,6 +1375,7 @@ class WorkspaceHub:
                 continue
             pl["_parsed_slice"] = None
             pl["_lint_report"] = None
+            pl["_slice_printer_id"] = None
             pl["_layer_cache"] = {}
             pl["_slice_3d_cache"] = None
             pl["_cached_gcode_path"] = None
@@ -1370,6 +1396,7 @@ class WorkspaceHub:
                     cached_g, cached_meta = hit
                     pl["_cached_gcode_path"] = cached_g
                     pl["_cached_cli_res"] = cached_meta.get("cli")
+                    pl["_slice_printer_id"] = getattr(self.orchestrator, "selected_printer_id", None)
                     pl["has_gcode"] = True
                     if pl.get("id") == active_id:
                         self.state["has_slice"] = True
@@ -3606,13 +3633,18 @@ class WorkspaceHub:
             mesh = (pl.get("_loaded_mesh") if pl else None) or self.print_loaded_mesh
             parts = (mesh or {}).get("parts") or []
             bed_type = sess.get_bed_type(plate_num=pn) if sess else ((mesh or {}).get("bed_type") or "Textured PEI Plate")
+            target_pid = pr.get("id") if pr else req_pid
             cached_sum = self._get_slice_summary_for_printer_locked(
-                f, pn, printer_model=pr_model, printer_id=(pr.get("id") if pr else None)
+                f, pn, printer_model=pr_model, printer_id=target_pid
             ) if f else None
-            parsed = (pl.get("_parsed_slice") if pl else None) or self.parsed_slice
-            lint_rep = (pl.get("_lint_report") if pl else None) or self.lint_report
-            cached_gcode = pl.get("_cached_gcode_path") if pl else None
-            cached_cli = pl.get("_cached_cli_res") if pl else None
+            pl_slice_pid = pl.get("_slice_printer_id") if pl else None
+            sel_pid = getattr(self.orchestrator, "selected_printer_id", None)
+            pl_slice_matches = (not pl_slice_pid or not target_pid or str(pl_slice_pid) == str(target_pid))
+            hub_slice_matches = pl_slice_matches and (not target_pid or not sel_pid or str(target_pid) == str(sel_pid))
+            parsed = (pl.get("_parsed_slice") if (pl and pl_slice_matches) else None) or (self.parsed_slice if hub_slice_matches else None)
+            lint_rep = (pl.get("_lint_report") if (pl and pl_slice_matches) else None) or (self.lint_report if hub_slice_matches else None)
+            cached_gcode = pl.get("_cached_gcode_path") if (pl and pl_slice_matches) else None
+            cached_cli = pl.get("_cached_cli_res") if (pl and pl_slice_matches) else None
             can_undo = bool(sess and sess.undo_stack)
             can_redo = bool(sess and sess.redo_stack)
             picks = manual_picks if manual_picks is not None else self.get_manual_ams_picks_locked(

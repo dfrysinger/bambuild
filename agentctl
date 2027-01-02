@@ -326,15 +326,44 @@ def status_from_cloud_file(now=None, printer_name=None):
     return _format_raw_cloud_status(c, t)
 
 
+def _resolve_printer_entry(selector):
+    """Resolve a configured printer entry from printers.json by exact id or name (case-insensitive)."""
+    sel = str(selector or "").strip()
+    if not sel:
+        return None
+    try:
+        from bambu_core import platform_paths as _pp
+        cfg_path = _pp.printers_config_path()
+        if not cfg_path or not os.path.isfile(cfg_path):
+            return None
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        entries = data.get("printers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(entries, list):
+            return None
+    except Exception:
+        return None
+    lo = sel.lower()
+    by_id = [e for e in entries if isinstance(e, dict) and str(e.get("id") or "").strip().lower() == lo]
+    if len(by_id) == 1:
+        return by_id[0]
+    by_name = [e for e in entries if isinstance(e, dict) and str(e.get("name") or "").strip().lower() == lo]
+    if len(by_name) == 1:
+        return by_name[0]
+    return None
+
+
 def status(printer_name=None):
     """Bambu's cloud report (via PRINTER_GATEWAY if set, else directly from cloud-status.json). No screen reading."""
-    if printer_name:
-        return status_from_cloud_file(printer_name=printer_name)
     if GATEWAY:
-        code, body = gateway("/api/v1/printers/1/status")
+        entry = _resolve_printer_entry(printer_name) if printer_name else None
+        num = (entry or {}).get("gateway_printer_num") or 1
+        code, body = gateway("/api/v1/printers/%s/status" % num)
         if code == 200:
             return json.loads(body)
         return {"ok": False, "error": "printer gateway not answering (HTTP %s)" % code, "exit_code": 6}
+    if printer_name:
+        return status_from_cloud_file(printer_name=printer_name)
     return status_from_cloud_file()
 
 
@@ -613,13 +642,9 @@ def camera(path, wait_s=30, printer_name=None):
 def slot(s):
     from bambu_core import printer_specs as _ps
     try:
-        norm = _ps.normalize_bsgui_slot(s)
+        return _ps.normalize_bsgui_slot(s)
     except ValueError:
         out({"ok": False, "error": "slot must be A1..A9, B1..D4, R1..R9, HT1..HT8, or Ext", "exit_code": 64})
-    # Preserve legacy 0-based integer index for A1..A4 while passing canonical labels for extended/rack/HT/Ext slots.
-    if len(norm) == 2 and norm[0] == "A" and "1" <= norm[1] <= "4":
-        return int(norm[1]) - 1
-    return norm
 
 
 def build_parser():
@@ -725,11 +750,17 @@ def main():
     dry = a.dry_run
 
     printer_name = getattr(a, "printer", None)
+    printer_entry = _resolve_printer_entry(printer_name) if printer_name else None
 
     def _with_printer(d):
         if printer_name:
             d = dict(d)
-            d["printer_name"] = printer_name
+            if printer_entry:
+                d["printer_name"] = printer_entry.get("name") or printer_name
+                if printer_entry.get("model"):
+                    d["printer_model"] = printer_entry["model"]
+            else:
+                d["printer_name"] = printer_name
         return d
 
     if a.cmd in UNSUPPORTED:
