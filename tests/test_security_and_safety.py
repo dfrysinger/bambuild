@@ -130,9 +130,14 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertTrue(json.loads(raw)["ok"])
 
         # /api/project/aux source_path blocks sensitive files (including symlink escape)
+        bad_paths = ["/etc/passwd", "~/.ssh/id_rsa", "~/.config/bambu-printer/cloud-token.json"]
         sym_escape = os.path.join(self.td, "escape_passwd")
-        os.symlink("/etc/passwd", sym_escape)
-        for bad in ("/etc/passwd", "~/.ssh/id_rsa", "~/.config/bambu-printer/cloud-token.json", sym_escape):
+        try:
+            os.symlink("/etc/passwd", sym_escape)
+            bad_paths.append(sym_escape)
+        except OSError:
+            pass
+        for bad in bad_paths:
             code, _ = self._req("POST", "/api/project/aux", body={
                 "path": "Auxiliaries/Docs/leak.txt",
                 "source_path": bad,

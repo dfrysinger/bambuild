@@ -121,9 +121,15 @@ class TestStagePythonRuntime(unittest.TestCase):
             with open(real_py, "wb") as fh:
                 fh.write(b"ELF_OR_MACHO_FAKE_PYTHON_BINARY")
             os.chmod(real_py, 0o755)
-            # Simulate python-build-standalone symlink aliases
-            os.symlink("python3.12", os.path.join(bin_dir, "python3"))
-            os.symlink("python3", os.path.join(bin_dir, "python"))
+            # Simulate python-build-standalone symlink aliases (or regular duplicate copies on Windows without symlink privilege)
+            try:
+                os.symlink("python3.12", os.path.join(bin_dir, "python3"))
+                os.symlink("python3", os.path.join(bin_dir, "python"))
+            except OSError:
+                with open(os.path.join(bin_dir, "python3"), "wb") as fh:
+                    fh.write(b"DUP_PY3")
+                with open(os.path.join(bin_dir, "python"), "wb") as fh:
+                    fh.write(b"DUP_PY")
             with open(os.path.join(bin_dir, "python3.12-config"), "w", encoding="utf-8") as fh:
                 fh.write("#!/bin/sh\n")
 

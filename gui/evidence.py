@@ -54,7 +54,7 @@ def _where(depth=2):
             continue
         if fr.function in _SKIP_WRAPPER_FUNCS:
             continue
-        return "%s:%d %s()" % (os.path.relpath(fr.filename, os.path.dirname(GUI_DIR)), fr.lineno, fr.function)
+        return "%s:%d %s()" % (os.path.relpath(fr.filename, os.path.dirname(GUI_DIR)).replace("\\", "/"), fr.lineno, fr.function)
     return None
 
 
@@ -133,9 +133,9 @@ class Run:
                 "message": str(exc), "type": type(exc).__name__, "exit_code": getattr(exc, "exit_code", None),
                 "failed_assumption": failed[-1]["assumption"] if failed else None,
                 "where": (failed[-1]["where"] if failed else
-                          ("%s:%d %s()" % (os.path.relpath(frames[-1].filename, os.path.dirname(GUI_DIR)),
+                          ("%s:%d %s()" % (os.path.relpath(frames[-1].filename, os.path.dirname(GUI_DIR)).replace("\\", "/"),
                                            frames[-1].lineno, frames[-1].name)) if frames else None),
-                "stack": ["%s:%d %s()" % (os.path.relpath(f.filename, os.path.dirname(GUI_DIR)), f.lineno, f.name)
+                "stack": ["%s:%d %s()" % (os.path.relpath(f.filename, os.path.dirname(GUI_DIR)).replace("\\", "/"), f.lineno, f.name)
                           for f in frames],
                 "app_shot": getattr(exc, "shot", None),
                 "debug": "re-run the same command as `BSGUI_DEBUG=1 %s/agentctl --dry-run %s <same arguments>` "
