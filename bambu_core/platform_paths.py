@@ -11,9 +11,15 @@ import ntpath
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+_PROCESS_STARTED_AT = round(time.time(), 3)
+_BUILD_INFO_LOCK = threading.Lock()
+_BUILD_INFO_CACHE = None
 
 DEFAULT_WORKSPACE_PORT = 8012
 _LOOPBACK_BIND = "127.0.0.1"
@@ -645,3 +651,88 @@ def popen_detached_kwargs(platform=None):
         # DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
         return {"creationflags": 0x00000008 | 0x00000200}
     return {"start_new_session": True}
+
+
+def _detect_git_sha_once():
+    """Detect current repository HEAD 12-char SHA once without spawning a subprocess (fail-safe -> None)."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    dot_git = os.path.join(repo_root, ".git")
+    try:
+        if os.path.isfile(dot_git):
+            with open(dot_git, "r", encoding="utf-8") as fh:
+                line = fh.readline().strip()
+            if not line.startswith("gitdir:"):
+                return None
+            git_dir = line.split(":", 1)[1].strip()
+            if not os.path.isabs(git_dir):
+                git_dir = os.path.normpath(os.path.join(repo_root, git_dir))
+        elif os.path.isdir(dot_git):
+            git_dir = dot_git
+        else:
+            return None
+
+        head_path = os.path.join(git_dir, "HEAD")
+        with open(head_path, "r", encoding="utf-8") as fh:
+            head_val = fh.readline().strip()
+        if not head_val:
+            return None
+
+        sha = None
+        if head_val.startswith("ref:"):
+            ref_name = head_val.split(":", 1)[1].strip()
+            # Resolve ref from git_dir first, then commondir (worktrees), then packed-refs
+            search_dirs = [git_dir]
+            commondir_file = os.path.join(git_dir, "commondir")
+            if os.path.isfile(commondir_file):
+                with open(commondir_file, "r", encoding="utf-8") as fh:
+                    cdir = fh.readline().strip()
+                if cdir:
+                    if not os.path.isabs(cdir):
+                        cdir = os.path.normpath(os.path.join(git_dir, cdir))
+                    search_dirs.append(cdir)
+            for base_dir in search_dirs:
+                ref_file = os.path.join(base_dir, *ref_name.split("/"))
+                if os.path.isfile(ref_file):
+                    with open(ref_file, "r", encoding="utf-8") as fh:
+                        sha = fh.readline().strip()
+                    break
+            if not sha:
+                for base_dir in search_dirs:
+                    packed = os.path.join(base_dir, "packed-refs")
+                    if os.path.isfile(packed):
+                        with open(packed, "r", encoding="utf-8") as fh:
+                            for pline in fh:
+                                pline = pline.strip()
+                                if not pline or pline.startswith(("#", "^")):
+                                    continue
+                                parts = pline.split(" ", 1)
+                                if len(parts) == 2 and parts[1].strip() == ref_name:
+                                    sha = parts[0].strip()
+                                    break
+                        if sha:
+                            break
+        else:
+            sha = head_val
+
+        if sha and len(sha) >= 12 and all(ch in "0123456789abcdefABCDEF" for ch in sha):
+            return sha[:12].lower()
+    except OSError:
+        pass
+    return None
+
+
+def process_build_info():
+    """Return cached process freshness metadata (`git_sha`, `started_at`, `python_version`).
+
+    Computed at most once per process (zero per-request subprocess calls).
+    """
+    global _BUILD_INFO_CACHE
+    if _BUILD_INFO_CACHE is None:
+        with _BUILD_INFO_LOCK:
+            if _BUILD_INFO_CACHE is None:
+                _BUILD_INFO_CACHE = {
+                    "git_sha": _detect_git_sha_once(),
+                    "started_at": _PROCESS_STARTED_AT,
+                    "python_version": ".".join(str(x) for x in sys.version_info[:3]),
+                }
+    return dict(_BUILD_INFO_CACHE)
