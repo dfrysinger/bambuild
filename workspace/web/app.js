@@ -44,6 +44,7 @@ import { createPinController } from './pin_controller.js';
 import { createSubpartDrillController } from './subpart_drill.js';
 import { createSseSyncController } from './sse_sync.js';
 import { createNavStore, extractNavTarget, sameNavTarget } from './shared/nav_store.js';
+import { saveUiNavState, clearUiNavState, loadUiNavState } from './shared/ui_nav_state.js';
 import { bindHoldRepeat, createScrubbers } from './scrubbers.js';
 
 const $ = (id) => document.getElementById(id);
@@ -212,6 +213,24 @@ function showGesturePill(label) {
   }
 }
 
+let uiNavRestored = false;
+let suppressUiNavWrites = false;
+let historySlicerCtx = null;
+
+function persistUiNav(nav) {
+  if (suppressUiNavWrites) return;
+  if (nav) {
+    saveUiNavState(nav);
+  } else {
+    if (historySlicerCtx || historyUI?.isOpen?.() || dashboardUI?.isOpen?.() || printUI?.isDrawerOpen?.()) return;
+    if (mobDrawer && isMobileViewport()) {
+      saveUiNavState({ surface: 'mob-drawer', drawer: mobDrawer });
+    } else {
+      clearUiNavState();
+    }
+  }
+}
+
 function setMobDrawer(which) {
   const prev = mobDrawer;
   mobDrawer = which || null;
@@ -225,6 +244,10 @@ function setMobDrawer(which) {
     setTimeout(syncViewportHeight, 220);
   } else if (mobDrawer) {
     setTimeout(syncViewportHeight, 60);
+  }
+  if (!historySlicerCtx && !historyUI?.isOpen?.() && !dashboardUI?.isOpen?.() && !printUI?.isDrawerOpen?.()) {
+    if (mobDrawer && isMobileViewport()) persistUiNav({ surface: 'mob-drawer', drawer: mobDrawer });
+    else if (prev && !mobDrawer) persistUiNav(null);
   }
 }
 
@@ -848,6 +871,7 @@ const scrubbers = createScrubbers({
   getSliceMeta: () => sliceMeta,
   getBelowModeId: () => BELOW_MODES[belowModeIdx]?.id || 'solid',
   isGcodeOpen: () => gcodeInspector.isOpen(),
+  isHistorySlicerActive: () => Boolean(historySlicerCtx),
   onLoadGcodeForActiveLayer: () => gcodeInspector.loadForActiveLayer(),
   onHighlightGcodeForSeg: (segVal, scrollIntoView) => gcodeInspector.highlightForSeg(segVal, scrollIntoView),
   onClearActiveGcodeLine: () => gcodeInspector.clearActiveLine(),
@@ -1144,6 +1168,7 @@ function beginNavigationTransition(partial, { prevWorld, prevProjId, prevPlateId
     // mutating committed `state.world`, so SSE `"state"` / `handleLoaded` still runs full `switchWorld('print')`.
     resetTransientCanvasUI({ clearPrintSel: false, clearAsmSel: true });
     setMobDrawer(null);
+    $('empty-state')?.classList.add('hidden');
     $('assembly-host')?.classList.add('hidden');
     $('print-host')?.classList.remove('hidden');
     $('top-plate-mode')?.classList.remove('hidden');
@@ -1170,6 +1195,17 @@ let activeNavShowedCard = false;
 let activeNavTransitionTarget = null;
 
 async function navigateTo(partial, { showUi = true, nonBlocking = false } = {}) {
+  if (historySlicerCtx) {
+    // User explicitly navigated to a live plate/world from the sidebar: exit History Slicer cleanly first
+    historySlicerCtx = null;
+    $('history-slicer-banner')?.classList.add('hidden');
+    sseSync.endSuppressPush();
+    scrubbers.resetContext?.();
+    printView.clearSlice3D?.({ keepViewMode: false });
+    loadedPlateKey = null;
+    loadedSliceCacheKey = null;
+    persistUiNav(null);
+  }
   const prevStateSnap = state ? {
     world: state.world,
     plate_view: state.plate_view,
@@ -2063,7 +2099,7 @@ async function refreshActivePlateViolations(plateId = null) {
 }
 
 async function setPlateView(pv, sync = true) {
-  if (!state) return;
+  if (!state || historySlicerCtx) return;
   const nextPv = (pv === '3d_model') ? '3d_model' : '3d_sliced';
   const myNavSeq = ++viewNavSeq;
   navStore.setLocalPlateView(nextPv);
@@ -2125,7 +2161,7 @@ async function setPlateView(pv, sync = true) {
 
     if (pendingPlateEditPromise) {
       try { await pendingPlateEditPromise; } catch (_) {}
-      if (myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
+      if (historySlicerCtx || myNavSeq !== viewNavSeq || state?.plate_view !== '3d_sliced') return;
     }
 
     if (state.has_slice) {
@@ -2461,6 +2497,7 @@ function flushDeferredSyncMeta() {
 }
 
 async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, forceSlice = false, background = false } = {}) {
+  if (historySlicerCtx) return false;
   // Deduplicate concurrent foreground loads ONLY if the existing in-flight load is still current and not a background warm-up!
   const dedupKey = `${plateKey}|m${forceMesh ? 1 : 0}|s${forceSlice ? 1 : 0}`;
   if (
@@ -2544,6 +2581,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         } catch (_) { pm = null; }
         if (!navStore.isCurrentLoad(myGen)) return false;
       }
+      if (historySlicerCtx) return false;
       if (pm) {
         if (Array.isArray(st.bed_mm) && st.bed_mm.length >= 2) pm.bed_mm = st.bed_mm;
         if (Array.isArray(st.exclude_mm)) {
@@ -2649,7 +2687,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         cachedJson(smKey, `/api/slice/meta${plQuery}`, sliceSig, loadSig),
         cachedBuffer(s3Key, `/api/slice/3d${plQuery}`, sliceSig, loadSig),
       ]);
-      if (!navStore.isCurrentLoad(myGen)) return false;
+      if (!navStore.isCurrentLoad(myGen) || historySlicerCtx) return false;
       const badSliceId = Boolean(smData && st.active_plate_id && smData.plate_id && smData.plate_id !== st.active_plate_id);
       const badSliceNum = Boolean(smData && st.plate != null && smData.plate != null && Number(smData.plate) !== Number(st.plate));
       if (badSliceId || badSliceNum) {
@@ -2658,7 +2696,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
           smData = fr.ok ? await fr.json() : null;
           if (smData && smKey && smData.plate_id === st.active_plate_id) blobCache.set(smKey, smData);
         } catch (_) { smData = null; }
-        if (!navStore.isCurrentLoad(myGen)) return false;
+        if (!navStore.isCurrentLoad(myGen) || historySlicerCtx) return false;
       }
       if (smData) {
         sliceMeta = smData;
@@ -2699,7 +2737,7 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
         else if (gcodeInspector.isOpen()) gcodeInspector.loadForActiveLayer();
       }
     }
-    if (!navStore.isCurrentLoad(myGen)) return false;
+    if (!navStore.isCurrentLoad(myGen) || historySlicerCtx) return false;
     loadedPlateKey = plateKey;
     printUI?.setPlateLoading?.(false);
     updatePlateViewControls();
@@ -2847,6 +2885,14 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
   restorePollTimer = null;
   const hadNavPending = navStore.isPending();
   navStore.commitServerState(st);
+  if (historySlicerCtx) {
+    // Defer live canvas/world mutations while user is inspecting a historical recording in Standard Slicer View
+    state = st;
+    renderSidebarPrinters();
+    renderPlateList();
+    if (!workspaceBooted) dismissLaunchCurtain();
+    return true;
+  }
   // Never flash the full-screen loading overlay over an open drawer or during same-plate edits (e.g. eye toggle, drag-merge, slice finish)!
   const samePlate = Boolean(loadedPlateKey && st?.active_plate_id === loadedPlateKey.split('|')[0]);
   const wasWaitingSliced = Boolean(samePlate && state?.world === 'print' && state?.plate_view === '3d_sliced' && !printView.slice3d);
@@ -2998,7 +3044,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
       releaseSuppress();
       loadPrintWorld(st, plateKey, { showUi: false })
         .then(async (stillLatest) => {
-          if (!stillLatest || !isTargetStillCurrent()) return;
+          if (!stillLatest || historySlicerCtx || !isTargetStillCurrent()) return;
           sseSync.beginSuppressPush();
           try {
             renderPlateList();
@@ -3083,6 +3129,9 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
   if (sseSync.shouldApplyFocus(st.focus)) {
     await sseSync.applyRemoteFocus(st.focus, st);
   }
+  if (!uiNavRestored) {
+    queueMicrotask(() => { restoreSavedUiNavState().catch(() => {}); });
+  }
   return true;
 }
 
@@ -3096,6 +3145,12 @@ async function applyRemoteState(st) {
   if (!rev.accepted) return;
   const hadNavPendingRemote = navStore.isPending();
   navStore.commitServerState(st);
+  if (historySlicerCtx) {
+    state = st;
+    renderSidebarPrinters();
+    renderPlateList();
+    return;
+  }
   const plateKey = buildPlateKey(st);
   const asmKey = buildAsmKey(st);
   const asmGeoKey = buildAsmGeoKey(st);
@@ -3308,8 +3363,9 @@ $('btn-save-retry')?.addEventListener('click', async () => {
 
 // Top Bar Model/Sliced toggle + Floating 2D/3D Toggle + Color/Seams Menu + Vertical Layer Precision Scrubber
 document.querySelectorAll('#top-plate-mode [data-pview]').forEach((btn) => {
-  btn.onclick = () => {
+  btn.onclick = async () => {
     if (btn.disabled) return;
+    if (historySlicerCtx) await exitHistorySlicerIfNeeded();
     setPlateView(btn.dataset.pview, true);
   };
 });
@@ -3792,6 +3848,12 @@ window.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
     const cmPop = $('color-menu-pop');
     if (cmPop && !cmPop.classList.contains('hidden')) { closeColorMenu(); return; }
+    if (historySlicerCtx) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeHistorySlicer({ returnToHistory: true });
+      return;
+    }
     if (settingsUI?.isCodeModalOpen?.()) { settingsUI.closeCodeModal(); return; }
     if (projectDetailsUI?.isLightboxOpen?.()) { projectDetailsUI.closeLightbox(); return; }
     if (projectDetailsUI?.isOpen?.()) { projectDetailsUI.close(); return; }
@@ -3881,12 +3943,12 @@ window.addEventListener('keydown', async (e) => {
     active3DView().frameSelection(true);
     return;
   }
-  if (state?.world === 'print' && printView.slice3d && printMeta && (e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) {
+  if (!historySlicerCtx && state?.world === 'print' && printView.slice3d && printMeta && (e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     setPlateView(state.plate_view === '3d_model' ? '3d_sliced' : '3d_model', true);
     return;
   }
-  if (state?.world === 'print' && sliceMeta && (e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey) {
+  if (!historySlicerCtx && state?.world === 'print' && sliceMeta && (e.key === 'g' || e.key === 'G') && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     gcodeInspector.setOpen(!gcodeInspector.isOpen());
     return;
@@ -4248,10 +4310,129 @@ platesUI = createPlatesUI({
   },
 });
 
+async function openHistoryInSlicer(ctx) {
+  if (!ctx || !ctx.slice3dUrl) return;
+  const entering = !historySlicerCtx;
+  historySlicerCtx = { ...ctx };
+  if (entering) sseSync.beginSuppressPush();
+  navStore.abortLoads?.('print');
+  scrubbers.resetContext?.();
+  gcodeInspector.setOpen?.(false, false);
+  printView.clearModel?.();
+  $('top-plate-mode')?.classList.add('hidden');
+  $('btn-top-print')?.classList.add('hidden');
+  setMobDrawer(null);
+  const ban = $('history-slicer-banner');
+  const nameEl = $('hs-rec-name');
+  const metaEl = $('hs-rec-meta');
+  if (nameEl) nameEl.textContent = ctx.name || ctx.clipId || 'Recording';
+  if (metaEl) {
+    const layTxt = ctx.totalLayers ? `L${ctx.layerNum || 1} / ${ctx.totalLayers}` : `L${ctx.layerNum || 1}`;
+    metaEl.textContent = `Standard Slicer View · ${layTxt}`;
+  }
+  if (ban) ban.classList.remove('hidden');
+  persistUiNav({
+    surface: 'history-slicer',
+    printerId: ctx.printerId,
+    clipId: ctx.clipId,
+    filterPrinter: ctx.filterPrinter || '',
+    filterKind: ctx.filterKind || '',
+    t: ctx.resumeTime || 0,
+    layerNum: ctx.layerNum || 1,
+  });
+
+  try {
+    const res = await fetch(ctx.slice3dUrl, { cache: 'default' });
+    if (!historySlicerCtx || historySlicerCtx.clipId !== ctx.clipId) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const ab = await res.arrayBuffer();
+    if (!historySlicerCtx || historySlicerCtx.clipId !== ctx.clipId) return;
+    $('empty-state')?.classList.add('hidden');
+    $('assembly-host')?.classList.add('hidden');
+    $('print-host')?.classList.remove('hidden');
+    $('top-plate-mode')?.classList.add('hidden');
+    $('btn-top-print')?.classList.add('hidden');
+    if (ctx.bedMm) printView.setBedDimensions?.(ctx.bedMm, null, ctx.plateFamily || null);
+    if (ctx.bedType) printView.setBedType?.(ctx.bedType);
+    scrubbers.resetRawCache(`hist:${ctx.printerId}/${ctx.clipId}`);
+    const hdr = printView.loadSlice3D(ab, { skipFit: false });
+    loadedSliceCacheKey = null;
+    printView.setView3DMode('sliced');
+    printView.resize();
+    const layers = hdr?.layers || [];
+    const maxIdx = Math.max(0, layers.length - 1);
+    let targetIdx = maxIdx;
+    if (ctx.layerNum > 0 && layers.length) {
+      const found = layers.findIndex((l) => Number(l.layer) >= Number(ctx.layerNum));
+      targetIdx = found >= 0 ? found : Math.min(maxIdx, Math.max(0, Number(ctx.layerNum) - 1));
+    }
+    const curLay = layers[targetIdx];
+    const segMax = curLay?.count || 0;
+    scrubbers.initForSlice({ layerIdx: targetIdx, minLayerIdx: 0, segMax, segProg: segMax });
+    printView.setSlice3DMinLayerIndex(0, { avoidClipping: false });
+    printView.setSlice3DLayerIndex(targetIdx, segMax, { avoidClipping: false });
+    printView.fitCamera('iso', false);
+    $('slice-v-rail')?.classList.remove('hidden');
+    $('slice-prog-bar')?.classList.remove('hidden');
+    $('plate-view-switcher')?.classList.remove('hidden');
+    scrubbers.resetProgZoom();
+    scrubbers.resetVLayerZoom();
+    scrubbers.updateLayerReadouts();
+    scrubbers.renderVLayerTrack();
+    requestAnimationFrame(() => { scrubbers.paintProgMinimap(); scrubbers.renderProgTrack(); });
+  } catch (e) {
+    toast(`Could not open 3D slice: ${e.message}`, 3200);
+    closeHistorySlicer({ returnToHistory: true });
+  }
+}
+
+async function closeHistorySlicer({ returnToHistory = true } = {}) {
+  const prev = historySlicerCtx;
+  if (!prev) return;
+  historySlicerCtx = null;
+  $('history-slicer-banner')?.classList.add('hidden');
+  sseSync.endSuppressPush();
+  scrubbers.resetContext?.();
+  printView.clearSlice3D?.({ keepViewMode: false });
+  loadedPlateKey = null;
+  loadedSliceCacheKey = null;
+  if (state) {
+    // Restore live workspace asynchronously so returning to History is instant and never stalls on large plates
+    handleLoaded(state, { silent: true, nonBlocking: true, forceAcceptSettled: true, alreadyAcceptedRev: true }).catch(() => {});
+  } else {
+    $('slice-v-rail')?.classList.add('hidden');
+    $('slice-prog-bar')?.classList.add('hidden');
+    $('plate-view-switcher')?.classList.add('hidden');
+    $('empty-state')?.classList.remove('hidden');
+  }
+  if (returnToHistory && prev.printerId && prev.clipId) {
+    await historyUI.open({
+      printerId: prev.printerId,
+      clipId: prev.clipId,
+      filterPrinter: prev.filterPrinter,
+      filterKind: prev.filterKind,
+      resumeTime: prev.resumeTime,
+    });
+  } else {
+    persistUiNav(null);
+  }
+}
+
+async function exitHistorySlicerIfNeeded() {
+  if (historySlicerCtx) {
+    await closeHistorySlicer({ returnToHistory: false });
+  }
+}
+
+$('btn-hs-back')?.addEventListener('click', () => closeHistorySlicer({ returnToHistory: true }));
+$('btn-hs-close')?.addEventListener('click', () => closeHistorySlicer({ returnToHistory: true }));
+
 const historyUI = createHistoryUI({
   $,
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
+  onOpenInSlicer: (ctx) => openHistoryInSlicer(ctx),
+  onNavStateChange: (nav) => persistUiNav(nav),
   onPrintersChanged: () => { refreshSidebarPrinters(); },
 });
 window.__bamHistory = historyUI;
@@ -4273,9 +4454,15 @@ const dashboardUI = createDashboardUI({
   onAmsUpdated: () => {
     if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
   },
+  onNavStateChange: (nav) => persistUiNav(nav),
   onClose: () => {
+    if (printUI?.isDrawerOpen()) {
+      persistUiNav({ surface: 'print' });
+      printUI.refreshContext?.().catch(() => {});
+    } else {
+      persistUiNav(null);
+    }
     refreshSidebarPrinters();
-    if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
   },
 });
 window.__bamDashboard = dashboardUI;
@@ -4304,19 +4491,22 @@ function renderSidebarPrinters() {
         + `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>`
         + `</button>`
         + `</div>`;
-      listEl.querySelector('#btn-sb-printer-picker').onclick = () => {
+      listEl.querySelector('#btn-sb-printer-picker').onclick = async () => {
         setMobDrawer(null);
+        await exitHistorySlicerIfNeeded();
         printUI?.openPrintersList?.({ mode: 'select' });
       };
-      listEl.querySelector('#btn-sb-printer-dash').onclick = () => {
+      listEl.querySelector('#btn-sb-printer-dash').onclick = async () => {
         setMobDrawer(null);
+        await exitHistorySlicerIfNeeded();
         dashboardUI.open(state.selected_printer_id);
       };
       return;
     }
     listEl.innerHTML = '<button type="button" class="sb-add-pr-btn" id="btn-sb-add-printer">+ Connect Printer</button>';
-    listEl.querySelector('#btn-sb-add-printer').onclick = () => {
+    listEl.querySelector('#btn-sb-add-printer').onclick = async () => {
       setMobDrawer(null);
+      await exitHistorySlicerIfNeeded();
       printUI?.openPrintersList?.({ mode: 'select' });
     };
     return;
@@ -4346,12 +4536,14 @@ function renderSidebarPrinters() {
     + `</button>`
     + `</div>`;
 
-  listEl.querySelector('#btn-sb-printer-picker').onclick = () => {
+  listEl.querySelector('#btn-sb-printer-picker').onclick = async () => {
     setMobDrawer(null);
+    await exitHistorySlicerIfNeeded();
     printUI?.openPrintersList?.({ mode: 'select' });
   };
-  listEl.querySelector('#btn-sb-printer-dash').onclick = () => {
+  listEl.querySelector('#btn-sb-printer-dash').onclick = async () => {
     setMobDrawer(null);
+    await exitHistorySlicerIfNeeded();
     dashboardUI.open(activePr.id);
   };
 }
@@ -4368,8 +4560,9 @@ async function refreshSidebarPrinters() {
     if (hb) hb.textContent = String(data.history_count || 0);
   } catch (_) {}
 }
-$('btn-open-history')?.addEventListener('click', () => {
+$('btn-open-history')?.addEventListener('click', async () => {
   setMobDrawer(null);
+  await exitHistorySlicerIfNeeded();
   historyUI.open();
 });
 $('btn-mob-left')?.addEventListener('click', () => {
@@ -4393,6 +4586,9 @@ printUI = createPrintUI({
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onPrintersChanged: () => { refreshSidebarPrinters(); },
+  onNavStateChange: (nav) => persistUiNav(nav),
+  isHistorySlicerActive: () => Boolean(historySlicerCtx),
+  onExitHistorySlicer: () => exitHistorySlicerIfNeeded(),
   onStateUpdated: async (st, opts) => {
     if (opts?.forceReload) {
       loadedPlateKey = null;
@@ -4444,6 +4640,65 @@ printUI = createPrintUI({
   },
 });
 
+async function restoreSavedUiNavState() {
+  if (uiNavRestored) return;
+  uiNavRestored = true;
+  const saved = loadUiNavState();
+  if (!saved || !saved.surface) return;
+  suppressUiNavWrites = true;
+  try {
+    if (saved.surface === 'history') {
+      await historyUI.open({
+        printerId: saved.printerId || '',
+        clipId: saved.clipId || null,
+        filterPrinter: saved.filterPrinter !== undefined ? saved.filterPrinter : undefined,
+        filterKind: saved.filterKind || '',
+        resumeTime: saved.t || null,
+      });
+    } else if (saved.surface === 'history-slicer' && saved.printerId && saved.clipId) {
+      try {
+        const data = await apiGet(`/api/history/${encodeURIComponent(saved.printerId)}/${encodeURIComponent(saved.clipId)}`);
+        const it = data?.item;
+        if (it?.has_slice3d && it?.slice3d_url) {
+          await openHistoryInSlicer({
+            printerId: it.printer_id || saved.printerId,
+            clipId: it.clip_id || saved.clipId,
+            name: it.name || saved.clipId,
+            slice3dUrl: it.slice3d_url,
+            layerNum: saved.layerNum || it.layer_num || 1,
+            totalLayers: it.total_layers || 0,
+            bedType: it.bed_type || null,
+            bedMm: it.bed_mm || null,
+            plateFamily: it.plate_family || null,
+            resumeTime: saved.t || 0,
+            filterPrinter: saved.filterPrinter || '',
+            filterKind: saved.filterKind || '',
+          });
+        } else {
+          await historyUI.open({ printerId: saved.printerId, clipId: saved.clipId, resumeTime: saved.t || null });
+        }
+      } catch (_) {
+        await historyUI.open();
+      }
+    } else if (saved.surface === 'dashboard') {
+      const pid = saved.printerId || state?.selected_printer_id || '';
+      if (pid) {
+        await dashboardUI.open(pid, { heroMode: saved.heroMode || 'camera', maintOpen: Boolean(saved.maintOpen) });
+      }
+    } else if (saved.surface === 'print') {
+      await printUI?.openDrawer?.({ speculative: false });
+    } else if (saved.surface === 'printers') {
+      await printUI?.openPrintersList?.({ mode: saved.mode || 'dashboard' });
+    } else if (saved.surface === 'mob-drawer' && isMobileViewport() && (saved.drawer === 'left' || saved.drawer === 'right')) {
+      setMobDrawer(saved.drawer);
+    }
+  } catch (_) {
+    // Graceful fallback: never block workspace boot if a saved target no longer exists
+  } finally {
+    suppressUiNavWrites = false;
+  }
+}
+
 // Boot
 remoteAccessUI = createRemoteAccessUI({ $, toast });
 remoteAccessUI.init();
@@ -4453,3 +4708,5 @@ if ('serviceWorker' in navigator) {
 }
 filamentStudio.loadFilaments();
 sseSync.connectSSE();
+// Fallback only if SSE initial state does not settle within 1.5s; normal boot restores right after handleLoaded
+setTimeout(() => { if (!uiNavRestored) restoreSavedUiNavState().catch(() => {}); }, 1500);

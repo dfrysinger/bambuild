@@ -1,0 +1,1256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>BamBuild — Recent Recordings, Print History &amp; State Persistence (Final Cumulative Master)</title>
+<!--
+decisions:
+  round: 5 (Final Cumulative Master)
+  status: APPROVED_MASTER
+  decision_sentence: >
+    Complete cumulative specification for BamBuild's Recent Recordings card, Print History
+    Master-Detail/Mobile redesign, inline synchronized 3D sliced preview + Standard Slicer View
+    fullscreen return bar, unified dual-axis Temps & Fans chart with docked readout + hover/drag
+    tooltip, all non-happy-path edge states, and cross-reload/tab-return UI navigation persistence.
+  screens_and_states:
+    - Desktop Print History Master-Detail (>=960px): Normal (Video + 3D + Telemetry)
+    - Desktop Print History Master-Detail (>=960px): Failed Print (HMS alert banner + chart error line + tooltip alert)
+    - Desktop Print History Master-Detail (>=960px): Legacy Clip (No 3D saved — video expands cleanly, fallback note)
+    - Desktop Print History Master-Detail (>=960px): Telemetry + 3D Only (No Video saved — 3D + chart sync intact)
+    - Desktop Print History Master-Detail (>=960px): Loading Shimmer & No-Telemetry Fallback
+    - iPhone Recording Detail (390px): Split & Stack header toggle + all 5 states (Normal, Failed/HMS, Legacy No-3D, No Video, Loading/No-Telemetry)
+    - Standard Slicer View Fullscreen Return Bar (launched via 3D fullscreen from Desktop or Mobile, returns cleanly to exact timestamp)
+    - Dashboard Recent Recordings Card (Settled Variant A 152px Carousel): Populated + Long-Title Overflow Stress Test, Empty State, Loading Shimmer
+    - Print History List (390px Mobile): Populated (Long-Title Overflow + Failed + Legacy + No-Video rows), Empty Filtered State, Empty History State, Loading Shimmer
+    - Reload & Tab-Return UI State Persistence Contract (URL Hash + localStorage fallback + Stale/Deleted Target Fallback)
+  settled:
+    - Dashboard Recent Recordings: Variant A fixed 152px horizontal carousel (width:152px; max-width:152px; min-width:0), 2-line title clamp with overflow-wrap:anywhere, cleaned display titles stripping noisy .gcode_ prefixes, subtle 3D badge when .slice3d exists.
+    - Print History List: Single-row scrollable printer filter chips with counts (hiding 0-count printers unless selected), All/Completed/Failed segment bar, cleaned 2-line rows with thumbnail duration + 3D badge, removing repetitive Telemetry Graph pills.
+    - Desktop Layout (>=960px): Master-Detail workspace (left 310px rail + right replay pane); collapses automatically below 960px to single-column drill-in List -> Detail.
+    - Recording Detail Stage: Inline Video + synchronized interactive 3D sliced model reusing BamBuild's standard AssemblyView (buildPlateMode:true); Split (side-by-side) vs Stack toggle in header persisted in localStorage (starts in Split on both mobile & desktop).
+    - Fullscreen Separation: Video fullscreen calls native OS fullscreen (video.webkitEnterFullscreen on iOS Safari / requestFullscreen on desktop); 3D fullscreen opens BamBuild's standard Slicer View with a top "‹ Back to Recording" banner + X / Esc returning to the exact video timestamp.
+    - Unified Chart & Tooltip: Single dual-axis Temps (°C left solid: Nozzle, Bed, Chamber) + Fans (% right dashed/tinted: Part, Aux, Chamber) with clickable series toggles; AMS temp/RH, active slot, and Speed live solely in tooltip/readout; 100% unobstructed chart + sleek 1-line docked readout at rest, floating detail tooltip on hover/drag + optional Pin button.
+    - Persistent UI Navigation State: Active sheet/dialog state (History list/detail/clip/scrub time/filters/layout, History-Slicer return context, Dashboard printer/hero tab/maintenance, Print Dialog, Printers List, mobile side drawers) saved via URL hash (per-tab isolation) + localStorage fallback (iOS Safari/PWA reload on bare /), with graceful fallback when a saved clip or printer no longer exists.
+  retired:
+    - round 1: 11 stacked telemetry readout pills, 4-tab telemetry chart switcher (Temps/Fans/AMS/Progress), and redundant bottom 3-stat summary card — replaced by unified Temps & Fans dual-axis chart + docked 1-line readout + floating hover/drag tooltip (user requested cleaning up pill clutter & combining fans + temps).
+    - round 2: Dashboard Recent Recordings Variant B (2x2 grid) — replaced by Variant A fixed 152px carousel (user selected A).
+    - round 4: Desktop Option A (wide drill-in modal) — replaced by Desktop Option B (Master-Detail >=960px) (user approved Round 4 mocks).
+    - round 4: Custom standalone fullscreen 3D viewer modal — replaced by reusing BamBuild's standard Slicer View with top "‹ Back to Recording" bar (user requested not reinventing the slicer view).
+  open: []
+-->
+<style>
+  :root {
+    --board-bg: #0a0d12;
+    --shell-top: rgba(22, 27, 36, 0.98);
+    --shell-bot: rgba(14, 18, 25, 0.99);
+    --card: rgba(255, 255, 255, 0.038);
+    --card-hi: rgba(255, 255, 255, 0.068);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.16);
+    --well: #090d14;
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --sky: #38bdf8;
+    --sky-bg: rgba(56, 189, 248, 0.18);
+    --sky-ring: rgba(56, 189, 248, 0.45);
+    --ok: #34d399;
+    --ok-bg: rgba(16, 185, 129, 0.18);
+    --warn: #fbbf24;
+    --warn-bg: rgba(245, 158, 11, 0.16);
+    --err: #f87171;
+    --err-bg: rgba(239, 68, 68, 0.18);
+    --nozzle: #fb923c;
+    --bed: #38bdf8;
+    --chamber: #a78bfa;
+    --part-fan: #22d3ee;
+    --aux-fan: #34d399;
+    --ch-fan: #f472b6;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: var(--board-bg); color: var(--text); font: 13px/1.4 var(--sans); }
+  button { font-family: inherit; cursor: pointer; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .board { max-width: 1380px; margin: 0 auto; padding: 16px 14px 64px; }
+  .board-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border);
+  }
+  .board-head h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.015em; }
+  .round-pill {
+    font: 700 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.45); background: var(--ok-bg);
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .board-sub { width: 100%; margin: 2px 0 0; color: var(--muted); max-width: 1020px; font-size: 13px; }
+
+  .nav-tabs {
+    position: sticky; top: 8px; z-index: 40;
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 6px;
+    margin-bottom: 16px; border-radius: 14px;
+    background: rgba(16, 20, 28, 0.94); backdrop-filter: blur(14px);
+    border: 1px solid var(--border-hi); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .nav-tab {
+    flex: 1 1 auto; min-width: 128px; padding: 8px 10px; border-radius: 10px;
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    font-weight: 600; font-size: 12px;
+  }
+  .nav-tab.active { color: #e0f2fe; background: var(--sky-bg); border-color: var(--sky-ring); }
+
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .sec-intro { margin-bottom: 12px; }
+  .sec-intro h2 { margin: 0; font-size: 15px; font-weight: 700; }
+  .sec-intro p { margin: 3px 0 0; color: var(--muted); font-size: 12.5px; }
+
+  .state-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 10px; margin-bottom: 14px; border-radius: 12px;
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border);
+  }
+  .state-bar-lbl { font: 700 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); margin-right: 4px; }
+  .state-btn {
+    padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: var(--text-2);
+  }
+  .state-btn.active { background: var(--sky-bg); border-color: var(--sky-ring); color: #e0f2fe; }
+  .state-btn.err-pill.active { background: var(--err-bg); border-color: rgba(248,113,113,0.5); color: #fecaca; }
+
+  .cols-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); gap: 20px; align-items: start; }
+  .frame-wrap { display: flex; flex-direction: column; gap: 8px; margin-bottom: 20px; }
+  .frame-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; color: var(--text-2); }
+  .tag-pill { font: 700 10px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.05em; padding: 4px 8px; border-radius: 999px; }
+  .tag-pill.rec { color: #a7f3d0; background: var(--ok-bg); border: 1px solid rgba(16,185,129,0.4); }
+  .tag-pill.alt { color: #e0f2fe; background: var(--sky-bg); border: 1px solid var(--sky-ring); }
+  .tag-pill.err { color: #fecaca; background: var(--err-bg); border: 1px solid rgba(248,113,113,0.4); }
+
+  .phone-frame {
+    width: 390px; max-width: 100%; border-radius: 26px; padding: 10px;
+    background: linear-gradient(180deg, var(--shell-top), var(--shell-bot));
+    border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); overflow: hidden;
+  }
+  .desktop-scroll-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .desktop-frame {
+    width: 100%; max-width: 1280px; min-width: 900px; border-radius: 20px;
+    background: linear-gradient(180deg, var(--shell-top), var(--shell-bot));
+    border: 1px solid rgba(255, 255, 255, 0.13); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68); overflow: hidden;
+  }
+  @media (max-width: 520px) {
+    .board { padding: 12px 8px 44px; }
+    .phone-frame { width: 100%; padding: 8px; border-radius: 20px; }
+  }
+
+  /* Shared Chrome */
+  .db-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 11px 13px 10px; background: rgba(18, 22, 30, 0.9);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .db-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .db-head-titles { min-width: 0; flex: 1; }
+  .db-head-name { font-size: 13.5px; font-weight: 700; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .db-head-sub { font-size: 11px; color: var(--muted); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .db-head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .db-head-btn { padding: 6px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border); color: var(--text); font-size: 12px; font-weight: 600; }
+  .db-close-btn { width: 30px; height: 30px; border-radius: 10px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border); color: var(--text-2); font-size: 13px; display: grid; place-items: center; }
+
+  .layout-seg { display: inline-flex; align-items: center; padding: 2px; gap: 2px; border-radius: 10px; background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border); }
+  .layout-seg button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 7px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; }
+  .layout-seg button.active { background: var(--sky-bg); border-color: var(--sky-ring); color: #e0f2fe; }
+  .layout-seg svg { width: 13px; height: 13px; display: block; stroke: currentColor; fill: none; stroke-width: 1.7; }
+
+  .db-card { background: var(--card); border: 1px solid var(--border); border-radius: 15px; padding: 13px 14px; }
+  .db-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+  .db-sec-title { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
+  .db-link-btn { background: none; border: none; padding: 0; color: var(--sky); font-size: 12.5px; font-weight: 600; }
+  .db-scroll-mock { display: flex; flex-direction: column; gap: 10px; padding: 10px 6px; }
+
+  .hms-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 11px; border-radius: 11px;
+    background: var(--err-bg); border: 1px solid rgba(248, 113, 113, 0.42);
+    color: #fecaca; font-size: 12px; font-weight: 600;
+  }
+  .info-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 11px; border-radius: 11px;
+    background: rgba(148, 163, 184, 0.09); border: 1px solid var(--border);
+    color: var(--muted); font-size: 12px;
+  }
+  .shimmer {
+    background: linear-gradient(90deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.09) 50%, rgba(255,255,255,0.03) 100%);
+    background-size: 200% 100%; animation: sh 1.6s linear infinite; border-radius: 12px;
+  }
+  @keyframes sh { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+  /* Master-Detail Desktop Shell */
+  .md-grid { display: grid; grid-template-columns: 310px minmax(0, 1fr); min-height: 600px; }
+  .md-rail {
+    border-right: 1px solid rgba(255,255,255,0.08);
+    background: rgba(12, 16, 23, 0.55);
+    display: flex; flex-direction: column; gap: 8px; padding: 11px 10px;
+  }
+  .md-main { display: flex; flex-direction: column; min-width: 0; }
+  .md-item {
+    width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px;
+    border-radius: 12px; text-align: left;
+    background: transparent; border: 1px solid transparent; color: var(--text);
+  }
+  .md-item:hover { background: rgba(255,255,255,0.04); }
+  .md-item.selected { background: var(--sky-bg); border-color: var(--sky-ring); }
+  .md-thumb { position: relative; flex: 0 0 68px; width: 68px; height: 46px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); background: #0d121c; display: flex; align-items: center; justify-content: center; }
+
+  /* Inline Dual Stage */
+  .detail-body { padding: 12px 13px; display: flex; flex-direction: column; gap: 11px; }
+  .stage-grid-desktop { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 11px; align-items: stretch; }
+  .stage-grid-desktop.stacked, .stage-grid-desktop.single { grid-template-columns: 1fr; }
+  .mob-stage { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .mob-stage.stacked, .mob-stage.single { grid-template-columns: 1fr; }
+
+  .media-box { position: relative; border-radius: 14px; overflow: hidden; background: #060910; border: 1px solid var(--border); display: flex; flex-direction: column; }
+  .media-canvas-wrap { position: relative; width: 100%; height: 255px; background: #070b12; }
+  .mob-stage .media-canvas-wrap { height: 168px; }
+  .mob-stage.stacked .media-canvas-wrap.vid-h, .mob-stage.single .media-canvas-wrap.vid-h { height: 192px; }
+  .mob-stage.stacked .media-canvas-wrap.s3d-h, .mob-stage.single .media-canvas-wrap.s3d-h { height: 180px; }
+  .media-canvas-wrap canvas { width: 100%; height: 100%; display: block; }
+  .s3d-wrap { background: radial-gradient(circle at 50% 42%, #1b2434 0%, #0b0f17 100%); cursor: grab; }
+  .hidden { display: none !important; }
+
+  .ov-top-left, .ov-top-right, .ov-bot-bar { position: absolute; z-index: 4; display: flex; align-items: center; gap: 5px; }
+  .ov-top-left { top: 8px; left: 8px; }
+  .ov-top-right { top: 8px; right: 8px; }
+  .ov-bot-bar { left: 0; right: 0; bottom: 0; padding: 7px 9px; background: linear-gradient(180deg, transparent, rgba(5, 8, 14, 0.9) 38%); justify-content: space-between; }
+  .glass-chip { font: 600 10.5px/1 var(--sans); color: #e2e8f0; padding: 4px 7px; border-radius: 7px; background: rgba(11, 16, 24, 0.8); backdrop-filter: blur(8px); border: 1px solid rgba(255, 255, 255, 0.14); }
+  .glass-chip.sky { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.42); }
+  .play-ctrl { display: flex; align-items: center; gap: 7px; }
+  .play-btn { width: 26px; height: 26px; border-radius: 50%; background: rgba(56, 189, 248, 0.24); border: 1px solid var(--sky-ring); color: #fff; font-size: 9.5px; display: grid; place-items: center; }
+  .vid-time { font: 600 11px/1 var(--mono); color: #e2e8f0; }
+  .vid-time span { color: var(--muted); font-weight: 500; }
+  .s3d-slider { flex: 1; accent-color: var(--sky); height: 4px; cursor: pointer; }
+
+  /* Unified Dual-Axis Telemetry Card */
+  .tele-card { background: var(--card); border: 1px solid var(--border); border-radius: 15px; padding: 11px 12px 12px; }
+  .tele-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; margin-bottom: 8px; }
+  .series-toggles { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .ser-chip { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.11); color: var(--text-2); }
+  .ser-chip .sw { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .ser-chip.muted { opacity: 0.34; }
+  .ser-chip.fan { border-style: dashed; }
+
+  .docked-readout {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 9px; margin-bottom: 7px; border-radius: 9px;
+    background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.075);
+    font: 600 11px/1.15 var(--mono); color: var(--text-2); overflow: hidden;
+  }
+  .dr-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; white-space: nowrap; overflow: hidden; }
+  .dr-vals { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .dr-vals span { display: inline-flex; align-items: center; gap: 4px; }
+  .dr-vals i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+  .dr-pin { font: 600 10px/1 var(--sans); padding: 4px 7px; border-radius: 6px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); color: var(--muted); flex-shrink: 0; }
+  .dr-pin.on { background: var(--sky-bg); border-color: var(--sky-ring); color: #e0f2fe; }
+
+  .chart-stage { position: relative; width: 100%; height: 196px; border-radius: 12px; background: rgba(7, 11, 18, 0.86); border: 1px solid rgba(255, 255, 255, 0.07); overflow: hidden; touch-action: none; cursor: ew-resize; }
+  .chart-stage.mob { height: 184px; }
+  .chart-stage canvas { width: 100%; height: 100%; display: block; }
+  .chart-tooltip {
+    position: absolute; top: 6px; z-index: 8; pointer-events: none;
+    width: 238px; padding: 7px 9px; border-radius: 10px;
+    background: rgba(15, 20, 30, 0.96); backdrop-filter: blur(12px);
+    border: 1px solid rgba(148, 163, 184, 0.30); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+    opacity: 0; transform: translateY(3px); transition: opacity 0.14s ease, transform 0.14s ease, left 0.04s linear;
+  }
+  .chart-stage.mob .chart-tooltip { width: 214px; padding: 7px 8px; }
+  .chart-stage.show-tt .chart-tooltip { opacity: 1; transform: translateY(0); }
+  .tt-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-bottom: 5px; margin-bottom: 5px; border-bottom: 1px solid rgba(255,255,255,0.08); font: 700 10.5px/1.2 var(--mono); color: #f8fafc; }
+  .tt-stage { font: 600 9.5px/1 var(--sans); padding: 2px 6px; border-radius: 5px; background: var(--sky-bg); color: #bae6fd; }
+  .tt-stage.err { background: var(--err-bg); color: #fecaca; }
+  .tt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 9px; font-size: 10.5px; }
+  .tt-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .tt-k { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+  .tt-k i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+  .tt-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+  .tt-foot { margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(255,255,255,0.07); display: flex; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--muted); }
+  .tt-alert { margin-top: 5px; padding: 4px 6px; border-radius: 6px; background: var(--err-bg); color: #fecaca; font-size: 10px; font-weight: 600; }
+
+  /* Recent Recordings Carousel (Settled Variant A) */
+  .rr-strip { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 3px; scrollbar-width: none; }
+  .rr-strip::-webkit-scrollbar { display: none; }
+  .rr-card {
+    flex: 0 0 152px; width: 152px; max-width: 152px; min-width: 0;
+    display: flex; flex-direction: column; gap: 5px; padding: 0;
+    background: transparent; border: none; color: var(--text); text-align: left;
+  }
+  .rr-media {
+    position: relative; width: 152px; height: 94px; border-radius: 11px; overflow: hidden;
+    background: #0d121c; border: 1px solid rgba(255,255,255,0.11);
+  }
+  .rr-dot { position: absolute; top: 7px; left: 7px; width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 0 2px rgba(11,15,22,0.75); }
+  .rr-dot.ok { background: var(--ok); }
+  .rr-dot.fail { background: var(--err); }
+  .rr-play { position: absolute; bottom: 6px; right: 7px; width: 22px; height: 22px; border-radius: 50%; background: rgba(11,15,22,0.82); border: 1px solid rgba(255,255,255,0.22); color: #fff; font-size: 9px; display: grid; place-items: center; }
+  .rr-title {
+    font-size: 12px; font-weight: 700; color: #e2e8f0; line-height: 1.3;
+    width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .rr-sub { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Mobile History List Cards */
+  .ph-row {
+    width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 10px;
+    border-radius: 13px; background: var(--card); border: 1px solid var(--border);
+    color: var(--text); text-align: left;
+  }
+  .ph-row-thumb { position: relative; flex: 0 0 82px; width: 82px; height: 54px; border-radius: 9px; overflow: hidden; background: #0d121c; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; }
+  .ph-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .ph-row-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+  .ph-row-title {
+    font-size: 13px; font-weight: 700; color: #f8fafc; line-height: 1.25;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .ph-row-meta { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Standard BamBuild Slicer View Return Bar */
+  .slicer-fs-overlay {
+    position: fixed; inset: 0; z-index: 9999; display: none; flex-direction: column;
+    background: radial-gradient(circle at 50% 44%, #1a2230 0%, #0b0e15 100%);
+  }
+  .slicer-fs-overlay.open { display: flex; }
+  .return-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+    background: rgba(16, 22, 34, 0.94); backdrop-filter: blur(14px);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.32);
+  }
+  .ret-back-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 12px; border-radius: 10px;
+    background: var(--sky-bg); border: 1px solid var(--sky-ring);
+    color: #e0f2fe; font-weight: 700; font-size: 12.5px; flex-shrink: 0;
+  }
+  .slicer-std-body { flex: 1; position: relative; min-height: 0; }
+  .slicer-std-body canvas { width: 100%; height: 100%; display: block; }
+  .slicer-right-rail {
+    position: absolute; right: 14px; top: 18px; bottom: 72px; width: 38px;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 10px 6px; border-radius: 14px;
+    background: rgba(15, 20, 30, 0.85); border: 1px solid var(--border);
+  }
+  .slicer-vert-slider { writing-mode: vertical-lr; direction: rtl; height: 100%; width: 22px; accent-color: var(--sky); }
+  .slicer-bot-dock {
+    position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 14px;
+    background: rgba(15, 20, 30, 0.9); border: 1px solid var(--border-hi);
+  }
+
+  /* Thumbnails, Badges, State Table */
+  .thumb-art { position: relative; width: 100%; height: 100%; overflow: hidden; background: radial-gradient(circle at 52% 62%, #394456 0%, #1c222d 48%, #0c1017 100%); }
+  .thumb-art::before { content: ""; position: absolute; left: 10%; right: 10%; bottom: 10%; height: 38%; background: linear-gradient(180deg, rgba(148,163,184,0.28), rgba(71,85,105,0.45)); transform: perspective(120px) rotateX(48deg); border-radius: 4px; border: 1px solid rgba(255,255,255,0.12); }
+  .thumb-art::after { content: ""; position: absolute; left: 32%; bottom: 26%; width: 34%; height: 36%; background: linear-gradient(135deg, #e2e8f0 0%, #94a3b8 100%); border-radius: 3px 3px 1px 1px; }
+  .thumb-art.alt2::after { left: 24%; width: 48%; height: 28%; background: linear-gradient(135deg, #38bdf8 0%, #0369a1 100%); }
+  .thumb-art.fail::after { left: 28%; width: 44%; height: 30%; transform: rotate(-14deg); background: linear-gradient(135deg, #f87171 0%, #991b1b 100%); }
+  .th-badge-3d { position: absolute; top: 4px; right: 4px; font: 700 8.5px/1 var(--mono); padding: 2px 4px; border-radius: 4px; background: rgba(9, 13, 20, 0.82); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.38); }
+  .th-dur { position: absolute; left: 5px; bottom: 5px; font: 700 9.5px/1 var(--mono); padding: 2px 5px; border-radius: 5px; background: rgba(9, 13, 20, 0.82); color: #f8fafc; }
+  .seg-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px; border-radius: 10px; background: rgba(255,255,255,0.04); border: 1px solid var(--border); }
+  .seg-btn { padding: 5px 6px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; }
+  .seg-btn.active { background: var(--sky-bg); border-color: var(--sky-ring); color: #e0f2fe; }
+  .pr-strip { display: flex; gap: 5px; overflow-x: auto; scrollbar-width: none; }
+  .pr-chip { flex: 0 0 auto; padding: 4px 8px; border-radius: 999px; background: rgba(255,255,255,0.04); border: 1px solid var(--border); color: var(--text-2); font-size: 11px; font-weight: 600; }
+  .pr-chip.active { background: var(--sky-bg); border-color: var(--sky-ring); color: #e0f2fe; }
+  .status-pill { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 5px; flex-shrink: 0; }
+  .status-pill.ok { background: var(--ok-bg); color: #a7f3d0; }
+  .status-pill.fail { background: var(--err-bg); color: #fecaca; }
+  .empty-box { text-align: center; padding: 28px 16px; }
+  .empty-box strong { display: block; font-size: 14px; color: #e2e8f0; margin-bottom: 5px; }
+  .empty-box p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+  .state-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .state-table th, .state-table td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .state-table th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .state-table code { font-family: var(--mono); font-size: 11px; color: #7dd3fc; background: rgba(56,189,248,0.1); padding: 2px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="board">
+  <header class="board-head">
+    <h1>BamBuild — Recent Recordings, Print History &amp; Reload State</h1>
+    <span class="round-pill">Final Cumulative Master · All Screens &amp; Edge States</span>
+    <p class="board-sub">
+      Complete implementation reference combining every settled decision from Rounds 1–4 plus all non-happy-path edge states (Failed/HMS, Legacy No-3D, Telemetry-Only No-Video, Empty, Filtered Empty, Overflow Stress Test, and Loading Shimmer).
+    </p>
+  </header>
+
+  <nav class="nav-tabs" role="tablist">
+    <button class="nav-tab active" data-tab="desktop">1. Desktop History</button>
+    <button class="nav-tab" data-tab="mobile">2. iPhone Detail + Slicer FS</button>
+    <button class="nav-tab" data-tab="recent">3. Recent Recordings</button>
+    <button class="nav-tab" data-tab="list">4. History List + Edges</button>
+    <button class="nav-tab" data-tab="persist">5. Reload State Contract</button>
+  </nav>
+
+  <!-- ==================== TAB 1: DESKTOP MASTER-DETAIL + ALL 5 DETAIL STATES ==================== -->
+  <section id="panel-desktop" class="panel active">
+    <div class="sec-intro">
+      <h2>Desktop Print History — Master-Detail Workspace (&ge; 960px)</h2>
+      <p>Click rows in the left rail or use the state switcher to inspect all 5 detail states. Tap <strong>⛶ Slicer</strong> on the 3D panel to launch BamBuild's standard Slicer View with the <strong>‹ Back to Recording</strong> return bar.</p>
+    </div>
+
+    <div class="state-bar" role="group" aria-label="Detail state switcher">
+      <span class="state-bar-lbl">Detail State:</span>
+      <button class="state-btn active" data-detail-state="normal">Normal (Video + 3D + Chart)</button>
+      <button class="state-btn err-pill" data-detail-state="failed">Failed / HMS Alert</button>
+      <button class="state-btn" data-detail-state="legacy">Legacy Clip (No 3D)</button>
+      <button class="state-btn" data-detail-state="novideo">Telemetry + 3D (No Video)</button>
+      <button class="state-btn" data-detail-state="loading">Loading / No Telemetry</button>
+    </div>
+
+    <div class="desktop-scroll-wrap">
+      <div class="desktop-frame">
+        <div class="md-grid">
+          <aside class="md-rail">
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:2px 4px">
+              <div>
+                <div style="font-size:14px;font-weight:700">Print History</div>
+                <div style="font-size:11px;color:var(--muted)">7 prints · All Printers</div>
+              </div>
+            </div>
+            <div class="seg-bar">
+              <button class="seg-btn active">All</button>
+              <button class="seg-btn">Done</button>
+              <button class="seg-btn">Failed</button>
+            </div>
+            <div class="pr-strip">
+              <button class="pr-chip active">All 7</button>
+              <button class="pr-chip">P1S 6</button>
+              <button class="pr-chip">P3C 1</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:5px;margin-top:2px">
+              <button class="md-item selected" data-detail-state="normal">
+                <div class="md-thumb"><div class="thumb-art"></div><span class="th-badge-3d">3D</span><span class="th-dur">4m 09s</span></div>
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Fluted Dispenser - Option A</div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px">P3C · L452/452 · 4h 20m</div>
+                </div>
+              </button>
+              <button class="md-item" data-detail-state="failed">
+                <div class="md-thumb"><div class="thumb-art fail"></div><span class="th-badge-3d">3D</span><span class="th-dur">2m 20s</span></div>
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
+                    <span style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Full arm &amp; head</span>
+                    <span class="status-pill fail">Fail</span>
+                  </div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px">P1S · L189/360 · 1h 25m</div>
+                </div>
+              </button>
+              <button class="md-item" data-detail-state="legacy">
+                <div class="md-thumb"><div class="thumb-art alt2"></div><span class="th-dur">44s</span></div>
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Head and lids (Legacy)</div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px">P1S · L143/143 · 45m · No 3D</div>
+                </div>
+              </button>
+              <button class="md-item" data-detail-state="novideo">
+                <div class="md-thumb"><span style="font-size:16px">📈</span><span class="th-badge-3d">3D</span></div>
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:12px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Sensor Bracket v4 (No Video)</div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px">P1S · L88/88 · 31m</div>
+                </div>
+              </button>
+            </div>
+          </aside>
+
+          <div class="md-main">
+            <header class="db-header">
+              <div class="db-head-left">
+                <div class="db-head-titles">
+                  <div class="db-head-name" id="dt-title" style="font-size:14.5px">Fluted Dispenser - Option A</div>
+                  <div class="db-head-sub" id="dt-sub">P3C · Completed · L452/452 · 4h 20m · Jan 1, 5:25 AM · 53.5 MB</div>
+                </div>
+              </div>
+              <div class="db-head-right">
+                <div class="layout-seg" id="dt-layout-seg" title="Switch Video + 3D layout">
+                  <button class="active" data-set-layout="split">
+                    <svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="5.5" height="11" rx="1.5"/><rect x="9" y="2.5" width="5.5" height="11" rx="1.5"/></svg>
+                    Split
+                  </button>
+                  <button data-set-layout="stack">
+                    <svg viewBox="0 0 16 16"><rect x="2" y="1.5" width="12" height="5.5" rx="1.5"/><rect x="2" y="9" width="12" height="5.5" rx="1.5"/></svg>
+                    Stack
+                  </button>
+                </div>
+                <button class="db-head-btn">Printer</button>
+                <button class="db-close-btn">✕</button>
+              </div>
+            </header>
+
+            <div class="detail-body">
+              <div class="hms-banner hidden" id="dt-hms-banner">
+                <span>⚠ HMS_0700_2000_0002_0001 · Filament runout / extruder clog detected at L189 (1h 25m)</span>
+                <button class="db-head-btn" data-jump-fail style="padding:4px 8px;font-size:11px">Jump to Alert</button>
+              </div>
+              <div class="info-banner hidden" id="dt-info-banner"></div>
+
+              <!-- Loading / No-Telemetry Showcase -->
+              <div class="hidden" id="dt-loading-pane">
+                <div class="db-card" style="margin-bottom:10px">
+                  <div class="db-sec-title" style="margin-bottom:8px">Loading State (Skeleton Shimmer)</div>
+                  <div style="display:grid;grid-template-columns:1.1fr 1fr;gap:10px;margin-bottom:10px">
+                    <div class="shimmer" style="height:170px"></div>
+                    <div class="shimmer" style="height:170px"></div>
+                  </div>
+                  <div class="shimmer" style="height:130px"></div>
+                </div>
+                <div class="db-card">
+                  <div class="db-sec-title" style="margin-bottom:4px">No-Telemetry Fallback State</div>
+                  <div style="font-size:12.5px;color:var(--muted)">This recording was saved before per-frame telemetry logging was enabled. Video playback works normally; future prints automatically record nozzle, bed, chamber, AMS, and fan speeds synced to the scrubber.</div>
+                </div>
+              </div>
+
+              <!-- Active Replay Stage -->
+              <div id="dt-active-pane" style="display:flex;flex-direction:column;gap:11px">
+                <div class="stage-grid-desktop" id="dt-stage-grid">
+                  <div class="media-box" id="dt-vid-box">
+                    <div class="media-canvas-wrap">
+                      <canvas id="dt-video-canvas"></canvas>
+                      <div class="ov-top-left"><span class="glass-chip">Camera · 12fps</span></div>
+                      <div class="ov-top-right"><button class="glass-chip" data-sync-speed>1×</button></div>
+                      <div class="ov-bot-bar">
+                        <div class="play-ctrl">
+                          <button class="play-btn" data-sync-play>▶</button>
+                          <div class="vid-time"><span data-sync-clipt>2:08</span> <span>/ 4:09</span> · <span id="dt-real-t" style="color:#7dd3fc">2h 13m</span></div>
+                        </div>
+                        <button class="glass-chip" data-open-native-vid title="Native OS Fullscreen Video">⛶</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="media-box" id="dt-3d-box">
+                    <div class="media-canvas-wrap s3d-wrap">
+                      <canvas id="dt-3d-canvas"></canvas>
+                      <div class="ov-top-left">
+                        <span class="glass-chip sky mono" id="dt-3d-layer">L226 / 452</span>
+                        <span class="glass-chip">● Synced</span>
+                      </div>
+                      <div class="ov-top-right">
+                        <button class="glass-chip" data-sync-color>Filament</button>
+                        <button class="glass-chip" data-open-slicer-fs title="Open in Standard Slicer View">⛶ Slicer</button>
+                      </div>
+                      <div class="ov-bot-bar">
+                        <input type="range" class="s3d-slider" id="dt-layer-slider" min="0" max="100" value="51" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <section class="tele-card">
+                  <div class="tele-head">
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span class="db-sec-title">Temps &amp; Fans</span>
+                      <span style="font-size:11px;color:var(--dim)">Hover or drag chart to inspect &amp; scrub</span>
+                    </div>
+                    <div class="series-toggles">
+                      <button class="ser-chip" data-ser="n"><span class="sw" style="background:var(--nozzle)"></span>Nozzle</button>
+                      <button class="ser-chip" data-ser="b"><span class="sw" style="background:var(--bed)"></span>Bed</button>
+                      <button class="ser-chip" data-ser="c"><span class="sw" style="background:var(--chamber)"></span>Chamber</button>
+                      <button class="ser-chip fan" data-ser="fp"><span class="sw" style="background:var(--part-fan)"></span>Part Fan</button>
+                      <button class="ser-chip fan" data-ser="fa"><span class="sw" style="background:var(--aux-fan)"></span>Aux</button>
+                      <button class="ser-chip fan" data-ser="fc"><span class="sw" style="background:var(--ch-fan)"></span>Ch Fan</button>
+                    </div>
+                  </div>
+                  <div class="docked-readout">
+                    <div class="dr-left">
+                      <span id="dt-ro-time">2h 13m · L226/452 (50%)</span>
+                      <div class="dr-vals" id="dt-ro-vals"></div>
+                    </div>
+                    <button class="dr-pin" data-pin-tt="dt-chart-stage">Pin Tooltip</button>
+                  </div>
+                  <div class="chart-stage" id="dt-chart-stage">
+                    <canvas id="dt-chart-canvas"></canvas>
+                    <div class="chart-tooltip" id="dt-tooltip"></div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 2: IPHONE DETAIL + STANDARD SLICER RETURN ==================== -->
+  <section id="panel-mobile" class="panel">
+    <div class="sec-intro">
+      <h2>iPhone Recording Detail (390px) — All 5 States + Standard Slicer View Return</h2>
+      <p>Starts in 50/50 Split so Video, 3D Sliced, and Temps &amp; Fans sit above the fold. Switch states below to verify Failed/HMS, Legacy No-3D, No-Video, and Loading/No-Telemetry on narrow screens.</p>
+    </div>
+
+    <div class="state-bar" role="group" aria-label="Mobile detail state switcher">
+      <span class="state-bar-lbl">State:</span>
+      <button class="state-btn active" data-detail-state="normal">Normal</button>
+      <button class="state-btn err-pill" data-detail-state="failed">Failed / HMS</button>
+      <button class="state-btn" data-detail-state="legacy">Legacy (No 3D)</button>
+      <button class="state-btn" data-detail-state="novideo">No Video</button>
+      <button class="state-btn" data-detail-state="loading">Loading / No Tele</button>
+    </div>
+
+    <div class="cols-2">
+      <div class="frame-wrap">
+        <div class="frame-label"><span>iPhone Detail (390px)</span><span class="tag-pill rec">Try Split/Stack &amp; ⛶</span></div>
+        <div class="phone-frame">
+          <header class="db-header" style="border-radius:18px 18px 0 0;padding:10px 10px">
+            <div class="db-head-left">
+              <button class="db-head-btn" style="padding:5px 8px">‹</button>
+              <div class="db-head-titles">
+                <div class="db-head-name" id="mb-title">Fluted Dispenser - Option A</div>
+                <div class="db-head-sub" id="mb-sub">P3C · Completed · L452/452 · 4h 20m</div>
+              </div>
+            </div>
+            <div class="db-head-right">
+              <div class="layout-seg" id="mb-layout-seg">
+                <button class="active" data-set-layout="split" aria-label="Split">
+                  <svg viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="5.5" height="11" rx="1.5"/><rect x="9" y="2.5" width="5.5" height="11" rx="1.5"/></svg>
+                </button>
+                <button data-set-layout="stack" aria-label="Stack">
+                  <svg viewBox="0 0 16 16"><rect x="2" y="1.5" width="12" height="5.5" rx="1.5"/><rect x="2" y="9" width="12" height="5.5" rx="1.5"/></svg>
+                </button>
+              </div>
+              <button class="db-close-btn">✕</button>
+            </div>
+          </header>
+          <div class="db-scroll-mock">
+            <div class="hms-banner hidden" id="mb-hms-banner" style="font-size:11px;padding:7px 9px">
+              <span>⚠ HMS Alert · Clog at L189</span>
+              <button class="db-head-btn" data-jump-fail style="padding:3px 7px;font-size:10.5px">Jump</button>
+            </div>
+            <div class="info-banner hidden" id="mb-info-banner" style="font-size:11.5px"></div>
+
+            <div class="hidden" id="mb-loading-pane">
+              <div class="shimmer" style="height:168px;margin-bottom:8px"></div>
+              <div class="shimmer" style="height:150px;margin-bottom:8px"></div>
+              <div class="db-card" style="padding:10px 12px">
+                <div class="db-sec-title" style="margin-bottom:4px">No Telemetry</div>
+                <div style="font-size:11.5px;color:var(--muted)">Saved before per-frame telemetry logging was enabled.</div>
+              </div>
+            </div>
+
+            <div id="mb-active-pane" style="display:flex;flex-direction:column;gap:9px">
+              <div class="mob-stage" id="mob-stage">
+                <div class="media-box" id="mb-vid-box">
+                  <div class="media-canvas-wrap vid-h">
+                    <canvas id="mb-video-canvas"></canvas>
+                    <div class="ov-top-left"><span class="glass-chip" style="font-size:10px;padding:3px 6px">Video</span></div>
+                    <div class="ov-bot-bar" style="padding:6px 7px">
+                      <div class="play-ctrl">
+                        <button class="play-btn" style="width:24px;height:24px;font-size:9px" data-sync-play>▶</button>
+                        <span class="vid-time" style="font-size:10px" data-sync-clipt>2:08</span>
+                      </div>
+                      <button class="glass-chip" data-open-native-vid style="font-size:10px;padding:3px 6px">⛶</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="media-box" id="mb-3d-box">
+                  <div class="media-canvas-wrap s3d-h s3d-wrap">
+                    <canvas id="mb-3d-canvas"></canvas>
+                    <div class="ov-top-left"><span class="glass-chip sky mono" style="font-size:10px;padding:3px 6px" data-sync-layer>L226/452</span></div>
+                    <div class="ov-top-right"><button class="glass-chip" data-sync-color style="font-size:9.5px;padding:3px 5px">Fil</button></div>
+                    <div class="ov-bot-bar" style="padding:6px 7px;justify-content:flex-end">
+                      <button class="glass-chip" data-open-slicer-fs style="font-size:10px;padding:3px 6px" title="Open Standard Slicer View">⛶</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <section class="tele-card" style="padding:10px 10px 11px">
+                <div class="tele-head" style="margin-bottom:6px">
+                  <span class="db-sec-title">Temps &amp; Fans</span>
+                  <div class="series-toggles">
+                    <button class="ser-chip" data-ser="n"><span class="sw" style="background:var(--nozzle)"></span>Noz</button>
+                    <button class="ser-chip" data-ser="b"><span class="sw" style="background:var(--bed)"></span>Bed</button>
+                    <button class="ser-chip" data-ser="c"><span class="sw" style="background:var(--chamber)"></span>Chm</button>
+                    <button class="ser-chip fan" data-ser="fp"><span class="sw" style="background:var(--part-fan)"></span>Fans</button>
+                  </div>
+                </div>
+                <div class="docked-readout">
+                  <div class="dr-left">
+                    <span data-sync-tshort>2h 13m</span>
+                    <div class="dr-vals" data-sync-vals></div>
+                  </div>
+                  <button class="dr-pin" data-pin-tt="mb-chart-stage">Pin</button>
+                </div>
+                <div class="chart-stage mob" id="mb-chart-stage">
+                  <canvas id="mb-chart-canvas"></canvas>
+                  <div class="chart-tooltip" id="mb-tooltip"></div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="frame-wrap">
+        <div class="frame-label"><span>Standard Slicer View &amp; Native Fullscreen Architecture</span><span class="tag-pill alt">Zero Duplication</span></div>
+        <div class="db-card" style="display:flex;flex-direction:column;gap:12px;padding:16px">
+          <div>
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:4px">Inline 3D = Shared <code>AssemblyView</code></div>
+            <div style="color:var(--muted);font-size:12.5px">Mounts <code>AssemblyView(..., { buildPlateMode: true })</code> (exact component used on Printer Dashboard), bidirectionally synced to video time and chart playhead, properly disposed on clip switch/close.</div>
+          </div>
+          <div>
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:4px">Fullscreen 3D = BamBuild Standard Slicer View + Top Return Bar</div>
+            <div style="color:var(--muted);font-size:12.5px">Tapping <strong>⛶</strong> loads the recording's <code>.slice3d</code> directly into the main <code>printView</code> workspace (full layer/step scrubber, color modes, seams, nozzle path) with a top <strong>‹ Back to Recording</strong> banner + <code>✕</code> / <code>Esc</code> that restores the prior workspace plate and returns to the exact History timestamp.</div>
+          </div>
+          <div>
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:4px">Video Fullscreen = Native OS Fullscreen</div>
+            <div style="color:var(--muted);font-size:12.5px">Uses <code>video.webkitEnterFullscreen()</code> on iOS Safari and <code>requestFullscreen()</code> on desktop.</div>
+          </div>
+          <div>
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:4px">Legacy &amp; Missing-Asset Fallbacks</div>
+            <div style="color:var(--muted);font-size:12.5px">Older clips without <code>.slice3d</code> hide the Split/Stack toggle and let the video span full width with a subtle info note; no-video clips let 3D + Telemetry scrub cleanly together.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 3: DASHBOARD RECENT RECORDINGS (SETTLED VARIANT A + EDGES) ==================== -->
+  <section id="panel-recent" class="panel">
+    <div class="sec-intro">
+      <h2>Dashboard Recent Recordings Card — Settled Variant A (Fixed 152px Carousel) + Edge States</h2>
+      <p>Fixes the iPhone pushover bug where uncontained long titles stretched flex items and pushed sibling thumbnails off-screen. Every card enforces <code>width: 152px; max-width: 152px; min-width: 0</code>, cleaned display titles, and 2-line clamping with <code>overflow-wrap: anywhere</code>.</p>
+    </div>
+
+    <div class="cols-2">
+      <div class="frame-wrap">
+        <div class="frame-label"><span>Settled Variant A — Overflow Stress Test (390px)</span><span class="tag-pill rec">Settled Choice</span></div>
+        <div class="phone-frame">
+          <div class="db-scroll-mock">
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Recent Recordings</span>
+                <button class="db-link-btn">History →</button>
+              </div>
+              <div class="rr-strip">
+                <button class="rr-card">
+                  <div class="rr-media">
+                    <div class="thumb-art"></div>
+                    <span class="rr-dot ok"></span>
+                    <span class="th-badge-3d">3D</span>
+                    <span class="th-dur">4m 09s</span>
+                    <span class="rr-play">▶</span>
+                  </div>
+                  <div class="rr-title">Fluted Dispenser - Option A UltraLongUnbrokenModelIdentifier_v14_FinalPrint</div>
+                  <div class="rr-sub">4h 20m · 2h ago</div>
+                </button>
+                <button class="rr-card">
+                  <div class="rr-media">
+                    <div class="thumb-art alt2"></div>
+                    <span class="rr-dot ok"></span>
+                    <span class="th-badge-3d">3D</span>
+                    <span class="th-dur">44s</span>
+                    <span class="rr-play">▶</span>
+                  </div>
+                  <div class="rr-title">Head and lids</div>
+                  <div class="rr-sub">45m · 1d ago</div>
+                </button>
+                <button class="rr-card">
+                  <div class="rr-media">
+                    <div class="thumb-art fail"></div>
+                    <span class="rr-dot fail"></span>
+                    <span class="th-dur">2m 20s</span>
+                    <span class="rr-play">▶</span>
+                  </div>
+                  <div class="rr-title">Full arm &amp; head — replacement test</div>
+                  <div class="rr-sub">Failed · 2d ago</div>
+                </button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div class="frame-wrap">
+        <div class="frame-label"><span>Recent Recordings — Empty &amp; Loading States (390px)</span><span class="tag-pill alt">Edge States</span></div>
+        <div class="phone-frame">
+          <div class="db-scroll-mock">
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Recent Recordings (Empty State)</span>
+                <button class="db-link-btn">History →</button>
+              </div>
+              <div style="font-size:12.5px;color:var(--muted);padding:4px 0">No recordings yet — finished prints appear here.</div>
+            </section>
+
+            <section class="db-card">
+              <div class="db-card-head">
+                <span class="db-sec-title">Recent Recordings (Loading State)</span>
+                <button class="db-link-btn" style="opacity:0.45">History →</button>
+              </div>
+              <div class="rr-strip">
+                <div class="rr-card">
+                  <div class="shimmer" style="width:152px;height:94px;border-radius:11px"></div>
+                  <div class="shimmer" style="width:128px;height:12px;margin-top:2px"></div>
+                  <div class="shimmer" style="width:76px;height:10px"></div>
+                </div>
+                <div class="rr-card">
+                  <div class="shimmer" style="width:152px;height:94px;border-radius:11px"></div>
+                  <div class="shimmer" style="width:110px;height:12px;margin-top:2px"></div>
+                  <div class="shimmer" style="width:68px;height:10px"></div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 4: PRINT HISTORY LIST + ALL EDGE STATES ==================== -->
+  <section id="panel-list" class="panel">
+    <div class="sec-intro">
+      <h2>Print History List (390px Mobile) — Populated, Overflow, Filtered Empty, Empty &amp; Loading</h2>
+      <p>Single-row scrollable printer chips with counts (0-count printers hidden unless active), cleaned 2-line rows, duration &amp; <code>3D</code> badges on thumbnails, and zero repeated <code>Telemetry Graph</code> pills.</p>
+    </div>
+
+    <div class="cols-2">
+      <div class="frame-wrap">
+        <div class="frame-label"><span>Populated List (Overflow + Failed + Legacy + No-Video)</span><span class="tag-pill rec">Settled List</span></div>
+        <div class="phone-frame">
+          <header class="db-header" style="border-radius:18px 18px 0 0">
+            <div class="db-head-left">
+              <div class="db-head-titles">
+                <div class="db-head-name">Print History</div>
+                <div class="db-head-sub">7 prints · All Printers</div>
+              </div>
+            </div>
+            <div class="db-head-right"><button class="db-close-btn">✕</button></div>
+          </header>
+          <div class="db-scroll-mock">
+            <div class="seg-bar">
+              <button class="seg-btn active">All</button>
+              <button class="seg-btn">Completed</button>
+              <button class="seg-btn">Failed</button>
+            </div>
+            <div class="pr-strip">
+              <button class="pr-chip active">All 7</button>
+              <button class="pr-chip">P1S 6</button>
+              <button class="pr-chip">P3C 1</button>
+            </div>
+            <div class="ph-row">
+              <div class="ph-row-thumb"><div class="thumb-art"></div><span class="th-badge-3d">3D</span><span class="th-dur">4m 09s</span></div>
+              <div class="ph-row-body">
+                <div class="ph-row-top">
+                  <span class="ph-row-title">Fluted Dispenser - Option A UltraLongFilenameStressTest_NoSpaces_v14</span>
+                  <span class="status-pill ok">Done</span>
+                </div>
+                <div class="ph-row-meta">P3C · L452/452 · 4h 20m · Jan 1</div>
+              </div>
+            </div>
+            <div class="ph-row">
+              <div class="ph-row-thumb"><div class="thumb-art fail"></div><span class="th-badge-3d">3D</span><span class="th-dur">2m 20s</span></div>
+              <div class="ph-row-body">
+                <div class="ph-row-top">
+                  <span class="ph-row-title">Full arm &amp; head — replacement test</span>
+                  <span class="status-pill fail">Failed</span>
+                </div>
+                <div class="ph-row-meta">P1S · L189/360 · 1h 25m · Dec 31</div>
+              </div>
+            </div>
+            <div class="ph-row">
+              <div class="ph-row-thumb"><div class="thumb-art alt2"></div><span class="th-dur">44s</span></div>
+              <div class="ph-row-body">
+                <div class="ph-row-top">
+                  <span class="ph-row-title">Head and lids (Legacy — no 3D)</span>
+                  <span class="status-pill ok">Done</span>
+                </div>
+                <div class="ph-row-meta">P1S · L143/143 · 45m · Dec 30</div>
+              </div>
+            </div>
+            <div class="ph-row">
+              <div class="ph-row-thumb"><span style="font-size:18px">📈</span><span class="th-badge-3d">3D</span></div>
+              <div class="ph-row-body">
+                <div class="ph-row-top">
+                  <span class="ph-row-title">Sensor Bracket v4 (Telemetry Only)</span>
+                  <span class="status-pill ok">Done</span>
+                </div>
+                <div class="ph-row-meta">P1S · L88/88 · 31m · No video</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="frame-wrap">
+        <div class="frame-label"><span>List Edge States (Filtered Empty, Empty History, Loading)</span><span class="tag-pill alt">Edge States</span></div>
+        <div class="phone-frame">
+          <div class="db-scroll-mock">
+            <div class="db-card empty-box">
+              <strong>No failed prints on P3C</strong>
+              <p style="margin-bottom:10px">Try switching printer or outcome filters to view other recordings.</p>
+              <button class="db-head-btn">Reset Filters</button>
+            </div>
+            <div class="db-card empty-box">
+              <strong>No recorded prints yet</strong>
+              <p>Completed and failed prints appear here with their video recording, synced 3D sliced preview, and telemetry chart.</p>
+            </div>
+            <div class="db-card">
+              <div class="db-sec-title" style="margin-bottom:8px">List Loading Shimmer</div>
+              <div class="shimmer" style="height:66px;margin-bottom:8px"></div>
+              <div class="shimmer" style="height:66px"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== TAB 5: RELOAD & TAB-RETURN UI STATE PERSISTENCE ==================== -->
+  <section id="panel-persist" class="panel">
+    <div class="sec-intro">
+      <h2>Persistent UI Navigation State (Tab Switches, Browser Reloads &amp; iOS PWA Re-Open)</h2>
+      <p>Stored cleanly in <strong>URL Hash</strong> (per-tab isolation on desktop) + <strong><code>localStorage</code></strong> fallback (restores exact place when iOS Safari/PWA reloads bare <code>/</code>). Every target validates cleanly against live printers/clips so deleted or pruned targets fall back safely without throwing errors.</p>
+    </div>
+
+    <div class="db-card" style="overflow-x:auto">
+      <table class="state-table">
+        <thead>
+          <tr>
+            <th>Surface / Dialog</th>
+            <th>URL Hash</th>
+            <th>Saved State (Restored on Reload)</th>
+            <th>Cleared / Fallback Behavior</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Print History</strong></td>
+            <td><code>#history</code> or<br/><code>#history/&lt;pr&gt;/&lt;clip&gt;</code></td>
+            <td>Open state, printer/kind filters, selected clip (<code>printer_id</code> + <code>clip_id</code>), video/chart scrub time (<code>t</code>), Split/Stack layout, tooltip pin, visible chart curves.</td>
+            <td>Cleared when user taps ✕. If saved clip was pruned, falls back gracefully to History list with toast notice.</td>
+          </tr>
+          <tr>
+            <td><strong>Standard Slicer View<br/><span style="color:var(--muted);font-weight:400">(launched from History)</span></strong></td>
+            <td><code>#history-slicer/&lt;pr&gt;/&lt;clip&gt;</code></td>
+            <td>Loads the recording's <code>.slice3d</code> at the exact layer with the <strong>‹ Back to Recording</strong> top banner intact so reloading mid-inspection still returns cleanly to History.</td>
+            <td>Cleared on ‹ Back to Recording or ✕. If clip/slice3d is unavailable, returns safely to History detail/list.</td>
+          </tr>
+          <tr>
+            <td><strong>Printer Dashboard</strong></td>
+            <td><code>#dashboard/&lt;pr&gt;</code></td>
+            <td>Open state, active <code>printer_id</code>, hero tab (<code>camera</code> / <code>3d_sliced</code> / <code>3d_model</code>), Maintenance accordion open/closed.</td>
+            <td>Cleared on ✕. Unknown <code>printer_id</code> falls back safely to default workspace without crashing.</td>
+          </tr>
+          <tr>
+            <td><strong>Print Dialog / Drawer</strong></td>
+            <td><code>#print</code></td>
+            <td>Open state, re-hydrating cleanly against the active workspace plate &amp; selected printer.</td>
+            <td>Cleared when user closes drawer or starts print.</td>
+          </tr>
+          <tr>
+            <td><strong>Printers List Sheet</strong></td>
+            <td><code>#printers</code></td>
+            <td>Open state + <code>mode</code> (<code>select</code> vs <code>dashboard</code>).</td>
+            <td>Cleared when user selects a printer or taps ✕.</td>
+          </tr>
+          <tr>
+            <td><strong>Mobile Side Drawers</strong></td>
+            <td><code>localStorage</code></td>
+            <td>Left Plates/Printers drawer or right Inspector drawer open state on mobile viewports.</td>
+            <td>Cleared when dismissed or on desktop resize.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<!-- Simulated Standard BamBuild Slicer View with "‹ Back to Recording" Return Bar -->
+<div class="slicer-fs-overlay" id="slicer-fs">
+  <div class="return-banner">
+    <div style="display:flex;align-items:center;gap:10px;min-width:0">
+      <button class="ret-back-btn" id="slicer-back-btn">‹ Back to Recording</button>
+      <div style="min-width:0">
+        <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="slicer-rec-name">Fluted Dispenser - Option A</div>
+        <div class="mono" style="font-size:11px;color:var(--muted)" id="slicer-rec-meta">Standard Slicer View · L226 / 452 · 2h 13m</div>
+      </div>
+    </div>
+    <button class="db-close-btn" id="slicer-x-btn" title="Back to Recording">✕</button>
+  </div>
+  <div class="slicer-std-body s3d-wrap" id="slicer-std-host">
+    <canvas id="slicer-fs-canvas"></canvas>
+    <div class="slicer-right-rail">
+      <span class="mono" style="font-size:10px;color:var(--sky)" id="slicer-top-l">452</span>
+      <input type="range" class="slicer-vert-slider" id="slicer-vert-slider" min="0" max="100" value="51" />
+      <span class="mono" style="font-size:10px;color:var(--muted)">1</span>
+    </div>
+    <div class="slicer-bot-dock">
+      <button class="glass-chip" data-sync-color>Filament</button>
+      <button class="glass-chip">Seams</button>
+      <button class="glass-chip">Nozzle Path</button>
+      <button class="glass-chip">G-code</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const STATES = {
+    normal:  { name: 'Fluted Dispenser - Option A', pr: 'P3C', status: 'Completed', layers: 452, reached: 452, dur: '4h 20m', date: 'Jan 1, 5:25 AM · 53.5 MB', hasVideo: true, has3d: true, failed: false, loading: false },
+    failed:  { name: 'Full arm & head — replacement test', pr: 'P1S', status: 'Failed', layers: 360, reached: 189, dur: '1h 25m', date: 'Dec 31, 10:18 PM · 12.2 MB', hasVideo: true, has3d: true, failed: true, loading: false },
+    legacy:  { name: 'Head and lids (Legacy)', pr: 'P1S', status: 'Completed', layers: 143, reached: 143, dur: '45m', date: 'Dec 30, 3:06 PM · 9.0 MB', hasVideo: true, has3d: false, failed: false, loading: false, info: '3D sliced preview was not archived for this older recording — showing full-width video and synced telemetry.' },
+    novideo: { name: 'Sensor Bracket v4 (Telemetry + 3D)', pr: 'P1S', status: 'Completed', layers: 88, reached: 88, dur: '31m', date: 'Dec 29, 7:14 PM · Telemetry only', hasVideo: false, has3d: true, failed: false, loading: false, info: 'No video saved for this print — 3D sliced layers and machine telemetry remain bidirectionally synced.' },
+    loading: { name: 'Loading Recording…', pr: 'P3C', status: 'Loading', layers: 200, reached: 100, dur: '—', date: 'Fetching clip & telemetry…', hasVideo: true, has3d: true, failed: false, loading: true },
+  };
+  let detailState = 'normal', stageLayout = 'split', slicerFsOpen = false;
+  const N = 120;
+  let cursorIdx = Math.round(N * 0.51), playing = false, speed = 1, colorMode = 'filament', yaw = 0.68, pitch = 0.58;
+  const visible = { n: true, b: true, c: true, fp: true, fa: true, fc: true };
+  const pinned = { 'dt-chart-stage': false, 'mb-chart-stage': false };
+
+  function buildSamples() {
+    const stObj = STATES[detailState], out = [], totL = stObj.layers, maxL = stObj.reached;
+    for (let i = 0; i < N; i++) {
+      const u = i / (N - 1), t = u * (stObj.failed ? 5100 : 15600);
+      const l = i < 4 ? 0 : Math.min(maxL, Math.round(((i - 3) / (N - 4)) * maxL));
+      let n = 220, nt = 220, b = 55, bt = 55, c = 24 + u * 8, fp = 100, fa = 40, fc = 53, st = 'Printing', sl = u < 0.42 ? 'A5' : 'A2', ev = null;
+      if (i < 5) { n = Math.round(28 + (i/4)*192); b = Math.round(24 + (i/4)*31); fp = 0; fa = 0; fc = 15; st = 'Heating'; }
+      else if (stObj.failed && i >= N - 14) { nt = 0; bt = 0; n = Math.max(42, Math.round(220 - (i-(N-14))*13)); fp = 0; fa = 0; st = 'HMS Paused'; if (i === N - 14) ev = { kind: 'hms', label: 'HMS: Extruder clog / runout' }; }
+      else if (!stObj.failed && i >= N - 4) { nt = 0; bt = 0; n = Math.round(220 - (i-(N-5))*34); fp = 0; fa = 0; st = 'Finished'; }
+      if (i === Math.round(N * 0.42)) ev = { kind: 'swap', label: 'Swap A5→A2' };
+      out.push({ t, l, p: Math.round((l/totL)*100), n: Math.round(n + Math.sin(i*0.9)), nt, b, bt, c: Math.round(c*10)/10, fp, fa, fc, at: 23, ah: 16, sp: 100, sl, st, ev });
+    }
+    return out;
+  }
+  let samples = buildSamples();
+  const fmtDur = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60; return h > 0 ? `${h}h ${String(m).padStart(2,'0')}m` : `${m}m ${String(sec).padStart(2,'0')}s`; };
+  const fmtClip = (frac) => { const s = Math.round(frac * 249); return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`; };
+
+  function drawVideo(canvas) {
+    if (!canvas) return;
+    const r = canvas.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1); canvas.width = r.width*dpr; canvas.height = r.height*dpr;
+    const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+    const w = r.width, h = r.height, stObj = STATES[detailState], frac = samples[cursorIdx].l / stObj.layers;
+    const bg = ctx.createRadialGradient(w*0.5,h*0.55,10,w*0.5,h*0.55,w*0.72);
+    bg.addColorStop(0,'#2a3342'); bg.addColorStop(0.6,'#141923'); bg.addColorStop(1,'#080b11');
+    ctx.fillStyle = bg; ctx.fillRect(0,0,w,h);
+    ctx.fillStyle = '#1e2531'; ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.beginPath(); ctx.moveTo(w*0.16,h*0.56); ctx.lineTo(w*0.84,h*0.56); ctx.lineTo(w*0.94,h*0.88); ctx.lineTo(w*0.06,h*0.88); ctx.closePath(); ctx.fill(); ctx.stroke();
+    const maxH = h*0.42, curH = Math.max(4, maxH*frac), px = w*0.34, pw = w*0.32, baseY = h*0.74, splitH = Math.min(curH, maxH*0.42);
+    ctx.fillStyle = stObj.failed ? '#f87171' : '#d8e0ea'; ctx.fillRect(px, baseY-splitH, pw, splitH);
+    if (curH > splitH) { ctx.fillStyle = '#38bdf8'; ctx.fillRect(px, baseY-curH, pw, curH-splitH); }
+    const hx = px + pw*(0.5 + 0.42*Math.sin(cursorIdx*0.9)), hy = baseY - curH - 20;
+    ctx.fillStyle = '#475569'; ctx.fillRect(w*0.08, hy+6, w*0.84, 4);
+    ctx.fillStyle = '#cbd5e1'; ctx.fillRect(hx-10, hy-5, 20, 20);
+    ctx.fillStyle = '#fb923c'; ctx.fillRect(hx-2, hy+15, 4, 5);
+  }
+
+  function draw3D(canvas) {
+    if (!canvas) return;
+    const r = canvas.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1); canvas.width = r.width*dpr; canvas.height = r.height*dpr;
+    const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+    const w = r.width, h = r.height, stObj = STATES[detailState], frac = samples[cursorIdx].l / stObj.layers;
+    const cx = w*0.5, cy = h*0.64, sc = Math.min(w,h)*0.34;
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw), sinP = Math.sin(pitch), cosP = Math.cos(pitch);
+    const proj = (x,y,z) => [cx + (x*cosY - y*sinY)*sc, cy + ((x*sinY + y*cosY)*sinP - z*cosP)*sc];
+    const cr = [[-1.1,-1.1,0],[1.1,-1.1,0],[1.1,1.1,0],[-1.1,1.1,0]].map(p => proj(...p));
+    ctx.fillStyle = 'rgba(30,41,59,0.72)'; ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+    ctx.beginPath(); cr.forEach(([x,y],i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y)); ctx.closePath(); ctx.fill(); ctx.stroke();
+    const SLICES = 36, act = Math.max(1, Math.round(frac * SLICES));
+    for (let k = 0; k < SLICES; k++) {
+      const z = (k/SLICES)*1.15, ok = k < act, top = k === act - 1, u = k/SLICES;
+      ctx.beginPath();
+      for (let t = 0; t <= 28; t++) {
+        const a = (t/28)*Math.PI*2, fl = 1 + 0.06*Math.cos(a*12);
+        const [sx, sy] = proj(Math.cos(a)*0.56*fl, Math.sin(a)*0.38*fl, z);
+        t ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = !ok ? 'rgba(148,163,184,0.13)' : (top ? '#fb923c' : (stObj.failed ? '#f87171' : (colorMode === 'feature' ? (k%5===0 ? '#a78bfa' : '#34d399') : (u < 0.42 ? '#cbd5e1' : '#38bdf8'))));
+      ctx.lineWidth = top ? 2.2 : (ok ? 1.45 : 0.8);
+      ctx.stroke();
+    }
+  }
+
+  function drawChart(stageEl, canvas, tooltipEl, isMobile) {
+    if (!canvas || !stageEl) return;
+    const r = canvas.getBoundingClientRect(); if (!r.width || !r.height) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1); canvas.width = r.width*dpr; canvas.height = r.height*dpr;
+    const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr);
+    const w = r.width, h = r.height, padL = isMobile ? 32 : 38, padR = isMobile ? 30 : 38, padT = 14, padB = 22;
+    const plotW = Math.max(20, w-padL-padR), plotH = Math.max(20, h-padT-padB);
+    const xOf = (i) => padL + (i/(N-1))*plotW;
+    const yT = (v) => padT + plotH - (Math.max(0,Math.min(260,v))/260)*plotH;
+    const yP = (v) => padT + plotH - (Math.max(0,Math.min(100,v))/100)*plotH;
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    for (let g = 0; g <= 4; g++) {
+      const y = padT + (plotH*g)/4;
+      ctx.strokeStyle = 'rgba(255,255,255,0.065)'; ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(w-padR,y); ctx.stroke();
+      ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'right'; ctx.fillText(`${Math.round(260*(1-g/4))}°`, padL-5, y+3);
+      ctx.fillStyle = 'rgba(34,211,238,0.72)'; ctx.textAlign = 'left'; ctx.fillText(`${Math.round(100*(1-g/4))}%`, w-padR+5, y+3);
+    }
+    ctx.fillStyle = '#64748b'; ctx.textAlign = 'left'; ctx.fillText('0m', padL, h-6);
+    ctx.textAlign = 'center'; ctx.fillText(fmtDur(samples[Math.floor(N/2)].t), padL+plotW/2, h-6);
+    ctx.textAlign = 'right'; ctx.fillText(fmtDur(samples[N-1].t), w-padR, h-6);
+
+    const fans = [{k:'fp',c:'#22d3ee',f:'rgba(34,211,238,0.08)'},{k:'fa',c:'#34d399',f:'rgba(52,211,153,0.06)'},{k:'fc',c:'#f472b6',f:'rgba(244,114,182,0.05)'}];
+    for (const fs of fans) {
+      if (!visible[fs.k]) continue;
+      ctx.beginPath(); samples.forEach((s,i) => i ? ctx.lineTo(xOf(i),yP(s[fs.k])) : ctx.moveTo(xOf(i),yP(s[fs.k])));
+      ctx.save(); ctx.setLineDash([4,3]); ctx.strokeStyle = fs.c; ctx.globalAlpha = 0.75; ctx.lineWidth = 1.3; ctx.stroke(); ctx.restore();
+      ctx.lineTo(xOf(N-1), padT+plotH); ctx.lineTo(xOf(0), padT+plotH); ctx.closePath(); ctx.fillStyle = fs.f; ctx.fill();
+    }
+    const temps = [{k:'n',c:'#fb923c'},{k:'b',c:'#38bdf8'},{k:'c',c:'#a78bfa'}];
+    for (const ts of temps) {
+      if (!visible[ts.k]) continue;
+      ctx.beginPath(); samples.forEach((s,i) => i ? ctx.lineTo(xOf(i),yT(s[ts.k])) : ctx.moveTo(xOf(i),yT(s[ts.k])));
+      ctx.strokeStyle = ts.c; ctx.lineWidth = 2; ctx.stroke();
+    }
+    // Event vertical markers
+    samples.forEach((s, i) => {
+      if (!s.ev) return;
+      const ex = xOf(i), isErr = s.ev.kind === 'hms';
+      ctx.strokeStyle = isErr ? 'rgba(248,113,113,0.9)' : 'rgba(45,212,191,0.7)';
+      ctx.lineWidth = isErr ? 2 : 1.2; ctx.beginPath(); ctx.moveTo(ex, padT); ctx.lineTo(ex, padT+plotH); ctx.stroke();
+      ctx.fillStyle = isErr ? '#f87171' : '#2dd4bf'; ctx.beginPath(); ctx.arc(ex, padT+3, isErr ? 3.5 : 2.5, 0, Math.PI*2); ctx.fill();
+    });
+
+    const px = xOf(cursorIdx), cur = samples[cursorIdx], totL = STATES[detailState].layers;
+    ctx.strokeStyle = 'rgba(248,250,252,0.85)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(px,padT); ctx.lineTo(px,padT+plotH); ctx.stroke();
+    for (const ts of temps) { if (!visible[ts.k]) continue; ctx.fillStyle = ts.c; ctx.beginPath(); ctx.arc(px, yT(cur[ts.k]), 3.8, 0, Math.PI*2); ctx.fill(); }
+    if (tooltipEl) {
+      const ttW = isMobile ? 214 : 238;
+      tooltipEl.style.left = `${Math.round(px + 14 + ttW < w - 6 ? px + 12 : Math.max(6, px - ttW - 12))}px`;
+      tooltipEl.innerHTML = `
+        <div class="tt-top"><span>${fmtDur(cur.t)} · L${cur.l}/${totL} (${cur.p}%)</span><span class="tt-stage ${cur.st === 'HMS Paused' ? 'err' : ''}">${cur.st}</span></div>
+        <div class="tt-grid">
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--nozzle)"></i>Nozzle</span><span class="tt-v">${cur.n}°/${cur.nt}°</span></div>
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--part-fan)"></i>Part</span><span class="tt-v">${cur.fp}%</span></div>
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--bed)"></i>Bed</span><span class="tt-v">${cur.b}°/${cur.bt}°</span></div>
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--aux-fan)"></i>Aux</span><span class="tt-v">${cur.fa}%</span></div>
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--chamber)"></i>Chamb</span><span class="tt-v">${cur.c}°</span></div>
+          <div class="tt-row"><span class="tt-k"><i style="background:var(--ch-fan)"></i>Ch Fan</span><span class="tt-v">${cur.fc}%</span></div>
+        </div>
+        <div class="tt-foot"><span>Slot <strong style="color:#e2e8f0">${cur.sl}</strong></span><span>AMS ${cur.at}° · ${cur.ah}%</span><span>${cur.sp}% spd</span></div>
+        ${cur.ev ? `<div class="tt-alert">${cur.ev.kind === 'hms' ? '⚠ ' : '● '}${cur.ev.label}</div>` : ''}
+      `;
+    }
+  }
+
+  function renderAll() {
+    const rec = STATES[detailState], s = samples[cursorIdx], frac = cursorIdx / (N - 1);
+    const hasBoth = rec.hasVideo && rec.has3d;
+    document.querySelectorAll('[data-detail-state]').forEach(b => {
+      b.classList.toggle('active', b.dataset.detailState === detailState && b.classList.contains('state-btn'));
+      if (b.classList.contains('md-item')) b.classList.toggle('selected', b.dataset.detailState === detailState);
+    });
+    ['dt', 'mb'].forEach(pfx => {
+      document.getElementById(`${pfx}-title`).textContent = rec.name;
+      document.getElementById(`${pfx}-sub`).textContent = `${rec.pr} · ${rec.status} · L${rec.reached}/${rec.layers} · ${rec.dur}`;
+      document.getElementById(`${pfx}-hms-banner`).classList.toggle('hidden', !rec.failed);
+      const ib = document.getElementById(`${pfx}-info-banner`);
+      ib.classList.toggle('hidden', !rec.info);
+      if (rec.info) ib.textContent = rec.info;
+      document.getElementById(`${pfx}-loading-pane`).classList.toggle('hidden', !rec.loading);
+      document.getElementById(`${pfx}-active-pane`).classList.toggle('hidden', rec.loading);
+      document.getElementById(`${pfx}-layout-seg`).classList.toggle('hidden', !hasBoth || rec.loading);
+      document.getElementById(`${pfx}-vid-box`).classList.toggle('hidden', !rec.hasVideo);
+      document.getElementById(`${pfx}-3d-box`).classList.toggle('hidden', !rec.has3d);
+    });
+
+    document.querySelectorAll('[data-set-layout]').forEach(b => b.classList.toggle('active', b.dataset.setLayout === stageLayout));
+    const dtGrid = document.getElementById('dt-stage-grid'), mbStage = document.getElementById('mob-stage');
+    dtGrid.classList.toggle('stacked', stageLayout === 'stack'); dtGrid.classList.toggle('single', !hasBoth);
+    mbStage.classList.toggle('stacked', stageLayout === 'stack'); mbStage.classList.toggle('single', !hasBoth);
+
+    document.getElementById('dt-3d-layer').textContent = `L${s.l} / ${rec.layers}`;
+    document.getElementById('dt-real-t').textContent = fmtDur(s.t);
+    document.getElementById('dt-layer-slider').value = String(Math.round(frac * 100));
+    document.getElementById('dt-ro-time').textContent = `${fmtDur(s.t)} · L${s.l}/${rec.layers} (${s.p}%)`;
+    document.querySelectorAll('[data-sync-clipt]').forEach(el => el.textContent = fmtClip(frac));
+    document.querySelectorAll('[data-sync-layer]').forEach(el => el.textContent = `L${s.l}/${rec.layers}`);
+    document.querySelectorAll('[data-sync-tshort]').forEach(el => el.textContent = fmtDur(s.t));
+    document.querySelectorAll('[data-sync-play]').forEach(el => el.textContent = playing ? '❚❚' : '▶');
+    document.querySelectorAll('[data-sync-speed]').forEach(el => el.textContent = `${speed}×`);
+    const vh = `<span><i style="background:var(--nozzle)"></i>${s.n}°</span><span><i style="background:var(--bed)"></i>${s.b}°</span><span><i style="background:var(--chamber)"></i>${s.c}°</span><span><i style="background:var(--part-fan)"></i>${s.fp}%</span>`;
+    document.querySelectorAll('[data-sync-vals]').forEach(el => el.innerHTML = vh);
+    document.getElementById('dt-ro-vals').innerHTML = `${vh}<span style="color:var(--muted)">· ${s.sl} · AMS ${s.at}°/${s.ah}% · ${s.sp}%</span>`;
+
+    if (!rec.loading) {
+      if (rec.hasVideo) { drawVideo(document.getElementById('dt-video-canvas')); drawVideo(document.getElementById('mb-video-canvas')); }
+      if (rec.has3d) { draw3D(document.getElementById('dt-3d-canvas')); draw3D(document.getElementById('mb-3d-canvas')); }
+      drawChart(document.getElementById('dt-chart-stage'), document.getElementById('dt-chart-canvas'), document.getElementById('dt-tooltip'), false);
+      drawChart(document.getElementById('mb-chart-stage'), document.getElementById('mb-chart-canvas'), document.getElementById('mb-tooltip'), true);
+    }
+    if (slicerFsOpen) {
+      document.getElementById('slicer-rec-name').textContent = rec.name;
+      document.getElementById('slicer-rec-meta').textContent = `Standard Slicer View · L${s.l} / ${rec.layers} · ${fmtDur(s.t)}`;
+      document.getElementById('slicer-top-l').textContent = String(rec.layers);
+      document.getElementById('slicer-vert-slider').value = String(Math.round(frac * 100));
+      draw3D(document.getElementById('slicer-fs-canvas'));
+    }
+  }
+
+  document.querySelectorAll('.nav-tab').forEach(b => b.addEventListener('click', () => {
+    const t = b.dataset.tab;
+    document.querySelectorAll('.nav-tab').forEach(x => x.classList.toggle('active', x === b));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === `panel-${t}`));
+    requestAnimationFrame(renderAll);
+  }));
+  document.querySelectorAll('[data-detail-state]').forEach(b => b.addEventListener('click', () => {
+    detailState = b.dataset.detailState;
+    samples = buildSamples();
+    cursorIdx = detailState === 'failed' ? N - 14 : Math.round(N * 0.51);
+    requestAnimationFrame(renderAll);
+  }));
+  document.querySelectorAll('[data-jump-fail]').forEach(b => b.addEventListener('click', () => { cursorIdx = N - 14; renderAll(); }));
+  document.querySelectorAll('[data-set-layout]').forEach(b => b.addEventListener('click', () => { stageLayout = b.dataset.setLayout; requestAnimationFrame(renderAll); }));
+  document.querySelectorAll('[data-open-slicer-fs]').forEach(b => b.addEventListener('click', () => {
+    slicerFsOpen = true; document.getElementById('slicer-fs').classList.add('open'); requestAnimationFrame(renderAll);
+  }));
+  const closeSlicer = () => { slicerFsOpen = false; document.getElementById('slicer-fs').classList.remove('open'); };
+  document.getElementById('slicer-back-btn').addEventListener('click', closeSlicer);
+  document.getElementById('slicer-x-btn').addEventListener('click', closeSlicer);
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && slicerFsOpen) closeSlicer(); });
+  document.querySelectorAll('[data-open-native-vid]').forEach(b => b.addEventListener('click', () => {
+    alert('In the real BamBuild app, this button calls native OS fullscreen (video.webkitEnterFullscreen() on iOS Safari / requestFullscreen() on desktop).');
+  }));
+  document.getElementById('slicer-vert-slider').addEventListener('input', (e) => { cursorIdx = Math.round((Number(e.target.value)/100)*(N-1)); renderAll(); });
+  document.getElementById('dt-layer-slider').addEventListener('input', (e) => { cursorIdx = Math.round((Number(e.target.value)/100)*(N-1)); renderAll(); });
+  document.querySelectorAll('[data-sync-play]').forEach(b => b.addEventListener('click', () => { playing = !playing; renderAll(); }));
+  document.querySelectorAll('[data-sync-speed]').forEach(b => b.addEventListener('click', () => { speed = speed === 1 ? 2 : (speed === 2 ? 4 : 1); renderAll(); }));
+  document.querySelectorAll('[data-sync-color]').forEach(b => b.addEventListener('click', () => { colorMode = colorMode === 'filament' ? 'feature' : 'filament'; renderAll(); }));
+  document.querySelectorAll('[data-ser]').forEach(b => b.addEventListener('click', () => { visible[b.dataset.ser] = !visible[b.dataset.ser]; b.classList.toggle('muted', !visible[b.dataset.ser]); renderAll(); }));
+  document.querySelectorAll('[data-pin-tt]').forEach(b => b.addEventListener('click', () => { const id = b.dataset.pinTt; pinned[id] = !pinned[id]; b.classList.toggle('on', pinned[id]); document.getElementById(id).classList.toggle('show-tt', pinned[id]); }));
+
+  function bindChart(id, isMob) {
+    const el = document.getElementById(id); if (!el) return;
+    let drag = false; const padL = isMob ? 32 : 38, padR = isMob ? 30 : 38;
+    const scrub = (cx) => { const r = el.getBoundingClientRect(); cursorIdx = Math.round(Math.max(0,Math.min(1,(cx-r.left-padL)/Math.max(10,r.width-padL-padR)))*(N-1)); renderAll(); };
+    el.addEventListener('pointerdown', (e) => { drag = true; el.classList.add('show-tt'); el.setPointerCapture?.(e.pointerId); scrub(e.clientX); });
+    el.addEventListener('pointermove', (e) => { if (drag) scrub(e.clientX); else if (e.pointerType === 'mouse') { el.classList.add('show-tt'); scrub(e.clientX); } });
+    const end = () => { drag = false; if (!pinned[id]) el.classList.remove('show-tt'); };
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end); el.addEventListener('pointerleave', () => { if (!drag && !pinned[id]) el.classList.remove('show-tt'); });
+  }
+  bindChart('dt-chart-stage', false); bindChart('mb-chart-stage', true);
+  document.querySelectorAll('.s3d-wrap').forEach(w => {
+    let dn = false, lx = 0, ly = 0;
+    w.addEventListener('pointerdown', (e) => { if (e.target.closest('button, input')) return; dn = true; lx = e.clientX; ly = e.clientY; w.setPointerCapture?.(e.pointerId); });
+    w.addEventListener('pointermove', (e) => { if (!dn) return; yaw += (e.clientX-lx)*0.012; pitch = Math.max(0.18,Math.min(1.25,pitch+(e.clientY-ly)*0.01)); lx = e.clientX; ly = e.clientY; renderAll(); });
+    const up = () => { dn = false; }; w.addEventListener('pointerup', up); w.addEventListener('pointercancel', up);
+  });
+  let lastTick = performance.now();
+  function tick(now) { if (playing && now - lastTick > 160 / speed) { lastTick = now; cursorIdx = (cursorIdx + 1) % N; renderAll(); } requestAnimationFrame(tick); }
+  requestAnimationFrame(tick);
+  window.addEventListener('resize', renderAll);
+  requestAnimationFrame(renderAll);
+})();
+</script>
+</body>
+</html>

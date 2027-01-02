@@ -10,6 +10,7 @@ Modes per printer:
 - "hifps_fail" : record ring during every print, save MP4 only when a print fails
 - "off"        : recording disabled
 """
+import gzip
 import json
 import math
 import os
@@ -81,11 +82,12 @@ def _to_int(val):
 class VideoRecorderManager:
     """Per-printer rolling ring capture + ffmpeg MP4 renderer + clip library."""
 
-    def __init__(self, printer_mgr, videos_dir=None, config_path=None, poll_s=5.0):
+    def __init__(self, printer_mgr, videos_dir=None, config_path=None, poll_s=5.0, slice3d_provider=None):
         self.printer_mgr = printer_mgr
         self.videos_dir = os.path.expanduser(videos_dir or os.environ.get("BAM_VIDEOS_DIR") or _default_videos_dir())
         self.config_path = config_path
         self.poll_s = float(poll_s)
+        self.slice3d_provider = slice3d_provider
         self.ffmpeg = _find_ffmpeg()
         self._lock = threading.Lock()
         self._render_lock = threading.Lock()
@@ -163,6 +165,12 @@ class VideoRecorderManager:
             "last_failure_clip_id": None,
             "last_failure_at": None,
             "last_error": None,
+            "slice3d_captured": False,
+            "slice3d_in_flight": False,
+            "slice3d_attempts": 0,
+            "bed_type": None,
+            "bed_mm": None,
+            "plate_family": None,
         }
 
     def _save_modes_locked(self):
@@ -346,6 +354,8 @@ class VideoRecorderManager:
         has_telemetry = bool(meta.get("has_telemetry")) or os.path.isfile(tpath)
         poster = os.path.join(pdir, cid + ".jpg")
         has_poster = os.path.isfile(poster) or (has_video and bool(self.ffmpeg))
+        s3d_path = os.path.join(pdir, cid + ".slice3d.gz")
+        has_slice3d = os.path.isfile(s3d_path) and os.path.getsize(s3d_path) > 0
         entry = dict(meta)
         entry["clip_id"] = cid
         entry["printer_id"] = entry.get("printer_id") or printer_id
@@ -355,6 +365,8 @@ class VideoRecorderManager:
         entry["url"] = ("/api/videos/%s/%s.mp4" % (safe_pr, cid)) if has_video else None
         entry["poster_url"] = ("/api/videos/%s/%s.jpg" % (safe_pr, cid)) if has_poster else None
         entry["has_telemetry"] = has_telemetry
+        entry["has_slice3d"] = has_slice3d
+        entry["slice3d_url"] = ("/api/history/%s/%s/slice3d" % (safe_pr, cid)) if has_slice3d else None
         entry["fps"] = int(entry.get("fps") or 12)
         return entry
 
@@ -389,7 +401,7 @@ class VideoRecorderManager:
                     continue
                 items.append(entry)
         items.sort(key=lambda c: float(c.get("created_at") or 0), reverse=True)
-        return items[:limit]
+        return items if limit is None else items[:limit]
 
     def get_history_detail(self, printer_id, clip_id):
         safe_pr = _safe_id(printer_id)
@@ -424,6 +436,15 @@ class VideoRecorderManager:
         safe_clip = _safe_id(clip_id)
         base = os.path.abspath(self.videos_dir)
         path = os.path.abspath(os.path.join(base, safe_pr, safe_clip + ".mp4"))
+        if not path.startswith(base + os.sep) or not os.path.isfile(path):
+            return None
+        return path
+
+    def resolve_slice3d_path(self, printer_id, clip_id):
+        safe_pr = _safe_id(printer_id)
+        safe_clip = _safe_id(clip_id)
+        base = os.path.abspath(self.videos_dir)
+        path = os.path.abspath(os.path.join(base, safe_pr, safe_clip + ".slice3d.gz"))
         if not path.startswith(base + os.sep) or not os.path.isfile(path):
             return None
         return path
@@ -474,6 +495,9 @@ class VideoRecorderManager:
     def _ring_meta_path(self, printer_id):
         return os.path.join(self._ring_dir(printer_id), "ring_meta.json")
 
+    def _ring_slice3d_path(self, printer_id):
+        return os.path.join(self._ring_dir(printer_id), "slice3d.gz")
+
     def _save_ring_meta(self, printer_id, st):
         rdir = self._ring_dir(printer_id)
         os.makedirs(rdir, exist_ok=True)
@@ -483,6 +507,9 @@ class VideoRecorderManager:
             "last_layer": int(st.get("last_layer") or 0),
             "total_layers": int(st.get("total_layers") or 0),
             "last_stamp": st.get("last_stamp"),
+            "bed_type": st.get("bed_type"),
+            "bed_mm": st.get("bed_mm"),
+            "plate_family": st.get("plate_family"),
         }
         dst = self._ring_meta_path(printer_id)
         tmp = "%s.tmp.%d.%d" % (dst, os.getpid(), threading.get_ident())
@@ -565,6 +592,11 @@ class VideoRecorderManager:
                     st["last_layer"] = int(rmeta.get("last_layer") or last_s.get("l") or 0)
                     st["total_layers"] = int(rmeta.get("total_layers") or 0)
                     st["last_stamp"] = rmeta.get("last_stamp")
+                    st["bed_type"] = rmeta.get("bed_type")
+                    st["bed_mm"] = rmeta.get("bed_mm")
+                    st["plate_family"] = rmeta.get("plate_family")
+                    s3d_ring = self._ring_slice3d_path(pid)
+                    st["slice3d_captured"] = os.path.isfile(s3d_ring) and os.path.getsize(s3d_ring) > 0
 
             # 2. Queue orphaned .stage_<clip_id>/ renders interrupted mid-ffmpeg
             pdir = self._printer_dir(pid)
@@ -702,6 +734,7 @@ class VideoRecorderManager:
                 snap_err = e
 
         render_job = None
+        need_slice3d_started_at = None
         with self._lock:
             st = self._state.setdefault(pid, self._new_printer_state())
             prev_state = st.get("last_state")
@@ -717,7 +750,22 @@ class VideoRecorderManager:
                     st["print_name"] = task_name or "Print"
                     st["started_at"] = time.time()
                     st["last_failure_clip_id"] = None
+                    st["slice3d_captured"] = False
+                    st["slice3d_in_flight"] = False
+                    st["slice3d_attempts"] = 0
+                    st["bed_type"] = None
+                    st["bed_mm"] = None
+                    st["plate_family"] = None
                     self._save_ring_meta(pid, st)
+                if (
+                    self.slice3d_provider
+                    and not st.get("slice3d_captured")
+                    and not st.get("slice3d_in_flight")
+                    and int(st.get("slice3d_attempts") or 0) < 3
+                ):
+                    st["slice3d_in_flight"] = True
+                    st["slice3d_attempts"] = int(st.get("slice3d_attempts") or 0) + 1
+                    need_slice3d_started_at = st["started_at"]
                 prev_layer = int(st.get("last_layer") or 0)
                 cur_layer = _to_int(status.get("layer_num"))
                 if cur_layer is not None:
@@ -779,6 +827,9 @@ class VideoRecorderManager:
                         "layer_num": int(st["last_layer"] or 0),
                         "total_layers": int(st["total_layers"] or 0),
                         "started_at": st["started_at"],
+                        "bed_type": st.get("bed_type"),
+                        "bed_mm": st.get("bed_mm"),
+                        "plate_family": st.get("plate_family"),
                     }
                     try:
                         os.makedirs(stage_dir, exist_ok=True)
@@ -790,9 +841,118 @@ class VideoRecorderManager:
                     self._clear_ring(pid)
                 st["frame_count"] = 0
                 st["sample_count"] = 0
+                st["slice3d_captured"] = False
+                st["slice3d_in_flight"] = False
+                st["slice3d_attempts"] = 0
+
+        if need_slice3d_started_at is not None and self.slice3d_provider:
+            threading.Thread(
+                target=self._try_capture_ring_slice3d,
+                args=(pid, need_slice3d_started_at),
+                name=f"bam-slice3d-{_safe_id(pid)}",
+                daemon=True,
+            ).start()
 
         if render_job:
             threading.Thread(target=self._render_worker, args=(render_job,), daemon=True).start()
+
+    def wait_slice3d_idle(self, printer_id=None, timeout_s=5.0):
+        """Wait until any background slice3d archive capture finishes (used by tests)."""
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if printer_id is not None:
+                    busy = bool((self._state.get(printer_id) or {}).get("slice3d_in_flight"))
+                else:
+                    busy = any(bool(s.get("slice3d_in_flight")) for s in self._state.values())
+            if not busy:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def _try_capture_ring_slice3d(self, printer_id, expected_started_at):
+        """Fetch & compress active print's slice3d off the polling thread and stage in .ring/slice3d.gz."""
+        try:
+            try:
+                res = self.slice3d_provider(printer_id)
+            except Exception:
+                return False
+            if not res:
+                return False
+            if isinstance(res, (bytes, bytearray)):
+                blob = bytes(res)
+                pre_gz = None
+                bed_type = None
+                bed_mm = None
+                plate_family = None
+            elif isinstance(res, dict):
+                blob = res.get("blob")
+                pre_gz = res.get("pre_gzip")
+                bed_type = res.get("bed_type")
+                bed_mm = res.get("bed_mm")
+                plate_family = res.get("plate_family")
+            else:
+                return False
+            if not blob and not pre_gz:
+                return False
+            try:
+                if isinstance(pre_gz, (bytes, bytearray)) and len(pre_gz) >= 2 and pre_gz[:2] == b"\x1f\x8b":
+                    gz_bytes = bytes(pre_gz)
+                elif isinstance(blob, (bytes, bytearray)) and len(blob) >= 2 and blob[:2] == b"\x1f\x8b":
+                    gz_bytes = bytes(blob)
+                else:
+                    gz_bytes = gzip.compress(bytes(blob), compresslevel=6)
+            except Exception:
+                return False
+            if not gz_bytes:
+                return False
+            # Write compressed payload to a temp file OUTSIDE self._lock so slow disk I/O never stalls fleet polling
+            pdir = self._printer_dir(printer_id)
+            os.makedirs(pdir, exist_ok=True)
+            tmp = os.path.join(pdir, ".slice3d.tmp.%d.%d.%s.gz" % (os.getpid(), threading.get_ident(), uuid.uuid4().hex[:8]))
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(gz_bytes)
+            except OSError:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                return False
+            published = False
+            try:
+                with self._lock:
+                    st = self._state.get(printer_id)
+                    rdir = self._ring_dir(printer_id)
+                    if not st or not st.get("recording") or st.get("started_at") != expected_started_at or not os.path.isdir(rdir):
+                        return False
+                    dst = self._ring_slice3d_path(printer_id)
+                    platform_paths.atomic_replace(tmp, dst)
+                    published = True
+                    st["slice3d_captured"] = True
+                    if bed_type is not None:
+                        st["bed_type"] = bed_type
+                    if bed_mm is not None:
+                        st["bed_mm"] = bed_mm
+                    if plate_family is not None:
+                        st["plate_family"] = plate_family
+                    self._save_ring_meta(printer_id, st)
+                    return True
+            except OSError:
+                return False
+            finally:
+                if not published:
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except OSError:
+                        pass
+        finally:
+            with self._lock:
+                st = self._state.get(printer_id)
+                if st and st.get("started_at") == expected_started_at:
+                    st["slice3d_in_flight"] = False
 
     @staticmethod
     def _read_staged_telemetry(stage_dir):
@@ -830,6 +990,8 @@ class VideoRecorderManager:
         tmp_meta = "%s.tmp.%s" % (meta_path, tmp_tag)
         tele_path = os.path.join(pdir, cid + ".telemetry.json")
         tmp_tele = "%s.tmp.%s" % (tele_path, tmp_tag)
+        out_s3d = os.path.join(pdir, cid + ".slice3d.gz")
+        tmp_s3d = "%s.tmp.%s.gz" % (out_s3d, tmp_tag)
         fps = 12
         try:
             samples = self._read_staged_telemetry(stage_dir)
@@ -867,6 +1029,12 @@ class VideoRecorderManager:
                     with open(tmp_tele, "w", encoding="utf-8") as fh:
                         json.dump({"fps": fps, "samples": samples}, fh, separators=(",", ":"))
                     platform_paths.atomic_replace(tmp_tele, tele_path)
+                has_slice3d = False
+                staged_s3d = os.path.join(stage_dir, "slice3d.gz")
+                if os.path.isfile(staged_s3d) and os.path.getsize(staged_s3d) > 0:
+                    shutil.copy2(staged_s3d, tmp_s3d)
+                    platform_paths.atomic_replace(tmp_s3d, out_s3d)
+                    has_slice3d = True
                 now = time.time()
                 started_at = float(job.get("started_at") or now)
                 meta = {
@@ -884,9 +1052,16 @@ class VideoRecorderManager:
                     "frame_count": job["frame_count"] if has_video else 0,
                     "has_telemetry": bool(samples),
                     "sample_count": len(samples),
+                    "has_slice3d": has_slice3d,
                     "layer_num": job["layer_num"],
                     "total_layers": job["total_layers"],
                 }
+                if job.get("bed_type"):
+                    meta["bed_type"] = job["bed_type"]
+                if job.get("bed_mm"):
+                    meta["bed_mm"] = job["bed_mm"]
+                if job.get("plate_family"):
+                    meta["plate_family"] = job["plate_family"]
                 with open(tmp_meta, "w", encoding="utf-8") as fh:
                     json.dump(meta, fh, indent=2)
                 platform_paths.atomic_replace(tmp_meta, meta_path)
@@ -901,7 +1076,7 @@ class VideoRecorderManager:
             with self._lock:
                 st = self._state.setdefault(pid, self._new_printer_state())
                 st["last_error"] = str(e)[:240]
-            for tmp_f in (tmp_mp4, tmp_jpg, tmp_tele, tmp_meta):
+            for tmp_f in (tmp_mp4, tmp_jpg, tmp_tele, tmp_s3d, tmp_meta):
                 try:
                     if os.path.exists(tmp_f):
                         os.remove(tmp_f)
@@ -932,7 +1107,7 @@ class VideoRecorderManager:
             cid = victim.get("clip_id")
             if not cid:
                 continue
-            for ext in (".mp4", ".jpg", ".json", ".telemetry.json"):
+            for ext in (".mp4", ".jpg", ".json", ".telemetry.json", ".slice3d.gz"):
                 try:
                     os.remove(os.path.join(pdir, cid + ext))
                 except OSError:

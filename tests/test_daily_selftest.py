@@ -430,7 +430,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     assert rt._discover_playwright_module(orig_which("node")) is None
     plan_nb, skipped_nb, opt_nb = rt._build_tier_plan(sys.executable, merge=True)
     assert not any("(Playwright)" in lbl for lbl, _, _ in plan_nb)
-    assert len(opt_nb) == 2
+    assert len(opt_nb) == 3
     assert not any("playwright" in s.lower() for s in skipped_nb)
     monkeypatch.setattr(rt, "_resolve_playwright_candidate", orig_resolve)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -453,7 +453,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     monkeypatch.setattr(rt, "_discover_playwright_module", lambda _node: None)
     plan_abs, skipped_abs, opt_abs = rt._build_tier_plan(sys.executable, merge=True)
     assert not any("(Playwright)" in lbl for lbl, _, _ in plan_abs)
-    assert len(opt_abs) == 2
+    assert len(opt_abs) == 3
     assert all("playwright-e2e" in s for s in opt_abs)
     assert not any("playwright" in s.lower() for s in skipped_abs)
 
@@ -461,7 +461,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     monkeypatch.setenv("BAM_REQUIRE_PLAYWRIGHT", "1")
     _, skipped_req, opt_req = rt._build_tier_plan(sys.executable, merge=True)
     assert opt_req == []
-    assert sum("playwright" in s.lower() for s in skipped_req) == 2
+    assert sum("playwright" in s.lower() for s in skipped_req) == 3
     monkeypatch.delenv("BAM_REQUIRE_PLAYWRIGHT", raising=False)
 
     # 4. Missing cargo with BAM_SKIP_RUST_TESTS != "1" appends explicit skipped entry
@@ -482,7 +482,7 @@ def test_run_tests_playwright_discovery_optional_skip_and_missing_cargo(tmp_path
     pj = json.loads(r_plan.stdout)
     assert "optional_skipped" in pj
     if not any("(Playwright)" in s for s in pj["steps"]):
-        assert len(pj["optional_skipped"]) == 2
+        assert len(pj["optional_skipped"]) == 3
         assert not any("playwright" in s.lower() for s in pj["skipped"])
 
 

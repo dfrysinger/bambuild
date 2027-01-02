@@ -1153,12 +1153,27 @@ class Handler(BaseHTTPRequestHandler):
                 lim = max(1, min(200, int(qs.get("limit", ["50"])[0])))
             except ValueError:
                 lim = 50
-            items = hub.video_mgr.list_history(printer_id=pr_f, kind=kind_f, limit=lim)
+            all_items = hub.video_mgr.list_history(limit=None)
+            pr_counts = {}
+            for entry in all_items:
+                ep = entry.get("printer_id") or ""
+                if ep:
+                    pr_counts[ep] = pr_counts.get(ep, 0) + 1
+            if pr_f or kind_f:
+                items = [
+                    x for x in all_items
+                    if (not pr_f or x.get("printer_id") == pr_f)
+                    and (not kind_f or x.get("kind") == kind_f)
+                ][:lim]
+            else:
+                items = all_items[:lim]
             self._send_json(200, {
                 "ok": True,
                 "items": items,
                 "printers": hub.printer_mgr.list_public(),
+                "printer_counts": pr_counts,
                 "total": len(items),
+                "total_all": len(all_items),
             })
             return
         if p.startswith("/api/history/"):
@@ -1169,6 +1184,27 @@ class Handler(BaseHTTPRequestHandler):
                 if detail:
                     self._send_json(200, {"ok": True, "item": detail})
                     return
+            elif len(parts_h) == 3 and parts_h[2] == "slice3d":
+                fpath = hub.video_mgr.resolve_slice3d_path(parts_h[0], parts_h[1])
+                if fpath:
+                    try:
+                        with open(fpath, "rb") as fh:
+                            raw_gz = fh.read()
+                        if self._accepts_gzip():
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Encoding", "gzip")
+                            self.send_header("Vary", "Accept-Encoding")
+                            self.send_header("Content-Length", str(len(raw_gz)))
+                            self.send_header("Cache-Control", "private, max-age=86400")
+                            self.end_headers()
+                            self.wfile.write(raw_gz)
+                        else:
+                            raw = gzip.decompress(raw_gz)
+                            self._send_bytes(200, raw, "application/octet-stream", cache_control="private, max-age=86400")
+                        return
+                    except (OSError, EOFError, gzip.BadGzipFile):
+                        pass
             self._send_json(404, {"ok": False, "error": "history item not found"})
             return
         if p.startswith("/api/videos/") and p.endswith(".jpg"):

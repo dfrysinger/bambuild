@@ -192,7 +192,10 @@ class WorkspaceHub:
         self._manual_ams_picks = {}     # (plate_id) -> {model_idx: slot}
         self.printer_mgr = printers.PrinterManager()
         self.cloud_sync_enabled = False
-        self.video_mgr = video_recorder.VideoRecorderManager(self.printer_mgr)
+        self.video_mgr = video_recorder.VideoRecorderManager(
+            self.printer_mgr,
+            slice3d_provider=self._capture_history_slice3d,
+        )
         self.auto_power = auto_power.AutoPowerManager(self.printer_mgr, video_mgr=self.video_mgr)
         self.calib_store = calibration_prefs.PrinterCalibrationStore(lambda: self.printer_mgr)
         self._active_3d_cache = {}      # (sig, plate_num) -> {"mesh": ..., "mesh_meta": ..., "slice3d": ...}
@@ -3739,6 +3742,118 @@ class WorkspaceHub:
                 "plate_id": act_pl.get("id"),
             }
         return None
+
+    def _capture_history_slice3d(self, printer_id):
+        """Return active print's packed s3d_v5_i16 payload + bed metadata for history archiving.
+
+        Prefers a confirmed printer gateway archive over name-based workspace matching (so an
+        externally started print with a colliding name is never mis-attributed) and rejects the
+        dashboard's unmatched `active_plate` workspace fallback.
+        """
+        try:
+            pr = self.printer_mgr.get(printer_id)
+            pub = self.printer_mgr.public_printer(pr)
+            status = self.printer_mgr.get_status(pr, include_plug=False)
+            job = self.orchestrator.reconcile_job_with_status(pr["id"], status)
+        except Exception:
+            return None
+
+        src = None
+        # 1. If the printer reports an authoritative gateway archive ID and no active BamBuild job owns this print,
+        #    resolve the printer's actual archive first rather than risking a workspace name collision.
+        aid = (status or {}).get("current_archive_id")
+        is_bambuild_job = bool(job and str(job.get("state") or "").lower() in ("running", "printing", "sending", "slicing"))
+        if aid is not None and not is_bambuild_job:
+            try:
+                cache_dir = os.path.join(platform_paths.bambuild_state_dir(), "active_print_cache")
+                arch_path = self.printer_mgr.fetch_archive_source(pr, aid, cache_dir)
+                if arch_path and os.path.isfile(arch_path):
+                    try:
+                        threemf.validate_3mf_zip(arch_path, allow_gcode_only=True)
+                    except (threemf.Unsafe3MFError, zipfile.BadZipFile, OSError) as exc:
+                        sys.stderr.write("[server] rejected unsafe history archive %r: %s\n" % (aid, exc))
+                        try:
+                            os.remove(arch_path)
+                        except OSError:
+                            pass
+                        arch_path = None
+                if arch_path and os.path.isfile(arch_path):
+                    hg, hm = _detect_capabilities(arch_path)
+                    if hg:
+                        arch_plate_num = 1
+                        try:
+                            sp_map = gui_slicer.sliced_plates(arch_path)
+                            if sp_map and 1 not in sp_map:
+                                arch_plate_num = sorted(sp_map)[0]
+                        except Exception:
+                            pass
+                        src = {
+                            "gcode_path": arch_path,
+                            "mesh_path": arch_path if hm else None,
+                            "plate_num": arch_plate_num,
+                            "source": "archive",
+                            "plate_id": None,
+                        }
+            except Exception:
+                src = None
+            if src is None:
+                # Authoritative external archive unavailable right now: skip capture so recorder can retry instead of mis-matching workspace by name
+                return None
+
+        if src is None:
+            try:
+                src = self._resolve_active_print_source(pr, status, job)
+            except Exception:
+                return None
+        if not src or src.get("source") == "active_plate":
+            return None
+        g_path = src.get("gcode_path")
+        if not g_path or not os.path.isfile(g_path):
+            return None
+        pn = int(src.get("plate_num") or 1)
+        m_path = src.get("mesh_path")
+
+        blob = None
+        try:
+            with self.lock:
+                act_pl_id = self.state.get("active_plate_id")
+            if src.get("plate_id") and src.get("plate_id") == act_pl_id:
+                blob = self.slice_3d_payload(plate_id=act_pl_id)
+            if blob is None:
+                sig = "%s|%s" % (self._file_sig(g_path or ""), self._file_sig(m_path or ""))
+                ck = (sig, pn)
+                with self._active_3d_lock:
+                    entry = self._active_3d_cache.get(ck)
+                if entry and entry.get("slice3d"):
+                    blob = entry.get("slice3d")
+                else:
+                    parsed = gc_parser.parse(g_path, plate=pn)
+                    if parsed and parsed.get("layer_nums"):
+                        mesh_bbox = None
+                        if m_path and os.path.isfile(m_path):
+                            try:
+                                loaded = assembly.load(m_path, plate_num=pn)
+                                if loaded and loaded.get("bbox"):
+                                    mesh_bbox = list(loaded["bbox"])
+                            except Exception:
+                                pass
+                        blob = self._pack_slice_3d_for_parsed(parsed, mesh_bbox=mesh_bbox)
+        except Exception:
+            return None
+        if not blob:
+            return None
+        bed_type = None
+        try:
+            bed_type, _bed_temp = _read_gcode_bed_type(g_path, pn)
+        except Exception:
+            bed_type = None
+        return {
+            "blob": blob,
+            "pre_gzip": self.get_slice_3d_pre_gzip(blob),
+            "bed_type": bed_type,
+            "bed_mm": pub.get("bed_mm"),
+            "plate_family": pub.get("plate_family"),
+        }
 
     def get_active_print_3d(self, printer_id, kind="slice3d", part_id=None):
         """Load & cache 3D slice binary or 3D mesh for the printer's active print without altering workspace state."""

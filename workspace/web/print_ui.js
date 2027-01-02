@@ -56,7 +56,7 @@ export function createPrintUI(ctx) {
   const {
     $, getState, getEffectiveNav, onNavigate, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    onPrintersChanged, isPlateLoading, canvasProgress, progMgr: sharedProgMgr, isRemoteClient,
+    onPrintersChanged, onNavStateChange, isHistorySlicerActive, onExitHistorySlicer, isPlateLoading, canvasProgress, progMgr: sharedProgMgr, isRemoteClient,
   } = ctx;
 
   let cachedIsRemote = null;
@@ -441,6 +441,10 @@ export function createPrintUI(ctx) {
   function updateTopbarPrintBtn() {
     const btn = $('btn-top-print');
     if (!btn) return;
+    if (isHistorySlicerActive?.()) {
+      btn.classList.add('hidden');
+      return;
+    }
     const st = getState();
     const nav = currentNav();
     const inPrint = Boolean(st && nav.world === 'print');
@@ -895,6 +899,7 @@ export function createPrintUI(ctx) {
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
+    onNavStateChange?.({ surface: 'print' });
     ensureSlicerReadiness().catch(() => {});
     refreshCloudStatus().catch(() => {});
 
@@ -973,11 +978,13 @@ export function createPrintUI(ctx) {
     if (addPrinterOpen) ensurePrinterModels();
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
+    onNavStateChange?.({ surface: 'printers', mode: printersListMode });
     await Promise.all([refreshPrintersOverview(), refreshCloudStatus()]);
     startPolling();
   }
 
   function closeDrawer() {
+    const wasOpen = drawerOpen;
     drawerOpen = false;
     subView = 'main';
     addPrinterOpen = false;
@@ -993,6 +1000,7 @@ export function createPrintUI(ctx) {
     closeSheet($('print-drawer'), $('print-drawer-scrim'));
     const el = $('print-drawer');
     if (el) { el._renderedView = null; el._renderedHtml = null; }
+    if (wasOpen) onNavStateChange?.(null);
     stopPolling();
     updateAutoSlicePill();
   }
@@ -2091,6 +2099,7 @@ export function createPrintUI(ctx) {
           printersListMode = 'select';
           printersListFromDrawer = true;
           subView = 'printers';
+          onNavStateChange?.({ surface: 'printers', mode: printersListMode });
           renderDrawer();
           refreshPrintersOverview();
         } else {
@@ -2105,6 +2114,7 @@ export function createPrintUI(ctx) {
       printersListFromDrawer = true;
       addPrinterOpen = true;
       subView = 'printers';
+      onNavStateChange?.({ surface: 'printers', mode: printersListMode });
       ensurePrinterModels();
       renderDrawer();
       refreshPrintersOverview();
@@ -2683,6 +2693,7 @@ export function createPrintUI(ctx) {
       discoveredLanNote = '';
       confirmRemovePrinterId = null;
       subView = 'main';
+      onNavStateChange?.({ surface: 'print' });
       renderDrawer();
     });
     el.querySelector('#pr-close').onclick = closeDrawer;
@@ -2862,6 +2873,7 @@ export function createPrintUI(ctx) {
       if (pid === curId) {
         if (printersListFromDrawer) {
           subView = 'main';
+          onNavStateChange?.({ surface: 'print' });
           renderDrawer();
         } else {
           closeDrawer();
@@ -2881,6 +2893,7 @@ export function createPrintUI(ctx) {
         }
         if (printersListFromDrawer) {
           subView = 'main';
+          onNavStateChange?.({ surface: 'print' });
           const curPlateId = getState()?.active_plate_id || null;
           const ck = ctxCacheKey(curPlateId, pid);
           printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
@@ -3050,7 +3063,8 @@ export function createPrintUI(ctx) {
     });
   }
 
-  $('btn-top-print')?.addEventListener('click', () => {
+  $('btn-top-print')?.addEventListener('click', async () => {
+    if (isHistorySlicerActive?.()) await onExitHistorySlicer?.();
     const j = activeJob;
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     if (isPrinterActivelyPrinting() && onOpenDashboard) {

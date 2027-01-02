@@ -4,7 +4,7 @@
 
 import { AssemblyView } from './assembly_view.js';
 import { openSheet, closeSheet, chevronHtml } from './ui_motion.js';
-import { escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime, safeCssColor } from './shared/utils.js';
+import { cleanRecordingTitle, escHtml as esc, fmtBytes, fmtDateTime as fmtRelTime, fmtDuration, safeCssColor } from './shared/utils.js';
 import { apiGet, apiPost } from './shared/api.js';
 import {
   videoSummaryLabel,
@@ -204,7 +204,7 @@ export function computeDashboardTopoKey({
   ].join('||');
 }
 
-export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onOpenCloudLogin, onAddLanPrinter, onStatusChange, onAmsUpdated, onClose }) {
+export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList, onOpenCloudLogin, onAddLanPrinter, onStatusChange, onAmsUpdated, onNavStateChange, onClose }) {
   let isOpen = false;
   let openSeq = 0;
   let ctrlSeq = 0;
@@ -842,7 +842,17 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     stopCameraStream({ clearCanvas: false });
   }
 
-  async function open(prId = null) {
+  function emitNavState() {
+    if (!isOpen) return;
+    onNavStateChange?.({
+      surface: 'dashboard',
+      printerId: printerId || '',
+      heroMode,
+      maintOpen: Boolean(maintOpen),
+    });
+  }
+
+  async function open(prId = null, { heroMode: initHero = 'camera', maintOpen: initMaint = false } = {}) {
     const nextPid = prId || printerId || '';
     if (!nextPid) {
       printerId = '';
@@ -852,6 +862,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       render();
       openSheet(root(), scrim());
       refreshDesktopCaps();
+      emitNavState();
       return;
     }
     const switchingPrinter = Boolean(nextPid !== printerId);
@@ -875,7 +886,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     const thisSeq = openSeq;
     isOpen = true;
     confirmAction = null;
-    maintOpen = false;
+    maintOpen = Boolean(initMaint);
     openTempOpt = null;
     animateTempOpt = null;
     openDryUnitId = null;
@@ -892,14 +903,25 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     stopPowerMonitor();
     openDashOpt = null;
     animateDashOpt = null;
-    heroMode = 'camera';
+    heroMode = (initHero === '3d_sliced' || initHero === '3d_model') ? initHero : 'camera';
     renderedTopoKey = null;
     render();
     openSheet(root(), scrim());
     refreshDesktopCaps();
+    emitNavState();
     await refreshDashboard();
     if (!isOpen || thisSeq !== openSeq) return;
-    if (!camAbort) startCameraStream(false);
+    if (heroMode !== 'camera') {
+      const a3 = dash?.active_3d;
+      if ((heroMode === '3d_sliced' && a3?.has_gcode) || (heroMode === '3d_model' && a3?.has_mesh)) {
+        ensureActive3DLoaded();
+      } else {
+        heroMode = 'camera';
+        render();
+        emitNavState();
+      }
+    }
+    if (heroMode === 'camera' && !camAbort) startCameraStream(false);
     startPolling();
   }
 
@@ -2181,20 +2203,27 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
               </div>
               ${clips.length ? `
                 <div class="db-thumb-strip">
-                  ${clips.slice(0, 6).map((c) => `
-                    <button class="db-thumb-card" data-clip-id="${esc(c.clip_id)}" data-clip-url="${esc(c.url || '')}" data-clip-title="${esc(c.name || c.clip_id)}">
+                  ${clips.slice(0, 8).map((c) => {
+                    const dispName = cleanRecordingTitle(c.name, c.clip_id);
+                    const subParts = [];
+                    if (c.kind === 'failure') subParts.push('Failed');
+                    else if (c.print_duration_s > 0) subParts.push(fmtDuration(c.print_duration_s));
+                    if (c.created_at) subParts.push(fmtRelTime(c.created_at));
+                    return `
+                    <button class="db-thumb-card" data-clip-id="${esc(c.clip_id)}" data-clip-url="${esc(c.url || '')}" data-clip-title="${esc(dispName)}" title="${esc(dispName)}">
                       <div class="db-thumb-media">
                         ${c.poster_url
                           ? `<img src="${esc(c.poster_url)}" alt="" loading="lazy" />`
                           : '<span class="db-thumb-fallback">▶</span>'}
                         <span class="db-thumb-dot ${c.kind === 'failure' ? 'fail' : 'ok'}"></span>
+                        ${c.has_slice3d ? '<span class="db-thumb-3d">3D</span>' : ''}
                         <span class="db-thumb-dur">${esc(fmtSeconds(c.duration_s || 0))}</span>
                         <span class="db-thumb-play">▶</span>
                       </div>
-                      <div class="db-thumb-title">${esc(c.name || c.clip_id)}</div>
-                      <div class="db-thumb-sub">${esc(fmtRelTime(c.created_at))}</div>
-                    </button>
-                  `).join('')}
+                      <div class="db-thumb-title">${esc(dispName)}</div>
+                      <div class="db-thumb-sub">${esc(subParts.join(' · '))}</div>
+                    </button>`;
+                  }).join('')}
                 </div>
               ` : '<div class="db-muted" style="font-size:12.5px">No recordings yet — finished prints appear here.</div>'}
             </section>
@@ -2411,6 +2440,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         }
         heroMode = next;
         render();
+        emitNavState();
         if (heroMode === 'camera') {
           startCameraStream(true);
         } else {
@@ -2834,9 +2864,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         } else if (a === 'toggle-maint') {
           maintOpen = !maintOpen;
           render();
+          emitNavState();
         } else if (a === 'open-temps') {
           maintOpen = true;
           render();
+          emitNavState();
           requestAnimationFrame(() => {
             $('db-maint-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           });

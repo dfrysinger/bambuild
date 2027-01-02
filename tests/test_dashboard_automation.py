@@ -978,6 +978,126 @@ def test_hub_start_print_preserves_video_mode_and_records_job_mode():
     print("PASS test_hub_start_print_preserves_video_mode_and_records_job_mode")
 
 
+def test_history_slice3d_capture_prune_and_http_serving():
+    import gzip
+    import threading
+    import time
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from workspace import http_routes, server as ws_server
+
+    raw_s3d = b"S3D5" + (b"\x01\x02\x03\x04" * 256)
+
+    class FakePM:
+        printers = [{"id": "p3c", "name": "P3C", "bed_mm": [256, 256, 256], "plate_family": "corexy_256"}]
+        def __init__(self):
+            self.status = {}
+        def get(self, pid):
+            return self.printers[0]
+        def get_status(self, pr, include_plug=False):
+            return self.status
+        def fetch_camera_snapshot(self, pr):
+            return (None, None)
+        def list_public(self):
+            return list(self.printers)
+
+    with tempfile.TemporaryDirectory(prefix="bam_s3d_hist_") as td:
+        pm = FakePM()
+        lock_free = []
+        vr_box = [None]
+
+        def provider(pid):
+            acq = vr_box[0]._lock.acquire(blocking=False)
+            if acq:
+                vr_box[0]._lock.release()
+            lock_free.append(acq)
+            return {
+                "blob": raw_s3d,
+                "bed_type": "Textured PEI Plate",
+                "bed_mm": [256, 256, 256],
+                "plate_family": "corexy_256",
+            }
+
+        vr = video_recorder.VideoRecorderManager(
+            pm,
+            videos_dir=os.path.join(td, "vids"),
+            config_path=os.path.join(td, "auto.json"),
+            slice3d_provider=provider,
+        )
+        vr_box[0] = vr
+        vr.ffmpeg = None
+        vr.set_mode("p3c", "off")
+
+        pm.status = {
+            "connected": True, "state": "RUNNING", "subtask_name": "Plate 1.gcode_Fluted_Dispenser.3mf",
+            "layer_num": 1, "total_layers": 100, "progress": 1,
+            "temperatures": {"nozzle": 220.0, "bed": 55.0},
+            "fans": {"part": 50.0},
+        }
+        vr.tick_printer(pm.printers[0])
+        assert vr.wait_slice3d_idle("p3c", timeout_s=3.0)
+        assert lock_free == [True], f"slice3d_provider must run outside _lock, got {lock_free}"
+
+        pm.status = dict(pm.status, layer_num=100, progress=100)
+        vr.tick_printer(pm.printers[0])
+        pm.status = dict(pm.status, state="FINISH")
+        vr.tick_printer(pm.printers[0])
+        time.sleep(0.15)
+
+        hist = vr.list_history()
+        assert len(hist) == 1
+        item = hist[0]
+        assert item["has_slice3d"] is True
+        assert item["slice3d_url"] == f"/api/history/p3c/{item['clip_id']}/slice3d"
+        assert item["bed_type"] == "Textured PEI Plate"
+        assert item["bed_mm"] == [256, 256, 256]
+        assert vr.resolve_slice3d_path("p3c", item["clip_id"]) is not None
+        assert vr.resolve_slice3d_path("p3c", "../../etc/passwd") is None
+
+        # Verify HTTP serving both gzip and identity
+        hub = ws_server.WorkspaceHub()
+        hub.printer_mgr = pm
+        hub.video_mgr = vr
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), http_routes.make_handler(hub))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}{item['slice3d_url']}"
+            req_gz = urllib.request.Request(url, headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req_gz, timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Content-Encoding") == "gzip"
+                assert gzip.decompress(resp.read()) == raw_s3d
+
+            req_id = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req_id, timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("Content-Encoding") is None
+                assert resp.read() == raw_s3d
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Verify _capture_history_slice3d rejects the unmatched 'active_plate' workspace fallback
+        hub._resolve_active_print_source = lambda _pr, _st, _job: {
+            "gcode_path": os.path.join(td, "fake.gcode"),
+            "mesh_path": None,
+            "plate_num": 1,
+            "name": "Unrelated Plate",
+            "source": "active_plate",
+            "plate_id": "pl_1",
+        }
+        assert hub._capture_history_slice3d("p3c") is None, "_capture_history_slice3d must reject active_plate fallback"
+
+        # Verify pruning deletes .slice3d.gz along with history metadata
+        s3d_file = vr.resolve_slice3d_path("p3c", item["clip_id"])
+        assert os.path.isfile(s3d_file)
+        vr._prune_old("p3c", keep_print=0, keep_failure=0, keep_history=0)
+        assert not os.path.exists(s3d_file)
+    print("PASS test_history_slice3d_capture_prune_and_http_serving")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -992,3 +1112,4 @@ if __name__ == "__main__":
     test_auto_power_and_pipeline_ams_assist_alignment()
     test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache()
     test_hub_start_print_preserves_video_mode_and_records_job_mode()
+    test_history_slice3d_capture_prune_and_http_serving()

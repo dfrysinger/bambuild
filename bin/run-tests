@@ -332,7 +332,7 @@ def _build_tier_plan(py, merge=False):
         node_bin = shutil.which("node")
         pw_path = _discover_playwright_module(node_bin) if node_bin else None
         require_pw = os.environ.get("BAM_REQUIRE_PLAYWRIGHT") == "1"
-        for mjs in ("e2e_cloud_multi_model.mjs", "e2e_user_journeys.mjs"):
+        for mjs in ("e2e_cloud_multi_model.mjs", "e2e_user_journeys.mjs", "e2e_history_redesign.mjs"):
             mjs_p = os.path.join(TESTS_DIR, mjs)
             if os.path.isfile(mjs_p):
                 if pw_path and node_bin:

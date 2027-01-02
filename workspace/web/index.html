@@ -165,6 +165,16 @@
 
     <main id="stage">
       <div id="viewport-wrap">
+        <div id="history-slicer-banner" class="history-slicer-banner hidden" role="region" aria-label="Historical recording slice preview">
+          <div class="hs-ban-left">
+            <button type="button" id="btn-hs-back" class="hs-back-btn">‹ Back to Recording</button>
+            <div class="hs-ban-titles">
+              <div id="hs-rec-name" class="hs-rec-name">Recording</div>
+              <div id="hs-rec-meta" class="hs-rec-meta mono">Standard Slicer View</div>
+            </div>
+          </div>
+          <button type="button" id="btn-hs-close" class="db-close-btn" title="Back to Recording" aria-label="Back to Recording">✕</button>
+        </div>
         <div id="assembly-host" class="viewport hidden"></div>
         <div id="print-host" class="viewport hidden"></div>
 

@@ -376,3 +376,23 @@ export function hashBufPose(bp) {
   }
   return (h >>> 0).toString(36);
 }
+
+/** Clean noisy Bambu slicer filenames (e.g. "Plate 1.gcode_Foo_Bar.gcode.3mf") for Recent Recordings & Print History titles. */
+export function cleanRecordingTitle(rawName, fallback = 'Print') {
+  const orig = String(rawName ?? '').trim();
+  if (!orig) return String(fallback || 'Print');
+  let s = orig;
+  // Strip path prefixes if any
+  const slashIdx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  if (slashIdx >= 0) s = s.slice(slashIdx + 1);
+  // Strip leading "Plate 1.gcode_" or "plate_2.gcode_" or "<prefix>.gcode_"
+  s = s.replace(/^(?:plate[\s_-]*\d+|[^/\\]+?)\.gcode[_\s-]+/i, '');
+  // Strip trailing ".gcode.3mf", ".3mf", ".gcode"
+  s = s.replace(/(?:\.gcode)?\.(?:3mf|gcode)$/i, '');
+  // Replace underscores with spaces only when the cleaned string has underscores and no regular spaces
+  if (s.includes('_') && !s.includes(' ')) {
+    s = s.replace(/_+/g, ' ');
+  }
+  s = s.replace(/\s+/g, ' ').trim();
+  return s || orig;
+}

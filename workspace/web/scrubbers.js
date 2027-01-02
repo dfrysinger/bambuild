@@ -182,7 +182,7 @@ export function bindHoldRepeat(el, stepFn, opts = {}) {
 export function createScrubbers(ctx) {
   const {
     $, printView, isMobileViewport,
-    getState, getSliceMeta, getBelowModeId, isGcodeOpen,
+    getState, getSliceMeta, getBelowModeId, isGcodeOpen, isHistorySlicerActive,
     onLoadGcodeForActiveLayer, onHighlightGcodeForSeg, onClearActiveGcodeLine,
     buildTransitionTrailForItem, renderContextChip, pushStateDebounced, onCycleBelowMode,
   } = ctx;
@@ -490,6 +490,7 @@ export function createScrubbers(ctx) {
       try { regionPatchAbort.abort(); } catch (_) {}
       regionPatchAbort = null;
     }
+    if (isHistorySlicerActive?.()) return;
     const state = getState();
     if (!printView.slice3d?.hdr?.simplified || state?.world !== 'print' || state?.plate_view === '3d_model') {
       printView.clearRegionPatch?.();
@@ -497,7 +498,7 @@ export function createScrubbers(ctx) {
     }
     const mySeq = ++regionPatchSeq;
     regionPatchTimer = setTimeout(async () => {
-      if (mySeq !== regionPatchSeq || !printView.slice3d?.hdr?.simplified) return;
+      if (isHistorySlicerActive?.() || mySeq !== regionPatchSeq || !printView.slice3d?.hdr?.simplified) return;
       const q = printView.getVisibleSliceRegionQuery?.();
       if (!q) {
         printView.clearRegionPatch?.();
@@ -516,9 +517,9 @@ export function createScrubbers(ctx) {
       regionPatchAbort = ac;
       try {
         const r = await fetch(url, ac ? { signal: ac.signal } : undefined);
-        if (!r.ok || mySeq !== regionPatchSeq) return;
+        if (!r.ok || mySeq !== regionPatchSeq || isHistorySlicerActive?.()) return;
         const ab = await r.arrayBuffer();
-        if (mySeq !== regionPatchSeq || !printView.slice3d) return;
+        if (mySeq !== regionPatchSeq || !printView.slice3d || isHistorySlicerActive?.()) return;
         printView.applyRegionPatch3D(ab, { camPos: q.camPos || null, camDir: q.camDir || null, visSpan: q.visSpan || null, near: q.near ?? null });
       } catch (_) {
         // Ignore abort / transient errors
@@ -530,6 +531,7 @@ export function createScrubbers(ctx) {
 
   function scheduleRawActiveLayerFetch(lay, immediate = false) {
     clearTimeout(rawLayerFetchTimer);
+    if (isHistorySlicerActive?.()) return;
     if (!lay || !printView.slice3d?.hdr?.simplified) return;
     const cacheKey = `${rawLayerCacheKey}|${lay.layer}`;
     const applyBuf = (ab) => {
@@ -576,9 +578,9 @@ export function createScrubbers(ctx) {
     const run = async () => {
       try {
         const r = await fetch(`/api/slice/layer/${encodeURIComponent(lay.layer)}/3d`);
-        if (!r.ok || mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
+        if (!r.ok || mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey || isHistorySlicerActive?.()) return;
         const ab = await r.arrayBuffer();
-        if (mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey) return;
+        if (mySeq !== rawLayerFetchSeq || myKey !== rawLayerCacheKey || isHistorySlicerActive?.()) return;
         if (rawLayerCache.size >= 48) {
           const oldest = rawLayerCache.keys().next().value;
           if (oldest != null) rawLayerCache.delete(oldest);
@@ -616,7 +618,7 @@ export function createScrubbers(ctx) {
         scheduleRegionPatchFetch(220);
       }
     }
-    if (isGcodeOpen()) onLoadGcodeForActiveLayer?.();
+    if (isGcodeOpen() && !isHistorySlicerActive?.()) onLoadGcodeForActiveLayer?.();
     renderContextChip();
     if (opts.sync !== false) {
       pushStateDebounced({ layer: lay.layer, seg_in_layer: activeLayerProg < activeLayerSegMax ? activeLayerProg : null });
