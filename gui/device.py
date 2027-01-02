@@ -433,7 +433,7 @@ class Device:
             printer_specs.printer_capabilities_for_model(getattr(self, "_printer_model", None)).get("nozzle_count", 1)
             or 1
         )
-        if len(centers) >= 3 and nozzle_count >= 2:
+        if len(centers) >= 3 and nozzle_count == 2:
             # Dual-nozzle models (H2D/H2C) show top nozzle, second nozzle, then Bed below both.
             return centers[0], centers[2]
         if len(centers) >= 2:

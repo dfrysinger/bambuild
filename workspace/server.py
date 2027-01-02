@@ -2697,6 +2697,7 @@ class WorkspaceHub:
                         continue
                     pl["_cached_gcode_path"] = cached_g
                     pl["_cached_cli_res"] = cached_meta.get("cli")
+                    pl["_slice_printer_id"] = self.orchestrator.selected_printer_id
                     pl["has_gcode"] = True
                     if pl.get("id") == active_id:
                         self.state["has_slice"] = True

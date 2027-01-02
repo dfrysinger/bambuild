@@ -356,9 +356,16 @@ def _resolve_printer_entry(selector):
 def status(printer_name=None):
     """Bambu's cloud report (via PRINTER_GATEWAY if set, else directly from cloud-status.json). No screen reading."""
     if GATEWAY:
-        entry = _resolve_printer_entry(printer_name) if printer_name else None
-        num = (entry or {}).get("gateway_printer_num") or 1
-        code, body = gateway("/api/v1/printers/%s/status" % num)
+        if printer_name:
+            entry = _resolve_printer_entry(printer_name)
+            pnum = (entry or {}).get("printer_num")
+            if pnum is not None and str(pnum).strip():
+                code, body = gateway("/api/v1/printers/%s/status" % pnum)
+                if code == 200:
+                    return json.loads(body)
+                return {"ok": False, "error": "printer gateway not answering (HTTP %s)" % code, "exit_code": 6}
+            return status_from_cloud_file(printer_name=printer_name)
+        code, body = gateway("/api/v1/printers/1/status")
         if code == 200:
             return json.loads(body)
         return {"ok": False, "error": "printer gateway not answering (HTTP %s)" % code, "exit_code": 6}

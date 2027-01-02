@@ -404,12 +404,12 @@ def read_send_modal(im, words=None, catalog=None):
     mx0, my0, mx1, my1 = mbox
     err_y0 = my0 + (my1 - my0) * 0.25
     err_y1 = my0 + (my1 - my0) * 0.78
-    pr_low = (printer_name or "").strip().lower()
     for t, b in words:
         cx, cy = ocr_ui.box_center(b)
         if mx0 <= cx <= mx1 and err_y0 <= cy <= err_y1:
-            t_low = t.strip().lower()
-            if pr_low and t_low and (t_low in pr_low or pr_low in t_low):
+            # Exclude the printer selector row itself (by coordinates, not substring) so a custom
+            # printer name like "Offline Lab P1S" never triggers or suppresses a separate banner.
+            if printer_xy and abs(cy - printer_xy[1]) <= 26.0 and abs(cx - printer_xy[0]) <= (mx1 - mx0) * 0.45:
                 continue
             m = err_re.search(t) or err_re.search(i18n._strip_accents(t))
             if m:

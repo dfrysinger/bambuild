@@ -511,7 +511,7 @@ export function createFilamentStudio(ctx) {
       onSaved: async () => {
         closeAmsEditor();
         const latestSelectedPid = ctx.getSelectedPrinterId?.() || getState()?.selected_printer_id || '';
-        if (!printerId || !latestSelectedPid || printerId === latestSelectedPid) {
+        if (!printerId || printerId === latestSelectedPid) {
           await loadFilaments(printerId);
         }
         onAmsUpdated?.(printerId);
@@ -966,7 +966,7 @@ export function createFilamentStudio(ctx) {
     const nextData = await r.json();
     const latestSelectedPid = ctx.getSelectedPrinterId?.() || getState()?.selected_printer_id || '';
     if (mySeq !== filReqSeq) return;
-    if (targetPid && latestSelectedPid && targetPid !== latestSelectedPid) return;
+    if (targetPid && targetPid !== latestSelectedPid) return;
     filData = nextData;
     if (filData.catalog?.finish_presets) {
       asmView.finishPresets = filData.catalog.finish_presets;

@@ -183,6 +183,7 @@ def ensure_plate_loaded(hub, pl):
                 cached_g, cached_meta = hit
                 pl["_cached_gcode_path"] = cached_g
                 pl["_cached_cli_res"] = cached_meta.get("cli")
+                pl["_slice_printer_id"] = hub.orchestrator.selected_printer_id
                 pl["has_gcode"] = True
         except Exception:
             pass
@@ -464,6 +465,7 @@ def apply_preload_result_locked(hub, target_plate_id, preload):
     if disk_hit and not pl["has_gcode"]:
         pl["_cached_gcode_path"] = disk_hit[0]
         pl["_cached_cli_res"] = disk_hit[1].get("cli")
+        pl["_slice_printer_id"] = hub.orchestrator.selected_printer_id
         pl["has_gcode"] = True
     pre_parsed = preload["pre_parsed"]
     if pre_parsed is not None and pl["_parsed_slice"] is None:
