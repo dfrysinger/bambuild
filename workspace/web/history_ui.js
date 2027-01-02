@@ -59,6 +59,7 @@ function enterNativeVideoFullscreen(vid) {
       } catch (_) {}
     }
     const restoreInline = () => {
+      vid.removeEventListener('webkitendfullscreen', restoreInline);
       vid.playsInline = true;
       vid.setAttribute('playsinline', '');
       vid.setAttribute('webkit-playsinline', '');
@@ -73,7 +74,9 @@ function enterNativeVideoFullscreen(vid) {
         playProm.then(() => {
           try {
             if (!vid.webkitDisplayingFullscreen) webkitEnter();
-          } catch (_) {}
+          } catch (_) {
+            restoreInline();
+          }
         }).catch(() => { restoreInline(); });
       }
       return true;
@@ -324,6 +327,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     detachVideo();
     dispose3D();
     loadingDetail = true;
+    draggingChart = false;
+    draggingVideoScrubber = false;
     playbackSpeed = 1;
     hoverIdx = null;
     pendingResumeTime = (Number.isFinite(Number(resumeTime)) && Number(resumeTime) > 0) ? Number(resumeTime) : null;
@@ -372,10 +377,10 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     if (pendingResumeTime == null) return;
     const vid = $('ph-video');
     if (!vid) return;
-    const target = pendingResumeTime;
     const apply = () => {
+      if (pendingResumeTime == null) return;
       if (!Number.isFinite(vid.duration) || vid.duration <= 0) return;
-      const clamped = Math.max(0, Math.min(vid.duration, target));
+      const clamped = Math.max(0, Math.min(vid.duration, pendingResumeTime));
       if (Math.abs(vid.currentTime - clamped) > 0.05) {
         try { vid.currentTime = clamped; } catch (_) {}
       }
@@ -413,6 +418,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     isOpen = false;
     listReqSeq += 1;
     detailReqSeq += 1;
+    draggingChart = false;
+    draggingVideoScrubber = false;
     stopSyncLoop();
     detachVideo();
     dispose3D();
@@ -654,7 +661,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
       if (!isOpen || !activeDetail) return;
       const vid = $('ph-video');
       const samples = samplesList();
-      if (vid && !draggingChart && !vid.paused) {
+      if (vid && !draggingChart && !draggingVideoScrubber && !vid.paused) {
         updateVideoClockUi();
         if (samples.length) {
           const nextIdx = sampleIdxForVideoTime(vid.currentTime, vid.duration);
@@ -1335,8 +1342,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
                 </div>
                 <div class="ph-series-toggles">
                   ${temps.map((ts) => `
-                    <button type="button" class="ph-ser-chip ${hiddenSeries.has(ts.key) ? 'muted' : ''}" data-ser="${ts.key}">
-                      <span class="ph-ser-sw" style="background:${ts.color}"></span>${esc(ts.label)}
+                    <button type="button" class="ph-ser-chip ${hiddenSeries.has(ts.key) ? 'muted' : ''}" data-ser="${ts.key}" title="${esc(ts.label)}">
+                      <span class="ph-ser-sw" style="background:${ts.color}"></span><span class="ph-ser-full">${esc(ts.label)}</span><span class="ph-ser-short">${esc(ts.shortLabel || ts.label)}</span>
                     </button>
                   `).join('')}
                   ${fans.map((fs) => `
@@ -1448,6 +1455,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
           close();
         } else if (a === 'back-list') {
           detailReqSeq += 1;
+          draggingChart = false;
+          draggingVideoScrubber = false;
           stopSyncLoop();
           detachVideo();
           dispose3D();
@@ -1585,7 +1594,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
       });
       const syncFromVideo = () => {
         updateVideoClockUi();
-        if (draggingChart) return;
+        if (draggingChart || draggingVideoScrubber) return;
         const samples = samplesList();
         if (samples.length) {
           const idx = sampleIdxForVideoTime(vid.currentTime, vid.duration);
@@ -1617,14 +1626,15 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
         const scrubToFrac = (frac) => {
           const clamped = Math.max(0, Math.min(1, frac));
           vidScrubber.style.setProperty('--prog', `${(clamped * 100).toFixed(2)}%`);
-          const dur = Number.isFinite(vid.duration) && vid.duration > 0
-            ? vid.duration
-            : (Number(activeDetail?.duration_s) || 0);
-          if (dur > 0) {
-            const targetT = clamped * dur;
+          const loadedDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+          const dur = loadedDur || (Number(activeDetail?.duration_s) || 0);
+          if (loadedDur > 0) {
+            const targetT = clamped * loadedDur;
             if (Math.abs(vid.currentTime - targetT) > 0.02) {
-              vid.currentTime = targetT;
+              try { vid.currentTime = targetT; } catch (_) {}
             }
+          } else if (dur > 0) {
+            pendingResumeTime = clamped * dur;
           }
           const samples = samplesList();
           if (samples.length) {
@@ -1644,6 +1654,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
         vidScrubber.addEventListener('pointerdown', (e) => {
           e.stopPropagation();
           draggingVideoScrubber = true;
+          try { vidScrubber.setPointerCapture?.(e.pointerId); } catch (_) {}
         });
         vidScrubber.addEventListener('input', (e) => {
           e.stopPropagation();
@@ -1660,6 +1671,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
         vidScrubber.addEventListener('change', endVidScrub);
         vidScrubber.addEventListener('pointerup', endVidScrub);
         vidScrubber.addEventListener('pointercancel', endVidScrub);
+        vidScrubber.addEventListener('lostpointercapture', endVidScrub);
+        vidScrubber.addEventListener('blur', endVidScrub);
       }
     }
 
@@ -1723,6 +1736,8 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     if (!isOpen) return;
     const nowDesktop = isDesktop();
     if (nowDesktop !== lastDesktopMode) {
+      draggingChart = false;
+      draggingVideoScrubber = false;
       const savedT = currentVideoTime();
       if (savedT > 0) pendingResumeTime = savedT;
       dispose3D();

@@ -33,9 +33,19 @@ _LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": (0, 0), "hosts": frozenset()}
 _LAN_HOSTS_TTL_S = 15.0
 
 _TS_HOSTS_CACHE_LOCK = threading.Lock()
-_TS_HOSTS_CACHE = {"ts": 0.0, "loaded": False, "hosts": frozenset(), "ttl": 60.0}
+_TS_HOSTS_CACHE = {
+    "ts": 0.0,
+    "last_ok_ts": 0.0,
+    "loaded": False,
+    "hosts": frozenset(),
+    "ttl": 60.0,
+    "gen": 0,
+    "refreshing": False,
+    "refresh_event": None,
+}
 _TS_HOSTS_TTL_S = 60.0
 _TS_HOSTS_FAIL_TTL_S = 3.0
+_TS_HOSTS_STALE_GRACE_S = 300.0
 
 _SETTINGS_HOSTS_CACHE_LOCK = threading.Lock()
 _SETTINGS_HOSTS_CACHE = {"path": "", "sig": None, "hosts": frozenset()}
@@ -157,59 +167,116 @@ def _find_tailscale_bin():
 def _get_tailscale_allowed_hosts():
     """Return 60s-cached local Tailscale DNSName and TailscaleIPs for Tailscale Serve Host verification."""
     now = time.monotonic()
+    wait_event = None
     with _TS_HOSTS_CACHE_LOCK:
         ttl = float(_TS_HOSTS_CACHE.get("ttl") or _TS_HOSTS_TTL_S)
         if _TS_HOSTS_CACHE["loaded"] and (now - _TS_HOSTS_CACHE["ts"]) < ttl:
             return _TS_HOSTS_CACHE["hosts"]
         prev_hosts = _TS_HOSTS_CACHE["hosts"]
+        prev_last_ok_ts = float(_TS_HOSTS_CACHE.get("last_ok_ts") or 0.0)
+        if _TS_HOSTS_CACHE.get("refreshing"):
+            # Coalesce concurrent refreshes: return in-grace hosts immediately or wait for the in-flight probe
+            if prev_hosts and prev_last_ok_ts > 0.0 and (now - prev_last_ok_ts) < _TS_HOSTS_STALE_GRACE_S:
+                return prev_hosts
+            wait_event = _TS_HOSTS_CACHE.get("refresh_event")
+        else:
+            _TS_HOSTS_CACHE["refreshing"] = True
+            my_gen = int(_TS_HOSTS_CACHE.get("gen") or 0) + 1
+            _TS_HOSTS_CACHE["gen"] = my_gen
+            my_event = threading.Event()
+            _TS_HOSTS_CACHE["refresh_event"] = my_event
+
+    if wait_event is not None:
+        signaled = wait_event.wait(timeout=3.5)
+        with _TS_HOSTS_CACHE_LOCK:
+            if signaled and _TS_HOSTS_CACHE["loaded"]:
+                cur_hosts = _TS_HOSTS_CACHE["hosts"]
+                cur_last_ok_ts = float(_TS_HOSTS_CACHE.get("last_ok_ts") or 0.0)
+                if cur_hosts and cur_last_ok_ts > 0.0 and (time.monotonic() - cur_last_ok_ts) < _TS_HOSTS_STALE_GRACE_S:
+                    return cur_hosts
+            return frozenset()
+
     hosts = set()
     probe_ok = False
-    ts_bin = _find_tailscale_bin()
-    if ts_bin:
-        try:
-            proc = subprocess.run(
-                [ts_bin, "status", "--json"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                stdin=subprocess.DEVNULL,
-                **platform_paths.popen_hidden_kwargs(),
-            )
-            if proc.returncode == 0 and proc.stdout:
-                data = json.loads(proc.stdout)
-                if isinstance(data, dict):
-                    probe_ok = True
-                    self_info = data.get("Self")
-                    if isinstance(self_info, dict):
-                        dns_name = _canonicalize_host_token(self_info.get("DNSName"))
-                        if dns_name:
-                            hosts.add(dns_name)
-                        for ip in (self_info.get("TailscaleIPs") or ()):
+    bin_missing = False
+    try:
+        ts_bin = _find_tailscale_bin()
+        if not ts_bin:
+            bin_missing = True
+        else:
+            try:
+                proc = subprocess.run(
+                    [ts_bin, "status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    stdin=subprocess.DEVNULL,
+                    **platform_paths.popen_hidden_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict):
+                        probe_ok = True
+                        self_info = data.get("Self")
+                        if isinstance(self_info, dict):
+                            dns_name = _canonicalize_host_token(self_info.get("DNSName"))
+                            if dns_name:
+                                hosts.add(dns_name)
+                            for ip in (self_info.get("TailscaleIPs") or ()):
+                                tok = _canonicalize_host_token(ip)
+                                if tok:
+                                    hosts.add(tok)
+                        for ip in (data.get("TailscaleIPs") or ()):
                             tok = _canonicalize_host_token(ip)
                             if tok:
                                 hosts.add(tok)
-                    for ip in (data.get("TailscaleIPs") or ()):
-                        tok = _canonicalize_host_token(ip)
-                        if tok:
-                            hosts.add(tok)
-        except Exception:
-            pass
-    if probe_ok and hosts:
-        frozen = frozenset(hosts)
-        next_ttl = _TS_HOSTS_TTL_S
-    elif not probe_ok and prev_hosts:
-        # Preserve last-known-good Tailscale allowlist across transient CLI timeouts under load
-        frozen = prev_hosts
-        next_ttl = _TS_HOSTS_FAIL_TTL_S
-    else:
-        frozen = frozenset(hosts)
-        next_ttl = _TS_HOSTS_TTL_S if probe_ok else _TS_HOSTS_FAIL_TTL_S
-    with _TS_HOSTS_CACHE_LOCK:
-        _TS_HOSTS_CACHE["ts"] = now
-        _TS_HOSTS_CACHE["loaded"] = True
-        _TS_HOSTS_CACHE["hosts"] = frozen
-        _TS_HOSTS_CACHE["ttl"] = next_ttl
-    return frozen
+            except Exception:
+                pass
+        done = time.monotonic()
+        if bin_missing:
+            frozen = frozenset()
+            next_ttl = _TS_HOSTS_TTL_S
+            next_last_ok_ts = 0.0
+        elif probe_ok and hosts:
+            frozen = frozenset(hosts)
+            next_ttl = _TS_HOSTS_TTL_S
+            next_last_ok_ts = done
+        elif probe_ok:
+            # Authoritative empty status (e.g., logged out): clear allowlist immediately
+            frozen = frozenset()
+            next_ttl = _TS_HOSTS_TTL_S
+            next_last_ok_ts = 0.0
+        elif prev_hosts and prev_last_ok_ts > 0.0 and (done - prev_last_ok_ts) < _TS_HOSTS_STALE_GRACE_S:
+            # Transient CLI timeout/error under load: preserve last-known-good strictly within grace window
+            frozen = prev_hosts
+            remaining_grace = max(0.0, _TS_HOSTS_STALE_GRACE_S - (done - prev_last_ok_ts))
+            next_ttl = min(_TS_HOSTS_FAIL_TTL_S, remaining_grace)
+            next_last_ok_ts = prev_last_ok_ts
+        else:
+            # Grace window exceeded or no prior hosts: fail closed with short retry backoff
+            frozen = frozenset()
+            next_ttl = _TS_HOSTS_FAIL_TTL_S
+            next_last_ok_ts = 0.0
+        with _TS_HOSTS_CACHE_LOCK:
+            if int(_TS_HOSTS_CACHE.get("gen") or 0) == my_gen:
+                _TS_HOSTS_CACHE["ts"] = done
+                _TS_HOSTS_CACHE["last_ok_ts"] = next_last_ok_ts
+                _TS_HOSTS_CACHE["loaded"] = True
+                _TS_HOSTS_CACHE["hosts"] = frozen
+                _TS_HOSTS_CACHE["ttl"] = next_ttl
+                _TS_HOSTS_CACHE["refreshing"] = False
+                _TS_HOSTS_CACHE["refresh_event"] = None
+                my_event.set()
+                return frozen
+            my_event.set()
+            return _TS_HOSTS_CACHE["hosts"]
+    except BaseException:
+        with _TS_HOSTS_CACHE_LOCK:
+            if int(_TS_HOSTS_CACHE.get("gen") or 0) == my_gen:
+                _TS_HOSTS_CACHE["refreshing"] = False
+                _TS_HOSTS_CACHE["refresh_event"] = None
+        my_event.set()
+        raise
 
 
 def _detect_lan_ipv4s():

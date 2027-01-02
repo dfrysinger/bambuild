@@ -1272,6 +1272,7 @@ class SecurityAndSafetyTest(unittest.TestCase):
 
         # Verify _get_tailscale_allowed_hosts() parses `tailscale status --json` (Self.DNSName + TailscaleIPs)
         import subprocess
+        import time
         with http_security._TS_HOSTS_CACHE_LOCK:
             http_security._TS_HOSTS_CACHE["loaded"] = False
             http_security._TS_HOSTS_CACHE["ts"] = 0.0
@@ -1285,15 +1286,80 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertIn(ts_host, ts_hosts)
         self.assertIn("100.64.0.42", ts_hosts)
         self.assertIn("fd7a:115c:a1e0::1", ts_hosts)
-        # Transient CLI timeout must preserve last-known-good Tailscale allowlist instead of locking out Tailscale for 60s
+        # Transient 3s CLI timeout must preserve last-known-good hosts AND honor 3s backoff measured from completion
+        clock = [1000.0]
+        with http_security._TS_HOSTS_CACHE_LOCK:
+            http_security._TS_HOSTS_CACHE["ts"] = 900.0
+            http_security._TS_HOSTS_CACHE["last_ok_ts"] = 900.0
+            http_security._TS_HOSTS_CACHE["refreshing"] = False
+
+        def _slow_timeout(*_args, **_kwargs):
+            clock[0] += 3.0
+            raise subprocess.TimeoutExpired(["tailscale"], 3.0)
+
+        with mock.patch.object(http_security.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(http_security, "_find_tailscale_bin", return_value="/usr/local/bin/tailscale"), \
+             mock.patch.object(http_security.subprocess, "run", side_effect=_slow_timeout) as run_mock:
+            ts_hosts_after_timeout = http_security._get_tailscale_allowed_hosts()
+            self.assertEqual(ts_hosts_after_timeout, ts_hosts)
+            self.assertEqual(run_mock.call_count, 1)
+            # Immediate retry 0.5s later must reuse cached hosts without spawning another 3s probe
+            clock[0] += 0.5
+            ts_hosts_backoff = http_security._get_tailscale_allowed_hosts()
+            self.assertEqual(ts_hosts_backoff, ts_hosts)
+            self.assertEqual(run_mock.call_count, 1)
+            # Past the 5-minute stale grace window, persistent timeout must fail closed
+            clock[0] += 400.0
+            ts_hosts_expired = http_security._get_tailscale_allowed_hosts()
+            self.assertEqual(ts_hosts_expired, frozenset())
+
+        # Missing Tailscale binary (uninstalled) must clear cached hosts immediately
         with http_security._TS_HOSTS_CACHE_LOCK:
             http_security._TS_HOSTS_CACHE["ts"] = 0.0
-        with mock.patch.object(http_security, "_find_tailscale_bin", return_value="/usr/local/bin/tailscale"), \
-             mock.patch.object(http_security.subprocess, "run", side_effect=subprocess.TimeoutExpired(["tailscale"], 3.0)):
-            ts_hosts_after_timeout = http_security._get_tailscale_allowed_hosts()
-        self.assertEqual(ts_hosts_after_timeout, ts_hosts)
+            http_security._TS_HOSTS_CACHE["last_ok_ts"] = clock[0]
+            http_security._TS_HOSTS_CACHE["hosts"] = ts_hosts
+            http_security._TS_HOSTS_CACHE["loaded"] = True
+        with mock.patch.object(http_security, "_find_tailscale_bin", return_value=None):
+            self.assertEqual(http_security._get_tailscale_allowed_hosts(), frozenset())
+
+        # Concurrent cold-start callers must share one single-flight probe and both receive the allowlist (no spurious 403)
         with http_security._TS_HOSTS_CACHE_LOCK:
             http_security._TS_HOSTS_CACHE["loaded"] = False
+            http_security._TS_HOSTS_CACHE["hosts"] = frozenset()
+            http_security._TS_HOSTS_CACHE["ts"] = 0.0
+            http_security._TS_HOSTS_CACHE["last_ok_ts"] = 0.0
+            http_security._TS_HOSTS_CACHE["refreshing"] = False
+            http_security._TS_HOSTS_CACHE["refresh_event"] = None
+        probe_entered = threading.Event()
+        allow_finish = threading.Event()
+        results = [None, None]
+
+        def _slow_ok(*_args, **_kwargs):
+            probe_entered.set()
+            allow_finish.wait(timeout=2.0)
+            return subprocess.CompletedProcess(["tailscale"], 0, fake_ts_out, "")
+
+        with mock.patch.object(http_security, "_find_tailscale_bin", return_value="/usr/local/bin/tailscale"), \
+             mock.patch.object(http_security.subprocess, "run", side_effect=_slow_ok) as conc_mock:
+            t1 = threading.Thread(target=lambda: results.__setitem__(0, http_security._get_tailscale_allowed_hosts()))
+            t2 = threading.Thread(target=lambda: results.__setitem__(1, http_security._get_tailscale_allowed_hosts()))
+            t1.start()
+            self.assertTrue(probe_entered.wait(timeout=2.0))
+            t2.start()
+            time.sleep(0.05)
+            allow_finish.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertEqual(conc_mock.call_count, 1)
+        self.assertEqual(results[0], ts_hosts)
+        self.assertEqual(results[1], ts_hosts)
+
+        with http_security._TS_HOSTS_CACHE_LOCK:
+            http_security._TS_HOSTS_CACHE["loaded"] = False
+            http_security._TS_HOSTS_CACHE["hosts"] = frozenset()
+            http_security._TS_HOSTS_CACHE["last_ok_ts"] = 0.0
+            http_security._TS_HOSTS_CACHE["refreshing"] = False
+            http_security._TS_HOSTS_CACHE["refresh_event"] = None
 
     def test_a2_serve_static_rejects_unc_and_backslash_paths_before_realpath(self):
         """A2: GET /\\\\attacker\\share\\x returns 404 and NEVER calls os.path.realpath with any UNC/backslash path."""
