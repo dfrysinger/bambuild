@@ -214,7 +214,7 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
                     return 200, {"ok": True, "transport": "bambu_connect", "dry_run": True}
 
             pm = ws_printers.PrinterManager(
-                printers=[{"id": "p1s-cloud", "name": "P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8011"}],
+                printers=[{"id": "p1s-cloud", "name": "P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8765"}],
                 config_path=os.path.join(td, "printers.json"),
                 ams_cache_path=os.path.join(td, "ams.json"),
                 http_client=_FakeHttp(),
@@ -764,8 +764,8 @@ class DryingGcodeTest(unittest.TestCase):
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump({
                 "printers": [
-                    {"id": "p1s-cloud", "name": "My P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8011"},
-                    {"id": "a1m-cloud", "name": "My A1m", "model": "A1_MINI", "bsgui_url": "http://127.0.0.1:8011"},
+                    {"id": "p1s-cloud", "name": "My P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8765"},
+                    {"id": "a1m-cloud", "name": "My A1m", "model": "A1_MINI", "bsgui_url": "http://127.0.0.1:8765"},
                 ]
             }, fh)
 
@@ -804,7 +804,7 @@ class DryingGcodeTest(unittest.TestCase):
 
         # bed_dry(start=False) allows stopping an active bed drying job on a bsgui_url-only printer without KeyError
         sent.clear()
-        p1s_bsgui_only = {"id": "p1s-bsgui", "name": "BSGUI P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8011"}
+        p1s_bsgui_only = {"id": "p1s-bsgui", "name": "BSGUI P1S", "model": "P1S", "bsgui_url": "http://127.0.0.1:8765"}
         mgr.get_status = lambda pr, include_plug=False: {
             "connected": True, "busy": True, "drying": False, "state": "RUNNING",
             "subtask_name": "dry_bed_p1s-bsgui_a1b2c3d4",
@@ -813,7 +813,7 @@ class DryingGcodeTest(unittest.TestCase):
         self.assertTrue(stop_res["ok"])
         self.assertFalse(stop_res["drying"])
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][1], "http://127.0.0.1:8011/action")
+        self.assertEqual(sent[0][1], "http://127.0.0.1:8765/action")
         self.assertEqual(sent[0][2]["cmd"], "stop")
 
     def test_gateway_ams_enrichment_from_real_cloud_status_matches_device_id(self):

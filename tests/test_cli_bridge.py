@@ -591,13 +591,14 @@ class CliBridgeTest(unittest.TestCase):
         dead_port = sock.getsockname()[1]
         sock.close()
 
-        u_code, u_res = ws_client.req_json("GET", "/api/state", port=dead_port, timeout=1.0)
+        # Windows loopback SYN retry takes ~2s before ECONNREFUSED, so allow 5s timeout for dead-port checks.
+        u_code, u_res = ws_client.req_json("GET", "/api/state", port=dead_port, timeout=5.0)
         self.assertIsNone(u_code)
         self.assertTrue(u_res.get("unreachable"))
         self.assertFalse(u_res.get("timeout"))
         self.assertIn("unreachable", u_res["error"].lower())
 
-        ub_code, ub_raw, ub_hdrs = ws_client.req_bytes("GET", "/api/render/3d", port=dead_port, timeout=1.0)
+        ub_code, ub_raw, ub_hdrs = ws_client.req_bytes("GET", "/api/render/3d", port=dead_port, timeout=5.0)
         self.assertIsNone(ub_code)
         self.assertEqual(ub_raw, b"")
         self.assertEqual(ub_hdrs.get("x-client-error"), "unreachable")

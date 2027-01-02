@@ -571,10 +571,11 @@ class Slice0SafetyAndSpecsTest(unittest.TestCase):
 
         # 2. High-temp nozzle bounds on X1E (320 C), H2D (350 C), and P1S (300 C)
         http_caps = _RecordingHttpClient()
-        p1s = {**printers.default_printer_config(), "id": "p1s", "model": "P1S", "capabilities": printers.printer_capabilities_for_model("P1S")}
-        x1e = {**printers.default_printer_config(), "id": "x1e", "model": "X1E", "capabilities": printers.printer_capabilities_for_model("X1E")}
-        h2d = {**printers.default_printer_config(), "id": "h2d", "model": "H2D", "capabilities": printers.printer_capabilities_for_model("H2D")}
+        p1s = {**printers.default_printer_config(), "id": "p1s", "model": "P1S", "bsgui_url": "http://127.0.0.1:8765", "capabilities": printers.printer_capabilities_for_model("P1S")}
+        x1e = {**printers.default_printer_config(), "id": "x1e", "model": "X1E", "bsgui_url": "http://127.0.0.1:8765", "capabilities": printers.printer_capabilities_for_model("X1E")}
+        h2d = {**printers.default_printer_config(), "id": "h2d", "model": "H2D", "bsgui_url": "http://127.0.0.1:8765", "capabilities": printers.printer_capabilities_for_model("H2D")}
         mini = {**printers.default_printer_config(), "id": "mini", "name": "A1 mini", "model": "A1 mini",
+                "bsgui_url": "http://127.0.0.1:8765",
                 "bed_mm": [180.0, 180.0], "exclude_mm": [0.0, 0.0, 0.0, 0.0],
                 "capabilities": printers.printer_capabilities_for_model("A1 mini")}
         with tempfile.TemporaryDirectory() as td:
@@ -1655,7 +1656,7 @@ class Slice3CliRetargetMultiNozzleCameraSafetyTest(unittest.TestCase):
         http = _RecordingHttpClient()
         p3c_cfg = {
             **printers.default_printer_config(),
-            "id": "p3c-1", "name": "My P3C", "model": "P3C",
+            "id": "p3c-1", "name": "My P3C", "model": "P3C", "bsgui_url": "http://127.0.0.1:8765",
         }
         with tempfile.TemporaryDirectory() as td:
             pm = printers.PrinterManager(printers=[p3c_cfg], ams_cache_path=os.path.join(td, "ams.json"), http_client=http)

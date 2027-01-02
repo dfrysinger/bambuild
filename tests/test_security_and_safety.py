@@ -780,7 +780,10 @@ class SecurityAndSafetyTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"upload_ftps must reject {bad_name!r}"):
                 cloud_lan.upload_ftps("127.0.0.1", "12345678", dummy_3mf, remote_name=bad_name)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS .app bundle symlink escape test")
     def test_r1_macos_symlink_escape_rejected_at_registration_and_launch(self):
+        if sys.platform != "darwin":
+            self.skipTest("macOS .app bundle symlink escape test")
         import plistlib
         from bambu_core import slicer_engines
         from gui import slicer as gui_slicer
