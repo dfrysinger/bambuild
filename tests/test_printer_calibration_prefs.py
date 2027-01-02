@@ -87,6 +87,21 @@ class CalibrationSchemaSsotTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             printer_specs.extract_calibration_patch({"bed_leveling_mode": "turbo"}, p3c_caps, strict=True)
+
+        # calib_to_lan_payload & calib_to_studio_targets preserve all options including tri-mode 'auto'
+        lan_p = printer_specs.calib_to_lan_payload(
+            {"bed_leveling_mode": "auto", "flow_calibration_mode": "on", "motor_noise_cali": True, "first_layer_inspect": True},
+        )
+        self.assertEqual(lan_p["bed_leveling"], True)
+        self.assertEqual(lan_p["flow_cali"], True)
+        self.assertEqual(lan_p["vibration_cali"], True)
+        self.assertEqual(lan_p["layer_inspect"], True)
+        st_t = printer_specs.calib_to_studio_targets(
+            {"bed_leveling_mode": "auto", "flow_calibration_mode": "off", "nozzle_offset_calibration_mode": "auto"},
+        )
+        self.assertEqual(st_t["bed_leveling"], "auto")
+        self.assertEqual(st_t["flow_calibration"], "off")
+        self.assertEqual(st_t["nozzle_offset_calibration"], "auto")
         with self.assertRaises(ValueError):
             printer_specs.extract_calibration_patch({"nozzle_offset_calibration": "maybe"}, p3c_caps, strict=True)
         with self.assertRaises(ValueError):
@@ -300,7 +315,9 @@ class CalibrationHttpAndUiContractTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["calib"]["flow_calibration_mode"], "auto")
-        self.assertTrue(any(x["key"] == "nozzle_offset_calibration" for x in body["calib_schema"]))
+        self.assertTrue(
+            any(x["key"] == "nozzle_offset_calibration_mode" and x["kind"] == "tri_mode" for x in body["calib_schema"])
+        )
 
         # Unknown printer -> 404
         st404, _ = self._req("GET", "/api/printers/ghost/calibration")

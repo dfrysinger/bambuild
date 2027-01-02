@@ -207,59 +207,99 @@ def binary_toggle_state(im, coords, rx=22, ry=13):
     return "on" if green_score_around(im, coords["on"], rx=rx, ry=ry) > green_score_around(im, coords["off"], rx=rx, ry=ry) else "off"
 
 
-def _extract_on_off(word_list, x_min, x_max, cy, y_tol=26.0, on_re=r"On", off_re=r"Off"):
-    ons, offs = [], []
+def toggle_state(im, coords, rx=22, ry=13):
+    """Return active toggle option ('auto', 'on', or 'off') by highest green-accent score.
+    Ties (including all-zero scores on neutral/unlit toggles) default to 'off'."""
+    best_k, best_score = "off", 0
+    for k in ("off", "on", "auto"):
+        xy = coords.get(k)
+        if not xy:
+            continue
+        sc = green_score_around(im, xy, rx=rx, ry=ry)
+        if sc > best_score:
+            best_score = sc
+            best_k = k
+    return best_k
+
+
+def _extract_auto_on_off(word_list, x_min, x_max, cy, y_tol=26.0, auto_re=r"Auto", on_re=r"On", off_re=r"Off"):
+    autos, ons, offs = [], [], []
+    auto_pat = re.compile(r"^(?:%s)$" % auto_re, re.I)
     on_pat = re.compile(r"^(?:%s)$" % on_re, re.I)
     off_pat = re.compile(r"^(?:%s)$" % off_re, re.I)
+    tri_merged_pat = re.compile(r"^(?:%s)\s+(?:%s)\s+(?:%s)$" % (auto_re, on_re, off_re), re.I)
     merged_pat = re.compile(r"^(?:%s)\s*(?:%s)$" % (on_re, off_re), re.I)
     for t, b in word_list or ():
         cx, my = box_center(b)
         if not (x_min <= cx <= x_max and abs(my - cy) <= y_tol):
             continue
         ts = t.strip()
-        if on_pat.fullmatch(ts):
+        if auto_pat.fullmatch(ts):
+            autos.append((cx, my))
+        elif on_pat.fullmatch(ts):
             ons.append((cx, my))
         elif off_pat.fullmatch(ts):
             offs.append((cx, my))
+        elif tri_merged_pat.fullmatch(ts):
+            w_box = b[2] - b[0]
+            autos.append((b[0] + w_box * 0.17, my))
+            ons.append((b[0] + w_box * 0.52, my))
+            offs.append((b[0] + w_box * 0.84, my))
         elif merged_pat.fullmatch(ts):
             w_box = b[2] - b[0]
             ons.append((b[0] + w_box * 0.22, my))
             offs.append((b[0] + w_box * 0.78, my))
+    autos.sort(key=lambda p: p[0])
     ons.sort(key=lambda p: p[0])
     offs.sort(key=lambda p: p[0])
+    return autos, ons, offs
+
+
+def _extract_on_off(word_list, x_min, x_max, cy, y_tol=26.0, on_re=r"On", off_re=r"Off"):
+    _, ons, offs = _extract_auto_on_off(word_list, x_min, x_max, cy, y_tol=y_tol, on_re=on_re, off_re=off_re)
     return ons, offs
 
 
 def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=38.0, fallback=None,
-                       on_re=r"On", off_re=r"Off", languages=None):
-    """Locate On/Off centers to the right of `label_re`, preferring full-image OCR words first.
+                       on_re=r"On", off_re=r"Off", languages=None, *, allow_auto=False, auto_re=r"Auto"):
+    """Locate `[Auto | On | Off]` (when `allow_auto=True`) or `[On | Off]` centers right of `label_re`.
 
-    Supports localized On/Off labels via `on_re`/`off_re` (e.g. An/Aus, 打开/关闭, オン/オフ).
-    Checking full-image `words` first avoids both extra Vision calls and upside-down orientation
-    hallucinations on tiny isolated horizontal crops; falls back to cropped upscaled OCR only
-    when one or both sides were missed (e.g. dim green text on dark mode).
-    Returns `{"on": (x, y), "off": (x, y), "state": "on"|"off"}` or `None` (unless `fallback` given).
+    Returns `{"on": xy, "off": xy, ["auto": xy,] "state": "auto"|"on"|"off"}` or `None`.
+    When `x_max` is None and the label sits in the left half of a 2-column Send dialog, caps
+    the search band at 52% width so right-column toggles never bleed into left-column matches.
     """
     lbl = find_word(words, label_re, region=region)
     if not lbl and region is not None:
-        # If the option label itself dropped from full-frame OCR, re-OCR the option band at native 1x
         band_words = ocr_crop(im, region, scale=1, languages=languages)
         lbl = find_word(band_words, label_re, region=region)
         if lbl:
             words = list(words or ()) + band_words
     if not lbl:
         if fallback:
-            return {"on": fallback["on"], "off": fallback["off"], "state": binary_toggle_state(im, fallback)}
+            out = dict(fallback)
+            out["state"] = toggle_state(im, fallback)
+            return out
         return None
     cy = lbl["y"]
     x_min = lbl["box"][2] + 4.0
-    right_bound = float(x_max) if x_max is not None else (float(region[2]) if region else float(im.width))
+    if x_max is not None:
+        right_bound = float(x_max)
+    elif lbl["box"][0] < im.width * 0.42:
+        right_bound = float(im.width * 0.52)
+    else:
+        right_bound = float(region[2]) if region else float(im.width)
 
-    ons, offs = _extract_on_off(words, x_min, right_bound, cy, on_re=on_re, off_re=off_re)
+    autos, ons, offs = _extract_auto_on_off(
+        words, x_min, right_bound, cy, auto_re=auto_re, on_re=on_re, off_re=off_re,
+    )
     if not (ons and offs):
         for sc in (1, 2):
             crop_words = ocr_crop(im, (x_min, cy - 28.0, right_bound, cy + 28.0), scale=sc, languages=languages)
-            c_ons, c_offs = _extract_on_off(crop_words, x_min, right_bound, cy, on_re=on_re, off_re=off_re)
+            c_autos, c_ons, c_offs = _extract_auto_on_off(
+                crop_words, x_min, right_bound, cy, auto_re=auto_re, on_re=on_re, off_re=off_re,
+            )
+            if not autos:
+                autos = c_autos
             if not ons:
                 ons = c_ons
             if not offs:
@@ -270,15 +310,33 @@ def find_binary_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=
     coords = None
     if ons and offs:
         coords = {"on": ons[0], "off": offs[0]}
+        if allow_auto and autos and autos[0][0] < ons[0][0]:
+            coords["auto"] = autos[0]
     elif ons and sibling_dx:
         coords = {"on": ons[0], "off": (ons[0][0] + sibling_dx, ons[0][1])}
+        if allow_auto and autos and autos[0][0] < ons[0][0]:
+            coords["auto"] = autos[0]
     elif offs and sibling_dx:
         coords = {"on": (offs[0][0] - sibling_dx, offs[0][1]), "off": offs[0]}
+        if allow_auto and autos and autos[0][0] < coords["on"][0]:
+            coords["auto"] = autos[0]
     elif fallback:
-        coords = fallback
+        coords = dict(fallback)
     if not coords:
         return None
-    return {"on": coords["on"], "off": coords["off"], "state": binary_toggle_state(im, coords)}
+    out = dict(coords)
+    out["state"] = toggle_state(im, coords)
+    return out
+
+
+def find_toggle(im, words, label_re, region=None, x_max=None, sibling_dx=38.0, fallback=None,
+                auto_re=r"Auto", on_re=r"On", off_re=r"Off", allow_auto=True, languages=None):
+    """Alias for `find_binary_toggle(..., allow_auto=True)` supporting `[Auto | On | Off]` controls."""
+    return find_binary_toggle(
+        im, words, label_re, region=region, x_max=x_max, sibling_dx=sibling_dx,
+        fallback=fallback, on_re=on_re, off_re=off_re, languages=languages,
+        allow_auto=allow_auto, auto_re=auto_re,
+    )
 
 
 _BARE_RACK_SLOT_RE = re.compile(r"^(?:[|¦\[\](){}<>•·\-–—_]\s*)?([1-9])(?:\s*[v∨>▾▼\)\]])?$")

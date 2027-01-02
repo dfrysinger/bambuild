@@ -726,6 +726,7 @@ def register_fleet_command(sub):
     p.add_argument("--mapping", help="optional JSON array (or path) of AMS slot mappings")
     p.add_argument("--no-level", action="store_true")
     p.add_argument("--timelapse", action="store_true")
+    p.add_argument("--calib", help="optional JSON object (or path) of per-printer calibration overrides")
     p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="validate and prepare print job without sending to printer")
     p.add_argument("--port", type=int)
 
@@ -1629,12 +1630,21 @@ def _handle_fleet_impl(a):
                 body["filament_id"] = a.filament_id
             return _call_json("POST", "/api/print/manual-pick", body, port=port)
         if pc == "start":
+            calib_opt = {"bed_leveling": not a.no_level}
+            raw_calib = getattr(a, "calib", None)
+            if raw_calib:
+                parsed_cal = _parse_json_arg(raw_calib, "calib")
+                if not isinstance(parsed_cal, dict):
+                    return {"ok": False, "error": "--calib must be a JSON object", "exit_code": 64}
+                calib_opt.update(parsed_cal)
             body = {
                 "plate_id": a.plate_id,
                 "printer_id": a.printer_id,
-                "bed_leveling": not a.no_level,
-                "timelapse": bool(a.timelapse),
                 "dry_run": bool(getattr(a, "dry_run", False)),
+                "options": {
+                    "calib": calib_opt,
+                    "video": {"timelapse": bool(a.timelapse)},
+                },
             }
             if a.mapping:
                 m = _parse_json_arg(a.mapping, "mapping")

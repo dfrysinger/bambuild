@@ -942,6 +942,7 @@ class VirtualPrinterState:
                         if self.gcode_state == "IDLE":
                             self.stg_cur = 255
                 elif cmd == "project_file":
+                    self.last_project_file = dict(p)
                     seq = str(p.get("sequence_id") or "0")
                     gcode_param = str(p.get("param") or "Metadata/plate_1.gcode")
                     raw_file = str(p.get("file") or p.get("url") or "job.gcode.3mf")

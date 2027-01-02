@@ -301,25 +301,54 @@ def _send_dialog_error_banner(im, words, cat):
     return None
 
 
+def _toggle_coords(info):
+    if not info:
+        return None
+    out = {"on": info["on"], "off": info["off"]}
+    if "auto" in info:
+        out["auto"] = info["auto"]
+    return out
+
+
 def read_send_dialog(w, catalog=None):
     cat = catalog or i18n.studio()
     im, words = _ocr_window(w["id"], languages=cat.vision_languages)
+    return _parse_send_dialog_image(im, words, catalog=cat)
+
+
+def _parse_send_dialog_image(im, words, catalog=None):
+    """Pure parser for a Send Print Job dialog capture (used by live `read_send_dialog` and offline tests)."""
+    cat = catalog or i18n.studio()
     text = " ".join(t for t, _ in words)
     chips = _read_filament_chips(im, fallback_words=words)
     opt_region = (0, im.height * 0.72, im.width, im.height * 0.90)
+    auto_re = cat.pattern("Auto")
     on_re = cat.pattern("On")
     off_re = cat.pattern("Off")
-    tl_info = ocr_ui.find_binary_toggle(
+    tl_info = ocr_ui.find_toggle(
         im, words, cat.pattern("Timelapse"), region=opt_region, x_max=im.width * 0.52,
-        on_re=on_re, off_re=off_re, languages=cat.vision_languages,
+        on_re=on_re, off_re=off_re, allow_auto=False, languages=cat.vision_languages,
     )
-    bl_info = ocr_ui.find_binary_toggle(
+    bl_info = ocr_ui.find_toggle(
         im, words, cat.prefix_re("Auto Bed Leveling", "Bed Leveling", "Bed Level"),
-        region=opt_region, x_max=im.width,
-        on_re=on_re, off_re=off_re, languages=cat.vision_languages,
+        region=opt_region, auto_re=auto_re, on_re=on_re, off_re=off_re,
+        allow_auto=True, languages=cat.vision_languages,
     )
-    tl_xy = {"on": tl_info["on"], "off": tl_info["off"]} if tl_info else None
-    bl_xy = {"on": bl_info["on"], "off": bl_info["off"]} if bl_info else None
+    flow_info = ocr_ui.find_toggle(
+        im, words, cat.prefix_re("Flow Dynamics Calibration", "Flow Dynamics", "Flow Calibration"),
+        region=opt_region, auto_re=auto_re, on_re=on_re, off_re=off_re,
+        allow_auto=True, languages=cat.vision_languages,
+    )
+    offset_info = ocr_ui.find_toggle(
+        im, words, cat.prefix_re("Nozzle Offset Calibration", "Nozzle Offset"),
+        region=opt_region, auto_re=auto_re, on_re=on_re, off_re=off_re,
+        allow_auto=True, languages=cat.vision_languages,
+    )
+    lidar_info = ocr_ui.find_toggle(
+        im, words, cat.prefix_re("First Layer Inspection", "First Layer"),
+        region=opt_region, auto_re=auto_re, on_re=on_re, off_re=off_re,
+        allow_auto=True, languages=cat.vision_languages,
+    )
     title_cands = sorted(
         ((b[1], b[0], t) for t, b in words if (im.height * 0.12) < b[1] < (im.height * 0.18) and b[0] > (im.width * 0.25)),
     )
@@ -334,9 +363,18 @@ def read_send_dialog(w, catalog=None):
             "mapping": [c[1] for c in chips],
             "mapping_bare": [bool(c[3]) if len(c) > 3 else False for c in chips],
             "chip_xy": [c[2] for c in chips],
-            "toggle_xy": {"timelapse": tl_xy, "bed_leveling": bl_xy},
+            "toggle_xy": {
+                "timelapse": _toggle_coords(tl_info),
+                "bed_leveling": _toggle_coords(bl_info),
+                "flow_calibration": _toggle_coords(flow_info),
+                "nozzle_offset_calibration": _toggle_coords(offset_info),
+                "first_layer_inspect": _toggle_coords(lidar_info),
+            },
             "timelapse": tl_info["state"] if tl_info else None,
-            "bed_leveling": bl_info["state"] if bl_info else None}
+            "bed_leveling": bl_info["state"] if bl_info else None,
+            "flow_calibration": flow_info["state"] if flow_info else None,
+            "nozzle_offset_calibration": offset_info["state"] if offset_info else None,
+            "first_layer_inspect": lidar_info["state"] if lidar_info else None}
 
 
 def sliced_layers(path, plate=None):
@@ -496,7 +534,7 @@ def confirm_sent(d, w, path, plate, plate_name, before, timeout=150, use_cloud=N
 
 
 def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None, skip_objects=None,
-         pre_sliced=False, printer_name=None, printer_model=None):
+         pre_sliced=False, printer_name=None, printer_model=None, calib=None):
     """Print `path` (a .3mf, .gcode.3mf, or .stl). mapping: list like ["A1"] for the file's filaments in order.
     Slices headlessly via Bambu Studio's CLI (`--slice N --min-save --export-3mf`) so Studio opens directly
     on Preview with "Print plate" enabled (no GUI slicing or thumbnail-strip plate selection).
@@ -723,16 +761,30 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 if any(x["id"] == target_pop["id"] for x in d.all_windows()):
                     bsapp.click(max(12.0, min(w["w"] - 12.0, 20.0)), 14.0, origin=(w["x"], w["y"]))
                     time.sleep(0.4)
-            want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
+            cal_targets = printer_specs.calib_to_studio_targets(calib, bed_leveling=bed_leveling)
             state = read_send_dialog(w, catalog=cat)
+            want = {"timelapse": "on" if timelapse else "off"}
+            for opt in ("bed_leveling", "flow_calibration", "nozzle_offset_calibration", "first_layer_inspect"):
+                if opt not in cal_targets:
+                    continue
+                coords = (state.get("toggle_xy") or {}).get(opt)
+                # bed_leveling is mandatory on every Send dialog; optional calibration toggles are
+                # applied whenever present in the printer's Send dialog.
+                if opt != "bed_leveling" and not coords:
+                    continue
+                v = cal_targets[opt]
+                # If caller asked for "auto" on a 2-state [On | Off] dialog, degrade cleanly to "on"
+                if v == "auto" and coords and "auto" not in coords:
+                    v = "on"
+                want[opt] = v
             for opt, v in want.items():
-                if state[opt] != v:
+                if state.get(opt) != v:
                     coords = (state.get("toggle_xy") or {}).get(opt)
                     if not coords or v not in coords:
                         shot = bsapp.save_shot(bsapp.capture(w["id"]), "send-toggle")
                         bsapp.key("escape")
                         raise bsapp.GuiError(
-                            "could not locate %s toggle by OCR in Send dialog" % opt,
+                            "could not locate %s toggle (%s) by OCR in Send dialog" % (opt, v),
                             exit_code=3,
                             shot=shot,
                         )
@@ -740,7 +792,7 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                     time.sleep(0.5)
             state = read_send_dialog(w, catalog=cat)
             out["dialog"] = {k: v for k, v in state.items() if k not in ("chip_xy", "toggle_xy", "printer_xy")}
-            bad = [o for o, v in want.items() if state[o] != v]
+            bad = [o for o, v in want.items() if state.get(o) != v]
             eff_plate = cli_info["plate"] if cli_info else plate
             want_name = names.get(eff_plate or 1) if names else None
             if plate is not None and want_name:

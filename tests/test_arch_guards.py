@@ -5179,6 +5179,39 @@ class ArchGuardsTest(unittest.TestCase):
                 f"gui/printjob.py:{call.lineno} calls slicer.slice_file without printer_model= (defaults to P1S!)",
             )
 
+    # ==================== GUARD 50: END-TO-END CALIBRATION DISPATCH PROPAGATION ====================
+
+    def test_guard50_calibration_end_to_end_dispatch_propagation(self):
+        """Guard 50: Saved per-printer calibration preferences must propagate end-to-end from
+        workspace/print_pipeline.py -> workspace/printers.py -> cloud/lan_printer.py AND
+        gui/server.py -> gui/printjob.py / gui/bambu_connect.py (never hardcoded False on LAN
+        or dropped before dispatch)."""
+        with open(os.path.join(REPO_ROOT, "cloud", "lan_printer.py"), "r", encoding="utf-8") as fh:
+            lan_src = fh.read()
+        for bad in ('"flow_cali": False', '"vibration_cali": False', '"layer_inspect": False'):
+            self.assertNotIn(
+                bad,
+                lan_src,
+                f"cloud/lan_printer.py must derive calibration fields from printer_specs.calib_to_lan_payload(), not hardcode {bad}",
+            )
+        self.assertIn("calib_to_lan_payload", lan_src)
+
+        with open(os.path.join(REPO_ROOT, "workspace", "print_pipeline.py"), "r", encoding="utf-8") as fh:
+            pp_src = fh.read()
+        self.assertIn('send_kwargs["calib"]', pp_src, "print_pipeline._run_job must forward cur_job['calib'] to pm.send_print")
+
+        with open(os.path.join(REPO_ROOT, "workspace", "printers.py"), "r", encoding="utf-8") as fh:
+            pr_src = fh.read()
+        self.assertIn('args["calib"]', pr_src, "PrinterManager.send_print must forward calib to bsgui /action")
+
+        with open(os.path.join(REPO_ROOT, "gui", "printjob.py"), "r", encoding="utf-8") as fh:
+            pj_src = fh.read()
+        self.assertIn("calib_to_studio_targets", pj_src, "gui/printjob.py must apply tri-mode/bool calibration targets via printer_specs SSOT")
+
+        with open(os.path.join(REPO_ROOT, "workspace", "cli_bridge.py"), "r", encoding="utf-8") as fh:
+            cb_src = fh.read()
+        self.assertIn('"calib": calib_opt', cb_src, "workspace/cli_bridge.py print start must nest options.calib (not top-level keys)")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,12 @@ import zipfile
 
 from PIL import Image
 
+import sys as _sys
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO not in _sys.path:
+    _sys.path.insert(0, _REPO)
+from bambu_core import printer_specs
+
 if __package__:
     from . import bsapp, cloud, evidence, i18n, ocr_ui, printer_picker, printjob, screen_status, slicer
 else:
@@ -458,7 +464,7 @@ def _confirm_cloud_started(stem, plate_name, layers, before, timeout=150,
 
 
 def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, plate=None,
-         printer_name=None, printer_model=None, timeout=90):
+         printer_name=None, printer_model=None, timeout=90, calib=None):
     """Send an OrcaSlicer `.gcode.3mf` to a cloud-connected Bambu printer via Bambu Connect GUI."""
     ap = os.path.abspath(path)
     if not os.path.isfile(ap):
@@ -671,11 +677,16 @@ def send(path, timelapse=False, bed_leveling=True, mapping=None, dry_run=False, 
                 modal_words = screen_status.ocr(modal_im, languages=vlangs)
                 state = read_send_modal(modal_im, modal_words, catalog=cat)
 
-            # Apply Timelapse & Bed leveling toggles
-            want = {"timelapse": "on" if timelapse else "off", "bed_leveling": "on" if bed_leveling else "off"}
+            # Apply Timelapse & Calibration toggles (respecting tri-mode 'auto' -> 'on' on binary modals)
+            cal_targets = printer_specs.calib_to_studio_targets(calib, bed_leveling=bed_leveling)
+            bl_want = cal_targets.get("bed_leveling", "on" if bed_leveling else "off")
+            bl_coords = (state.get("toggle_xy") or {}).get("bed_leveling")
+            if bl_want == "auto" and bl_coords and "auto" not in bl_coords:
+                bl_want = "on"
+            want = {"timelapse": "on" if timelapse else "off", "bed_leveling": bl_want}
             for opt, v in want.items():
                 coords = (state.get("toggle_xy") or {}).get(opt)
-                if coords and state.get(opt) != v:
+                if coords and v in coords and state.get(opt) != v:
                     bsapp.click(*coords[v], pid=pid)
                     time.sleep(0.5)
 

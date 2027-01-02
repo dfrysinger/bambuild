@@ -137,12 +137,29 @@ def test_direct_lan_printer_manager_e2e_h2d_and_h3c(tmp_path):
             assert await asyncio.to_thread(pm.create_preheat_hold, pr_h2d, str(good_3mf), ["A1"]) is None
 
             # 3. Full print lifecycle: implicit FTPS upload + MQTT project_file -> real 42 layers -> pause/resume/stop
-            dry = await asyncio.to_thread(pm.send_print, pr_h2d, str(good_3mf), 1, ["A1", "HT1"], True, False, None, True, True)
+            cal_opts = {
+                "bed_leveling_mode": "auto",
+                "flow_calibration_mode": "on",
+                "motor_noise_cali": True,
+                "first_layer_inspect": True,
+            }
+            dry = await asyncio.to_thread(
+                pm.send_print, pr_h2d, str(good_3mf), 1, ["A1", "HT1"], True, False, None, True, True,
+                calib=cal_opts,
+            )
             assert dry["ok"] is True and dry["dry_run"] is True and dry["sent"] is False
+            assert dry["calib"]["flow_cali"] is True and dry["calib"]["layer_inspect"] is True
 
-            sent = await asyncio.to_thread(pm.send_print, pr_h2d, str(good_3mf), 1, ["A1", "HT1"], True, False)
+            sent = await asyncio.to_thread(
+                pm.send_print, pr_h2d, str(good_3mf), 1, ["A1", "HT1"], True, False, calib=cal_opts,
+            )
             assert sent["ok"] is True and sent["sent"] is True and sent["layers"] == 42
             assert (tmp_path / "up_h2d" / "benchy_plate.gcode.3mf").is_file()
+            # Wire contract: calibration prefs MUST reach the printer over MQTT (never hardcoded False!)
+            assert st_h2d.last_project_file["bed_leveling"] is True
+            assert st_h2d.last_project_file["flow_cali"] is True
+            assert st_h2d.last_project_file["vibration_cali"] is True
+            assert st_h2d.last_project_file["layer_inspect"] is True
 
             # Wait briefly for printer state to enter PREPARE/RUNNING, then exercise pause -> resume -> stop
             await asyncio.sleep(0.15)

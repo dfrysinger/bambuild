@@ -578,7 +578,7 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
         return None
 
     def send_print(self, file_path, plate_num=1, ams_mapping=None, bed_leveling=True,
-                   timelapse=False, use_ams=True, dry_run=False):
+                   timelapse=False, use_ams=True, dry_run=False, calib=None):
         fpath = os.path.abspath(file_path)
         if not os.path.isfile(fpath):
             raise LanPrinterError("sliced file not found: %s" % fpath)
@@ -586,6 +586,7 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
         subtask = re.sub(r"(\.gcode)?\.3mf$", "", remote_name, flags=re.I) or remote_name
         pnum = int(plate_num or 1)
         mapping = list(ams_mapping) if ams_mapping is not None else [0]
+        cal_fields = printer_specs.calib_to_lan_payload(calib, bed_leveling=bed_leveling)
 
         if dry_run:
             st = self.get_status()
@@ -597,6 +598,7 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
                 "job": subtask,
                 "remote_name": remote_name,
                 "ams_mapping": mapping,
+                "calib": cal_fields,
             }
 
         # 1. Upload .gcode.3mf via implicit FTPS (:990)
@@ -610,28 +612,24 @@ class BambuLanClient(bambu_cloud.BambuMqttCommandsMixin):
 
         # 2. Dispatch Bambu LAN project_file MQTT command and await firmware acknowledgment
         seq = self._next_seq()
-        cmd_payload = {
-            "print": {
-                "sequence_id": seq,
-                "command": "project_file",
-                "param": "Metadata/plate_%d.gcode" % pnum,
-                "project_id": "0",
-                "profile_id": "0",
-                "task_id": "0",
-                "subtask_id": "0",
-                "subtask_name": subtask,
-                "file": remote_name,
-                "url": "ftp:///%s" % remote_name,
-                "timelapse": bool(timelapse),
-                "bed_type": "auto",
-                "bed_leveling": bool(bed_leveling),
-                "flow_cali": False,
-                "vibration_cali": False,
-                "layer_inspect": False,
-                "use_ams": bool(use_ams),
-                "ams_mapping": mapping,
-            }
+        print_cmd = {
+            "sequence_id": seq,
+            "command": "project_file",
+            "param": "Metadata/plate_%d.gcode" % pnum,
+            "project_id": "0",
+            "profile_id": "0",
+            "task_id": "0",
+            "subtask_id": "0",
+            "subtask_name": subtask,
+            "file": remote_name,
+            "url": "ftp:///%s" % remote_name,
+            "timelapse": bool(timelapse),
+            "bed_type": "auto",
+            "use_ams": bool(use_ams),
+            "ams_mapping": mapping,
         }
+        print_cmd.update(cal_fields)
+        cmd_payload = {"print": print_cmd}
         with self._lock:
             pre_status_seq = self._status_seq
             pre_raw = self._raw_print or {}

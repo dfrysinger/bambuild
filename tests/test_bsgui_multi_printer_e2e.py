@@ -2338,6 +2338,106 @@ class TestBsguiMultiPrinterE2E(unittest.TestCase):
             self.assertEqual(bctx.exception.exit_code, 4)
             self.assertIn("busy", str(bctx.exception).lower())
 
+    def test_r9_slice2_p3c_send_dialog_trimode_calibration_preserves_auto(self):
+        """R9 Slice 2 (P0-2): Send dialog parser reads all 3 tri-mode [Auto|On|Off] calibration
+        toggles on real P3C screenshot, and printjob.send(calib=...) preserves 'auto' instead of
+        clobbering Studio's Auto Bed Leveling to On."""
+        from PIL import Image
+
+        # 1. Real P3C Send dialog fixture check (macOS Vision OCR)
+        p3c_send = os.path.join(os.path.dirname(__file__), "screens", "p3c-send-dialog.png")
+        if sys.platform == "darwin" and os.path.isfile(p3c_send):
+            im = Image.open(p3c_send)
+            words = ocr_ui.call_ocr(im, scale=2)
+            st = printjob._parse_send_dialog_image(im, words, catalog=i18n.Catalog("Bambu Studio", "en", {}))
+            self.assertEqual(st["printer"], "P3C")
+            self.assertEqual(st["timelapse"], "off")
+            self.assertEqual(st["bed_leveling"], "on")
+            self.assertEqual(st["flow_calibration"], "auto")
+            self.assertEqual(st["nozzle_offset_calibration"], "auto")
+            for k in ("bed_leveling", "flow_calibration", "nozzle_offset_calibration"):
+                self.assertIn("auto", st["toggle_xy"][k])
+                self.assertIn("on", st["toggle_xy"][k])
+                self.assertIn("off", st["toggle_xy"][k])
+
+        # 2. Cross-platform printjob.send(dry_run=True, calib=...) clicks 'auto' (NOT 'on') and toggles flow/offset
+        cat_en = i18n.Catalog("Bambu Studio", "en", {})
+        with tempfile.TemporaryDirectory() as td:
+            f3mf = os.path.join(td, "part.gcode.3mf")
+            with open(f3mf, "wb") as fh:
+                fh.write(b"PK\x05\x06" + b"\x00" * 18)
+
+            cur = {
+                "job": "part_Plate 1", "time": "1h0m", "printer": "P3C", "printer_xy": (350, 225),
+                "mapping": ["A5"], "mapping_bare": [True], "chip_xy": [(100, 380)],
+                "toggle_xy": {
+                    "timelapse": {"on": (275, 531), "off": (320, 531)},
+                    "bed_leveling": {"auto": (571, 531), "on": (615, 531), "off": (659, 531)},
+                    "flow_calibration": {"auto": (231, 565), "on": (276, 564), "off": (319, 564)},
+                    "nozzle_offset_calibration": {"auto": (571, 565), "on": (616, 564), "off": (658, 564)},
+                    "first_layer_inspect": None,
+                },
+                "timelapse": "off", "bed_leveling": "on", "flow_calibration": "auto",
+                "nozzle_offset_calibration": "auto", "first_layer_inspect": None,
+                "send_enabled": True, "error_banner": None,
+            }
+            clicks = []
+
+            def _click(x, y, **_kw):
+                clicks.append((x, y))
+                for opt, m in cur["toggle_xy"].items():
+                    if not m:
+                        continue
+                    for choice, xy in m.items():
+                        if xy == (x, y):
+                            cur[opt] = choice
+
+            class _FakeDev:
+                pid = 1234
+                wid = 5678
+                im = Image.new("RGB", (1920, 964), (40, 40, 40))
+                words = []
+                def _cat(self): return cat_en
+                def show_device_tab(self, **_kw): return self
+                def verify_selected_printer(self, *_a, **_kw): return "P3C"
+                def find(self, *_a, **_kw): return {"x": 1800.0, "y": 80.0, "box": (1750, 70, 1850, 90)}
+                def dialog(self, *_a, **_kw):
+                    # After escape in dry_run, return None
+                    return None if getattr(self, "_closed", False) else {"id": 999, "x": 0, "y": 0, "w": 700, "h": 692}
+                def all_windows(self): return []
+
+            fdev = _FakeDev()
+            with mock.patch.object(printjob.device, "Device", return_value=fdev), \
+                 mock.patch.object(printjob.cloud, "is_printer_explicitly_offline", return_value=False), \
+                 mock.patch.object(printjob.cloud, "read_for_printer", return_value=None), \
+                 mock.patch.object(printjob.slicer, "plate_names", return_value={1: "Plate 1"}), \
+                 mock.patch.object(printjob.slicer, "is_min_save", return_value=True), \
+                 mock.patch.object(printjob.slicer, "sliced_plates", return_value={1: 10}), \
+                 mock.patch.object(printjob, "open_file", return_value={"opened": True}), \
+                 mock.patch.object(printjob, "_print_plate_enabled", return_value=True), \
+                 mock.patch.object(printjob, "read_send_dialog", side_effect=lambda *_a, **_kw: dict(cur)), \
+                 mock.patch.object(printjob.bsapp, "Foreground"), \
+                 mock.patch.object(printjob.bsapp, "click", side_effect=_click), \
+                 mock.patch.object(printjob.bsapp, "key", side_effect=lambda *_a: setattr(fdev, "_closed", True)), \
+                 mock.patch.object(printjob.bsapp, "capture", return_value=Image.new("RGB", (700, 692), (40, 40, 40))), \
+                 mock.patch.object(printjob.time, "sleep"):
+                res = printjob.send(
+                    f3mf, dry_run=True, pre_sliced=True, plate=1,
+                    printer_name="P3C", printer_model="P3C",
+                    calib={
+                        "bed_leveling_mode": "auto",
+                        "flow_calibration_mode": "on",
+                        "nozzle_offset_calibration_mode": "off",
+                    },
+                )
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["dialog"]["bed_leveling"], "auto")
+            self.assertEqual(res["dialog"]["flow_calibration"], "on")
+            self.assertEqual(res["dialog"]["nozzle_offset_calibration"], "off")
+            self.assertIn((571, 531), clicks)  # clicked Auto Bed Leveling -> Auto
+            self.assertIn((276, 564), clicks)  # clicked Flow Dynamics -> On
+            self.assertIn((658, 564), clicks)  # clicked Nozzle Offset -> Off
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

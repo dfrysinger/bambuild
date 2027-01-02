@@ -1581,6 +1581,8 @@ class PrintOrchestrator:
                             pre_sliced=True,
                             dry_run=dry_run,
                         )
+                        if isinstance(cur_job.get("calib"), dict) and cur_job["calib"]:
+                            send_kwargs["calib"] = dict(cur_job["calib"])
                         if slice_req.get("slicer_engine"):
                             send_kwargs["slicer_engine"] = slice_req.get("slicer_engine")
                         if cur_job.get("remote"):

@@ -105,13 +105,15 @@ def _run_action(cmd, args, dry):
                             plate=args.get("plate"),
                             printer_name=printer_name,
                             printer_model=printer_model,
+                            calib=args.get("calib"),
                         )
                     else:
                         r = printjob.send(args["file"], timelapse=args.get("timelapse", False),
                                           bed_leveling=args.get("bed_leveling", True), mapping=args.get("mapping"),
                                           dry_run=dry, plate=args.get("plate"), skip_objects=args.get("skip_objects"),
                                           pre_sliced=bool(args.get("pre_sliced", False)),
-                                          printer_name=printer_name, printer_model=printer_model)
+                                          printer_name=printer_name, printer_model=printer_model,
+                                          calib=args.get("calib"))
                 elif cmd in ACTIONS:
                     d = device.Device(printer_name=printer_name, printer_model=printer_model)
                     if printer_name or printer_model:

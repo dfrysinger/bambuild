@@ -797,11 +797,19 @@ CALIBRATION_OPTION_SPECS = (
     },
     {
         "key": "nozzle_offset_calibration",
+        "mode_key": "nozzle_offset_calibration_mode",
         "cap_key": "nozzle_offset_calibration",
+        "mode_cap_key": "nozzle_offset_calibration",
+        "mode_cap_min": 1,
         "default_bool": True,
+        "default_mode": "auto",
         "title": "Nozzle Offset Calibration",
+        "mode_title": "Nozzle Offset Calibration",
         "subtitle": "Align multi-nozzle / Swaptek toolheads",
+        "mode_subtitle": "Auto / On / Off",
         "short_label": "Offset",
+        "solo_on_label": "Offset",
+        "solo_auto_label": "Offset Auto",
         "in_summary": True,
     },
     {
@@ -1021,3 +1029,67 @@ def validate_calibration_for_print(raw=None, caps=None, printer_name="printer"):
         out.update(updates)
         return out
     return default_calibration_for_capabilities(c)
+
+
+def calib_to_lan_payload(calib=None, *, bed_leveling=True):
+    """Translate a normalized calibration dict into Bambu LAN MQTT `project_file` fields.
+
+    Single source of truth shared by `cloud/lan_printer.py` and tests so LAN dispatches never
+    silently hardcode `flow_cali: False` / `vibration_cali: False` / `layer_inspect: False`.
+    """
+    c = calib if isinstance(calib, dict) else {}
+
+    def _mode_bool(mkey, bkey, default=False):
+        if mkey and mkey in c and c.get(mkey) is not None:
+            m = _coerce_calib_tri_mode(c.get(mkey))
+            if m is not None:
+                return m != "off"
+        if bkey in c and c.get(bkey) is not None:
+            b = _coerce_calib_bool(c.get(bkey))
+            if b is not None:
+                return b
+        return bool(default)
+
+    out = {
+        "bed_leveling": _mode_bool("bed_leveling_mode", "bed_leveling", default=bed_leveling),
+        "flow_cali": _mode_bool("flow_calibration_mode", "flow_calibration", default=False),
+        "vibration_cali": _mode_bool(None, "motor_noise_cali", default=False),
+        "layer_inspect": _mode_bool(None, "first_layer_inspect", default=False),
+    }
+    if "nozzle_offset_calibration_mode" in c or "nozzle_offset_calibration" in c:
+        out["nozzle_offset_cali"] = _mode_bool(
+            "nozzle_offset_calibration_mode", "nozzle_offset_calibration", default=False,
+        )
+    if "high_tempbed_calibration" in c:
+        out["high_tempbed_cali"] = _mode_bool(None, "high_tempbed_calibration", default=False)
+    if "multi_diameter_calibration" in c:
+        out["multi_diameter_cali"] = _mode_bool(None, "multi_diameter_calibration", default=False)
+    if "build_plate_marker_detect" in c:
+        out["build_plate_marker_detect"] = _mode_bool(None, "build_plate_marker_detect", default=True)
+    return out
+
+
+def calib_to_studio_targets(calib=None, *, bed_leveling=True):
+    """Map a normalized calibration dict into desired Send-dialog toggle states (`auto`/`on`/`off`).
+
+    Preserves tri-mode `"auto"` whenever present so `bsgui` never clobbers Studio's `Auto`
+    to `On`. Callers fall back `"auto"` -> `"on"` only when a printer's dialog renders a
+    2-state `[On | Off]` control.
+    """
+    c = calib if isinstance(calib, dict) else {}
+    targets = {}
+    for spec in CALIBRATION_OPTION_SPECS:
+        bkey = spec["key"]
+        mkey = spec.get("mode_key")
+        if mkey and mkey in c and c.get(mkey) is not None:
+            mode = _coerce_calib_tri_mode(c.get(mkey))
+            if mode is not None:
+                targets[bkey] = mode
+                continue
+        if bkey in c and c.get(bkey) is not None:
+            bval = _coerce_calib_bool(c.get(bkey))
+            if bval is not None:
+                targets[bkey] = "on" if bval else "off"
+    if "bed_leveling" not in targets:
+        targets["bed_leveling"] = "on" if bed_leveling else "off"
+    return targets

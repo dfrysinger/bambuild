@@ -2670,7 +2670,7 @@ class PrinterManager:
 
     def send_print(self, printer, file_path, plate_num, mapping_slots, bed_leveling=True,
                    timelapse=False, skip_objects=None, pre_sliced=True, dry_run=False,
-                   slicer_engine=None, remote=False, allow_manual_handoff=True):
+                   slicer_engine=None, remote=False, allow_manual_handoff=True, calib=None):
         norm_slots = [normalize_bsgui_slot(s) for s in (mapping_slots or [])]
         eff_bsgui = _effective_bsgui_url(printer)
         if self._is_direct_lan(printer) and not eff_bsgui:
@@ -2688,6 +2688,7 @@ class PrinterManager:
                     timelapse=bool(timelapse),
                     use_ams=use_ams,
                     dry_run=bool(dry_run),
+                    calib=calib,
                 )
             except cloud_lan.LanPrinterError as e:
                 raise AdapterError("LAN print failed: %s" % e)
@@ -2711,6 +2712,8 @@ class PrinterManager:
             "skip_objects": list(skip_objects or []),
             "pre_sliced": bool(pre_sliced),
         }
+        if isinstance(calib, dict) and calib:
+            args["calib"] = dict(calib)
         if slicer_engine:
             args["slicer_engine"] = str(slicer_engine)
         if printer.get("name"):
