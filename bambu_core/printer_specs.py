@@ -750,3 +750,274 @@ def printer_names_match(expected_name, observed_name, expected_model=None, stric
         return False
 
     return False
+
+
+# ==================== CALIBRATION OPTIONS SSOT ====================
+# Single declarative source of truth for every calibration option across all
+# printer models. Adding a new calibration setting here automatically enables
+# capability-gated defaults, validation, per-printer persistence, REST API
+# exposure, and schema-driven UI rendering + summary formatting.
+
+CALIBRATION_TRI_MODES = ("auto", "on", "off")
+
+CALIBRATION_OPTION_SPECS = (
+    {
+        "key": "bed_leveling",
+        "mode_key": "bed_leveling_mode",
+        "cap_key": None,  # always supported on every printer
+        "mode_cap_key": "bed_leveling_mode",
+        "mode_cap_min": 2,
+        "default_bool": True,
+        "default_mode": "auto",
+        "title": "Auto Bed Leveling",
+        "mode_title": "Bed Leveling",
+        "subtitle": "Mesh probe before print",
+        "mode_subtitle": "Auto / On / Off",
+        "short_label": "Bed",
+        "solo_on_label": "Bed Level",
+        "solo_auto_label": "Bed Auto",
+        "in_summary": True,
+    },
+    {
+        "key": "flow_calibration",
+        "mode_key": "flow_calibration_mode",
+        "cap_key": "flow_calibration",
+        "mode_cap_key": "auto_flow_calibration",
+        "mode_cap_min": 1,
+        "default_bool": False,
+        "default_mode": "auto",
+        "title": "Flow Calibration",
+        "mode_title": "Flow Dynamics",
+        "subtitle": "Auto K-factor check",
+        "mode_subtitle": "Auto K-factor",
+        "short_label": "Flow",
+        "solo_on_label": "Flow",
+        "solo_auto_label": "Flow",
+        "in_summary": True,
+    },
+    {
+        "key": "nozzle_offset_calibration",
+        "cap_key": "nozzle_offset_calibration",
+        "default_bool": True,
+        "title": "Nozzle Offset Calibration",
+        "subtitle": "Align multi-nozzle / Swaptek toolheads",
+        "short_label": "Offset",
+        "in_summary": True,
+    },
+    {
+        "key": "first_layer_inspect",
+        "cap_key": "first_layer_inspect",
+        "default_bool": True,
+        "title": "First Layer Inspection",
+        "subtitle": "LiDAR scan after layer 1",
+        "short_label": "LiDAR",
+        "in_summary": True,
+    },
+    {
+        "key": "high_tempbed_calibration",
+        "cap_key": "high_tempbed_calibration",
+        "default_bool": False,
+        "title": "High-Temp Bed Calibration",
+        "subtitle": "Thermal bed mesh for high-temp materials",
+        "short_label": "Hi-Temp",
+        "in_summary": True,
+    },
+    {
+        "key": "multi_diameter_calibration",
+        "cap_key": "multi_diameter_calibration",
+        "default_bool": False,
+        "title": "Multi-Diameter Calibration",
+        "subtitle": "Calibrate mixed nozzle diameters",
+        "short_label": "Multi-Ø",
+        "in_summary": True,
+    },
+    {
+        "key": "build_plate_marker_detect",
+        "cap_key": "build_plate_marker_detect",
+        "default_bool": True,
+        "title": "Build Plate Detection",
+        "subtitle": "Verify plate type before printing",
+        "short_label": "Plate",
+        "in_summary": False,
+    },
+    {
+        "key": "motor_noise_cali",
+        "cap_key": "motor_noise_cali",
+        "default_bool": False,
+        "title": "Motor Noise Cancellation",
+        "subtitle": "Active stepper acoustic calibration",
+        "short_label": "Noise",
+        "in_summary": True,
+    },
+)
+
+
+def _cap_supports_tri_mode(caps, spec):
+    mode_key = spec.get("mode_key")
+    mode_cap_key = spec.get("mode_cap_key")
+    if not mode_key or not mode_cap_key:
+        return False
+    raw = caps.get(mode_cap_key)
+    if isinstance(raw, bool):
+        return raw and int(spec.get("mode_cap_min", 1)) <= 1
+    if isinstance(raw, (int, float)):
+        return raw >= spec.get("mode_cap_min", 1)
+    return False
+
+
+def _coerce_calib_bool(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _coerce_calib_tri_mode(val):
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in CALIBRATION_TRI_MODES:
+            return low
+    return None
+
+
+def supported_calibration_schema(caps=None):
+    """Return ordered, JSON-serializable calibration option descriptors supported by `caps`."""
+    c = caps if isinstance(caps, dict) else {}
+    schema = []
+    for spec in CALIBRATION_OPTION_SPECS:
+        cap_key = spec.get("cap_key")
+        if cap_key is not None and not bool(c.get(cap_key)):
+            continue
+        if _cap_supports_tri_mode(c, spec):
+            schema.append({
+                "key": spec["mode_key"],
+                "bool_key": spec["key"],
+                "kind": "tri_mode",
+                "choices": list(CALIBRATION_TRI_MODES),
+                "default": spec["default_mode"],
+                "title": spec.get("mode_title") or spec["title"],
+                "subtitle": spec.get("mode_subtitle") or spec["subtitle"],
+                "short_label": spec["short_label"],
+                "solo_on_label": spec.get("solo_on_label") or spec["short_label"],
+                "solo_auto_label": spec.get("solo_auto_label") or ("%s Auto" % spec["short_label"]),
+                "in_summary": bool(spec.get("in_summary", True)),
+            })
+        else:
+            schema.append({
+                "key": spec["key"],
+                "bool_key": spec["key"],
+                "kind": "bool",
+                "default": bool(spec["default_bool"]),
+                "title": spec["title"],
+                "subtitle": spec["subtitle"],
+                "short_label": spec["short_label"],
+                "solo_on_label": spec.get("solo_on_label") or spec["short_label"],
+                "in_summary": bool(spec.get("in_summary", True)),
+            })
+    return schema
+
+
+def default_calibration_for_capabilities(caps=None):
+    """Return capability-gated default calibration values (with synced bool/mode pairs)."""
+    out = {}
+    for item in supported_calibration_schema(caps):
+        if item["kind"] == "tri_mode":
+            mode = item["default"]
+            out[item["key"]] = mode
+            out[item["bool_key"]] = mode != "off"
+        else:
+            out[item["key"]] = bool(item["default"])
+    return out
+
+
+def extract_calibration_patch(raw, caps=None, *, base=None, strict=True):
+    """Validate and extract only supported calibration updates from `raw` for `caps`.
+
+    Unsupported keys are ignored (never clobbering or polluting other printers).
+    When `strict=True`, invalid values for supported keys raise `ValueError`.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("calibration settings must be a JSON object")
+        return {}
+
+    eff_base = default_calibration_for_capabilities(caps)
+    if isinstance(base, dict):
+        for k, v in base.items():
+            eff_base[k] = v
+
+    updates = {}
+    for item in supported_calibration_schema(caps):
+        if item["kind"] == "tri_mode":
+            mkey = item["key"]
+            bkey = item["bool_key"]
+            if mkey in raw:
+                mode = _coerce_calib_tri_mode(raw[mkey])
+                if mode is None:
+                    if strict:
+                        raise ValueError("%s must be one of %s" % (mkey, ", ".join(CALIBRATION_TRI_MODES)))
+                    continue
+                updates[mkey] = mode
+                updates[bkey] = mode != "off"
+            elif bkey in raw:
+                bval = _coerce_calib_bool(raw[bkey])
+                if bval is None:
+                    if strict:
+                        raise ValueError("%s must be a boolean" % bkey)
+                    continue
+                if not bval:
+                    mode = "off"
+                else:
+                    prev_mode = _coerce_calib_tri_mode(eff_base.get(mkey))
+                    mode = prev_mode if (prev_mode and prev_mode != "off") else item["default"]
+                updates[mkey] = mode
+                updates[bkey] = bool(bval)
+        else:
+            key = item["key"]
+            if key in raw:
+                bval = _coerce_calib_bool(raw[key])
+                if bval is None:
+                    if strict:
+                        raise ValueError("%s must be a boolean" % key)
+                    continue
+                updates[key] = bval
+    return updates
+
+
+def normalize_calibration_for_capabilities(raw=None, caps=None, *, base=None):
+    """Return a clean, capability-gated calibration dict overlaying `base` and `raw` onto defaults."""
+    out = default_calibration_for_capabilities(caps)
+    if isinstance(base, dict):
+        out.update(extract_calibration_patch(base, caps, base=out, strict=False))
+    if isinstance(raw, dict):
+        out.update(extract_calibration_patch(raw, caps, base=out, strict=False))
+    return out
+
+
+def validate_calibration_for_print(raw=None, caps=None, printer_name="printer"):
+    """Validate print-time calibration options strictly against printer capabilities and return normalized dict."""
+    c = caps if isinstance(caps, dict) else {}
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError("calibration settings must be a JSON object")
+    if isinstance(raw, dict):
+        if not c.get("flow_calibration"):
+            if "flow_calibration" in raw and raw.get("flow_calibration") is not None:
+                if _coerce_calib_bool(raw.get("flow_calibration")) is not False:
+                    raise ValueError("flow_calibration is not supported on %s" % printer_name)
+            if "flow_calibration_mode" in raw and raw.get("flow_calibration_mode") is not None:
+                if _coerce_calib_tri_mode(raw.get("flow_calibration_mode")) != "off":
+                    raise ValueError("flow_calibration is not supported on %s" % printer_name)
+        updates = extract_calibration_patch(raw, c, strict=True)
+        out = default_calibration_for_capabilities(c)
+        out.update(updates)
+        return out
+    return default_calibration_for_capabilities(c)

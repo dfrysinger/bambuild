@@ -8,8 +8,10 @@ import {
   normalizeVideoMode,
   videoSummaryLabel,
   autoPowerSummaryLabel,
+  calibrationSummaryLabel,
   renderVideoOptionPanel,
   renderAutoPowerOptionPanel,
+  renderCalibrationOptionPanel,
   renderOptionsGridHtml,
   bindOptionsGridEvents,
 } from './options_grid.js';
@@ -270,31 +272,44 @@ export function createPrintUI(ctx) {
   const opts = {
     video: { mode: 'hifps', hifps: true, fail_only: false, timelapse: false },
     auto_power: { enabled: false, delay_min: 60, cool_nozzle_c: 50 },
-    calib: {
-      bed_leveling: true,
-      bed_leveling_mode: 'auto', // 'auto' | 'on' | 'off' for mode-2 printers
-      flow_calibration: false,
-      flow_calibration_mode: 'auto', // 'auto' | 'on' | 'off' for auto_flow_calibration printers
-      nozzle_offset_calibration: true,
-      first_layer_inspect: true,
-      high_tempbed_calibration: false,
-      multi_diameter_calibration: false,
-      build_plate_marker_detect: true,
-      motor_noise_cali: false,
-    },
+    calib: {},
     preheat: { enabled: false, temp_c: 100, duration_min: 30, chamber_temp_c: 0, touched: false },
   };
 
   let hydratedVideoForPrinterId = null;
+  let hydratedCalibForPrinterId = null;
+  let calibSchema = null;
+  const calibByPrinter = new Map();
+  const calibConfirmedByPrinter = new Map();
+  const calibSaveChainByPrinter = new Map();
+  const calibInFlightByPrinter = new Map();
 
-  function hydratePrinterAutomationOpts(ctx) {
+  function syncCachedCalibForPrinter(pid, calib, schema) {
+    if (!pid || !calib || typeof calib !== 'object') return;
+    const calibCopy = { ...calib };
+    const schemaCopy = Array.isArray(schema) ? schema.slice() : null;
+    const suffix = `::${pid}`;
+    for (const [k, cached] of ctxCacheByPlate.entries()) {
+      if (cached && (cached.printer?.id === pid || String(k).endsWith(suffix))) {
+        cached.calib = { ...calibCopy };
+        if (schemaCopy !== null) cached.calib_schema = schemaCopy.slice();
+      }
+    }
+    if (printCtx?.printer?.id === pid) {
+      printCtx.calib = { ...calibCopy };
+      if (schemaCopy !== null) printCtx.calib_schema = schemaCopy.slice();
+    }
+  }
+
+  function hydratePrinterAutomationOpts(ctx, { fromCache = false } = {}) {
+    const pid = ctx?.printer?.id || null;
     const rawMode = ctx?.video?.mode;
     const vMode = typeof rawMode === 'string' ? rawMode.trim().toLowerCase() : '';
     if (vMode === 'hifps' || vMode === 'hifps_fail' || vMode === 'off') {
       opts.video.mode = vMode;
       opts.video.hifps = vMode !== 'off';
       opts.video.fail_only = vMode === 'hifps_fail';
-      hydratedVideoForPrinterId = ctx?.printer?.id || null;
+      hydratedVideoForPrinterId = pid;
     }
     if (ctx?.auto_power && typeof ctx.auto_power === 'object') {
       opts.auto_power = {
@@ -303,6 +318,36 @@ export function createPrintUI(ctx) {
         delay_min: Number(ctx.auto_power.delay_min ?? 60),
         cool_nozzle_c: Number(ctx.auto_power.cool_nozzle_c ?? 50),
       };
+    }
+    // Never overwrite a newer per-printer calibration entry with a stale plate cache or while saves are in flight
+    const hasPendingSave = Boolean(pid && (calibInFlightByPrinter.get(pid) || 0) > 0);
+    const existing = pid ? calibByPrinter.get(pid) : null;
+    if ((fromCache && existing) || hasPendingSave) {
+      if (existing) {
+        opts.calib = { ...existing.calib };
+        calibSchema = Array.isArray(existing.schema) ? existing.schema.slice() : null;
+        hydratedCalibForPrinterId = pid;
+      }
+      return;
+    }
+    if (Array.isArray(ctx?.calib_schema)) {
+      calibSchema = ctx.calib_schema.slice();
+    }
+    if (ctx?.calib && typeof ctx.calib === 'object') {
+      opts.calib = { ...ctx.calib };
+      if (pid) {
+        hydratedCalibForPrinterId = pid;
+        const entry = {
+          calib: { ...ctx.calib },
+          schema: Array.isArray(calibSchema) ? calibSchema.slice() : null,
+        };
+        calibByPrinter.set(pid, entry);
+        calibConfirmedByPrinter.set(pid, {
+          calib: { ...entry.calib },
+          schema: entry.schema ? entry.schema.slice() : null,
+        });
+        syncCachedCalibForPrinter(pid, entry.calib, entry.schema);
+      }
     }
   }
 
@@ -326,29 +371,7 @@ export function createPrintUI(ctx) {
   }
 
   function calibClosedLabel() {
-    const caps = printCtx?.printer?.capabilities || {};
-    const bedMode2 = Number(caps.bed_leveling_mode || 1) >= 2;
-    const bedOn = bedMode2 ? opts.calib.bed_leveling_mode !== 'off' : Boolean(opts.calib.bed_leveling);
-    const flCap = Boolean(caps.flow_calibration);
-    const flAuto = Boolean(caps.auto_flow_calibration);
-    const flOn = flCap && (flAuto ? opts.calib.flow_calibration_mode !== 'off' : Boolean(opts.calib.flow_calibration));
-    const extras = [];
-    if (caps.nozzle_offset_calibration && opts.calib.nozzle_offset_calibration) extras.push('Offset');
-    if (caps.first_layer_inspect && opts.calib.first_layer_inspect) extras.push('LiDAR');
-    if (caps.high_tempbed_calibration && opts.calib.high_tempbed_calibration) extras.push('Hi-Temp');
-    if (caps.multi_diameter_calibration && opts.calib.multi_diameter_calibration) extras.push('Multi-Ø');
-    if (caps.motor_noise_cali && opts.calib.motor_noise_cali) extras.push('Noise');
-    if (!extras.length) {
-      if (bedOn && flOn) return 'Bed + Flow';
-      if (bedOn) return bedMode2 && opts.calib.bed_leveling_mode === 'auto' ? 'Bed Auto' : 'Bed Level';
-      if (flOn) return 'Flow';
-      return 'Off';
-    }
-    const parts = [];
-    if (bedOn) parts.push('Bed');
-    if (flOn) parts.push('Flow');
-    parts.push(...extras);
-    return parts.length <= 2 ? parts.join(' + ') : `${parts[0]} +${parts.length - 1}`;
+    return calibrationSummaryLabel(opts.calib, calibSchema);
   }
 
   function preheatClosedLabel() {
@@ -384,15 +407,6 @@ export function createPrintUI(ctx) {
         opts.preheat.chamber_temp_c = maxChm;
       }
     }
-    if (!caps.flow_calibration) {
-      opts.calib.flow_calibration = false;
-      opts.calib.flow_calibration_mode = 'off';
-    }
-    if (!caps.nozzle_offset_calibration) opts.calib.nozzle_offset_calibration = false;
-    if (!caps.first_layer_inspect) opts.calib.first_layer_inspect = false;
-    if (!caps.high_tempbed_calibration) opts.calib.high_tempbed_calibration = false;
-    if (!caps.multi_diameter_calibration) opts.calib.multi_diameter_calibration = false;
-    if (!caps.motor_noise_cali) opts.calib.motor_noise_cali = false;
   }
 
   function resolvePrinterId() {
@@ -877,7 +891,7 @@ export function createPrintUI(ctx) {
     if (!printCtx || printCtx.plate?.id !== curPlateId || (curPrinterId && printCtx.printer?.id !== curPrinterId)) {
       const ck = ctxCacheKey(curPlateId, curPrinterId);
       printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
-      if (printCtx) hydratePrinterAutomationOpts(printCtx);
+      if (printCtx) hydratePrinterAutomationOpts(printCtx, { fromCache: true });
     }
     renderDrawer();
     openSheet($('print-drawer'), $('print-drawer-scrim'));
@@ -1895,36 +1909,10 @@ export function createPrintUI(ctx) {
   }
 
   function renderCalibPopoverHtml() {
-    const caps = printCtx?.printer?.capabilities || {};
-    const bedMode2 = Number(caps.bed_leveling_mode || 1) >= 2;
-    const flowCap = Boolean(caps.flow_calibration);
-    const flowAuto = Boolean(caps.auto_flow_calibration);
-    const triRow = (key, title, sub, cur) => `
-      <div class="pd-heat-sec">
-        <div class="pd-sec-title">${title} <span style="opacity:.65;font-weight:400">· ${sub}</span></div>
-        <div class="pg-chips">
-          ${['auto', 'on', 'off'].map((v) => `<button type="button" class="pg-chip ${cur === v ? 'on' : ''}" data-copt-mode="${key}" data-cval="${v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}
-        </div>
-      </div>
-    `;
-    return `
-      <div class="pd-chk-pop">
-        ${bedMode2
-          ? triRow('bed_leveling_mode', 'Bed Leveling', 'Auto / On / Off', opts.calib.bed_leveling_mode)
-          : `<div class="pd-chk-row" data-copt="bed_leveling"><span class="pl-chk ${opts.calib.bed_leveling ? 'on' : ''}">${opts.calib.bed_leveling ? '✓' : ''}</span><div><strong>Auto Bed Leveling</strong><small>Mesh probe before print</small></div></div>`}
-        ${flowCap
-          ? (flowAuto
-            ? triRow('flow_calibration_mode', 'Flow Dynamics', 'Auto K-factor', opts.calib.flow_calibration_mode)
-            : `<div class="pd-chk-row" data-copt="flow_calibration"><span class="pl-chk ${opts.calib.flow_calibration ? 'on' : ''}">${opts.calib.flow_calibration ? '✓' : ''}</span><div><strong>Flow Calibration</strong><small>Auto K-factor check</small></div></div>`)
-          : ''}
-        ${caps.nozzle_offset_calibration ? `<div class="pd-chk-row" data-copt="nozzle_offset_calibration"><span class="pl-chk ${opts.calib.nozzle_offset_calibration ? 'on' : ''}">${opts.calib.nozzle_offset_calibration ? '✓' : ''}</span><div><strong>Nozzle Offset Calibration</strong><small>Align multi-nozzle / Swaptek toolheads</small></div></div>` : ''}
-        ${caps.first_layer_inspect ? `<div class="pd-chk-row" data-copt="first_layer_inspect"><span class="pl-chk ${opts.calib.first_layer_inspect ? 'on' : ''}">${opts.calib.first_layer_inspect ? '✓' : ''}</span><div><strong>First Layer Inspection</strong><small>LiDAR scan after layer 1</small></div></div>` : ''}
-        ${caps.high_tempbed_calibration ? `<div class="pd-chk-row" data-copt="high_tempbed_calibration"><span class="pl-chk ${opts.calib.high_tempbed_calibration ? 'on' : ''}">${opts.calib.high_tempbed_calibration ? '✓' : ''}</span><div><strong>High-Temp Bed Calibration</strong><small>Thermal bed mesh for high-temp materials</small></div></div>` : ''}
-        ${caps.multi_diameter_calibration ? `<div class="pd-chk-row" data-copt="multi_diameter_calibration"><span class="pl-chk ${opts.calib.multi_diameter_calibration ? 'on' : ''}">${opts.calib.multi_diameter_calibration ? '✓' : ''}</span><div><strong>Multi-Diameter Calibration</strong><small>Calibrate mixed nozzle diameters</small></div></div>` : ''}
-        ${caps.build_plate_marker_detect ? `<div class="pd-chk-row" data-copt="build_plate_marker_detect"><span class="pl-chk ${opts.calib.build_plate_marker_detect ? 'on' : ''}">${opts.calib.build_plate_marker_detect ? '✓' : ''}</span><div><strong>Build Plate Detection</strong><small>Verify plate type before printing</small></div></div>` : ''}
-        ${caps.motor_noise_cali ? `<div class="pd-chk-row" data-copt="motor_noise_cali"><span class="pl-chk ${opts.calib.motor_noise_cali ? 'on' : ''}">${opts.calib.motor_noise_cali ? '✓' : ''}</span><div><strong>Motor Noise Cancellation</strong><small>Active stepper acoustic calibration</small></div></div>` : ''}
-      </div>
-    `;
+    return renderCalibrationOptionPanel({
+      calib: opts.calib,
+      schema: calibSchema,
+    });
   }
 
   function renderPreheatPopoverHtml() {
@@ -2220,6 +2208,78 @@ export function createPrintUI(ctx) {
         renderDrawer();
       } catch (e) { toast(`Auto power-off save failed: ${e.message}`, 2800); }
     };
+    const saveCalibPatch = (patch) => {
+      const pid = printCtx?.printer?.id;
+      if (!pid || !patch || typeof patch !== 'object') return;
+      const curSchema = Array.isArray(calibSchema) ? calibSchema.slice() : null;
+      const nextCalib = { ...opts.calib, ...patch };
+      if (Array.isArray(curSchema)) {
+        for (const item of curSchema) {
+          if (item.kind === 'tri_mode' && Object.prototype.hasOwnProperty.call(patch, item.key) && item.bool_key) {
+            nextCalib[item.bool_key] = String(patch[item.key]).toLowerCase() !== 'off';
+          }
+        }
+      }
+      opts.calib = nextCalib;
+      hydratedCalibForPrinterId = pid;
+      calibByPrinter.set(pid, { calib: { ...nextCalib }, schema: curSchema ? curSchema.slice() : null });
+      syncCachedCalibForPrinter(pid, nextCalib, curSchema);
+      renderDrawer();
+
+      // Serialize calibration saves per printer in strict click order so overlapping clicks
+      // can never persist an earlier selection after a later one.
+      calibInFlightByPrinter.set(pid, (calibInFlightByPrinter.get(pid) || 0) + 1);
+      const prevChain = calibSaveChainByPrinter.get(pid) || Promise.resolve();
+      const nextChain = prevChain.catch(() => {}).then(async () => {
+        try {
+          const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/calibration`, patch);
+          const remaining = Math.max(0, (calibInFlightByPrinter.get(pid) || 1) - 1);
+          calibInFlightByPrinter.set(pid, remaining);
+          if (res?.calib && typeof res.calib === 'object') {
+            const respSchema = Array.isArray(res.calib_schema)
+              ? res.calib_schema.slice()
+              : (calibByPrinter.get(pid)?.schema?.slice() ?? curSchema);
+            calibConfirmedByPrinter.set(pid, {
+              calib: { ...res.calib },
+              schema: respSchema ? respSchema.slice() : null,
+            });
+            // Apply server response once this printer's queued edits have drained
+            if (remaining === 0) {
+              calibByPrinter.set(pid, {
+                calib: { ...res.calib },
+                schema: respSchema ? respSchema.slice() : null,
+              });
+              syncCachedCalibForPrinter(pid, res.calib, respSchema);
+              if (printCtx?.printer?.id === pid) {
+                opts.calib = { ...res.calib };
+                calibSchema = respSchema ? respSchema.slice() : null;
+                hydratedCalibForPrinterId = pid;
+                renderDrawer();
+              }
+            }
+          }
+        } catch (e) {
+          const remaining = Math.max(0, (calibInFlightByPrinter.get(pid) || 1) - 1);
+          calibInFlightByPrinter.set(pid, remaining);
+          const confirmed = calibConfirmedByPrinter.get(pid);
+          if (remaining === 0 && confirmed) {
+            calibByPrinter.set(pid, {
+              calib: { ...confirmed.calib },
+              schema: confirmed.schema ? confirmed.schema.slice() : null,
+            });
+            syncCachedCalibForPrinter(pid, confirmed.calib, confirmed.schema);
+            if (printCtx?.printer?.id === pid) {
+              opts.calib = { ...confirmed.calib };
+              calibSchema = confirmed.schema ? confirmed.schema.slice() : null;
+              renderDrawer();
+            }
+          }
+          toast(`Calibration save failed: ${e.message}`, 2800);
+        }
+      });
+      calibSaveChainByPrinter.set(pid, nextChain);
+      return nextChain;
+    };
     bindOptionsGridEvents(el, {
       openKey: ['video', 'auto_power', 'calib', 'preheat'].includes(openOptPop) ? openOptPop : null,
       onSetOpenKey: (nextKey, { animated } = {}) => {
@@ -2253,19 +2313,16 @@ export function createPrintUI(ctx) {
         autoPowerRulesOpen = !autoPowerRulesOpen;
         renderDrawer();
       },
-    });
-    el.querySelectorAll('[data-copt]').forEach((row) => {
-      row.onclick = () => { opts.calib[row.dataset.copt] = !opts.calib[row.dataset.copt]; renderDrawer(); };
-    });
-    el.querySelectorAll('[data-copt-mode]').forEach((btn) => {
-      btn.onclick = () => {
-        const k = btn.dataset.coptMode;
-        const v = btn.dataset.cval;
-        opts.calib[k] = v;
-        if (k === 'bed_leveling_mode') opts.calib.bed_leveling = v !== 'off';
-        if (k === 'flow_calibration_mode') opts.calib.flow_calibration = v !== 'off';
-        renderDrawer();
-      };
+      onCalibToggle: (key) => {
+        const item = Array.isArray(calibSchema) ? calibSchema.find((x) => x.key === key) : null;
+        const cur = Object.prototype.hasOwnProperty.call(opts.calib, key)
+          ? Boolean(opts.calib[key])
+          : Boolean(item?.default);
+        saveCalibPatch({ [key]: !cur });
+      },
+      onCalibMode: (key, val) => {
+        saveCalibPatch({ [key]: val });
+      },
     });
     el.querySelectorAll('[data-chmtemp]').forEach((b) => {
       b.onclick = () => { opts.preheat.touched = true; opts.preheat.chamber_temp_c = Number(b.dataset.chmtemp); renderDrawer(); };
@@ -2309,13 +2366,16 @@ export function createPrintUI(ctx) {
         const videoPayload = (hydratedVideoForPrinterId && hydratedVideoForPrinterId === printCtx.printer.id)
           ? opts.video
           : { timelapse: Boolean(opts.video.timelapse) };
+        const calibPayload = (hydratedCalibForPrinterId && hydratedCalibForPrinterId === printCtx.printer.id)
+          ? { ...opts.calib }
+          : undefined;
         const res = await apiPost('/api/print/start', {
           printer_id: printCtx.printer.id,
           plate_id: printCtx.plate.id,
           mapping: buildMappingPayload(),
           options: {
             video: videoPayload,
-            calib: opts.calib,
+            ...(calibPayload ? { calib: calibPayload } : {}),
             preheat: {
               enabled: opts.preheat.enabled,
               temp_c: opts.preheat.temp_c,
@@ -2824,7 +2884,7 @@ export function createPrintUI(ctx) {
           const curPlateId = getState()?.active_plate_id || null;
           const ck = ctxCacheKey(curPlateId, pid);
           printCtx = (ck && ctxCacheByPlate.get(ck)) || null;
-          if (printCtx) hydratePrinterAutomationOpts(printCtx);
+          if (printCtx) hydratePrinterAutomationOpts(printCtx, { fromCache: true });
           renderDrawer();
           skipNextActivePrinterRefreshFor = pid;
           try {
@@ -3199,6 +3259,16 @@ export function createPrintUI(ctx) {
       }
       livePrinterStatus = null;
       opts.preheat.touched = false;
+      const cachedCalib = nextId ? calibByPrinter.get(nextId) : null;
+      if (cachedCalib) {
+        opts.calib = { ...cachedCalib.calib };
+        calibSchema = Array.isArray(cachedCalib.schema) ? cachedCalib.schema.slice() : null;
+        hydratedCalibForPrinterId = nextId;
+      } else {
+        opts.calib = {};
+        calibSchema = null;
+        hydratedCalibForPrinterId = null;
+      }
       clampOptsToPrinterCapabilities(printer?.capabilities || null);
       updateTopbarPrintBtn();
       if (drawerOpen) {

@@ -34,6 +34,66 @@ export function autoPowerSummaryLabel(ap) {
   return `${Number(ap.delay_min || 60)}m delay`;
 }
 
+export function calibrationSummaryLabel(calib, schema) {
+  if (!Array.isArray(schema)) return '—';
+  if (!schema.length) return 'Off';
+  const cfg = calib && typeof calib === 'object' ? calib : {};
+  const active = [];
+  for (const item of schema) {
+    if (item.in_summary === false) continue;
+    const hasVal = Object.prototype.hasOwnProperty.call(cfg, item.key);
+    const val = hasVal ? cfg[item.key] : item.default;
+    const isOn = item.kind === 'tri_mode'
+      ? (Boolean(val) && String(val).toLowerCase() !== 'off')
+      : Boolean(val);
+    if (isOn) active.push({ item, val });
+  }
+  if (!active.length) return 'Off';
+  if (active.length === 1) {
+    const { item, val } = active[0];
+    if (item.kind === 'tri_mode' && String(val).toLowerCase() === 'auto' && item.solo_auto_label) {
+      return item.solo_auto_label;
+    }
+    return item.solo_on_label || item.short_label || item.title || 'On';
+  }
+  if (active.length === 2) {
+    return `${active[0].item.short_label} + ${active[1].item.short_label}`;
+  }
+  return `${active[0].item.short_label} +${active.length - 1}`;
+}
+
+export function renderCalibrationOptionPanel({ calib = {}, schema = null } = {}) {
+  if (!Array.isArray(schema)) {
+    return '<div class="pd-chk-pop"><div class="muted" style="padding:8px 4px;font-size:12px">Loading calibration options…</div></div>';
+  }
+  if (!schema.length) {
+    return '<div class="pd-chk-pop"><div class="muted" style="padding:8px 4px;font-size:12px">No calibration options for this printer.</div></div>';
+  }
+  const cfg = calib && typeof calib === 'object' ? calib : {};
+  const rows = schema.map((item) => {
+    const hasVal = Object.prototype.hasOwnProperty.call(cfg, item.key);
+    if (item.kind === 'tri_mode') {
+      const choices = Array.isArray(item.choices) && item.choices.length ? item.choices : ['auto', 'on', 'off'];
+      const cur = String(hasVal ? cfg[item.key] : (item.default ?? choices[0])).toLowerCase();
+      return `
+        <div class="pd-heat-sec">
+          <div class="pd-sec-title">${esc(item.title)} <span style="opacity:.65;font-weight:400">· ${esc(item.subtitle || '')}</span></div>
+          <div class="pg-chips">
+            ${choices.map((v) => {
+              const sv = String(v).toLowerCase();
+              const lbl = sv ? (sv[0].toUpperCase() + sv.slice(1)) : '';
+              return `<button type="button" class="pg-chip ${cur === sv ? 'on' : ''}" data-copt-mode="${esc(item.key)}" data-cval="${esc(sv)}">${esc(lbl)}</button>`;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+    const on = Boolean(hasVal ? cfg[item.key] : item.default);
+    return `<div class="pd-chk-row" data-copt="${esc(item.key)}"><span class="pl-chk ${on ? 'on' : ''}">${on ? '✓' : ''}</span><div><strong>${esc(item.title)}</strong><small>${esc(item.subtitle || '')}</small></div></div>`;
+  }).join('');
+  return `<div class="pd-chk-pop">${rows}</div>`;
+}
+
 export function renderVideoOptionPanel({
   mode = 'off',
   timelapse = false,
@@ -178,6 +238,8 @@ export function bindOptionsGridEvents(container, {
   onTimelapse,
   onAutoPowerPatch,
   onToggleApRules,
+  onCalibToggle,
+  onCalibMode,
 } = {}) {
   if (!container) return;
   const scope = gridId ? container.querySelector(`[data-og-grid="${CSS.escape(gridId)}"]`) : container;
@@ -225,4 +287,16 @@ export function bindOptionsGridEvents(container, {
   scope.querySelectorAll('[data-og-ap-flag]').forEach((inp) => {
     inp.addEventListener('change', () => onAutoPowerPatch?.({ [inp.dataset.ogApFlag]: Boolean(inp.checked) }));
   });
+
+  if (onCalibToggle) {
+    scope.querySelectorAll('[data-copt]').forEach((row) => {
+      row.addEventListener('click', () => onCalibToggle(row.dataset.copt));
+    });
+  }
+
+  if (onCalibMode) {
+    scope.querySelectorAll('[data-copt-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => onCalibMode(btn.dataset.coptMode, btn.dataset.cval));
+    });
+  }
 }

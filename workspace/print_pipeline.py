@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import uuid
 
+from bambu_core import printer_specs
 from workspace import filaments, printers, slice_summary
 
 NON_TERMINAL_STATES = frozenset({"booting", "slicing", "verifying_ams", "preheating", "sending"})
@@ -1053,9 +1054,9 @@ class PrintOrchestrator:
         pr = self.pm.get(printer_id)
         caps = pr.get("capabilities") or {}
         opts = req.get("options") or {}
-        calib = opts.get("calib") or {}
-        if calib.get("flow_calibration") and not caps.get("flow_calibration"):
-            raise ValueError("flow_calibration is not supported on %s" % pr["name"])
+        calib = printer_specs.validate_calibration_for_print(
+            opts.get("calib"), caps, printer_name=pr["name"],
+        )
 
         known_blocking = req.get("blocking_errors") or []
         if known_blocking:
@@ -1165,6 +1166,7 @@ class PrintOrchestrator:
             "video_mode": video_mode,
             "timelapse": timelapse,
             "bed_leveling": bool(calib.get("bed_leveling", True)),
+            "calib": dict(calib),
             "mapping": mapping,
             "resume_req": resume_req,
             "recovery_attempts": 0,

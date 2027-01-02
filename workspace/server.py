@@ -40,6 +40,7 @@ from workspace import (
     assembly,
     assembly_service,
     auto_power,
+    calibration_prefs,
     filaments,
     http_routes,
     http_security,
@@ -193,6 +194,7 @@ class WorkspaceHub:
         self.cloud_sync_enabled = False
         self.video_mgr = video_recorder.VideoRecorderManager(self.printer_mgr)
         self.auto_power = auto_power.AutoPowerManager(self.printer_mgr, video_mgr=self.video_mgr)
+        self.calib_store = calibration_prefs.PrinterCalibrationStore(lambda: self.printer_mgr)
         self._active_3d_cache = {}      # (sig, plate_num) -> {"mesh": ..., "mesh_meta": ..., "slice3d": ...}
         self._active_3d_lock = threading.Lock()
         self.save_io_lock = threading.Lock()
@@ -3584,6 +3586,7 @@ class WorkspaceHub:
             if callable(rt_fn):
                 raw_t = rt_fn(pr)
                 resolved_transport = "lan_ftps" if raw_t == "lan" else raw_t
+        calib_payload = self.calib_store.get_payload(pr_id_val)
         return {
             "ok": True,
             "plate": {
@@ -3610,6 +3613,8 @@ class WorkspaceHub:
             "prime_tower": pt_info,
             "video": self.video_mgr.get_status(pr_id_val) if pr_id_val else {"mode": "off", "ffmpeg_available": bool(self.video_mgr.ffmpeg), "recording": False, "rendering": False, "frame_count": 0},
             "auto_power": self.auto_power.get_state(pr_id_val) if pr_id_val else {"enabled": False, "armed": False},
+            "calib": calib_payload["calib"],
+            "calib_schema": calib_payload["calib_schema"],
             "slice_summary": cached_sum,
             "summary_pending": bool(cached_sum is None and parsed is not None),
             "lint_status": (lint_rep or {}).get("status", "ready") if parsed is not None else None,
@@ -3903,6 +3908,8 @@ class WorkspaceHub:
             },
             "auto_power": self.auto_power.get_state(pid),
             "video": self.video_mgr.get_status(pid),
+            "calib": self.calib_store.get_payload(pid)["calib"],
+            "calib_schema": self.calib_store.get_payload(pid)["calib_schema"],
             "clips": self.video_mgr.list_clips(pid, limit=12),
             "queue": self.printer_mgr.get_queue(pr),
             "speed_levels": [
@@ -4098,8 +4105,16 @@ class WorkspaceHub:
         merged_vid["hifps"] = eff_vm != "off"
         merged_vid["fail_only"] = eff_vm == "hifps_fail"
         opts["video"] = merged_vid
+        raw_calib = opts.get("calib")
+        opts["calib"] = self.calib_store.prepare_for_print(printer_id, raw_calib)
         req["options"] = opts
-        return self.orchestrator.start_print(req, can_record_video=can_record_video)
+        res = self.orchestrator.start_print(req, can_record_video=can_record_video)
+        if not req.get("dry_run") and isinstance(raw_calib, dict) and raw_calib:
+            try:
+                self.calib_store.configure(printer_id, raw_calib, strict=True)
+            except Exception:
+                pass
+        return res
 
     # Public service facade aliases (avoid cross-module hub._* private reaches)
     is_stable_plate_id = _is_stable_plate_id

@@ -5063,6 +5063,82 @@ class ArchGuardsTest(unittest.TestCase):
             "Hardcoded non-English UI translations found outside gui/i18n.py:\n" + "\n".join(all_hits),
         )
 
+    # ==================== GUARD 48: CALIBRATION SCHEMA SSOT & NO JS CLAMP CLOBBER ====================
+
+    def test_guard48_calibration_schema_ssot_and_no_frontend_clobber(self):
+        """Guard 48: CALIBRATION_OPTION_SPECS must be defined ONLY in bambu_core/printer_specs.py,
+        and frontend JS must be schema-driven without hardcoded calibration capability switches or
+        destructive opts.calib.* = false/'off' mutations that bleed across printers."""
+        scan_roots = ("bambu_core", "workspace", "gui", "cloud", "gcode_inspect")
+        spec_defs = []
+        for root_name in scan_roots:
+            root_dir = os.path.join(REPO_ROOT, root_name)
+            if not os.path.isdir(root_dir):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_dir):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for fn in sorted(filenames):
+                    if not fn.endswith(".py"):
+                        continue
+                    fpath = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        src = fh.read()
+                    tree = ast.parse(src, filename=rel)
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Assign):
+                            for tgt in node.targets:
+                                if isinstance(tgt, ast.Name) and tgt.id == "CALIBRATION_OPTION_SPECS":
+                                    spec_defs.append(rel)
+        self.assertEqual(
+            spec_defs,
+            ["bambu_core/printer_specs.py"],
+            f"CALIBRATION_OPTION_SPECS must be defined ONLY in bambu_core/printer_specs.py, found: {spec_defs}",
+        )
+
+        # Frontend JS must NEVER hardcode per-capability calibration branches, duplicate schema descriptors,
+        # or destructively clobber opts.calib
+        forbidden_cap_re = re.compile(
+            r"\bcaps\.(?:bed_leveling_mode|flow_calibration|auto_flow_calibration|nozzle_offset_calibration|"
+            r"first_layer_inspect|high_tempbed_calibration|multi_diameter_calibration|"
+            r"build_plate_marker_detect|motor_noise_cali)\b"
+        )
+        forbidden_clobber_re = re.compile(
+            r"\bopts\.calib\.[A-Za-z0-9_]+\s*=\s*(?:false|['\"]off['\"])"
+        )
+        forbidden_schema_re = re.compile(
+            r"\bDEFAULT_CALIBRATION_SCHEMA\b|key\s*:\s*['\"]bed_leveling['\"]"
+        )
+
+        def _audit_js(src_text, rel_label):
+            clean = _strip_js_comments(src_text)
+            hits = []
+            for m in forbidden_cap_re.finditer(clean):
+                hits.append(f"{rel_label}: hardcoded calibration capability check {m.group(0)!r} (use calib_schema)")
+            for m in forbidden_clobber_re.finditer(clean):
+                hits.append(f"{rel_label}: destructive calibration clobber {m.group(0)!r} (use per-printer calib store)")
+            for m in forbidden_schema_re.finditer(clean):
+                hits.append(f"{rel_label}: hardcoded calibration schema descriptor {m.group(0)!r} (use server calib_schema)")
+            return hits
+
+        # Negative self-checks so Guard 48 can never silently go blind
+        self.assertTrue(_audit_js("if (!caps.nozzle_offset_calibration) opts.calib.nozzle_offset_calibration = false;", "<self-test>"))
+        self.assertTrue(_audit_js("if (caps.flow_calibration) render();", "<self-test>"))
+        self.assertTrue(_audit_js("const DEFAULT_CALIBRATION_SCHEMA = [{ key: 'bed_leveling' }];", "<self-test>"))
+        self.assertEqual(_audit_js("calibrationSummaryLabel(opts.calib, calibSchema);", "<self-test-ok>"), [])
+
+        js_violations = []
+        for fpath in _iter_non_vendor_js():
+            rel = os.path.relpath(fpath, REPO_ROOT).replace(os.sep, "/")
+            with open(fpath, "r", encoding="utf-8") as fh:
+                js_violations.extend(_audit_js(fh.read(), rel))
+        self.assertEqual(
+            js_violations,
+            [],
+            "Frontend JS must drive calibration options from server calib_schema without destructive clamping:\n"
+            + "\n".join(js_violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

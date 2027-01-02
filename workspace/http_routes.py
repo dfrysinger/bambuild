@@ -1095,6 +1095,15 @@ class Handler(BaseHTTPRequestHandler):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
             self._send_json(200, {"ok": True, "auto_power": hub.auto_power.get_state(pr_id)})
             return
+        if p.startswith("/api/printers/") and p.endswith("/calibration"):
+            pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/calibration")])
+            try:
+                payload = hub.calib_store.get_payload(pr_id, require_known=True)
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
+            self._send_json(200, {"ok": True, **payload})
+            return
         if p.startswith("/api/printers/") and p.endswith("/videos"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/videos")])
             self._send_json(200, {
@@ -1563,6 +1572,16 @@ class Handler(BaseHTTPRequestHandler):
             if p.startswith("/api/printers/") and p.endswith("/auto-power"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
                 self._send_json(200, {"ok": True, "auto_power": hub.auto_power.configure(pr_id, self._read_json())})
+                return
+            if p.startswith("/api/printers/") and p.endswith("/calibration"):
+                pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/calibration")])
+                body = self._read_json()
+                try:
+                    payload = hub.calib_store.configure(pr_id, body, strict=True)
+                except KeyError as e:
+                    self._send_json(404, {"ok": False, "error": str(e)})
+                    return
+                self._send_json(200, {"ok": True, **payload})
                 return
             if p.startswith("/api/printers/") and p.endswith("/video/config"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/video/config")])
