@@ -101,10 +101,17 @@ class McpServerTest(unittest.TestCase):
 
     def test_build_argv_validation_slots_and_dry_run_contracts(self):
         self.assertEqual(mcp.build_argv("printer_hms", {}), (["hms"], None))
+        self.assertEqual(mcp.build_argv("printer_hms", {"printer_id": "P3C Lab"}), (["hms", "--printer", "P3C Lab"], None))
         self.assertEqual(mcp.build_argv("printer_dry_status", {}), (["dry-status"], None))
+        self.assertEqual(mcp.build_argv("printer_dry_status", {"printer_id": "h2d-main"}), (["dry-status", "--printer", "h2d-main"], None))
         self.assertEqual(mcp.build_argv("printer_load", {"slot": "A2", "dry_run": True}), (["--dry-run", "load", "A2"], None))
+        self.assertEqual(mcp.build_argv("printer_load", {"slot": "B1", "printer_id": "h2d-main"}), (["load", "B1", "--printer", "h2d-main"], None))
+        self.assertEqual(mcp.build_argv("printer_load", {"slot": "r7"}), (["load", "R7"], None))
+        self.assertEqual(mcp.build_argv("printer_load", {"slot": "ht3"}), (["load", "HT3"], None))
+        self.assertEqual(mcp.build_argv("printer_load", {"slot": "ext"}), (["load", "Ext"], None))
         self.assertEqual(mcp.build_argv("printer_unload", {}), (["unload"], None))
         self.assertEqual(mcp.build_argv("printer_unload", {"slot": "A1"}), (["unload", "A1"], None))
+        self.assertEqual(mcp.build_argv("printer_unload", {"slot": "R5", "printer_id": "p3c-1"}), (["unload", "R5", "--printer", "p3c-1"], None))
         self.assertEqual(mcp.build_argv("printer_file_info", {"file": "/tmp/a.3mf"}), (["info", os.path.abspath("/tmp/a.3mf")], None))
         self.assertEqual(
             mcp.build_argv("printer_slice", {"file": "/tmp/a.3mf", "plate": 2, "timelapse": True, "skip_objects": [3, 5]}),
@@ -186,16 +193,27 @@ class McpServerTest(unittest.TestCase):
             (["fleet", "print", "pick-ams", "--slot", "EXT", "--model-idx", "0", "--plate-id", "pl_1"], None),
         )
 
-        # fleet_print start with dry_run=True and R1/EXT mapping
+        # fleet_print start with dry_run=True, calib, and R1/EXT mapping
         self.assertEqual(
             mcp.build_argv("fleet_print", {
                 "action": "start", "plate_id": "pl_1", "printer_id": "h3c",
-                "mapping": ["r1", "ext"], "bed_leveling": False, "timelapse": True, "dry_run": True,
+                "mapping": ["r1", "ext"], "bed_leveling": False,
+                "calib": {"flow_calibration_mode": "auto"}, "timelapse": True, "dry_run": True,
             }),
             ([
                 "fleet", "print", "start", "--plate-id", "pl_1", "--printer-id", "h3c",
-                "--mapping", '["R1", "EXT"]', "--no-level", "--timelapse", "--dry-run",
+                "--mapping", '["R1", "EXT"]', "--no-level", "--calib", '{"flow_calibration_mode": "auto"}',
+                "--timelapse", "--dry-run",
             ], None),
+        )
+        # fleet_printer calibration get & set
+        self.assertEqual(
+            mcp.build_argv("fleet_printer", {"action": "calibration", "printer_id": "h2d"}),
+            (["fleet", "printer", "calibration", "h2d"], None),
+        )
+        self.assertEqual(
+            mcp.build_argv("fleet_printer", {"action": "calibration", "printer_id": "h2d", "config": {"bed_leveling_mode": "auto"}}),
+            (["fleet", "printer", "calibration", "h2d", "--config", '{"bed_leveling_mode": "auto"}'], None),
         )
 
         # workspace_plate duplicate allows dry_run=True
@@ -206,7 +224,10 @@ class McpServerTest(unittest.TestCase):
 
         # Validation failures (including dry_run rejection on unsupported actions & invalid slots)
         for tool, bad in [
-            ("printer_load", {"slot": "B1"}),
+            ("printer_load", {"slot": "Z9"}),
+            ("printer_unload", {"slot": "A0"}),
+            ("fleet_print", {"action": "start", "calib": "not-an-object"}),
+            ("fleet_printer", {"action": "calibration", "printer_id": "p1s", "config": [1, 2]}),
             ("printer_lint", {"file": "/tmp/a.gcode.3mf", "keepouts": [[1, 2, 3]]}),
             ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "mode": "bogus"}),
             ("printer_layer_view", {"file": "/tmp/a.gcode.3mf", "size": 50}),

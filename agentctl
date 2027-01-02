@@ -13,7 +13,7 @@ happened.
   agentctl temp bed|nozzle C
   agentctl speed silent|standard|sport|ludicrous   (or 1..4; only while printing, from layer 1)
   agentctl pause | resume | stop
-  agentctl load SLOT | unload [SLOT]              SLOT = A1..A4
+  agentctl load SLOT | unload [SLOT]              SLOT = A1..A9, B1..D4, R1..R9, HT1..HT8, Ext
   agentctl ams-get SLOT
   agentctl ams-set SLOT [--colour RRGGBB] [--vendor V --preset P]
   agentctl info FILE                               headless model/plate/layer info via Bambu Studio CLI
@@ -26,7 +26,7 @@ happened.
   agentctl workspace assembly meta|subparts|features|lay-flat|mate-faces|hinge-rotate|transform|groups|hidden-subregions|color
   agentctl workspace plate list|meta|select|create|delete|merge|consolidate|transform|duplicate|move-parts|visibility|color|delete-parts|bed-type|prime-tower|violations|autofix|undo|redo|flush|slice|slice-cancel|slice-prioritize|layer-gcode|settings|settings-set|lay-flat
   agentctl workspace pins list|add|update|comment|delete
-  agentctl fleet printer list|overview|capabilities|select|status|dashboard|camera|wake|cycle-plug|auto-power|control|videos
+  agentctl fleet printer list|overview|capabilities|select|status|dashboard|camera|wake|cycle-plug|auto-power|calibration|control|videos
   agentctl fleet filaments list|profiles|spool|ams-override
   agentctl fleet print context|pick-ams|start|cancel|dismiss|job|history|history-detail
   agentctl makerworld info URL_OR_ID               MakerWorld metadata, print profiles, and plates
@@ -226,14 +226,7 @@ def gateway(path, timeout=20):
 _num = status_store.num
 
 
-def status_from_cloud_file(now=None):
-    """Read cloud-status.json written by cloud/bambu_cloud.py watch. No screen-reading fallback."""
-    t = now if now is not None else time.time()
-    p_path = CLOUD_STATUS if CLOUD_STATUS != _DEFAULT_CLOUD_STATUS else status_store.status_file()
-    c = status_store.read_raw_status(path=p_path, max_age_s=CLOUD_FRESH_S, now=t)
-    if c is None:
-        return {"connected": False, "state": "unknown", "ams": [], "hms_errors": [], "temperatures": {},
-                "source": "none"}
+def _format_raw_cloud_status(c, now):
     p = c["print"]
     a = p.get("ams") or {}
     units = []
@@ -268,12 +261,75 @@ def status_from_cloud_file(now=None):
         "vt_tray": p.get("vt_tray"), "ams_status_main": _num(p.get("ams_status")) or 0,
         "hms_errors": hms, "stg_cur": _num(p.get("stg_cur")), "print_error": _num(p.get("print_error")) or 0,
         "gcode_start_time": p.get("gcode_start_time"), "wifi_signal": p.get("wifi_signal"),
-        "source": "bambu-cloud-mqtt", "status_age_s": round(t - c["at"], 1),
+        "source": "bambu-cloud-mqtt", "status_age_s": round(now - c["at"], 1),
     }
 
 
-def status():
+def _status_from_gui_report(rep):
+    trays_map = rep.get("ams_trays") or {}
+    units = []
+    if trays_map:
+        trays = []
+        for k, tr in trays_map.items():
+            if isinstance(k, int) and isinstance(tr, dict):
+                trays.append({
+                    "id": k, "exists": bool(tr.get("exists")),
+                    "tray_type": tr.get("type") or "", "tray_color": tr.get("colour") or "",
+                    "remain": None, "tray_sub_brands": tr.get("brand") or "",
+                    "tray_info_idx": tr.get("info_idx") or "",
+                })
+        if trays:
+            units.append({"id": 0, "info": None, "humidity_pct": None, "humidity_level": None,
+                          "temp": None, "dry_time": 0, "tray": sorted(trays, key=lambda x: x["id"])})
+    return {
+        "connected": True,
+        "state": rep.get("state") or "unknown",
+        "subtask_name": rep.get("subtask_name") or "",
+        "layer_num": rep.get("layer_num") or 0, "total_layers": rep.get("total_layers") or 0,
+        "progress": 0, "mc_percent": 0, "remaining_time": 0,
+        "temperatures": {"nozzle": rep.get("nozzle"), "nozzle_target": rep.get("nozzle_target"),
+                         "bed": rep.get("bed"), "bed_target": rep.get("bed_target"), "chamber": None},
+        "chamber_light": rep.get("chamber_light"),
+        "speed_pct": rep.get("speed_pct"), "speed_level": rep.get("speed_level"),
+        "ams": units, "tray_now": rep.get("tray_now"),
+        "vt_tray": None, "ams_status_main": 0, "hms_errors": [],
+        "stg_cur": None, "print_error": 0, "gcode_start_time": None, "wifi_signal": None,
+        "source": "bambu-cloud-mqtt", "status_age_s": rep.get("age_s"),
+    }
+
+
+def status_from_cloud_file(now=None, printer_name=None):
+    """Read cloud-status.json written by cloud/bambu_cloud.py watch. No screen-reading fallback."""
+    t = now if now is not None else time.time()
+    p_path = CLOUD_STATUS if CLOUD_STATUS != _DEFAULT_CLOUD_STATUS else status_store.status_file()
+    if printer_name:
+        from gui import cloud as gui_cloud
+        orig_sf = gui_cloud.STATUS_FILE
+        try:
+            if CLOUD_STATUS != _DEFAULT_CLOUD_STATUS:
+                gui_cloud.STATUS_FILE = p_path
+            rep = gui_cloud.read_for_printer(printer_name=printer_name, now=t)
+        finally:
+            gui_cloud.STATUS_FILE = orig_sf
+        if rep is None:
+            return {"connected": False, "state": "unknown", "ams": [], "hms_errors": [], "temperatures": {},
+                    "source": "none", "printer": printer_name}
+        dev_id = gui_cloud._resolve_device_serial(printer_name=printer_name)
+        c = status_store.read_raw_status_for_device(dev_id, path=p_path, max_age_s=CLOUD_FRESH_S, now=t) if dev_id else None
+        out_st = _format_raw_cloud_status(c, t) if c is not None else _status_from_gui_report(rep)
+        out_st["printer"] = printer_name
+        return out_st
+    c = status_store.read_raw_status(path=p_path, max_age_s=CLOUD_FRESH_S, now=t)
+    if c is None:
+        return {"connected": False, "state": "unknown", "ams": [], "hms_errors": [], "temperatures": {},
+                "source": "none"}
+    return _format_raw_cloud_status(c, t)
+
+
+def status(printer_name=None):
     """Bambu's cloud report (via PRINTER_GATEWAY if set, else directly from cloud-status.json). No screen reading."""
+    if printer_name:
+        return status_from_cloud_file(printer_name=printer_name)
     if GATEWAY:
         code, body = gateway("/api/v1/printers/1/status")
         if code == 200:
@@ -501,8 +557,36 @@ def capture_fixture(out_dir, redact=True, image_path=None):
     return {"ok": True, "out_dir": os.path.abspath(out_dir), "meta": meta, "exit_code": 0}
 
 
-def camera(path, wait_s=30):
+def camera(path, wait_s=30, printer_name=None):
     """One frame from the printer's camera (LAN live view, via gateway if configured else cloud/camera.py)."""
+    if printer_name:
+        try:
+            from bambu_core import printer_specs as _ps
+            from cloud import camera as cam_mod
+            items, _ = cam_mod._load_printers_from_config()
+            req_n = _ps.norm_printer_label(printer_name)
+            req_raw = str(printer_name).strip().lower()
+            match = None
+            for pr in items:
+                if req_raw in (str(pr.get("id") or "").strip().lower(), str(pr.get("name") or "").strip().lower()) or (
+                    req_n and req_n in (_ps.norm_printer_label(pr.get("id")), _ps.norm_printer_label(pr.get("name")))
+                ):
+                    match = pr
+                    break
+            if match is None:
+                return {"ok": False, "error": "printer %r not found in printers.json" % printer_name, "exit_code": 4}
+            src_desc = cam_mod._resolve_camera_source_for_config_printer(match["id"])
+            if not src_desc:
+                return {"ok": False, "error": "no camera source configured for printer %r" % printer_name, "exit_code": 4}
+            jpg, _ = cam_mod.fetch_camera_snapshot(src_desc, timeout=min(wait_s, 15))
+            if jpg:
+                with open(path, "wb") as f:
+                    f.write(jpg)
+                return {"ok": True, "frame": path, "bytes": len(jpg), "printer": printer_name,
+                        "source": "printer-lan-liveview", "exit_code": 0}
+            return {"ok": False, "error": "no camera frame received for printer %r" % printer_name, "exit_code": 6}
+        except Exception as e:      # noqa: BLE001
+            return {"ok": False, "error": "camera failed: %s" % e, "exit_code": 6}
     if GATEWAY:
         deadline = time.time() + wait_s
         while True:
@@ -516,8 +600,8 @@ def camera(path, wait_s=30):
                         "exit_code": 4 if code == 404 else 6}
             time.sleep(2)
     try:
-        from cloud import camera
-        for jpg in camera.frames(timeout=min(wait_s, 15)):
+        from cloud import camera as cam_mod
+        for jpg in cam_mod.frames(timeout=min(wait_s, 15)):
             with open(path, "wb") as f:
                 f.write(jpg)
             return {"ok": True, "frame": path, "bytes": len(jpg), "source": "printer-lan-liveview", "exit_code": 0}
@@ -527,27 +611,37 @@ def camera(path, wait_s=30):
 
 
 def slot(s):
-    s = s.upper()
-    if s not in ("A1", "A2", "A3", "A4"):
-        out({"ok": False, "error": "slot must be A1..A4", "exit_code": 64})
-    return int(s[1]) - 1
+    from bambu_core import printer_specs as _ps
+    try:
+        norm = _ps.normalize_bsgui_slot(s)
+    except ValueError:
+        out({"ok": False, "error": "slot must be A1..A9, B1..D4, R1..R9, HT1..HT8, or Ext", "exit_code": 64})
+    # Preserve legacy 0-based integer index for A1..A4 while passing canonical labels for extended/rack/HT/Ext slots.
+    if len(norm) == 2 and norm[0] == "A" and "1" <= norm[1] <= "4":
+        return int(norm[1]) - 1
+    return norm
 
 
 def build_parser():
     p = argparse.ArgumentParser(prog="agentctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dry-run", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status")
-    sub.add_parser("print-job")
-    s = sub.add_parser("light"); s.add_argument("onoff", choices=["on", "off"])
-    s = sub.add_parser("temp"); s.add_argument("which", choices=["bed", "nozzle"]); s.add_argument("c", type=int)
-    s = sub.add_parser("speed"); s.add_argument("level")
+
+    def _add_printer_opt(sp):
+        sp.add_argument("--printer", default=None, help="target printer name or ID (for multi-printer fleets)")
+        return sp
+
+    _add_printer_opt(sub.add_parser("status"))
+    _add_printer_opt(sub.add_parser("print-job"))
+    s = _add_printer_opt(sub.add_parser("light")); s.add_argument("onoff", choices=["on", "off"])
+    s = _add_printer_opt(sub.add_parser("temp")); s.add_argument("which", choices=["bed", "nozzle"]); s.add_argument("c", type=int)
+    s = _add_printer_opt(sub.add_parser("speed")); s.add_argument("level")
     for n in ("pause", "resume", "stop", "hms", "dry-status"):
-        sub.add_parser(n)
-    s = sub.add_parser("load"); s.add_argument("slot")
-    s = sub.add_parser("unload"); s.add_argument("slot", nargs="?")
-    s = sub.add_parser("ams-get"); s.add_argument("slot")
-    s = sub.add_parser("ams-set"); s.add_argument("slot"); s.add_argument("--colour", "--color")
+        _add_printer_opt(sub.add_parser(n))
+    s = _add_printer_opt(sub.add_parser("load")); s.add_argument("slot")
+    s = _add_printer_opt(sub.add_parser("unload")); s.add_argument("slot", nargs="?")
+    s = _add_printer_opt(sub.add_parser("ams-get")); s.add_argument("slot")
+    s = _add_printer_opt(sub.add_parser("ams-set")); s.add_argument("slot"); s.add_argument("--colour", "--color")
     s.add_argument("--vendor"); s.add_argument("--preset")
     s = sub.add_parser("info"); s.add_argument("file")
     s = sub.add_parser("slice"); s.add_argument("file")
@@ -607,11 +701,11 @@ def build_parser():
     m.add_argument("--open", action="store_true", help="open result in BamBuild (appends a new plate)")
     m.add_argument("--port", type=int)
     m.add_argument("--no-browser", action="store_true")
-    s = sub.add_parser("print"); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
+    s = _add_printer_opt(sub.add_parser("print")); s.add_argument("file"); s.add_argument("--ams", help="A1,A3,... one per filament in the file")
     s.add_argument("--no-level", action="store_true"); s.add_argument("--timelapse", action="store_true")
     s.add_argument("--plate", type=int, help="plate number in the file (required when it has more than one)")
     s.add_argument("--skip-objects", help="comma-separated object IDs to omit when CLI slicing")
-    s = sub.add_parser("camera"); s.add_argument("out")
+    s = _add_printer_opt(sub.add_parser("camera")); s.add_argument("out")
     sub.add_parser("doctor", help="read-only preflight check (Studio, permissions, services, cloud, AMS topology)")
     s = sub.add_parser("capture-fixture", help="capture a redacted community regression fixture bundle")
     s.add_argument("--out", required=True, help="output directory for screen.png, status.json, meta.json")
@@ -630,10 +724,18 @@ def main():
     a = p.parse_args()
     dry = a.dry_run
 
+    printer_name = getattr(a, "printer", None)
+
+    def _with_printer(d):
+        if printer_name:
+            d = dict(d)
+            d["printer_name"] = printer_name
+        return d
+
     if a.cmd in UNSUPPORTED:
         out({"ok": False, "unsupported": True, "error": UNSUPPORTED[a.cmd], "exit_code": 5})
     if a.cmd in ("status", "print-job", "hms", "dry-status", "ams-get"):
-        r = status()
+        r = status(printer_name=printer_name)
         if r.get("ok") is False:
             out(r)
     if a.cmd == "status":
@@ -649,29 +751,22 @@ def main():
              "ams": [{k: u.get(k) for k in ("id", "humidity_pct", "humidity_level", "temp", "dry_time")}
                      for u in r.get("ams") or []]}, 0)
     if a.cmd == "ams-get":
-        from workspace.printers import parse_ams_slot
-        raw_slot = a.slot.strip().upper()
-        try:
-            parse_ams_slot(raw_slot)
-        except ValueError:
-            out({"ok": False, "error": "slot must be A1..A9, B1..D4, R1..R9, HT1..HT8, or EXT", "exit_code": 64})
-        if raw_slot in ("A1", "A2", "A3", "A4"):
-            out(dict(ams_get(r, int(raw_slot[1]) - 1), ok=True, connected=r.get("connected")), 0)
-        out(dict(ams_get(r, raw_slot), ok=True, connected=r.get("connected")), 0)
+        slot_ref = slot(a.slot)
+        out(dict(ams_get(r, slot_ref), ok=True, connected=r.get("connected")), 0)
     if a.cmd == "light":
-        action("light", {"on": a.onoff == "on"}, dry)
+        action("light", _with_printer({"on": a.onoff == "on"}), dry)
     if a.cmd == "temp":
-        action("temp", {"which": a.which, "c": a.c}, dry)
+        action("temp", _with_printer({"which": a.which, "c": a.c}), dry)
     if a.cmd == "speed":
-        action("speed", {"level": SPEED_NAMES.get(a.level, a.level).lower()}, dry)
+        action("speed", _with_printer({"level": SPEED_NAMES.get(a.level, a.level).lower()}), dry)
     if a.cmd in ("pause", "resume", "stop"):
-        action(a.cmd, {}, dry)
+        action(a.cmd, _with_printer({}), dry)
     if a.cmd == "load":
-        action("load", {"slot": slot(a.slot)}, dry)
+        action("load", _with_printer({"slot": slot(a.slot)}), dry)
     if a.cmd == "unload":
-        action("unload", {"slot": slot(a.slot) if a.slot else None}, dry)
+        action("unload", _with_printer({"slot": slot(a.slot) if a.slot else None}), dry)
     if a.cmd == "ams-set":
-        action("ams-set", {"slot": slot(a.slot), "colour": a.colour, "vendor": a.vendor, "preset": a.preset}, dry)
+        action("ams-set", _with_printer({"slot": slot(a.slot), "colour": a.colour, "vendor": a.vendor, "preset": a.preset}), dry)
     if a.cmd == "info":
         from gui import slicer
         try:
@@ -838,12 +933,12 @@ def main():
     if a.cmd == "print":
         mapping = [m.strip().upper() for m in a.ams.split(",")] if a.ams else None
         skips = [x.strip() for x in a.skip_objects.split(",") if x.strip()] if a.skip_objects else None
-        action("print", {"file": os.path.abspath(a.file), "mapping": mapping, "bed_leveling": not a.no_level,
-                         "timelapse": a.timelapse, "plate": a.plate, "skip_objects": skips}, dry)
+        action("print", _with_printer({"file": os.path.abspath(a.file), "mapping": mapping, "bed_leveling": not a.no_level,
+                                       "timelapse": a.timelapse, "plate": a.plate, "skip_objects": skips}), dry)
     if a.cmd == "camera":
-        if not status().get("connected"):
+        if not status(printer_name=printer_name).get("connected"):
             out({"ok": False, "error": "printer offline (no live cloud report); no camera", "exit_code": 4})
-        out(camera(os.path.abspath(a.out)))
+        out(camera(os.path.abspath(a.out), printer_name=printer_name))
     if a.cmd == "doctor":
         out(doctor())
     if a.cmd == "capture-fixture":

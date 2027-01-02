@@ -1655,9 +1655,36 @@ class PrinterManager:
         if not printer.get("gateway_url"):
             return []
         try:
-            code, data = self.http.request_json("GET", "%s/api/v1/queue" % printer["gateway_url"], timeout=5.0)
+            pnum = self.resolve_gateway_printer_num(printer)
+        except AdapterError:
+            return []
+        pid = str(printer.get("id") or "").strip()
+        q = {}
+        if pnum is not None:
+            q["printer_num"] = str(pnum)
+        if pid:
+            q["printer_id"] = pid
+        qs = ("?" + urllib.parse.urlencode(q)) if q else ""
+        try:
+            code, data = self.http.request_json("GET", "%s/api/v1/queue%s" % (printer["gateway_url"], qs), timeout=5.0)
             if 200 <= code < 300 and isinstance(data, list):
-                return data
+                filtered = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        filtered.append(item)
+                        continue
+                    item_pid = item.get("printer_id")
+                    if item_pid is not None and pid and str(item_pid).strip() != pid:
+                        continue
+                    item_pnum = item.get("printer_num")
+                    if item_pnum is not None and pnum is not None:
+                        try:
+                            if int(item_pnum) != int(pnum):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    filtered.append(item)
+                return filtered
         except AdapterError:
             pass
         return []
@@ -2657,18 +2684,25 @@ class PrinterManager:
         """Create a manual_start=True queue item on printer_gateway to disarm idle_power_off."""
         if not printer.get("gateway_url"):
             return None
+        pnum = self.resolve_gateway_printer_num(printer)
         ams_idxs = [slot_to_gateway_index(s) for s in (mapping_slots or ["A1"])]
+        body = {
+            "file": os.path.abspath(file_path),
+            "ams_mapping": ams_idxs,
+            "plate": plate_num,
+            "manual_start": True,
+            "bed_leveling": True,
+            "timelapse": False,
+        }
+        if pnum is not None:
+            body["printer_num"] = pnum
+        pid = str(printer.get("id") or "").strip()
+        if pid:
+            body["printer_id"] = pid
         code, data = self.http.request_json(
             "POST",
             "%s/api/v1/queue" % printer["gateway_url"],
-            body={
-                "file": os.path.abspath(file_path),
-                "ams_mapping": ams_idxs,
-                "plate": plate_num,
-                "manual_start": True,
-                "bed_leveling": True,
-                "timelapse": False,
-            },
+            body=body,
             timeout=10.0,
         )
         if not (200 <= code < 300) or not isinstance(data, dict) or data.get("id") is None:

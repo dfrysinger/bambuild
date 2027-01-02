@@ -120,3 +120,89 @@ def test_agentctl_bad_workspace_args_return_json_exit_64():
         assert "Traceback" not in p.stderr
         data = json.loads(p.stdout)
         assert data["ok"] is False and data["exit_code"] == 64
+
+
+def test_watch_disconnect_preserves_secondary_devices_with_connected_false(tmp_path, monkeypatch):
+    """Transient socket disconnect and broker refusal must preserve all devices in cloud-status.json
+    with connected=False and updated 'at' instead of wiping the devices map."""
+    status_path = tmp_path / "cloud-status.json"
+    tok_path = tmp_path / "cloud-token.json"
+    tok_path.write_text(json.dumps({
+        "access_token": "tok_disc", "uid": "12345", "dev_id": "SER_PRIMARY_01", "expires_at": time.time() + 86400,
+    }))
+    monkeypatch.setenv("BAMBU_CLOUD_STATUS", str(status_path))
+    monkeypatch.setenv("BAMBU_CLOUD_TOKEN", str(tok_path))
+
+    # Seed an existing multi-device snapshot on disk
+    old_ts = time.time() - 30.0
+    bc.write_status({
+        "connected": True,
+        "device_id": "SER_PRIMARY_01",
+        "at": old_ts,
+        "print": {"dev_id": "SER_PRIMARY_01", "gcode_state": "IDLE", "nozzle_temper": 25},
+        "devices": {
+            "SER_PRIMARY_01": {
+                "connected": True, "device_id": "SER_PRIMARY_01", "at": old_ts,
+                "print": {"dev_id": "SER_PRIMARY_01", "gcode_state": "IDLE", "nozzle_temper": 25},
+            },
+            "SER_SECONDARY_02": {
+                "connected": True, "device_id": "SER_SECONDARY_02", "at": old_ts,
+                "print": {"dev_id": "SER_SECONDARY_02", "gcode_state": "RUNNING", "layer_num": 12},
+            },
+        },
+    })
+
+    # Simulate bound devices + transient socket connect failure inside watch()
+    monkeypatch.setattr(
+        bc, "_watch_bound_devices",
+        lambda _t: ("SER_PRIMARY_01", ["SER_PRIMARY_01", "SER_SECONDARY_02"],
+                    {"SER_PRIMARY_01": True, "SER_SECONDARY_02": True}, True),
+    )
+
+    def _boom_connect(*args, **kwargs):
+        raise OSError("simulated transient disconnect")
+
+    monkeypatch.setattr(bc.socket, "create_connection", _boom_connect)
+    bc.watch(max_runtime_s=5.0)
+
+    after = json.loads(status_path.read_text(encoding="utf-8"))
+    assert after["connected"] is False
+    assert "devices" in after
+    assert set(after["devices"].keys()) == {"SER_PRIMARY_01", "SER_SECONDARY_02"}
+    for sid in ("SER_PRIMARY_01", "SER_SECONDARY_02"):
+        assert after["devices"][sid]["connected"] is False
+        assert after["devices"][sid]["at"] > old_ts
+    # Secondary device's prior print payload is preserved across transient disconnect
+    assert after["devices"]["SER_SECONDARY_02"]["print"]["layer_num"] == 12
+
+
+def test_camera_watch_device_id_isolates_per_printer_dir(tmp_path, monkeypatch):
+    """cloud/camera.py watch(device_id=...) writes under CAMERA_DIR/<safe_id>/ without clobbering global printer.jpg."""
+    cam_root = tmp_path / "camera_root"
+    cam_root.mkdir()
+    global_jpg = cam_root / "printer.jpg"
+    global_jpg.write_bytes(b"GLOBAL_SENTINEL")
+    monkeypatch.setattr(camera, "CAMERA_DIR", str(cam_root))
+
+    dev_dir = cam_root / camera._safe_id("p3c/lab:01")
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    # Trigger demand ONLY inside the per-printer dir
+    (dev_dir / "want-direct").write_text("1")
+
+    sample_jpg = b"\xff\xd8\xff\xe0TESTFRAME\xff\xd9"
+
+    def fake_source(refresh_code=False):
+        yield sample_jpg
+        # Clear demand and stop loop cleanly via BaseException
+        (dev_dir / "want-direct").unlink()
+        raise KeyboardInterrupt()
+
+    try:
+        camera.watch(source=fake_source, device_id="p3c/lab:01")
+    except KeyboardInterrupt:
+        pass
+
+    assert global_jpg.read_bytes() == b"GLOBAL_SENTINEL", "global CAMERA_DIR/printer.jpg must not be clobbered"
+    assert (dev_dir / "printer.jpg").read_bytes() == sample_jpg
+    st = json.loads((dev_dir / "printer-state.json").read_text(encoding="utf-8"))
+    assert st["status"] == "streaming" and st["frames"] == 1

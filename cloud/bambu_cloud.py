@@ -765,6 +765,50 @@ def _extract_topic_serial(topic):
     return ""
 
 
+def _disconnect_status_payload(state=None, dev=None, error="", now=None):
+    """Build a disconnect/error status snapshot while preserving all known per-device entries."""
+    ts = time.time() if now is None else float(now)
+    devices = {}
+    existing = status_store.read_status_json(_status_path())
+    if isinstance(existing, dict) and isinstance(existing.get("devices"), dict):
+        for sid, entry in existing["devices"].items():
+            if not sid or not isinstance(entry, dict):
+                continue
+            d_copy = dict(entry)
+            d_copy["connected"] = False
+            d_copy["at"] = ts
+            devices[sid] = d_copy
+    if isinstance(state, dict) and isinstance(state.get("devices"), dict):
+        for sid, entry in state["devices"].items():
+            if not sid or not isinstance(entry, dict):
+                continue
+            d_copy = dict(entry)
+            if not d_copy.get("print") and sid in devices and isinstance(devices[sid].get("print"), dict):
+                d_copy["print"] = dict(devices[sid]["print"])
+            d_copy["connected"] = False
+            d_copy["at"] = ts
+            devices[sid] = d_copy
+    payload = {
+        "connected": False,
+        "error": error,
+        "at": ts,
+        "devices": devices,
+    }
+    if dev is not None:
+        payload["device_id"] = dev
+    elif isinstance(existing, dict) and existing.get("device_id") is not None:
+        payload["device_id"] = existing.get("device_id")
+    if isinstance(state, dict) and isinstance(state.get("print"), dict):
+        payload["print"] = dict(state["print"])
+    elif isinstance(existing, dict) and isinstance(existing.get("print"), dict):
+        payload["print"] = dict(existing["print"])
+    if isinstance(state, dict) and "token_expires_at" in state:
+        payload["token_expires_at"] = state.get("token_expires_at")
+    elif isinstance(existing, dict) and "token_expires_at" in existing:
+        payload["token_expires_at"] = existing.get("token_expires_at")
+    return payload
+
+
 def watch(stop_event=None, max_runtime_s=None):
     """Single-writer multi-device Bambu Cloud MQTT watcher.
 
@@ -785,7 +829,7 @@ def watch(stop_event=None, max_runtime_s=None):
         try:
             t = load_token()
         except (OSError, ValueError):
-            write_status({"connected": False, "error": "no token: run bambu_cloud.py login", "at": time.time()})
+            write_status(_disconnect_status_payload(None, None, "no token: run bambu_cloud.py login"))
             log("no token at %s; run: bambu_cloud.py login" % _token_path())
             if stop_event is not None or max_runtime_s is not None:
                 return
@@ -830,7 +874,7 @@ def watch(stop_event=None, max_runtime_s=None):
             if typ != 2 or len(body) < 2 or body[1] != 0:
                 rc = body[1] if typ == 2 and len(body) > 1 else None
                 why = {4: "bad user name or password (token expired? run login)", 5: "not authorised"}.get(rc, rc)
-                write_status({"connected": False, "device_id": dev, "error": "broker refused: %s" % why, "at": time.time()})
+                write_status(_disconnect_status_payload(state, dev, "broker refused: %s" % why))
                 log("broker refused connection:", why)
                 if stop_event is not None or max_runtime_s is not None:
                     return
@@ -1000,7 +1044,7 @@ def watch(stop_event=None, max_runtime_s=None):
                         dirty = False
         except (OSError, ConnectionError, ssl.SSLError) as e:
             safe_err = _printer_specs().redact_credentials(str(e), secret=t.get("access_token"))[:200]
-            write_status({"connected": False, "device_id": dev, "error": safe_err, "at": time.time()})
+            write_status(_disconnect_status_payload(state, dev, safe_err))
             log("connection lost:", safe_err, "; retrying in %ds" % backoff)
             if stop_event is not None or max_runtime_s is not None:
                 return

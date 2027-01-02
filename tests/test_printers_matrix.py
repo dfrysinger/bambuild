@@ -2151,6 +2151,54 @@ console.log('SLICE4_JS_OK');
         finally:
             pm.close()
 
+    def test_shared_gateway_queue_and_preheat_hold_are_printer_scoped(self):
+        """Slice 4: get_queue and create_preheat_hold include printer_num/printer_id and filter cross-printer items."""
+        calls = []
+
+        class _SharedGwHttp:
+            def request_json(self, method, url, body=None, timeout=10.0):
+                calls.append((method, url, body))
+                if method == "GET" and "/api/v1/queue" in url:
+                    return 200, [
+                        {"id": 10, "printer_num": 1, "printer_id": "gw-p1", "manual_start": True},
+                        {"id": 20, "printer_num": 2, "printer_id": "gw-p2", "manual_start": True},
+                        {"id": 30, "manual_start": True},  # legacy unscoped item
+                    ]
+                if method == "POST" and url.endswith("/api/v1/queue"):
+                    return 200, {"id": 99}
+                return 200, {}
+
+        p1 = {"id": "gw-p1", "name": "GW P1", "model": "P1S", "gateway_url": "http://127.0.0.1:8010", "printer_num": 1}
+        p2 = {"id": "gw-p2", "name": "GW P2", "model": "X1C", "gateway_url": "http://127.0.0.1:8010", "printer_num": 2}
+        p_missing = {"id": "gw-bad", "name": "GW Bad", "model": "P1S", "gateway_url": "http://127.0.0.1:8010"}
+        pm = printers.PrinterManager(printers=[p1, p2, p_missing], http_client=_SharedGwHttp())
+        try:
+            q1 = pm.get_queue(p1)
+            q2 = pm.get_queue(p2)
+            # p1 sees only its own item (10) + legacy unscoped (30), never p2's item (20)
+            self.assertEqual([x["id"] for x in q1], [10, 30])
+            self.assertEqual([x["id"] for x in q2], [20, 30])
+            # Query strings carry printer_num and printer_id
+            get_urls = [u for m, u, _ in calls if m == "GET"]
+            self.assertIn("printer_num=1", get_urls[0])
+            self.assertIn("printer_id=gw-p1", get_urls[0])
+            self.assertIn("printer_num=2", get_urls[1])
+            self.assertIn("printer_id=gw-p2", get_urls[1])
+
+            # create_preheat_hold sends printer_num + printer_id in JSON body
+            hid = pm.create_preheat_hold(p2, "/tmp/demo.gcode.3mf", ["A1"], plate_num=1)
+            self.assertEqual(hid, 99)
+            post_body = next(b for m, u, b in calls if m == "POST")
+            self.assertEqual(post_body["printer_num"], 2)
+            self.assertEqual(post_body["printer_id"], "gw-p2")
+
+            # Missing printer_num on shared gateway fails closed
+            self.assertEqual(pm.get_queue(p_missing), [])
+            with self.assertRaises(printers.AdapterError):
+                pm.create_preheat_hold(p_missing, "/tmp/demo.gcode.3mf", ["A1"])
+        finally:
+            pm.close()
+
 
 
 

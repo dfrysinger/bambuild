@@ -708,6 +708,135 @@ class CliBridgeTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("usage:", p.stdout.lower())
 
+    def test_agentctl_printer_flag_extended_slots_and_fleet_calibration(self):
+        import time
+
+        # 1. Extended slots + --printer flag forwarding to bsgui and per-serial cloud status resolution
+        bsgui_reqs = []
+
+        class _BsguiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+                bsgui_reqs.append(body)
+                out_b = json.dumps({"ok": True, "echo": body}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out_b)))
+                self.end_headers()
+                self.wfile.write(out_b)
+
+        bsgui_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BsguiHandler)
+        bsgui_port = bsgui_srv.server_address[1]
+        threading.Thread(target=bsgui_srv.serve_forever, daemon=True).start()
+
+        _RecordingHandler.recorded = []
+        ws_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
+        ws_port = ws_srv.server_address[1]
+        threading.Thread(target=ws_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="bam_cli_s4_") as td:
+                cfg_p = os.path.join(td, "printers.json")
+                status_p = os.path.join(td, "cloud-status.json")
+                with open(cfg_p, "w", encoding="utf-8") as fh:
+                    json.dump({"printers": [
+                        {"id": "p1s-main", "name": "Workshop P1S", "model": "P1S", "serial": "SER_P1S_01"},
+                        {"id": "p3c-lab", "name": "Lab P3C", "model": "P3C", "serial": "SER_P3C_02"},
+                    ]}, fh)
+                now = time.time()
+                with open(status_p, "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "connected": True,
+                        "device_id": "SER_P1S_01",
+                        "at": now,
+                        "print": {"dev_id": "SER_P1S_01", "gcode_state": "IDLE", "nozzle_temper": 24.0},
+                        "devices": {
+                            "SER_P1S_01": {
+                                "connected": True, "device_id": "SER_P1S_01", "at": now,
+                                "print": {"dev_id": "SER_P1S_01", "gcode_state": "IDLE", "nozzle_temper": 24.0},
+                            },
+                            "SER_P3C_02": {
+                                "connected": True, "device_id": "SER_P3C_02", "at": now,
+                                "print": {
+                                    "dev_id": "SER_P3C_02", "gcode_state": "RUNNING", "nozzle_temper": 215.0,
+                                    "hms": [{"attr": 0x05000100, "code": 0x00010002}],
+                                    "ams": {"tray_now": "0", "ams": [
+                                        {"id": "33", "info": "0x07", "humidity_raw": "22", "temp": "28", "dry_time": 0,
+                                         "tray": [{"id": "4", "tray_type": "PETG", "tray_color": "00FF00FF", "remain": 77}]},
+                                    ]},
+                                },
+                            },
+                        },
+                    }, fh)
+                env = dict(
+                    os.environ,
+                    BSGUI_PORT=str(bsgui_port),
+                    BAM_PRINTERS_CONFIG=cfg_p,
+                    BAMBU_CLOUD_STATUS=status_p,
+                )
+                env.pop("PRINTER_GATEWAY", None)
+
+                # Per-printer status / hms / ams-get for secondary P3C
+                p_st = subprocess.run([sys.executable, AGENTCTL, "status", "--printer", "Lab P3C"],
+                                      capture_output=True, text=True, timeout=15, env=env)
+                self.assertEqual(p_st.returncode, 0, p_st.stderr)
+                st_d = json.loads(p_st.stdout)
+                self.assertEqual(st_d["state"], "RUNNING")
+                self.assertEqual(st_d["temperatures"]["nozzle"], 215.0)
+
+                p_hms = subprocess.run([sys.executable, AGENTCTL, "hms", "--printer", "p3c-lab"],
+                                       capture_output=True, text=True, timeout=15, env=env)
+                self.assertEqual(p_hms.returncode, 0, p_hms.stderr)
+                self.assertEqual(json.loads(p_hms.stdout)["count"], 1)
+
+                p_ag = subprocess.run([sys.executable, AGENTCTL, "ams-get", "A5", "--printer", "Lab P3C"],
+                                      capture_output=True, text=True, timeout=15, env=env)
+                self.assertEqual(p_ag.returncode, 0, p_ag.stderr)
+                ag_d = json.loads(p_ag.stdout)
+                self.assertEqual(ag_d["slot"], "A5")
+                self.assertEqual(ag_d["type"], "PETG")
+
+                # Extended slots & --printer forwarding to bsgui (A2 -> legacy 1, R5 -> "R5", HT2 -> "HT2", Ext -> "Ext")
+                for argv, exp_slot in (
+                    (["--dry-run", "load", "A2", "--printer", "Lab P3C"], 1),
+                    (["--dry-run", "load", "r5", "--printer", "Lab P3C"], "R5"),
+                    (["--dry-run", "unload", "ht2", "--printer", "Lab P3C"], "HT2"),
+                    (["--dry-run", "ams-set", "ext", "--colour", "112233", "--printer", "Lab P3C"], "Ext"),
+                ):
+                    p_act = subprocess.run([sys.executable, AGENTCTL] + argv,
+                                           capture_output=True, text=True, timeout=15, env=env)
+                    self.assertEqual(p_act.returncode, 0, f"{argv}: {p_act.stdout} {p_act.stderr}")
+                    last = bsgui_reqs[-1]
+                    self.assertEqual(last["args"]["printer_name"], "Lab P3C")
+                    self.assertEqual(last["args"]["slot"], exp_slot)
+
+                # fleet printer calibration GET and POST
+                p_cget = subprocess.run(
+                    [sys.executable, AGENTCTL, "fleet", "printer", "calibration", "p3c-lab", "--port", str(ws_port)],
+                    capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(p_cget.returncode, 0, p_cget.stderr)
+                self.assertEqual(json.loads(p_cget.stdout)["path"], "/api/printers/p3c-lab/calibration")
+
+                p_cset = subprocess.run(
+                    [sys.executable, AGENTCTL, "fleet", "printer", "calibration", "p3c-lab",
+                     "--config", '{"bed_leveling_mode":"auto"}', "--port", str(ws_port)],
+                    capture_output=True, text=True, timeout=15, env=env,
+                )
+                self.assertEqual(p_cset.returncode, 0, p_cset.stderr)
+                cset_d = json.loads(p_cset.stdout)
+                self.assertEqual(cset_d["path"], "/api/printers/p3c-lab/calibration")
+                self.assertEqual(cset_d["echo"], {"bed_leveling_mode": "auto"})
+        finally:
+            bsgui_srv.shutdown()
+            bsgui_srv.server_close()
+            ws_srv.shutdown()
+            ws_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

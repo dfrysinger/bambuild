@@ -24,20 +24,8 @@ DEFAULT_AGENTCTL = os.path.join(HERE, "agentctl")
 AGENTCTL = os.environ.get("BAMBUILD_CTL") or DEFAULT_AGENTCTL
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _IN_PROCESS_ROOTS = frozenset({"workspace", "fleet"})
-SLOTS = ("A1", "A2", "A3", "A4")
 
-try:
-    from workspace.printers import CANONICAL_AMS_SLOTS as ALL_AMS_SLOTS
-except ImportError:
-    ALL_AMS_SLOTS = (
-        "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9",
-        "B1", "B2", "B3", "B4",
-        "C1", "C2", "C3", "C4",
-        "D1", "D2", "D3", "D4",
-        "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9",
-        "HT1", "HT2", "HT3", "HT4", "HT5", "HT6", "HT7", "HT8",
-        "EXT",
-    )
+from bambu_core.printer_specs import CANONICAL_AMS_SLOTS as ALL_AMS_SLOTS, normalize_bsgui_slot
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 READ_ONLY_CLOUD = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
@@ -49,22 +37,31 @@ TOOLS = [
     {
         "name": "printer_hms",
         "description": "Read active HMS errors/warnings from cloud.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"printer_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
         "annotations": READ_ONLY,
     },
     {
         "name": "printer_dry_status",
         "description": "Read AMS drying state, humidity, and temperature.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"printer_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
         "annotations": READ_ONLY,
     },
     {
         "name": "printer_load",
-        "description": "Load AMS slot A1..A4 into hotend (~250 C; idle only).",
+        "description": "Load AMS slot into hotend (~250 C; idle only).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "slot": {"type": "string", "enum": list(SLOTS)},
+                "slot": {"type": "string", "enum": list(ALL_AMS_SLOTS)},
+                "printer_id": {"type": "string"},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "required": ["slot"],
@@ -78,7 +75,8 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "slot": {"type": "string", "enum": list(SLOTS)},
+                "slot": {"type": "string", "enum": list(ALL_AMS_SLOTS)},
+                "printer_id": {"type": "string"},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
@@ -465,7 +463,7 @@ TOOLS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "overview", "capabilities", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "control", "videos"],
+                    "enum": ["list", "overview", "capabilities", "select", "status", "dashboard", "camera", "wake", "cycle_plug", "auto_power", "calibration", "control", "videos"],
                 },
                 "printer_id": {"type": "string"},
                 "wake": {"type": "boolean", "default": True},
@@ -531,6 +529,7 @@ TOOLS = [
                 "filament_id": {"type": "integer"},
                 "mapping": {"type": "array", "items": {"type": "string", "enum": list(ALL_AMS_SLOTS)}},
                 "bed_leveling": {"type": "boolean", "default": True},
+                "calib": {"type": "object"},
                 "timelapse": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False, "description": "Validate without sending (action='start')."},
                 "kind": {"type": "string"},
@@ -641,11 +640,12 @@ def run_agentctl(argv, timeout=900):
     return p.returncode, data
 
 
-def _require_slot(args, allowed=SLOTS):
-    s = str(args.get("slot") or "").strip().upper()
-    if s not in allowed:
+def _require_slot(args, allowed=ALL_AMS_SLOTS, canonical_upper=True):
+    norm = normalize_bsgui_slot(args.get("slot"))
+    su = norm.upper()
+    if allowed is not None and su not in allowed:
         raise ValueError("slot must be one of %s" % ", ".join(allowed))
-    return s
+    return su if canonical_upper else norm
 
 
 def _opt_arg(flag, val):
@@ -688,15 +688,26 @@ def build_argv(name, args):
     pre = ["--dry-run"] if dry else []
 
     if name == "printer_hms":
-        return ["hms"], None
+        argv = ["hms"]
+        if args.get("printer_id"):
+            argv += ["--printer", _require_str(args, "printer_id")]
+        return argv, None
     if name == "printer_dry_status":
-        return ["dry-status"], None
+        argv = ["dry-status"]
+        if args.get("printer_id"):
+            argv += ["--printer", _require_str(args, "printer_id")]
+        return argv, None
     if name == "printer_load":
-        return pre + ["load", _require_slot(args)], None
+        argv = pre + ["load", _require_slot(args, canonical_upper=False)]
+        if args.get("printer_id"):
+            argv += ["--printer", _require_str(args, "printer_id")]
+        return argv, None
     if name == "printer_unload":
         argv = pre + ["unload"]
         if args.get("slot") is not None:
-            argv.append(_require_slot(args))
+            argv.append(_require_slot(args, canonical_upper=False))
+        if args.get("printer_id"):
+            argv += ["--printer", _require_str(args, "printer_id")]
         return argv, None
     if name == "printer_file_info":
         f = args.get("file")
@@ -1557,6 +1568,13 @@ def build_argv(name, args):
                     raise ValueError("config must be a JSON object")
                 argv += ["--config", json.dumps(args["config"])]
             return argv, None
+        if act == "calibration":
+            argv = ["fleet", "printer", "calibration", pid]
+            if args.get("config") is not None:
+                if not isinstance(args["config"], dict):
+                    raise ValueError("config must be a JSON object")
+                argv += ["--config", json.dumps(args["config"])]
+            return argv, None
         if act == "control":
             cact = _require_str(args, "control_action")
             argv = ["fleet", "printer", "control", pid, cact]
@@ -1674,6 +1692,10 @@ def build_argv(name, args):
                 argv += ["--mapping", json.dumps(norm_map)]
             if args.get("bed_leveling") is False:
                 argv.append("--no-level")
+            if args.get("calib") is not None:
+                if not isinstance(args["calib"], dict):
+                    raise ValueError("calib must be a JSON object")
+                argv += ["--calib", json.dumps(args["calib"])]
             if args.get("timelapse") is True:
                 argv.append("--timelapse")
             if args.get("dry_run") is True:

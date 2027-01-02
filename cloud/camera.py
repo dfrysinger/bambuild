@@ -702,9 +702,22 @@ def _state(camera_dir=None, **kw):
         raise
 
 
-def watch(source=None, camera_dir=None):
+def _safe_id(device_id):
+    raw = str(device_id or "").strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if not safe:
+        raise ValueError("invalid camera device_id: %r" % (device_id,))
+    return safe
+
+
+def watch(source=None, camera_dir=None, device_id=None):
     source = source or frames
-    cdir = camera_dir or CAMERA_DIR
+    if camera_dir:
+        cdir = camera_dir
+    elif device_id:
+        cdir = os.path.join(CAMERA_DIR, _safe_id(device_id))
+    else:
+        cdir = CAMERA_DIR
     os.makedirs(cdir, exist_ok=True)
     out = os.path.join(cdir, "printer.jpg")
     refresh = False
@@ -862,7 +875,7 @@ def main():
         src = frames
 
     if a.cmd == "watch":
-        return watch(source=src, camera_dir=a.out_dir)
+        return watch(source=src, camera_dir=a.out_dir, device_id=(a.printer_id or a.dev_id))
 
     t0, n, first = time.time(), 0, None
     for j in src():

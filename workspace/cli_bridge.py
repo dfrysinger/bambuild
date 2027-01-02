@@ -654,6 +654,11 @@ def register_fleet_command(sub):
     p.add_argument("--config", help="JSON object (or path) to update auto-power config")
     p.add_argument("--port", type=int)
 
+    p = prsub.add_parser("calibration", help="read or update per-printer calibration preferences")
+    p.add_argument("printer_id")
+    p.add_argument("--config", help="JSON object (or path) of calibration preferences to update")
+    p.add_argument("--port", type=int)
+
     p = prsub.add_parser("control", help="control a specific printer (pause/resume/stop/light/speed/temp/plug)")
     p.add_argument("printer_id")
     p.add_argument("action", choices=["pause", "resume", "stop", "light", "speed", "temp_bed", "temp_nozzle", "temp_nozzle_right", "temp_chamber", "set_temp", "plug"])
@@ -807,7 +812,7 @@ def _dry_run_allowed_fleet(a):
         pc = a.fpr_cmd
         if pc in ("list", "overview", "capabilities", "status", "dashboard", "camera"):
             return True
-        if pc == "auto-power":
+        if pc in ("auto-power", "calibration"):
             return a.config is None
         if pc == "videos":
             return not a.mode
@@ -1570,6 +1575,13 @@ def _handle_fleet_impl(a):
             if not isinstance(cfg, dict):
                 return {"ok": False, "error": "--config must be a JSON object", "exit_code": 64}
             return _call_json("POST", "/api/printers/%s/auto-power" % pid_enc, cfg, port=port)
+        if pc == "calibration":
+            if a.config is None:
+                return _call_json("GET", "/api/printers/%s/calibration" % pid_enc, port=port)
+            cfg = _parse_json_arg(a.config, "config")
+            if not isinstance(cfg, dict):
+                return {"ok": False, "error": "--config must be a JSON object", "exit_code": 64}
+            return _call_json("POST", "/api/printers/%s/calibration" % pid_enc, cfg, port=port)
         if pc == "control":
             body = {"action": a.action}
             if a.on is not None:

@@ -983,6 +983,7 @@ class ArchGuardsTest(unittest.TestCase):
                 "wake": {"printer_id": "p1s"},
                 "cycle_plug": {"printer_id": "p1s"},
                 "auto_power": {"printer_id": "p1s"},
+                "calibration": {"printer_id": "p1s", "config": {"bed_leveling": True}},
                 "control": {"printer_id": "p1s", "control_action": "light", "on": True},
                 "videos": {"printer_id": "p1s"},
             },
@@ -995,7 +996,7 @@ class ArchGuardsTest(unittest.TestCase):
             "fleet_print": {
                 "context": {"plate_id": "pl_1"},
                 "pick_ams": {"slot": "R1", "model_idx": 0},
-                "start": {"plate_id": "pl_1", "mapping": ["R1", "EXT"], "dry_run": True},
+                "start": {"plate_id": "pl_1", "mapping": ["R1", "EXT"], "calib": {"bed_leveling": True}, "dry_run": True},
                 "cancel": {"printer_id": "p1s"},
                 "dismiss": {"printer_id": "p1s"},
                 "job": {"printer_id": "p1s"},
@@ -5339,6 +5340,76 @@ class ArchGuardsTest(unittest.TestCase):
             r"liveViolationsByPlate\.set\(key,",
             "workspace/web/plates_ui.js must store live violations under printer-scoped key",
         )
+
+    # ==================== GUARD 53: MULTI-PRINTER CLI/MCP SLOTS & CLOUD WATCH DISCONNECT ====================
+
+    def test_guard53_slice4_cli_mcp_slots_and_cloud_watch_disconnect(self):
+        """Guard 53: AST-verify zero ('A1','A2','A3','A4') slot allowlists in agentctl and bambuild-mcp
+        (must validate via printer_specs.normalize_bsgui_slot), and verify cloud/bambu_cloud.py watch()
+        preserves 'devices' on disconnect writes."""
+        forbidden = {"A1", "A2", "A3", "A4"}
+        for rel in ("agentctl", "bambuild-mcp"):
+            full = os.path.join(REPO_ROOT, rel)
+            with open(full, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            tree = ast.parse(src, filename=rel)
+            hits = []
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Tuple, ast.List, ast.Set)) and len(node.elts) == 4:
+                    if all(isinstance(el, ast.Constant) and isinstance(el.value, str) for el in node.elts):
+                        vals = {el.value.upper() for el in node.elts}
+                        if vals == forbidden:
+                            hits.append(getattr(node, "lineno", 0))
+            self.assertEqual(
+                hits,
+                [],
+                f"{rel} contains hardcoded A1..A4 slot allowlist literal(s) at lines {hits}; use printer_specs.normalize_bsgui_slot()",
+            )
+            self.assertIn(
+                "normalize_bsgui_slot",
+                src,
+                f"{rel} must validate AMS slots through bambu_core.printer_specs.normalize_bsgui_slot()",
+            )
+
+        # Verify cloud/bambu_cloud.py watch() never writes a bare disconnect dict without preserving "devices"
+        bc_path = os.path.join(REPO_ROOT, "cloud", "bambu_cloud.py")
+        with open(bc_path, "r", encoding="utf-8") as fh:
+            bc_src = fh.read()
+        bc_tree = ast.parse(bc_src, filename="cloud/bambu_cloud.py")
+        watch_fn = next(
+            (n for n in bc_tree.body if isinstance(n, ast.FunctionDef) and n.name == "watch"),
+            None,
+        )
+        self.assertIsNotNone(watch_fn, "cloud/bambu_cloud.py must define watch()")
+        bare_disconnect_writes = []
+        for node in ast.walk(watch_fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "write_status"
+                and node.args
+            ):
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Dict):
+                    keys = {
+                        k.value for k in arg0.keys
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    }
+                    if "devices" not in keys:
+                        bare_disconnect_writes.append(getattr(node, "lineno", 0))
+        self.assertEqual(
+            bare_disconnect_writes,
+            [],
+            f"cloud/bambu_cloud.py:watch() has write_status() dict literals missing 'devices' at lines {bare_disconnect_writes}",
+        )
+        disc_fn = next(
+            (n for n in bc_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_disconnect_status_payload"),
+            None,
+        )
+        self.assertIsNotNone(disc_fn, "cloud/bambu_cloud.py must define _disconnect_status_payload()")
+        disc_src = ast.get_source_segment(bc_src, disc_fn) or ""
+        self.assertIn('"devices"', disc_src)
+        self.assertIn('"connected"] = False', disc_src)
 
 
 if __name__ == "__main__":
