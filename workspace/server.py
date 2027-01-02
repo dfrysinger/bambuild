@@ -3803,6 +3803,42 @@ class WorkspaceHub:
         with self.lock:
             plates_snap = list(self.plates)
             active_pl_id = self.state.get("active_plate_id")
+            source_map_snap = dict(self.plate_source_map)
+
+        def _plate_source_path(pl):
+            fp = pl.get("file") or ""
+            return pl.get("source_file") or source_map_snap.get(fp) or ""
+
+        def _plate_gcode_path(pl):
+            g_cand = pl.get("_cached_gcode_path")
+            if g_cand and os.path.isfile(g_cand):
+                return g_cand
+            f_path = pl.get("file")
+            if f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[0]:
+                return f_path
+            s_path = _plate_source_path(pl)
+            if s_path and s_path != f_path and os.path.isfile(s_path) and _detect_capabilities(s_path)[0]:
+                return s_path
+            return None
+
+        # 0. Active print_pipeline job's exact sliced_file (sent from BamBuild)
+        if isinstance(job, dict) and str(job.get("state") or "").lower() in ("running", "printing", "sending"):
+            jf = job.get("sliced_file")
+            if jf and os.path.isfile(jf) and _detect_capabilities(jf)[0]:
+                jpn = int(job.get("plate_num") or 1)
+                jpl = next((x for x in plates_snap if x.get("id") == job.get("plate_id")), None)
+                jf_mesh = (jpl or {}).get("file")
+                m_cand = jf_mesh if (jf_mesh and os.path.isfile(jf_mesh) and _detect_capabilities(jf_mesh)[1]) else (
+                    jf if _detect_capabilities(jf)[1] else None
+                )
+                return {
+                    "gcode_path": jf,
+                    "mesh_path": m_cand,
+                    "plate_num": jpn,
+                    "name": subtask or (jpl or {}).get("name") or ("Plate %d" % jpn),
+                    "source": "job",
+                    "plate_id": (jpl or {}).get("id"),
+                }
 
         # 1. Score workspace plates by longest non-generic name match + gcode presence
         best_pl = None
@@ -3811,16 +3847,22 @@ class WorkspaceHub:
             for pl in plates_snap:
                 pnm = _norm(pl.get("name"))
                 fstem = _norm(os.path.basename(pl.get("file") or ""))
+                s_path = _plate_source_path(pl)
+                sstem = _norm(os.path.basename(s_path)) if s_path else ""
                 score = 0
                 if pnm and len(pnm) >= 3 and (pnm in sub_norm or sub_norm in pnm):
                     score = max(score, len(pnm) * 10)
                 if fstem and len(fstem) >= 3 and (fstem in sub_norm or sub_norm in fstem):
                     score = max(score, len(fstem) * 8)
+                if sstem and len(sstem) >= 3 and (sstem in sub_norm or sub_norm in sstem):
+                    score = max(score, len(sstem) * 8)
                 if score > 0:
                     if pl.get("_cached_gcode_path") and os.path.isfile(pl["_cached_gcode_path"]):
                         score += 50
                     elif pl.get("has_gcode"):
                         score += 30
+                    elif s_path and s_path.lower().endswith(".gcode.3mf") and os.path.isfile(s_path):
+                        score += 25
                     if score > best_score:
                         best_score = score
                         best_pl = pl
@@ -3828,9 +3870,7 @@ class WorkspaceHub:
         if best_pl is not None:
             pn = int(best_pl.get("plate_num") or 1)
             f_path = best_pl.get("file")
-            g_cand = best_pl.get("_cached_gcode_path")
-            if not (g_cand and os.path.isfile(g_cand)):
-                g_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[0]) else None
+            g_cand = _plate_gcode_path(best_pl)
             m_cand = f_path if (f_path and os.path.isfile(f_path) and _detect_capabilities(f_path)[1]) else None
             return {
                 "gcode_path": g_cand,

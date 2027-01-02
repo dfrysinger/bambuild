@@ -1278,6 +1278,39 @@ def test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4():
     print("PASS test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4")
 
 
+def test_resolve_active_print_source_uses_source_file_gcode_when_working_mesh_only():
+    import zipfile
+    from workspace import server as ws_server
+
+    with tempfile.TemporaryDirectory(prefix="bam_src_gcode_") as td:
+        working_3mf = os.path.join(td, "working.3mf")
+        source_g3mf = os.path.join(td, "fluted_dispenser_84mm.gcode.3mf")
+        with zipfile.ZipFile(working_3mf, "w") as z:
+            z.writestr("3D/Objects/object_1.model", "<model><resources><object id='1'><mesh/></object></resources></model>")
+        with zipfile.ZipFile(source_g3mf, "w") as z:
+            z.writestr("Metadata/plate_1.gcode", "; layer 1\nG1 X10 Y10 E1\n")
+            z.writestr("3D/Objects/object_1.model", "<model><resources><object id='1'><mesh/></object></resources></model>")
+
+        hub = ws_server.WorkspaceHub()
+        hub.plates = [{
+            "id": "pl_84mm",
+            "name": "Fluted Dispenser - Option A (84mm)",
+            "file": working_3mf,
+            "source_file": source_g3mf,
+            "plate_num": 1,
+            "has_gcode": False,
+        }]
+        src = hub._resolve_active_print_source(
+            {"id": "p3c"},
+            {"subtask_name": "Plate 1.gcode_Fluted Dispenser - Option A (84mm)"},
+            None,
+        )
+        assert src is not None and src["source"] == "workspace", f"unexpected src: {src}"
+        assert src["gcode_path"] == source_g3mf, f"expected source_file gcode path, got {src}"
+        assert src["mesh_path"] == working_3mf, f"expected working mesh path, got {src}"
+    print("PASS test_resolve_active_print_source_uses_source_file_gcode_when_working_mesh_only")
+
+
 if __name__ == "__main__":
     test_auto_power_finish_holds_for_dry_and_hot_nozzle()
     test_auto_power_never_fires_on_user_cancel_and_waits_for_clip()
@@ -1293,4 +1326,5 @@ if __name__ == "__main__":
     test_ams_override_http_blocks_busy_orchestrator_and_cold_or_stale_cache()
     test_hub_start_print_preserves_video_mode_and_records_job_mode()
     test_history_slice3d_capture_prune_and_http_serving()
+    test_resolve_active_print_source_uses_source_file_gcode_when_working_mesh_only()
     test_real_ffmpeg_virtual_printer_camera_to_http_206_range_mp4()

@@ -633,6 +633,24 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     updateVideoClockUi();
   }
 
+  function toggleVideoPlay(vid) {
+    if (!vid) return;
+    if (vid.error || vid.networkState === 3) {
+      try { vid.load(); } catch (_) {}
+    }
+    if (vid.paused) {
+      vid.play().catch(() => {
+        try {
+          vid.load();
+          vid.play().catch(() => {});
+        } catch (_) {}
+      });
+    } else {
+      vid.pause();
+    }
+    updateVideoClockUi();
+  }
+
   function updateVideoClockUi() {
     const vid = $('ph-video');
     const playBtn = $('ph-vid-play-btn');
@@ -1474,12 +1492,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
           emitNavState({ force: true });
           loadList({ autoSelectDesktop: isDesktop() });
         } else if (a === 'toggle-play') {
-          const vid = $('ph-video');
-          if (vid) {
-            if (vid.paused) vid.play().catch(() => {});
-            else vid.pause();
-            updateVideoClockUi();
-          }
+          toggleVideoPlay($('ph-video'));
         } else if (a === 'cycle-speed') {
           playbackSpeed = playbackSpeed === 1 ? 2 : (playbackSpeed === 2 ? 4 : 1);
           const vid = $('ph-video');
@@ -1588,9 +1601,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     if (vid) {
       vid.playbackRate = playbackSpeed;
       vid.addEventListener('click', () => {
-        if (vid.paused) vid.play().catch(() => {});
-        else vid.pause();
-        updateVideoClockUi();
+        toggleVideoPlay(vid);
       });
       const syncFromVideo = () => {
         updateVideoClockUi();
@@ -1635,6 +1646,9 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
             }
           } else if (dur > 0) {
             pendingResumeTime = clamped * dur;
+            if (vid.error || vid.networkState === 3) {
+              try { vid.load(); } catch (_) {}
+            }
           }
           const samples = samplesList();
           if (samples.length) {
@@ -1651,27 +1665,29 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
             sync3DToCursor();
           }
         };
-        vidScrubber.addEventListener('pointerdown', (e) => {
-          e.stopPropagation();
-          draggingVideoScrubber = true;
-          try { vidScrubber.setPointerCapture?.(e.pointerId); } catch (_) {}
-        });
-        vidScrubber.addEventListener('input', (e) => {
-          e.stopPropagation();
-          draggingVideoScrubber = true;
-          scrubToFrac(Number(vidScrubber.value) / 1000);
-        });
         const endVidScrub = () => {
+          window.removeEventListener('pointerup', endVidScrub);
+          window.removeEventListener('pointercancel', endVidScrub);
           if (draggingVideoScrubber) {
             draggingVideoScrubber = false;
             updateVideoClockUi();
             emitNavState({ force: true });
           }
         };
+        vidScrubber.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          draggingVideoScrubber = true;
+          // Do NOT call setPointerCapture on native <input type="range">: WebKit on iOS Safari
+          // breaks native touch sliding when pointer capture is set on range inputs.
+          window.addEventListener('pointerup', endVidScrub, { once: true });
+          window.addEventListener('pointercancel', endVidScrub, { once: true });
+        });
+        vidScrubber.addEventListener('input', (e) => {
+          e.stopPropagation();
+          draggingVideoScrubber = true;
+          scrubToFrac(Number(vidScrubber.value) / 1000);
+        });
         vidScrubber.addEventListener('change', endVidScrub);
-        vidScrubber.addEventListener('pointerup', endVidScrub);
-        vidScrubber.addEventListener('pointercancel', endVidScrub);
-        vidScrubber.addEventListener('lostpointercapture', endVidScrub);
         vidScrubber.addEventListener('blur', endVidScrub);
       }
     }
