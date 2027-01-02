@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Install or uninstall the on-demand macOS Aqua LaunchAgent (`com.bambuild.real-studio-test`).
+
+Why this exists:
+  macOS binds Screen Recording TCC permission to the top-level responsible process.
+  Ad-hoc signed `tmux`, SSH shells, git hooks, and CLI agents often lose Aqua Screen
+  Recording attribution even when Terminal/tmux are checked in System Settings, whereas
+  an Aqua LaunchAgent running `Python.app` (the same binary used by `com.bambuild.bsgui`)
+  inherits `Python.app`'s direct TCC grant cleanly.
+
+Security boundary:
+  - On-demand only (`RunAtLoad=false`, `KeepAlive=false`, `LimitLoadToSessionType=Aqua`).
+  - Hardcoded to execute ONLY `<repo>/tests/e2e_bsgui_real_studio.py --runner-job`
+    (never accepts arbitrary commands, paths, or environment variables from callers).
+"""
+import argparse
+import os
+import plistlib
+import site
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+
+LABEL = "com.bambuild.real-studio-test"
+BSGUI_LABEL = "com.bambuild.bsgui"
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _resolve_python_app(explicit=None):
+    """Find the Python.app Mach-O executable matching com.bambuild.bsgui (or sys.executable)."""
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            raise SystemExit(f"ERROR: --python-app is not an executable file: {p}")
+        return str(p), None
+
+    # 1. Reuse the exact Python.app and PYTHONPATH configured for com.bambuild.bsgui when present
+    #    so both Aqua agents share the identical macOS TCC bundle identity.
+    bsgui_plist = Path.home() / "Library" / "LaunchAgents" / f"{BSGUI_LABEL}.plist"
+    if bsgui_plist.is_file():
+        try:
+            data = plistlib.loads(bsgui_plist.read_bytes())
+            args = data.get("ProgramArguments") or []
+            if args and "Python.app/Contents/MacOS/Python" in str(args[0]):
+                cand = Path(str(args[0]))
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    env_py = (data.get("EnvironmentVariables") or {}).get("PYTHONPATH")
+                    return str(cand), env_py
+        except Exception:
+            pass
+
+    # 2. Derive Python.app from the current Python framework installation.
+    real_py = Path(os.path.realpath(sys.executable))
+    for parent in real_py.parents:
+        cand = parent / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand), None
+
+    raise SystemExit(
+        f"ERROR: Could not locate Python.app/Contents/MacOS/Python from {sys.executable}. "
+        "Pass --python-app explicitly."
+    )
+
+
+def _build_pythonpath(inherited=None):
+    parts = []
+    if inherited:
+        parts.extend(p for p in str(inherited).split(os.pathsep) if p)
+    for sp in site.getsitepackages():
+        if sp and os.path.isdir(sp):
+            parts.append(sp)
+    parts.append(str(REPO))
+    seen = []
+    for p in parts:
+        if p not in seen:
+            seen.append(p)
+    return os.pathsep.join(seen)
+
+
+def _plist_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+
+
+def _gui_domain():
+    return f"gui/{os.getuid()}"
+
+
+def uninstall():
+    plist = _plist_path()
+    subprocess.run(["/bin/launchctl", "bootout", f"{_gui_domain()}/{LABEL}"], capture_output=True)
+    if plist.exists():
+        plist.unlink()
+    print(f"Uninstalled {LABEL} ({plist})")
+
+
+def install(python_app_override=None):
+    if sys.platform != "darwin":
+        raise SystemExit("ERROR: com.bambuild.real-studio-test is only applicable on macOS.")
+
+    python_app, inherited_pypath = _resolve_python_app(python_app_override)
+    pythonpath = _build_pythonpath(inherited_pypath)
+    logs_dir = Path.home() / "Library" / "Logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    plist = _plist_path()
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "Label": LABEL,
+        "ProgramArguments": [
+            python_app,
+            str(REPO / "tests" / "e2e_bsgui_real_studio.py"),
+            "--runner-job",
+        ],
+        "WorkingDirectory": str(REPO),
+        "EnvironmentVariables": {
+            "PYTHONPATH": pythonpath,
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+        "LimitLoadToSessionType": "Aqua",
+        "RunAtLoad": False,
+        "KeepAlive": False,
+        "StandardOutPath": str(logs_dir / "bambuild-real-studio-test.log"),
+        "StandardErrorPath": str(logs_dir / "bambuild-real-studio-test.err"),
+    }
+
+    tmp = plist.with_name(f".{plist.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
+    tmp.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
+    os.replace(tmp, plist)
+
+    domain = _gui_domain()
+    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    boot = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+    if boot.returncode != 0:
+        raise SystemExit(f"ERROR: launchctl bootstrap failed: {boot.stderr.strip() or boot.stdout.strip()}")
+
+    print(f"Installed & loaded {LABEL}")
+    print(f"  plist     : {plist}")
+    print(f"  Python.app: {python_app}")
+    print(f"  harness   : {REPO / 'tests' / 'e2e_bsgui_real_studio.py'} --runner-job")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--python-app", help="Explicit path to Python.app/Contents/MacOS/Python")
+    ap.add_argument("--uninstall", action="store_true", help="Unload and remove the LaunchAgent")
+    args = ap.parse_args()
+    if args.uninstall:
+        uninstall()
+    else:
+        install(python_app_override=args.python_app)
+
+
+if __name__ == "__main__":
+    main()

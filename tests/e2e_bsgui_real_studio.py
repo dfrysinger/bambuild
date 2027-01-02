@@ -26,6 +26,7 @@ import importlib.machinery
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -46,6 +48,157 @@ from gui import bsapp, cloud as gui_cloud, device, server as gui_server
 from sim.virtual_printer import MODEL_SPECS
 
 MERGE_MODELS = ("P1S", "P3C", "H2D")
+RUNNER_LABEL = "com.bambuild.real-studio-test"
+_JOB_ID_RE = re.compile(r"^[a-f0-9]{16,64}$")
+
+
+def _runner_dir() -> Path:
+    return Path.home() / ".bambuild" / "real-studio-runner"
+
+
+def _has_screen_recording_access() -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        import Quartz
+        if hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+            return bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:
+        pass
+    return True
+
+
+def _aqua_runner_loaded() -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        r = subprocess.run(
+            ["/bin/launchctl", "print", f"gui/{os.getuid()}/{RUNNER_LABEL}"],
+            capture_output=True,
+            timeout=5,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _delegate_via_aqua_runner(mode: str, preflight_only: bool = False) -> dict:
+    """Delegate execution to the user-installed Aqua LaunchAgent (`com.bambuild.real-studio-test`).
+
+    Used only when the caller's shell (e.g., tmux/SSH/agent/git hook) lacks macOS Screen Recording
+    TCC attribution while the user's Aqua Python.app LaunchAgent is loaded. Passes ONLY `{job_id,
+    mode, preflight_only}` — never arbitrary commands or paths.
+    """
+    rdir = _runner_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(rdir, 0o700)
+    except OSError:
+        pass
+
+    import fcntl
+    lock_path = rdir / ".dispatch.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        job_id = uuid.uuid4().hex
+        req_path = rdir / "request.json"
+        res_path = rdir / f"result-{job_id}.json"
+        if res_path.exists():
+            res_path.unlink()
+
+        req_payload = {
+            "job_id": job_id,
+            "mode": mode,
+            "preflight_only": bool(preflight_only),
+            "requested_at": time.time(),
+        }
+        tmp_req = rdir / f"request.{job_id}.tmp"
+        tmp_req.write_text(json.dumps(req_payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_req, req_path)
+
+        kick = subprocess.run(
+            ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{RUNNER_LABEL}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if kick.returncode != 0:
+            return {
+                "ok": False,
+                "error": f"Failed to kickstart {RUNNER_LABEL}: {kick.stderr.strip() or kick.stdout.strip()}",
+                "delegated_via": RUNNER_LABEL,
+                "exit_code": 2,
+            }
+
+        timeout_s = 30.0 if preflight_only else (300.0 if mode == "merge" else 900.0)
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if res_path.is_file():
+                try:
+                    data = json.loads(res_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    time.sleep(0.2)
+                    continue
+                try:
+                    res_path.unlink()
+                except OSError:
+                    pass
+                if isinstance(data, dict):
+                    data.setdefault("delegated_via", RUNNER_LABEL)
+                    return data
+                return {
+                    "ok": False,
+                    "error": f"{RUNNER_LABEL} returned invalid result payload",
+                    "delegated_via": RUNNER_LABEL,
+                    "exit_code": 2,
+                }
+            time.sleep(0.5)
+
+        err_tail = ""
+        err_log = Path.home() / "Library" / "Logs" / "bambuild-real-studio-test.err"
+        if err_log.is_file():
+            try:
+                err_tail = " | stderr: " + err_log.read_text(encoding="utf-8", errors="replace").strip()[-400:]
+            except OSError:
+                pass
+        return {
+            "ok": False,
+            "error": f"Timed out waiting {int(timeout_s)}s for {RUNNER_LABEL} result{err_tail}",
+            "delegated_via": RUNNER_LABEL,
+            "exit_code": 2,
+        }
+
+
+def _run_runner_job() -> int:
+    """Entry point executed inside the Aqua LaunchAgent (`--runner-job`)."""
+    rdir = _runner_dir()
+    req_path = rdir / "request.json"
+    if not req_path.is_file():
+        sys.stderr.write(f"[{RUNNER_LABEL}] No request.json found in {rdir}\n")
+        return 2
+    try:
+        req = json.loads(req_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.stderr.write(f"[{RUNNER_LABEL}] Invalid request.json: {e}\n")
+        return 2
+
+    job_id = str(req.get("job_id") or "")
+    mode = str(req.get("mode") or "merge")
+    preflight_only = bool(req.get("preflight_only", False))
+    if not _JOB_ID_RE.fullmatch(job_id) or mode not in ("merge", "nightly"):
+        sys.stderr.write(f"[{RUNNER_LABEL}] Rejected invalid job parameters\n")
+        return 2
+
+    try:
+        res = run_real_studio_suite(mode=mode, preflight_only=preflight_only, allow_delegate=False)
+    except Exception as e:
+        res = {"ok": False, "error": f"Runner exception: {e}", "exit_code": 6}
+
+    res_path = rdir / f"result-{job_id}.json"
+    tmp_res = rdir / f"result-{job_id}.tmp"
+    tmp_res.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_res, res_path)
+    return 0 if res.get("ok") else int(res.get("exit_code") or 1)
 
 
 def _load_sim_studio():
@@ -107,7 +260,8 @@ def check_macos_tcc(wid=None):
             problems.append(
                 "Screen Recording permission missing for this process "
                 "(CGPreflightScreenCaptureAccess=False; grant in System Settings -> Privacy & Security -> "
-                "Screen & System Audio Recording)"
+                "Screen & System Audio Recording, or run 'bin/install-real-studio-runner' once to delegate "
+                f"via Aqua LaunchAgent {RUNNER_LABEL})"
             )
     except Exception:
         pass
@@ -429,7 +583,7 @@ def boot_isolated_studio(
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def run_real_studio_suite(mode="merge", preflight_only=False):
+def run_real_studio_suite(mode="merge", preflight_only=False, allow_delegate=True):
     if sys.platform != "darwin":
         return {"ok": False, "error": "Real Bambu Studio suite requires macOS", "exit_code": 2}
 
@@ -447,7 +601,12 @@ def run_real_studio_suite(mode="merge", preflight_only=False):
             "exit_code": 2,
         }
 
-    # Pre-check TCC Accessibility before launching anything
+    # If invoked from tmux/SSH/agent shell lacking Screen Recording TCC, delegate cleanly to the
+    # user-installed Aqua LaunchAgent (which runs Python.app directly in the Aqua GUI session).
+    if allow_delegate and not _has_screen_recording_access() and _aqua_runner_loaded():
+        return _delegate_via_aqua_runner(mode=mode, preflight_only=preflight_only)
+
+    # Pre-check TCC Accessibility & Screen Recording before launching anything
     ax_ok, ax_err = check_macos_tcc(wid=None)
     if not ax_ok:
         return {"ok": False, "error": ax_err, "exit_code": 2}
@@ -566,7 +725,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=["merge", "nightly"], default="merge")
     ap.add_argument("--preflight-only", action="store_true", help="Verify loopback aliases & TCC prerequisites only")
+    ap.add_argument("--runner-job", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.runner_job:
+        sys.exit(_run_runner_job())
     res = run_real_studio_suite(mode=a.mode, preflight_only=a.preflight_only)
     print(json.dumps(res, indent=2))
     sys.exit(0 if res.get("ok") else int(res.get("exit_code") or 1))

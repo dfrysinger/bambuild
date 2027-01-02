@@ -1285,6 +1285,13 @@ class SecurityAndSafetyTest(unittest.TestCase):
         self.assertIn(ts_host, ts_hosts)
         self.assertIn("100.64.0.42", ts_hosts)
         self.assertIn("fd7a:115c:a1e0::1", ts_hosts)
+        # Transient CLI timeout must preserve last-known-good Tailscale allowlist instead of locking out Tailscale for 60s
+        with http_security._TS_HOSTS_CACHE_LOCK:
+            http_security._TS_HOSTS_CACHE["ts"] = 0.0
+        with mock.patch.object(http_security, "_find_tailscale_bin", return_value="/usr/local/bin/tailscale"), \
+             mock.patch.object(http_security.subprocess, "run", side_effect=subprocess.TimeoutExpired(["tailscale"], 3.0)):
+            ts_hosts_after_timeout = http_security._get_tailscale_allowed_hosts()
+        self.assertEqual(ts_hosts_after_timeout, ts_hosts)
         with http_security._TS_HOSTS_CACHE_LOCK:
             http_security._TS_HOSTS_CACHE["loaded"] = False
 

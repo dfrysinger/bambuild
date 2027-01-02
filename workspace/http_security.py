@@ -33,8 +33,9 @@ _LAN_HOSTS_CACHE = {"ts": 0.0, "fn_id": (0, 0), "hosts": frozenset()}
 _LAN_HOSTS_TTL_S = 15.0
 
 _TS_HOSTS_CACHE_LOCK = threading.Lock()
-_TS_HOSTS_CACHE = {"ts": 0.0, "loaded": False, "hosts": frozenset()}
+_TS_HOSTS_CACHE = {"ts": 0.0, "loaded": False, "hosts": frozenset(), "ttl": 60.0}
 _TS_HOSTS_TTL_S = 60.0
+_TS_HOSTS_FAIL_TTL_S = 3.0
 
 _SETTINGS_HOSTS_CACHE_LOCK = threading.Lock()
 _SETTINGS_HOSTS_CACHE = {"path": "", "sig": None, "hosts": frozenset()}
@@ -157,9 +158,12 @@ def _get_tailscale_allowed_hosts():
     """Return 60s-cached local Tailscale DNSName and TailscaleIPs for Tailscale Serve Host verification."""
     now = time.monotonic()
     with _TS_HOSTS_CACHE_LOCK:
-        if _TS_HOSTS_CACHE["loaded"] and (now - _TS_HOSTS_CACHE["ts"]) < _TS_HOSTS_TTL_S:
+        ttl = float(_TS_HOSTS_CACHE.get("ttl") or _TS_HOSTS_TTL_S)
+        if _TS_HOSTS_CACHE["loaded"] and (now - _TS_HOSTS_CACHE["ts"]) < ttl:
             return _TS_HOSTS_CACHE["hosts"]
+        prev_hosts = _TS_HOSTS_CACHE["hosts"]
     hosts = set()
+    probe_ok = False
     ts_bin = _find_tailscale_bin()
     if ts_bin:
         try:
@@ -167,13 +171,14 @@ def _get_tailscale_allowed_hosts():
                 [ts_bin, "status", "--json"],
                 capture_output=True,
                 text=True,
-                timeout=1.0,
+                timeout=3.0,
                 stdin=subprocess.DEVNULL,
                 **platform_paths.popen_hidden_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 data = json.loads(proc.stdout)
                 if isinstance(data, dict):
+                    probe_ok = True
                     self_info = data.get("Self")
                     if isinstance(self_info, dict):
                         dns_name = _canonicalize_host_token(self_info.get("DNSName"))
@@ -189,11 +194,21 @@ def _get_tailscale_allowed_hosts():
                             hosts.add(tok)
         except Exception:
             pass
-    frozen = frozenset(hosts)
+    if probe_ok and hosts:
+        frozen = frozenset(hosts)
+        next_ttl = _TS_HOSTS_TTL_S
+    elif not probe_ok and prev_hosts:
+        # Preserve last-known-good Tailscale allowlist across transient CLI timeouts under load
+        frozen = prev_hosts
+        next_ttl = _TS_HOSTS_FAIL_TTL_S
+    else:
+        frozen = frozenset(hosts)
+        next_ttl = _TS_HOSTS_TTL_S if probe_ok else _TS_HOSTS_FAIL_TTL_S
     with _TS_HOSTS_CACHE_LOCK:
         _TS_HOSTS_CACHE["ts"] = now
         _TS_HOSTS_CACHE["loaded"] = True
         _TS_HOSTS_CACHE["hosts"] = frozen
+        _TS_HOSTS_CACHE["ttl"] = next_ttl
     return frozen
 
 

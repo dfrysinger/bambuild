@@ -4885,10 +4885,17 @@ body.hud-hidden .autoslice-pill { opacity: 0; pointer-events: none; }
 .ph-glass-chip.sky { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.42); }
 .ph-play-ctrl { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .ph-play-btn {
-  width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0;
+  width: 30px; height: 30px; padding: 0; border-radius: 50%; flex-shrink: 0;
   background: rgba(56, 189, 248, 0.24); border: 1px solid rgba(56, 189, 248, 0.5);
-  color: #fff; font-size: 9.5px; display: grid; place-items: center; cursor: pointer;
+  color: #fff; line-height: 0;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 }
+.ph-play-btn svg { display: block; flex-shrink: 0; }
+.ph-vid-fs-btn {
+  min-width: 36px; min-height: 32px; padding: 5px 9px; line-height: 0;
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.ph-vid-fs-btn svg { display: block; flex-shrink: 0; }
 .ph-vid-time {
   font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #e2e8f0;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

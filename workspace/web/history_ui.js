@@ -39,17 +39,58 @@ function fmtClipClock(sec) {
   return `${m}:${String(r).padStart(2, '0')}`;
 }
 
+const ICON_PLAY_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M4.5 2.75L13 8l-8.5 5.25V2.75z"/></svg>';
+const ICON_PAUSE_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="3.5" y="2.75" width="3.2" height="10.5" rx="1"/><rect x="9.3" y="2.75" width="3.2" height="10.5" rx="1"/></svg>';
+const ICON_FS_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>';
+
 function enterNativeVideoFullscreen(vid) {
   if (!vid) return false;
-  if (typeof vid.webkitEnterFullscreen === 'function') {
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  const isIOS = /iPad|iPhone|iPod/.test(ua)
+    || (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const webkitEnter = typeof vid.webkitEnterFullscreen === 'function'
+    ? () => vid.webkitEnterFullscreen()
+    : (typeof vid.webkitEnterFullScreen === 'function' ? () => vid.webkitEnterFullScreen() : null);
+  if (isIOS && webkitEnter) {
+    if (vid.readyState >= 1) {
+      try {
+        webkitEnter();
+        return true;
+      } catch (_) {}
+    }
+    const restoreInline = () => {
+      vid.playsInline = true;
+      vid.setAttribute('playsinline', '');
+      vid.setAttribute('webkit-playsinline', '');
+    };
+    vid.playsInline = false;
+    vid.removeAttribute('playsinline');
+    vid.removeAttribute('webkit-playsinline');
+    vid.addEventListener('webkitendfullscreen', restoreInline, { once: true });
     try {
-      vid.webkitEnterFullscreen();
+      const playProm = vid.play();
+      if (playProm && typeof playProm.then === 'function') {
+        playProm.then(() => {
+          try {
+            if (!vid.webkitDisplayingFullscreen) webkitEnter();
+          } catch (_) {}
+        }).catch(() => { restoreInline(); });
+      }
       return true;
-    } catch (_) {}
+    } catch (_) {
+      restoreInline();
+    }
   }
   if (typeof vid.requestFullscreen === 'function') {
     try {
-      vid.requestFullscreen().catch(() => {});
+      const p = vid.requestFullscreen();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+      return true;
+    } catch (_) {}
+  }
+  if (webkitEnter) {
+    try {
+      webkitEnter();
       return true;
     } catch (_) {}
   }
@@ -589,7 +630,11 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     const playBtn = $('ph-vid-play-btn');
     const timeEl = $('ph-vid-time');
     if (playBtn && vid) {
-      playBtn.textContent = vid.paused ? '▶' : '❚❚';
+      const nextState = vid.paused ? 'play' : 'pause';
+      if (playBtn.dataset.iconState !== nextState) {
+        playBtn.dataset.iconState = nextState;
+        playBtn.innerHTML = vid.paused ? ICON_PLAY_SVG : ICON_PAUSE_SVG;
+      }
     }
     if (timeEl && vid) {
       const cur = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
@@ -1253,10 +1298,10 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
                   </div>
                   <div class="ph-ov-bot">
                     <div class="ph-play-ctrl">
-                      <button type="button" class="ph-play-btn" id="ph-vid-play-btn" data-act="toggle-play" aria-label="Play or pause">▶</button>
+                      <button type="button" class="ph-play-btn" id="ph-vid-play-btn" data-act="toggle-play" data-icon-state="play" aria-label="Play or pause">${ICON_PLAY_SVG}</button>
                       <span class="ph-vid-time" id="ph-vid-time">0:00 <span>/ ${esc(fmtClipClock(it.duration_s || 0))}</span></span>
                     </div>
-                    <button type="button" class="ph-glass-chip" data-act="video-fs" title="Native Fullscreen Video" aria-label="Fullscreen video">⛶</button>
+                    <button type="button" class="ph-glass-chip ph-vid-fs-btn" data-act="video-fs" title="Native Fullscreen Video" aria-label="Fullscreen video">${ICON_FS_SVG}</button>
                   </div>
                 </div>
               ` : ''}
@@ -1390,8 +1435,13 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     if (!el) return;
     wireRailEvents(el);
 
+    el.querySelectorAll('.ph-ov-bot, .ph-ov-top-left, .ph-ov-top-right').forEach((ov) => {
+      ov.addEventListener('click', (e) => e.stopPropagation());
+    });
+
     el.querySelectorAll('[data-act]').forEach((b) => {
-      b.onclick = () => {
+      b.onclick = (e) => {
+        e?.stopPropagation?.();
         const a = b.dataset.act;
         if (a === 'close') {
           close();
@@ -1551,6 +1601,10 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
       vid.addEventListener('timeupdate', syncFromVideo);
       vid.addEventListener('seeked', () => { syncFromVideo(); emitNavState({ force: true }); });
       vid.addEventListener('pause', () => { updateVideoClockUi(); emitNavState({ force: true }); });
+      vid.addEventListener('webkitendfullscreen', () => {
+        updateVideoClockUi();
+        syncFromVideo();
+      });
       vid.addEventListener('play', updateVideoClockUi);
       vid.addEventListener('loadedmetadata', () => {
         applyPendingResumeToVideo();
