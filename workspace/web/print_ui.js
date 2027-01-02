@@ -56,7 +56,7 @@ export function createPrintUI(ctx) {
   const {
     $, getState, getEffectiveNav, onNavigate, toast, onStateUpdated, onShowViolation3D, onShowLintFinding, onSplitByColor,
     onSwitchToSliced, onSwitchToModel, onOpenPlateEditRefresh, onSelectPlate, onOpenDashboard,
-    onPrintersChanged, onNavStateChange, isHistorySlicerActive, onExitHistorySlicer, isPlateLoading, canvasProgress, progMgr: sharedProgMgr, isRemoteClient,
+    onPrintersChanged, onAmsUpdated, onNavStateChange, isHistorySlicerActive, onExitHistorySlicer, isPlateLoading, canvasProgress, progMgr: sharedProgMgr, isRemoteClient,
   } = ctx;
 
   let cachedIsRemote = null;
@@ -64,8 +64,9 @@ export function createPrintUI(ctx) {
     const ext = typeof isRemoteClient === 'function' ? isRemoteClient() : null;
     if (typeof ext === 'boolean') return ext;
     if (typeof cachedIsRemote === 'boolean') return cachedIsRemote;
-    if (activeJob?.remote === true) return true;
-    if (!activeJob?.handoff_file && activeJob?.handoff_download_url) return true;
+    const aj = getActiveJob();
+    if (aj?.remote === true) return true;
+    if (!aj?.handoff_file && aj?.handoff_download_url) return true;
     try {
       const h = String(window?.location?.hostname || '').trim().toLowerCase();
       if (h && !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return true;
@@ -142,7 +143,7 @@ export function createPrintUI(ctx) {
   let openAmsDropdownKey = null;
   let openOptPop = null; // null | 'video' | 'auto_power' | 'calib' | 'preheat' | 'plate'
   let animateOptPop = null; // tracks freshly opened tile for smooth enter animation without re-animating on inner clicks
-  let wakingManual = false;
+  const wakingPrinters = new Set();
   let autoPowerRulesOpen = false;
   let sliceQueue = { running: null, queued: [], queued_count: 0, by_plate: {} };
   const queueRevTracker = { bootId: null, rev: -1 };
@@ -150,11 +151,23 @@ export function createPrintUI(ctx) {
   let lastRunningSliceKey = null;
   let lastRunningPlateId = null;
   let loading3DPlateId = null;
-  let activeJob = null;
+  const activeJobByPrinter = new Map(); // printerId -> job
   let livePrinterStatus = null;
   let pollTimer = null;
   let bgStatusTimer = null;
   const progMgr = sharedProgMgr || createProgressBarManager();
+
+  function getActiveJob(pid = null) {
+    const k = pid || resolvePrinterId();
+    return k ? (activeJobByPrinter.get(k) || null) : null;
+  }
+
+  function setActiveJob(pid, job) {
+    const k = pid || resolvePrinterId();
+    if (!k) return;
+    if (job) activeJobByPrinter.set(k, job);
+    else activeJobByPrinter.delete(k);
+  }
 
   function canonicalSliceKey(k) {
     if (k == null) return null;
@@ -270,10 +283,9 @@ export function createPrintUI(ctx) {
   }
 
   const opts = {
-    video: { mode: 'hifps', hifps: true, fail_only: false, timelapse: false },
+    video: { mode: 'hifps', hifps: true, fail_only: false },
     auto_power: { enabled: false, delay_min: 60, cool_nozzle_c: 50 },
     calib: {},
-    preheat: { enabled: false, temp_c: 100, duration_min: 30, chamber_temp_c: 0, touched: false },
   };
 
   let hydratedVideoForPrinterId = null;
@@ -283,6 +295,97 @@ export function createPrintUI(ctx) {
   const calibConfirmedByPrinter = new Map();
   const calibSaveChainByPrinter = new Map();
   const calibInFlightByPrinter = new Map();
+  const preheatByPrinter = new Map(); // printerId -> { enabled, temp_c, duration_min, chamber_temp_c, touched }
+  const timelapseByPrinter = new Map(); // printerId -> boolean
+
+  function defaultPreheatState() {
+    return { enabled: false, temp_c: 100, duration_min: 30, chamber_temp_c: 0, touched: false };
+  }
+
+  function ensurePreheatEntry(pid = null) {
+    const k = pid || resolvePrinterId();
+    if (!k) return defaultPreheatState();
+    let entry = preheatByPrinter.get(k);
+    if (!entry) {
+      entry = defaultPreheatState();
+      preheatByPrinter.set(k, entry);
+    }
+    return entry;
+  }
+
+  function getEffectivePreheat(pid = null, caps = null) {
+    const k = pid || resolvePrinterId();
+    const raw = (k && preheatByPrinter.get(k)) || defaultPreheatState();
+    const c = caps || (printCtx?.printer?.id === k ? printCtx?.printer?.capabilities : null) || {};
+    const maxBed = Number(c.max_bed_temp_c);
+    const effTemp = (Number.isFinite(maxBed) && maxBed > 0 && raw.temp_c > maxBed) ? maxBed : raw.temp_c;
+    let effChamber = 0;
+    if (c.chamber_heater) {
+      const rawChm = Number(raw.chamber_temp_c || 0);
+      const maxChm = Number(c.chamber_temp_max_c ?? c.max_chamber_temp_c);
+      effChamber = (Number.isFinite(maxChm) && maxChm > 0 && rawChm > maxChm) ? maxChm : rawChm;
+    }
+    return {
+      enabled: Boolean(raw.enabled),
+      temp_c: effTemp,
+      duration_min: Number(raw.duration_min || 30),
+      chamber_temp_c: effChamber,
+      touched: Boolean(raw.touched),
+    };
+  }
+
+  function getTimelapse(pid = null) {
+    const k = pid || resolvePrinterId();
+    return Boolean(k && timelapseByPrinter.get(k));
+  }
+
+  function setTimelapse(pid, val) {
+    const k = pid || resolvePrinterId();
+    if (!k) return;
+    timelapseByPrinter.set(k, Boolean(val));
+  }
+
+  function syncCachedPrinterField(pid, field, value) {
+    if (!pid) return;
+    const suffix = `::${pid}`;
+    for (const [k, cached] of ctxCacheByPlate.entries()) {
+      if (cached && (cached.printer?.id === pid || String(k).endsWith(suffix))) {
+        cached[field] = value && typeof value === 'object' ? { ...value } : value;
+      }
+    }
+    if (printCtx?.printer?.id === pid) {
+      printCtx[field] = value && typeof value === 'object' ? { ...value } : value;
+    }
+  }
+
+  function invalidatePrinterCache(pid = null) {
+    if (!pid) {
+      ctxCacheByPlate.clear();
+      return;
+    }
+    const suffix = `::${pid}`;
+    for (const [k, cached] of ctxCacheByPlate.entries()) {
+      if (cached?.printer?.id === pid || String(k).endsWith(suffix)) {
+        ctxCacheByPlate.delete(k);
+      }
+    }
+  }
+
+  function evictPrinterState(pid) {
+    if (!pid) return;
+    calibByPrinter.delete(pid);
+    calibConfirmedByPrinter.delete(pid);
+    calibSaveChainByPrinter.delete(pid);
+    calibInFlightByPrinter.delete(pid);
+    preheatByPrinter.delete(pid);
+    timelapseByPrinter.delete(pid);
+    activeJobByPrinter.delete(pid);
+    wakingPrinters.delete(pid);
+    invalidatePrinterCache(pid);
+    if (hydratedVideoForPrinterId === pid) hydratedVideoForPrinterId = null;
+    if (hydratedCalibForPrinterId === pid) hydratedCalibForPrinterId = null;
+    if (printCtx?.printer?.id === pid) printCtx = null;
+  }
 
   function syncCachedCalibForPrinter(pid, calib, schema) {
     if (!pid || !calib || typeof calib !== 'object') return;
@@ -363,9 +466,10 @@ export function createPrintUI(ctx) {
 
   function videoClosedLabel() {
     const hostCap = hasHostVideoCapability();
+    const pid = printCtx?.printer?.id || resolvePrinterId();
     return videoSummaryLabel({
       mode: normalizeVideoMode(opts.video),
-      timelapse: opts.video.timelapse,
+      timelapse: getTimelapse(pid),
       hostCap,
     });
   }
@@ -375,10 +479,12 @@ export function createPrintUI(ctx) {
   }
 
   function preheatClosedLabel() {
+    const pid = printCtx?.printer?.id || resolvePrinterId();
     const caps = printCtx?.printer?.capabilities || {};
-    const chmT = caps.chamber_heater ? Number(opts.preheat.chamber_temp_c || 0) : 0;
-    if (opts.preheat.enabled && chmT > 0) return `${opts.preheat.temp_c}° · C${chmT}°`;
-    if (opts.preheat.enabled) return `${opts.preheat.temp_c}° · ${opts.preheat.duration_min}m`;
+    const ph = getEffectivePreheat(pid, caps);
+    const chmT = caps.chamber_heater ? Number(ph.chamber_temp_c || 0) : 0;
+    if (ph.enabled && chmT > 0) return `${ph.temp_c}° · C${chmT}°`;
+    if (ph.enabled) return `${ph.temp_c}° · ${ph.duration_min}m`;
     if (chmT > 0) return `Chamber ${chmT}°C`;
     return 'Off';
   }
@@ -390,23 +496,8 @@ export function createPrintUI(ctx) {
     if (st && st.connected) {
       return isPrinterBusyState(st, { requireConnected: true });
     }
-    return Boolean(activeJob && activeJob.state === 'printing');
-  }
-
-  function clampOptsToPrinterCapabilities(caps) {
-    if (!caps || typeof caps !== 'object') return;
-    const maxBed = Number(caps.max_bed_temp_c);
-    if (Number.isFinite(maxBed) && maxBed > 0 && opts.preheat.temp_c > maxBed) {
-      opts.preheat.temp_c = maxBed;
-    }
-    if (!caps.chamber_heater) {
-      opts.preheat.chamber_temp_c = 0;
-    } else {
-      const maxChm = Number(caps.chamber_temp_max_c ?? caps.max_chamber_temp_c);
-      if (Number.isFinite(maxChm) && maxChm > 0 && opts.preheat.chamber_temp_c > maxChm) {
-        opts.preheat.chamber_temp_c = maxChm;
-      }
-    }
+    const aj = getActiveJob();
+    return Boolean(aj && aj.state === 'printing');
   }
 
   function resolvePrinterId() {
@@ -425,7 +516,7 @@ export function createPrintUI(ctx) {
       const data = await apiGet(`/api/printers/${encodeURIComponent(prId)}/status`);
       if (prId !== resolvePrinterId()) return;
       if (data.status) livePrinterStatus = data.status;
-      if (data.job !== undefined) activeJob = data.job;
+      if (data.job !== undefined) setActiveJob(prId, data.job);
       updateTopbarPrintBtn();
     } catch (_) {
       // Quietly ignore transient offline/gateway errors during background poll
@@ -453,7 +544,7 @@ export function createPrintUI(ctx) {
     ensureBgStatusPoll();
 
     btn.classList.remove('print-active', 'print-printing', 'print-err', 'print-ready', 'is-pending');
-    const j = activeJob;
+    const j = getActiveJob();
     const pSt = livePrinterStatus || printCtx?.status || null;
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     const isActivelyPrinting = isPrinterActivelyPrinting();
@@ -1014,7 +1105,9 @@ export function createPrintUI(ctx) {
       if (!drawerOpen) return;
       if (subView === 'printers' && addPrinterOpen) return;
       pollTicks += 1;
-      const jobActive = Boolean(activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state));
+      const curPid = printCtx?.printer?.id || resolvePrinterId();
+      const curJob = getActiveJob(curPid);
+      const jobActive = Boolean(curJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(curJob.state));
       const st = printCtx?.status;
       if (jobActive) {
         refreshContext().catch(() => {});
@@ -1022,7 +1115,7 @@ export function createPrintUI(ctx) {
       }
       if (!st?.connected) {
         // When printer is cleanly powered off & idle, check every 12s instead of 3s to avoid unnecessary chatter
-        const cleanlyOff = st?.plug_state === 'OFF' && !wakingManual && !printCtx?.owned_wake;
+        const cleanlyOff = st?.plug_state === 'OFF' && !(curPid && wakingPrinters.has(curPid)) && !printCtx?.owned_wake;
         if (!cleanlyOff || (pollTicks % 4) === 0) {
           refreshContext().catch(() => {});
         }
@@ -1042,7 +1135,7 @@ export function createPrintUI(ctx) {
             const jobNowActive = Boolean(
               res?.job && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(res.job.state)
             );
-            if (res?.job) activeJob = res.job;
+            if (res?.job !== undefined) setActiveJob(pid, res.job);
             const nowLocked = isPrinterBusyState(freshSt) || jobNowActive;
             if (subView === 'ams_edit' && nowLocked) {
               editState = null;
@@ -1085,19 +1178,23 @@ export function createPrintUI(ctx) {
       }, delayMs);
     }
     hydratePrinterAutomationOpts(data);
-    if (data.job) activeJob = data.job;
-    if (!opts.preheat.touched && data.preheat_default) {
-      opts.preheat.enabled = Boolean(data.preheat_default.enabled);
-      opts.preheat.temp_c = data.preheat_default.temp_c || 100;
-      opts.preheat.duration_min = data.preheat_default.duration_min || 30;
+    const prId = data.printer?.id || printerId || resolvePrinterId();
+    if (prId) {
+      if (data.job) setActiveJob(prId, data.job);
+      else activeJobByPrinter.delete(prId);
+      const rawPh = ensurePreheatEntry(prId);
+      if (!rawPh.touched && data.preheat_default) {
+        rawPh.enabled = Boolean(data.preheat_default.enabled);
+        rawPh.temp_c = data.preheat_default.temp_c || 100;
+        rawPh.duration_min = data.preheat_default.duration_min || 30;
+        rawPh.chamber_temp_c = 0;
+      }
     }
-    clampOptsToPrinterCapabilities(data?.printer?.capabilities || null);
     // Sync monotonic timeout-paced Boot progress bar with live server boot state
-    const prId = data.printer?.id;
     const bKey = bootTrackKey(prId);
     const bInfo = data.boot || {};
     const stNow = data.status || {};
-    if (stNow.connected || stNow.plug_state === 'ON') wakingManual = false;
+    if (prId && (stNow.connected || stNow.plug_state === 'ON')) wakingPrinters.delete(prId);
     const bootActive = Boolean(!stNow.connected && stNow.plug_state === 'ON' && data.owned_wake && !bInfo.timed_out);
     if (bootActive) {
       progMgr.ensure(bKey, {
@@ -1194,12 +1291,13 @@ export function createPrintUI(ctx) {
       updateAutoSlicePill();
     }
     try {
+      const targetPrId = printCtx?.printer?.id || getState()?.selected_printer_id || null;
       const res = await apiPost('/api/slice/run', {
         plate_id: pid,
-        printer_id: printCtx?.printer?.id,
+        printer_id: targetPrId,
         speculative: !priority,
         priority,
-        timelapse: opts.video.timelapse,
+        timelapse: getTimelapse(targetPrId),
         mapping: buildMappingPayload(),
       });
       if (res.queue) applySliceQueue(res.queue, { fromHttp: true });
@@ -1232,7 +1330,10 @@ export function createPrintUI(ctx) {
   async function loadProfiles(material = 'ALL') {
     profilesLoading = true;
     try {
-      profilesCache = await loadFilamentProfiles(material);
+      profilesCache = await loadFilamentProfiles(material, {
+        printerId: printCtx?.printer?.id || resolvePrinterId(),
+        printerModel: printCtx?.printer?.model || getState()?.selected_printer_model || null,
+      });
       return profilesCache;
     } finally {
       profilesLoading = false;
@@ -1308,7 +1409,8 @@ export function createPrintUI(ctx) {
     }
 
     // Active host-owned print pipeline screen when a job is in flight
-    if (activeJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(activeJob.state)) {
+    const curJob = getActiveJob(printCtx?.printer?.id);
+    if (curJob && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(curJob.state)) {
       renderActivePipeline(el);
       return;
     }
@@ -1363,9 +1465,10 @@ export function createPrintUI(ctx) {
     const bKey = bootTrackKey(pr.id);
     const bInfo = printCtx.boot || {};
     const bCtrl = progMgr.get(bKey);
-    const isCheckingStatus = Boolean(st.status_pending && !wakingManual);
+    const isWakingManual = Boolean(pr.id && wakingPrinters.has(pr.id));
+    const isCheckingStatus = Boolean(st.status_pending && !isWakingManual);
     const isBootCompleting = Boolean(st.connected && bCtrl && bCtrl.getStatus() === 'completing');
-    const isBooting = Boolean(wakingManual || (!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out));
+    const isBooting = Boolean(isWakingManual || (!st.connected && st.plug_state === 'ON' && printCtx.owned_wake && !bInfo.timed_out));
     const showBootBar = isBooting || isBootCompleting;
     const isOffline = !isCheckingStatus && !st.connected && !isBooting;
     const canWakeNow = Boolean(isOffline && st.plug_state === 'OFF' && pr.has_smart_plug);
@@ -1379,6 +1482,8 @@ export function createPrintUI(ctx) {
     const multiPrinter = (printCtx.printers || []).length > 1;
     const busyPct = st.progress != null ? `${Math.round(Number(st.progress))}%` : '';
     const busyStateLabel = st.drying ? 'Drying' : (st.state === 'PAUSE' || st.state === 'PAUSED' ? 'Paused' : 'Printing');
+    const effPreheat = getEffectivePreheat(pr.id, pr.capabilities);
+    const curJob = getActiveJob(pr.id);
 
     // Build CTA state
     const isManualHandoff = printCtx.resolved_transport === 'manual_handoff';
@@ -1394,8 +1499,8 @@ export function createPrintUI(ctx) {
       ? (isRemote
         ? `Download .gcode.3mf to send to ${pr.name}`
         : `Opens sliced file for ${pr.name} — click Send there`)
-      : (opts.preheat.enabled
-        ? `Preheat ${opts.preheat.temp_c}°C (${opts.preheat.duration_min}m) → Print`
+      : (effPreheat.enabled
+        ? `Preheat ${effPreheat.temp_c}°C (${effPreheat.duration_min}m) → Print`
         : (isSlicing || isBooting
           ? 'Starts automatically once ready'
           : (isCheckingStatus
@@ -1424,7 +1529,7 @@ export function createPrintUI(ctx) {
       ctaDisabled = true;
       ctaTitle = 'Retry Connection to Print';
       ctaSub = `Tap ↻ Retry after checking ${pr.name}`;
-    } else if (lintWarnings.length > 0 && !opts.preheat.enabled) {
+    } else if (lintWarnings.length > 0 && !effPreheat.enabled) {
       ctaSub = `${lintWarnings.length} warning${lintWarnings.length === 1 ? '' : 's'}`;
     }
 
@@ -1598,7 +1703,7 @@ export function createPrintUI(ctx) {
             summary: videoClosedLabel(),
             renderPanel: () => renderVideoOptionPanel({
               mode: normalizeVideoMode(opts.video),
-              timelapse: opts.video.timelapse,
+              timelapse: getTimelapse(pr.id),
               hostCap: hasHostVideoCapability(),
               includeTimelapse: true,
               ffmpegAvailable: printCtx?.video?.ffmpeg_available !== false,
@@ -1632,26 +1737,26 @@ export function createPrintUI(ctx) {
             id: 'pd-opt-preheat',
             title: 'Preheat',
             summary: preheatClosedLabel(),
-            accentClass: opts.preheat.enabled ? 'heat-on' : '',
+            accentClass: effPreheat.enabled ? 'heat-on' : '',
             renderPanel: () => renderPreheatPopoverHtml(),
           },
         ],
       })}
 
-      ${activeJob?.state === 'handoff_ready' ? `
+      ${curJob?.state === 'handoff_ready' ? `
         <div class="pd-inline-strip ok">
-          <span><strong>${esc(activeJob.handoff_opened === false ? 'Handoff file ready' : `Ready in ${activeJob.handoff_app || 'your slicer'}`)}:</strong> ${esc(activeJob.detail || 'Click Send there to start printing')}</span>
+          <span><strong>${esc(curJob.handoff_opened === false ? 'Handoff file ready' : `Ready in ${curJob.handoff_app || 'your slicer'}`)}:</strong> ${esc(curJob.detail || 'Click Send there to start printing')}</span>
           <div style="display:flex;gap:6px;flex-shrink:0">
-            ${activeJob.handoff_download_url ? `<a class="pd-strip-btn" id="pd-download-handoff" href="${esc(activeJob.handoff_download_url)}" download="${esc(activeJob.handoff_filename || 'plate.gcode.3mf')}" style="text-decoration:none;display:inline-flex;align-items:center">Download .gcode.3mf</a>` : ''}
-            ${(!isRemoteClientSession() && activeJob.handoff_file) ? `<button class="pd-strip-btn" id="pd-reveal-handoff" type="button">Reveal File</button>` : ''}
+            ${curJob.handoff_download_url ? `<a class="pd-strip-btn" id="pd-download-handoff" href="${esc(curJob.handoff_download_url)}" download="${esc(curJob.handoff_filename || 'plate.gcode.3mf')}" style="text-decoration:none;display:inline-flex;align-items:center">Download .gcode.3mf</a>` : ''}
+            ${(!isRemoteClientSession() && curJob.handoff_file) ? `<button class="pd-strip-btn" id="pd-reveal-handoff" type="button">Reveal File</button>` : ''}
             <button class="pd-strip-btn" id="pd-dismiss-err" title="Dismiss" aria-label="Dismiss">✕</button>
           </div>
         </div>
       ` : ''}
 
-      ${activeJob?.state === 'failed' ? `
+      ${curJob?.state === 'failed' ? `
         <div class="pd-inline-strip err">
-          <span><strong>Last job failed:</strong> ${esc(activeJob.error || activeJob.error_code)}</span>
+          <span><strong>Last job failed:</strong> ${esc(curJob.error || curJob.error_code)}</span>
           <button class="pd-strip-btn" id="pd-dismiss-err" title="Dismiss" aria-label="Dismiss error">✕</button>
         </div>
       ` : ''}
@@ -1924,26 +2029,28 @@ export function createPrintUI(ctx) {
   }
 
   function renderPreheatPopoverHtml() {
+    const pid = printCtx?.printer?.id || resolvePrinterId();
     const caps = printCtx?.printer?.capabilities || {};
+    const ph = getEffectivePreheat(pid, caps);
     const chmCap = Boolean(caps.chamber_heater);
     const chmMax = Number(caps.chamber_temp_max_c || caps.max_chamber_temp_c || 65);
     const chmChoices = [0, 45, 55, 60, 65].filter((t) => t <= chmMax);
     const maxBed = Number(caps.max_bed_temp_c || 100);
     const bedChoices = bedPreheatPresets(maxBed);
-    const curBedTemp = Math.min(Number(opts.preheat.temp_c || bedChoices[bedChoices.length - 1]), maxBed);
+    const curBedTemp = Math.min(Number(ph.temp_c || bedChoices[bedChoices.length - 1]), maxBed);
     return `
       <div class="pd-chk-pop heat">
         ${chmCap ? `
           <div class="pd-heat-sec">
             <div class="pd-sec-title">Active Chamber Heater (max ${chmMax}°C)</div>
             <div class="pg-chips">
-              ${chmChoices.map((t) => `<button type="button" class="pg-chip ${Number(opts.preheat.chamber_temp_c || 0) === t ? 'on' : ''}" data-chmtemp="${t}">${t === 0 ? 'Off' : `${t}°C`}</button>`).join('')}
+              ${chmChoices.map((t) => `<button type="button" class="pg-chip ${Number(ph.chamber_temp_c || 0) === t ? 'on' : ''}" data-chmtemp="${t}">${t === 0 ? 'Off' : `${t}°C`}</button>`).join('')}
             </div>
           </div>
         ` : ''}
         <div class="pg-row">
           <div><strong>Preheat Bed Before Print</strong><small>Auto-on for ASA / ABS / PA / PC</small></div>
-          <button class="pg-tog heat ${opts.preheat.enabled ? 'on' : ''}" id="pd-heat-tog"></button>
+          <button class="pg-tog heat ${ph.enabled ? 'on' : ''}" id="pd-heat-tog"></button>
         </div>
         <div class="pd-heat-sec">
           <div class="pd-sec-title">Bed Temperature (max ${maxBed}°C)</div>
@@ -1954,10 +2061,10 @@ export function createPrintUI(ctx) {
         <div class="pd-heat-sec">
           <div class="pd-sec-title">Soak Duration</div>
           <div class="pg-chips">
-            ${[15, 30, 45, 60].map((m) => `<button class="pg-chip ${opts.preheat.duration_min === m ? 'on' : ''}" data-hmin="${m}">${m}m</button>`).join('')}
+            ${[15, 30, 45, 60].map((m) => `<button class="pg-chip ${ph.duration_min === m ? 'on' : ''}" data-hmin="${m}">${m}m</button>`).join('')}
           </div>
         </div>
-        <div class="pd-heat-desc">${opts.preheat.enabled ? `Holds bed at <strong>${curBedTemp}°C for ${opts.preheat.duration_min}m</strong> before printing.` : (chmCap && opts.preheat.chamber_temp_c > 0 ? `Active chamber heater set to <strong>${opts.preheat.chamber_temp_c}°C</strong>.` : 'Bed preheat soak disabled.')}</div>
+        <div class="pd-heat-desc">${ph.enabled ? `Holds bed at <strong>${curBedTemp}°C for ${ph.duration_min}m</strong> before printing.` : (chmCap && ph.chamber_temp_c > 0 ? `Active chamber heater set to <strong>${ph.chamber_temp_c}°C</strong>.` : 'Bed preheat soak disabled.')}</div>
       </div>
     `;
   }
@@ -2076,19 +2183,18 @@ export function createPrintUI(ctx) {
     if (wakeBtn) {
       wakeBtn.onclick = async (ev) => {
         ev.stopPropagation();
-        if (wakingManual) return;
         const pid = printCtx?.printer?.id;
-        if (!pid) return;
-        wakingManual = true;
+        if (!pid || wakingPrinters.has(pid)) return;
+        wakingPrinters.add(pid);
         renderDrawer();
         try {
           await apiPost(`/api/printers/${encodeURIComponent(pid)}/wake`, {});
-          toast(`Waking ${printCtx.printer?.name || 'printer'}…`, 2200);
-          await refreshContext();
+          toast(`Waking ${printCtx?.printer?.name || 'printer'}…`, 2200);
+          if (printCtx?.printer?.id === pid) await refreshContext(pid);
         } catch (e) {
-          wakingManual = false;
+          wakingPrinters.delete(pid);
           toast(`Wake failed: ${e.message}`, 3200);
-          renderDrawer();
+          if (drawerOpen) renderDrawer();
         }
       };
     }
@@ -2211,11 +2317,18 @@ export function createPrintUI(ctx) {
       renderDrawer();
       try {
         const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/auto-power`, body);
-        if (res.auto_power && printCtx) {
-          printCtx.auto_power = res.auto_power;
-          hydratePrinterAutomationOpts(printCtx);
+        if (res.auto_power) {
+          syncCachedPrinterField(pid, 'auto_power', res.auto_power);
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
+              detail: { printerId: pid, kind: 'auto_power', auto_power: res.auto_power },
+            }));
+          }
+          if (printCtx?.printer?.id === pid) {
+            hydratePrinterAutomationOpts(printCtx);
+            renderDrawer();
+          }
         }
-        renderDrawer();
       } catch (e) { toast(`Auto power-off save failed: ${e.message}`, 2800); }
     };
     const saveCalibPatch = (patch) => {
@@ -2298,23 +2411,32 @@ export function createPrintUI(ctx) {
         renderDrawer();
       },
       onVideoMode: async (mode) => {
+        const pid = printCtx?.printer?.id;
         opts.video.mode = mode;
         opts.video.hifps = mode !== 'off';
         opts.video.fail_only = mode === 'hifps_fail';
         renderDrawer();
-        const pid = printCtx?.printer?.id;
         if (pid) {
           try {
             const res = await apiPost(`/api/printers/${encodeURIComponent(pid)}/video/config`, { mode });
-            if (res.video && printCtx) {
-              printCtx.video = res.video;
-              hydratePrinterAutomationOpts(printCtx);
+            if (res.video) {
+              syncCachedPrinterField(pid, 'video', res.video);
+              if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('bambuild:printer-config-changed', {
+                  detail: { printerId: pid, kind: 'video', video: res.video },
+                }));
+              }
+              if (printCtx?.printer?.id === pid) {
+                hydratePrinterAutomationOpts(printCtx);
+                renderDrawer();
+              }
             }
           } catch (e) { toast(`Video save failed: ${e.message}`, 2800); }
         }
       },
       onTimelapse: () => {
-        opts.video.timelapse = !opts.video.timelapse;
+        const pid = printCtx?.printer?.id || resolvePrinterId();
+        setTimelapse(pid, !getTimelapse(pid));
         renderDrawer();
         triggerSpeculativeSlice({ force: true });
       },
@@ -2335,11 +2457,16 @@ export function createPrintUI(ctx) {
       },
     });
     el.querySelectorAll('[data-chmtemp]').forEach((b) => {
-      b.onclick = () => { opts.preheat.touched = true; opts.preheat.chamber_temp_c = Number(b.dataset.chmtemp); renderDrawer(); };
+      b.onclick = () => {
+        const ph = ensurePreheatEntry(printCtx?.printer?.id);
+        ph.touched = true;
+        ph.chamber_temp_c = Number(b.dataset.chmtemp);
+        renderDrawer();
+      };
     });
     el.querySelector('#pd-reveal-handoff')?.addEventListener('click', async () => {
       if (isRemoteClientSession()) return;
-      const fp = activeJob?.handoff_file;
+      const fp = getActiveJob(printCtx?.printer?.id)?.handoff_file;
       if (!fp) return;
       try {
         await apiPost('/api/desktop/reveal-handoff', { path: fp });
@@ -2348,8 +2475,8 @@ export function createPrintUI(ctx) {
       }
     });
     el.querySelector('#pd-dismiss-err')?.addEventListener('click', async () => {
-      const pid = printCtx?.printer?.id;
-      activeJob = null;
+      const pid = printCtx?.printer?.id || resolvePrinterId();
+      if (pid) activeJobByPrinter.delete(pid);
       if (printCtx) printCtx.job = null;
       updateTopbarPrintBtn();
       renderDrawer();
@@ -2358,43 +2485,59 @@ export function createPrintUI(ctx) {
       } catch (_) {}
     });
     el.querySelector('#pd-heat-tog')?.addEventListener('click', () => {
-      opts.preheat.touched = true;
-      opts.preheat.enabled = !opts.preheat.enabled;
+      const ph = ensurePreheatEntry(printCtx?.printer?.id);
+      ph.touched = true;
+      ph.enabled = !ph.enabled;
       renderDrawer();
     });
     el.querySelectorAll('[data-htemp]').forEach((b) => {
-      b.onclick = () => { opts.preheat.touched = true; opts.preheat.enabled = true; opts.preheat.temp_c = Number(b.dataset.htemp); renderDrawer(); };
+      b.onclick = () => {
+        const ph = ensurePreheatEntry(printCtx?.printer?.id);
+        ph.touched = true;
+        ph.enabled = true;
+        ph.temp_c = Number(b.dataset.htemp);
+        renderDrawer();
+      };
     });
     el.querySelectorAll('[data-hmin]').forEach((b) => {
-      b.onclick = () => { opts.preheat.touched = true; opts.preheat.enabled = true; opts.preheat.duration_min = Number(b.dataset.hmin); renderDrawer(); };
+      b.onclick = () => {
+        const ph = ensurePreheatEntry(printCtx?.printer?.id);
+        ph.touched = true;
+        ph.enabled = true;
+        ph.duration_min = Number(b.dataset.hmin);
+        renderDrawer();
+      };
     });
 
     // Start Print (always submit the exact plate_id & mapping validated in the displayed printCtx!)
     el.querySelector('#pd-start-print')?.addEventListener('click', async () => {
       if (!printCtx?.plate?.id) return;
       try {
-        const videoPayload = (hydratedVideoForPrinterId && hydratedVideoForPrinterId === printCtx.printer.id)
-          ? opts.video
-          : { timelapse: Boolean(opts.video.timelapse) };
-        const calibPayload = (hydratedCalibForPrinterId && hydratedCalibForPrinterId === printCtx.printer.id)
+        const pid = printCtx.printer.id;
+        const tl = getTimelapse(pid);
+        const effPh = getEffectivePreheat(pid, printCtx.printer?.capabilities);
+        const videoPayload = (hydratedVideoForPrinterId && hydratedVideoForPrinterId === pid)
+          ? { ...opts.video, timelapse: tl }
+          : { timelapse: tl };
+        const calibPayload = (hydratedCalibForPrinterId && hydratedCalibForPrinterId === pid)
           ? { ...opts.calib }
           : undefined;
         const res = await apiPost('/api/print/start', {
-          printer_id: printCtx.printer.id,
+          printer_id: pid,
           plate_id: printCtx.plate.id,
           mapping: buildMappingPayload(),
           options: {
             video: videoPayload,
             ...(calibPayload ? { calib: calibPayload } : {}),
             preheat: {
-              enabled: opts.preheat.enabled,
-              temp_c: opts.preheat.temp_c,
-              duration_min: opts.preheat.duration_min,
-              chamber_temp_c: opts.preheat.chamber_temp_c || 0,
+              enabled: effPh.enabled,
+              temp_c: effPh.temp_c,
+              duration_min: effPh.duration_min,
+              chamber_temp_c: effPh.chamber_temp_c || 0,
             },
           },
         });
-        activeJob = res.job;
+        setActiveJob(pid, res.job);
         updateTopbarPrintBtn();
         renderDrawer();
       } catch (e) {
@@ -2447,6 +2590,7 @@ export function createPrintUI(ctx) {
     });
     bindAmsSlotEditorEvents(el, {
       printerId: printCtx?.printer?.id,
+      printerModel: printCtx?.printer?.model || getState()?.selected_printer_model || null,
       editState,
       profiles: profilesCache,
       onProfilesLoaded: (next) => { profilesCache = next; },
@@ -2454,8 +2598,11 @@ export function createPrintUI(ctx) {
       onBack: () => { subView = 'ams_list'; renderDrawer(); },
       onClose: closeDrawer,
       onSaved: async () => {
+        const savedPid = printCtx?.printer?.id || resolvePrinterId();
         subView = 'main';
+        invalidatePrinterCache(savedPid);
         await refreshContext();
+        onAmsUpdated?.(savedPid);
         triggerSpeculativeSlice({ force: true });
       },
       toast,
@@ -2970,6 +3117,7 @@ export function createPrintUI(ctx) {
         confirmRemovePrinterId = null;
         try {
           const res = await apiDelete(`/api/printers/${encodeURIComponent(pid)}`);
+          evictPrinterState(pid);
           await refreshPrintersOverview();
           if (res?.state && onStateUpdated) {
             await onStateUpdated(res.state, { silent: true, nonBlocking: true });
@@ -2990,7 +3138,11 @@ export function createPrintUI(ctx) {
   function renderActivePipeline(el) {
     el._renderedView = 'pipeline';
     el._renderedHtml = null;
-    const j = activeJob;
+    const j = getActiveJob(printCtx?.printer?.id);
+    if (!j) {
+      renderMainPrintView(el);
+      return;
+    }
     const stepIdx = { booting: 0, slicing: 1, verifying_ams: 1, preheating: 2, sending: 3 }[j.state] ?? 0;
     const ico = (i) => (i < stepIdx ? '<span class="pd-step-ico done">✓</span>' : (i === stepIdx ? '<span class="pd-step-ico run"><span class="pd-mini-spin"></span></span>' : `<span class="pd-step-ico wait">${i + 1}</span>`));
     const pKey = pipeTrackKey(j);
@@ -3065,7 +3217,7 @@ export function createPrintUI(ctx) {
 
   $('btn-top-print')?.addEventListener('click', async () => {
     if (isHistorySlicerActive?.()) await onExitHistorySlicer?.();
-    const j = activeJob;
+    const j = getActiveJob();
     const isPipelineActive = Boolean(j && ['booting', 'slicing', 'verifying_ams', 'preheating', 'sending'].includes(j.state));
     if (isPrinterActivelyPrinting() && onOpenDashboard) {
       const pid = resolvePrinterId();
@@ -3117,6 +3269,8 @@ export function createPrintUI(ctx) {
     },
     closeDrawer,
     refreshContext,
+    invalidatePrinterCache,
+    evictPrinterState,
     isDrawerOpen: () => drawerOpen,
     setPlateLoading(loading) {
       plateLoadingFlag = Boolean(loading);
@@ -3272,7 +3426,18 @@ export function createPrintUI(ctx) {
         printCtx = null;
       }
       livePrinterStatus = null;
-      opts.preheat.touched = false;
+      subView = (subView === 'printers') ? 'printers' : 'main';
+      editState = null;
+      openOptPop = null;
+      openAmsDropdownKey = null;
+      hydratedVideoForPrinterId = null;
+      opts.video = { mode: 'hifps', hifps: true, fail_only: false };
+      opts.auto_power = { enabled: false, delay_min: 60, cool_nozzle_c: 50 };
+      const curPlateId = getState()?.active_plate_id || null;
+      const cachedCtx = (curPlateId && nextId) ? ctxCacheByPlate.get(ctxCacheKey(curPlateId, nextId)) : null;
+      if (cachedCtx) {
+        hydratePrinterAutomationOpts(cachedCtx, { fromCache: true });
+      }
       const cachedCalib = nextId ? calibByPrinter.get(nextId) : null;
       if (cachedCalib) {
         opts.calib = { ...cachedCalib.calib };
@@ -3283,7 +3448,6 @@ export function createPrintUI(ctx) {
         calibSchema = null;
         hydratedCalibForPrinterId = null;
       }
-      clampOptsToPrinterCapabilities(printer?.capabilities || null);
       updateTopbarPrintBtn();
       if (drawerOpen) {
         if (skipNextActivePrinterRefreshFor && skipNextActivePrinterRefreshFor === nextId) {
@@ -3296,13 +3460,15 @@ export function createPrintUI(ctx) {
       }
     },
     onPrintJobEvent(job) {
-      activeJob = job;
+      const jobPid = job?.printer_id || resolvePrinterId();
+      if (jobPid) setActiveJob(jobPid, job);
+      const isCurrentPrinter = !jobPid || jobPid === resolvePrinterId();
       const pKey = pipeTrackKey(job);
-      updateTopbarPrintBtn();
+      if (isCurrentPrinter) updateTopbarPrintBtn();
       if (job.state === 'printing') {
         progMgr.complete(pKey, () => {
           progMgr.clear(pKey);
-          if (drawerOpen) {
+          if (drawerOpen && isCurrentPrinter) {
             const targetPrId = job.printer_id || resolvePrinterId();
             closeDrawer();
             if (targetPrId) onOpenDashboard?.(targetPrId);
@@ -3314,13 +3480,13 @@ export function createPrintUI(ctx) {
           progMgr.clear(pKey);
         });
         toast(job.detail || `Opened in ${job.handoff_app || 'Bambu Studio'} — click Send there to start printing`, 5000);
-        if (drawerOpen) renderDrawer();
+        if (drawerOpen && isCurrentPrinter) renderDrawer();
       } else if (job.state === 'failed' || job.state === 'canceled') {
         progMgr.fail(pKey);
         progMgr.clear(pKey);
         if (job.state === 'failed') toast(`Print failed: ${job.error || job.error_code}`, 4500);
-        if (drawerOpen) refreshContext().catch(() => {});
-      } else if (drawerOpen) {
+        if (drawerOpen && isCurrentPrinter) refreshContext().catch(() => {});
+      } else if (drawerOpen && isCurrentPrinter) {
         renderDrawer();
       }
     },

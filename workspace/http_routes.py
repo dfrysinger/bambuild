@@ -1093,6 +1093,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p.startswith("/api/printers/") and p.endswith("/auto-power"):
             pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
+            try:
+                pr = hub.printer_mgr.get(pr_id)
+                pr_id = pr["id"]
+            except KeyError as e:
+                self._send_json(404, {"ok": False, "error": str(e)})
+                return
             self._send_json(200, {"ok": True, "auto_power": hub.auto_power.get_state(pr_id)})
             return
         if p.startswith("/api/printers/") and p.endswith("/calibration"):
@@ -1607,6 +1613,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p.startswith("/api/printers/") and p.endswith("/auto-power"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/auto-power")])
+                try:
+                    pr = hub.printer_mgr.get(pr_id)
+                    pr_id = pr["id"]
+                except KeyError as e:
+                    self._send_json(404, {"ok": False, "error": str(e)})
+                    return
                 self._send_json(200, {"ok": True, "auto_power": hub.auto_power.configure(pr_id, self._read_json())})
                 return
             if p.startswith("/api/printers/") and p.endswith("/calibration"):
@@ -1621,6 +1633,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p.startswith("/api/printers/") and p.endswith("/video/config"):
                 pr_id = urllib.parse.unquote(p[len("/api/printers/"):-len("/video/config")])
+                try:
+                    pr = hub.printer_mgr.get(pr_id)
+                    pr_id = pr["id"]
+                except KeyError as e:
+                    self._send_json(404, {"ok": False, "error": str(e)})
+                    return
                 body = self._read_json()
                 self._send_json(200, {"ok": True, "video": hub.video_mgr.set_mode(pr_id, body.get("mode"))})
                 return
@@ -1778,19 +1796,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
                 action = body.get("action") or "toggle"
                 spool = body.get("spool") or {}
-                spools = filaments.load_my_spools()
-                sid = spool.get("id")
-                if action == "remove":
-                    spools = [s for s in spools if s["id"] != sid]
-                elif action == "add":
-                    spools = [s for s in spools if s["id"] != sid] + [spool]
-                else:
-                    if any(s["id"] == sid for s in spools):
-                        spools = [s for s in spools if s["id"] != sid]
-                    else:
-                        spools.append(spool)
-                saved_path = filaments.save_my_spools(spools)
-                self._send_json(200, {"ok": True, "path": saved_path, "my_spools": filaments.load_my_spools()})
+                saved_path, updated_spools = filaments.update_my_spools(action, spool)
+                self._send_json(200, {"ok": True, "path": saved_path, "my_spools": updated_spools})
                 return
             if p == "/api/export/palette":
                 body = self._read_json()

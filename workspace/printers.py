@@ -1446,6 +1446,7 @@ class PrinterManager:
             pub = self._public_printer(removed)
         # Persist config and close workers/LAN sockets outside _config_lock so config readers never stall
         self._persist_printers_config()
+        self._delete_ams_cache(pid)
         self._camera_pool.stop_workers(drop_workers)
         if old_lan is not None:
             try:
@@ -1453,6 +1454,38 @@ class PrinterManager:
             except Exception:
                 pass
         return pub
+
+    def _delete_ams_cache(self, printer_id):
+        """Remove a deleted printer's cached AMS trays from RAM and ams_cache.json."""
+        pid = str(printer_id or "").strip()
+        if not pid:
+            return
+        with self._ams_cache_lock:
+            need_seed = self._ams_cache_mem is None
+        if need_seed:
+            disk = self._read_ams_cache_disk()
+            with self._ams_cache_lock:
+                if self._ams_cache_mem is None:
+                    self._ams_cache_mem = dict(disk)
+        with self._ams_cache_lock:
+            if pid not in self._ams_cache_mem:
+                return
+            self._ams_cache_mem.pop(pid, None)
+        with self._ams_cache_io_lock:
+            with self._ams_cache_lock:
+                payload = json.dumps(self._ams_cache_mem, indent=2)
+            os.makedirs(os.path.dirname(os.path.abspath(self.ams_cache_path)) or ".", exist_ok=True)
+            tmp = _unique_tmp(self.ams_cache_path)
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                platform_paths.atomic_replace(tmp, self.ams_cache_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
 
     def _read_ams_cache_disk(self):
         try:
@@ -2511,22 +2544,61 @@ class PrinterManager:
         cache_key = (str((printer or {}).get("id") or ""), cid)
         return self._camera_pool.fetch_snapshot(cache_key, src, timeout=timeout)
 
+    @staticmethod
+    def _prune_active_print_cache(cache_root, max_files=25, keep_path=None):
+        """Bound active_print_cache to the `max_files` most recently accessed `.gcode.3mf` archives."""
+        try:
+            keep = os.path.realpath(keep_path) if keep_path else None
+            entries = []
+            with os.scandir(cache_root) as it:
+                for entry in it:
+                    if not entry.name.endswith(".gcode.3mf") or not entry.is_file():
+                        continue
+                    try:
+                        st = entry.stat()
+                        entries.append((st.st_mtime_ns, os.path.realpath(entry.path)))
+                    except OSError:
+                        pass
+            if len(entries) <= max_files:
+                return
+            entries.sort(key=lambda x: x[0])  # oldest first
+            to_drop = len(entries) - max_files
+            dropped = 0
+            for _, fp in entries:
+                if dropped >= to_drop:
+                    break
+                if keep and fp == keep:
+                    continue
+                try:
+                    os.remove(fp)
+                    dropped += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def fetch_archive_source(self, printer, archive_id, cache_dir):
-        """Download and cache a gateway archive's .gcode.3mf source file locally."""
+        """Download and cache a gateway archive's .gcode.3mf source file locally (scoped per printer ID)."""
         if not printer.get("gateway_url") or archive_id is None:
             return None
         aid = str(archive_id).strip()
         if not aid or "/" in aid or "\\" in aid or ".." in aid or not _SAFE_ARCHIVE_ID_RE.fullmatch(aid):
             return None
+        raw_pid = str((printer or {}).get("id") or "default")
+        safe_pid = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_pid).strip("_")[:48] or "default"
         cache_root = os.path.realpath(cache_dir)
         os.makedirs(cache_root, exist_ok=True)
-        dest = os.path.realpath(os.path.join(cache_root, "archive_%s.gcode.3mf" % aid))
+        dest = os.path.realpath(os.path.join(cache_root, "archive_%s_%s.gcode.3mf" % (safe_pid, aid)))
         try:
             if os.path.commonpath([cache_root, dest]) != cache_root:
                 return None
         except ValueError:
             return None
         if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
+            try:
+                os.utime(dest, None)
+            except OSError:
+                pass
             return dest
         url = "%s/api/v1/archives/%s/source" % (printer["gateway_url"], urllib.parse.quote(aid, safe=""))
         tmp = _unique_tmp(dest)
@@ -2542,6 +2614,7 @@ class PrinterManager:
                         fh.write(chunk)
             if os.path.isfile(tmp) and os.path.getsize(tmp) > 1024:
                 platform_paths.atomic_replace(tmp, dest)
+                self._prune_active_print_cache(cache_root, max_files=25, keep_path=dest)
                 return dest
         except Exception:
             pass

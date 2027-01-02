@@ -80,6 +80,20 @@ def update_automation_store(key, value, path=None, subkey=None):
         return store
 
 
+def delete_automation_subkey(key, subkey, path=None):
+    """Atomically remove a per-printer subkey from a section of automation.json."""
+    if not subkey:
+        return False
+    with _AUTOMATION_STORE_LOCK:
+        store = _load_automation_store(path)
+        section = store.get(key)
+        if not isinstance(section, dict) or str(subkey) not in section:
+            return False
+        section.pop(str(subkey), None)
+        _save_automation_store(store, path)
+        return True
+
+
 def _default_policy():
     return {
         "enabled": False,
@@ -399,6 +413,16 @@ class AutoPowerManager:
             w.update_policy(patch)
             self._save_policy_locked(printer_id, w.policy)
             return w.snapshot()
+
+    def remove_printer_state(self, printer_id):
+        """Drop in-memory watcher and persisted auto_power policy for a deleted printer."""
+        pid = str(printer_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            self._watchers.pop(pid, None)
+            self._tick_locks.pop(pid, None)
+        delete_automation_subkey("auto_power", pid, path=self.config_path)
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():

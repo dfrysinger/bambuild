@@ -20,6 +20,7 @@ from cloud import status_store
 
 _DEFAULT_SPOOLS_PATH = os.path.join(platform_paths.bambuild_config_dir(), "my-spools.json")
 DEFAULT_SPOOLS_PATH = _DEFAULT_SPOOLS_PATH
+_SPOOLS_LOCK = threading.RLock()
 SHARED_CATALOG_DIR = os.path.expanduser("~/.local/share/filament-catalog")
 _DEFAULT_CLOUD_STATUS_PATH = status_store.status_file()
 CLOUD_STATUS_PATH = _DEFAULT_CLOUD_STATUS_PATH
@@ -247,44 +248,65 @@ def spools_path():
 
 def load_my_spools(path=None):
     p = path or spools_path()
-    try:
-        with open(p, encoding="utf-8") as fh:
-            data = json.load(fh)
-        spools = data.get("spools") if isinstance(data, dict) else []
-        if not isinstance(spools, list):
+    with _SPOOLS_LOCK:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+            spools = data.get("spools") if isinstance(data, dict) else []
+            if not isinstance(spools, list):
+                return []
+            out = []
+            for s in spools:
+                if not isinstance(s, dict) or not s.get("color_hex"):
+                    continue
+                brand = str(s.get("brand") or "Custom")
+                mat = str(s.get("material") or "PLA")
+                fil = str(s.get("filament") or mat)
+                col = str(s.get("color") or "Unnamed")
+                out.append({
+                    "id": str(s.get("id") or _make_id(brand, mat, fil, col)),
+                    "brand": brand,
+                    "material": mat,
+                    "filament": fil,
+                    "color": col,
+                    "color_hex": normalize_hex(s.get("color_hex")),
+                    "finish": s.get("finish") if s.get("finish") in FINISH_PRESETS else infer_finish(fil, mat, col),
+                    "notes": str(s.get("notes") or ""),
+                })
+            return out
+        except (OSError, ValueError):
             return []
-        out = []
-        for s in spools:
-            if not isinstance(s, dict) or not s.get("color_hex"):
-                continue
-            brand = str(s.get("brand") or "Custom")
-            mat = str(s.get("material") or "PLA")
-            fil = str(s.get("filament") or mat)
-            col = str(s.get("color") or "Unnamed")
-            out.append({
-                "id": str(s.get("id") or _make_id(brand, mat, fil, col)),
-                "brand": brand,
-                "material": mat,
-                "filament": fil,
-                "color": col,
-                "color_hex": normalize_hex(s.get("color_hex")),
-                "finish": s.get("finish") if s.get("finish") in FINISH_PRESETS else infer_finish(fil, mat, col),
-                "notes": str(s.get("notes") or ""),
-            })
-        return out
-    except (OSError, ValueError):
-        return []
 
 
 def save_my_spools(spools, path=None):
     p = path or spools_path()
-    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
-    tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"spools": spools, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2)
-        f.write("\n")
-    platform_paths.atomic_replace(tmp, p)
-    return p
+    with _SPOOLS_LOCK:
+        os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"spools": spools, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2)
+            f.write("\n")
+        platform_paths.atomic_replace(tmp, p)
+        return p
+
+
+def update_my_spools(action, spool, path=None):
+    """Atomically read-modify-write my-spools.json under _SPOOLS_LOCK."""
+    p = path or spools_path()
+    with _SPOOLS_LOCK:
+        spools = load_my_spools(p)
+        sid = (spool or {}).get("id")
+        if action == "remove":
+            spools = [s for s in spools if s["id"] != sid]
+        elif action == "add":
+            spools = [s for s in spools if s["id"] != sid] + [spool]
+        else:
+            if any(s["id"] == sid for s in spools):
+                spools = [s for s in spools if s["id"] != sid]
+            else:
+                spools.append(spool)
+        saved_path = save_my_spools(spools, p)
+        return saved_path, load_my_spools(p)
 
 
 def load_ams_spools(status_path=None):
@@ -350,6 +372,7 @@ def load_ams_spools(status_path=None):
 
 _DEFAULT_OVERRIDES_PATH = os.path.join(platform_paths.bambuild_state_dir(), "ams_overrides.json")
 DEFAULT_OVERRIDES_PATH = _DEFAULT_OVERRIDES_PATH
+_OVERRIDES_LOCK = threading.RLock()
 _PROFILE_CACHE = {"key": None, "profiles": [], "by_filament_id": {}}
 
 
@@ -610,31 +633,53 @@ def overrides_path():
 
 def load_ams_overrides(path=None):
     p = path or overrides_path()
-    try:
-        with open(p, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with _OVERRIDES_LOCK:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
 
 def save_ams_override(printer_id, slot, override_data, path=None):
     """Persist a per-printer AMS/EXT slot override (RFID profile override or non-RFID full spool)."""
     p = path or overrides_path()
-    all_ov = load_ams_overrides(p)
-    pr_map = all_ov.setdefault(str(printer_id), {})
-    slot_key = str(slot).upper()
-    rec = dict(override_data)
-    rec["slot"] = slot_key
-    rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    pr_map[slot_key] = rec
-    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
-    tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(all_ov, f, indent=2)
-        f.write("\n")
-    platform_paths.atomic_replace(tmp, p)
-    return rec
+    with _OVERRIDES_LOCK:
+        all_ov = load_ams_overrides(p)
+        pr_map = all_ov.setdefault(str(printer_id), {})
+        slot_key = str(slot).upper()
+        rec = dict(override_data)
+        rec["slot"] = slot_key
+        rec["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        pr_map[slot_key] = rec
+        os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(all_ov, f, indent=2)
+            f.write("\n")
+        platform_paths.atomic_replace(tmp, p)
+        return rec
+
+
+def delete_ams_overrides_for_printer(printer_id, path=None):
+    """Remove all persisted AMS/EXT slot overrides for a deleted printer under _OVERRIDES_LOCK."""
+    pid = str(printer_id or "").strip()
+    if not pid:
+        return False
+    p = path or overrides_path()
+    with _OVERRIDES_LOCK:
+        all_ov = load_ams_overrides(p)
+        if pid not in all_ov:
+            return False
+        all_ov.pop(pid, None)
+        os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+        tmp = "%s.tmp.%d.%d" % (p, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(all_ov, f, indent=2)
+            f.write("\n")
+        platform_paths.atomic_replace(tmp, p)
+        return True
 
 
 def apply_ams_overrides(trays, printer_id, overrides=None):

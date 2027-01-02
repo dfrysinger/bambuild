@@ -9,7 +9,7 @@ printer's saved or default calibration settings.
 import threading
 
 from bambu_core import printer_specs
-from workspace.auto_power import _load_automation_store, update_automation_store
+from workspace.auto_power import _load_automation_store, delete_automation_subkey, update_automation_store
 
 
 class PrinterCalibrationStore:
@@ -142,3 +142,12 @@ class PrinterCalibrationStore:
         if isinstance(raw_calib, dict) and raw_calib:
             return self.configure(printer_id, raw_calib, strict=True)["calib"]
         return eff
+
+    def remove_printer_state(self, printer_id):
+        """Drop in-memory and persisted calibration overrides for a deleted printer."""
+        pid = str(printer_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            self._overrides.pop(pid, None)
+        delete_automation_subkey("calibration", pid, path=self.config_path)

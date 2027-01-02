@@ -31,6 +31,7 @@ import {
   CACHE_SCHEMA_VER,
   blobCache,
   buildPlateKey,
+  buildPrintThumbSig,
   withVersionParam,
   cachedJson,
   cachedBuffer,
@@ -825,7 +826,10 @@ const filamentStudio = createFilamentStudio({
     platesUI?.renderPlatesDrawer();
     platesUI?.renderSelectionUI();
   },
-  onAmsUpdated: () => {
+  onAmsUpdated: (prId) => {
+    printUI?.invalidatePrinterCache?.(prId || state?.selected_printer_id || null);
+    if (printUI?.isDrawerOpen?.()) printUI.refreshContext?.().catch(() => {});
+    if (dashboardUI?.isOpen?.()) dashboardUI.refresh?.();
     renderPlateList();
   },
   onAssemblyThumbUpdated: (thumb) => {
@@ -1079,9 +1083,10 @@ function beginAssemblySwitchTransition(targetProjId = null) {
   if (state?.world === 'print' && printMeta && loadedPlateKey) {
     const t = printView.captureThumbDataUrl();
     if (t) {
+      const pThumbSig = buildPrintThumbSig(state);
       worldThumbs.print = t;
-      worldThumbSigs.print = state.print_sig || null;
-      saveCachedThumb('print', state.print_sig, t);
+      worldThumbSigs.print = pThumbSig;
+      if (pThumbSig) saveCachedThumb('print', pThumbSig, t);
     }
   }
   const loadedProjId = asmMeta?.project_id || null;
@@ -2250,9 +2255,10 @@ async function switchWorld(world, sync = true, { skipLoad = false } = {}) {
   } else if (state.world === 'print' && world === 'assembly') {
     const t = printView.captureThumbDataUrl();
     if (t) {
+      const pThumbSig = buildPrintThumbSig(state);
       worldThumbs.print = t;
-      worldThumbSigs.print = state.print_sig || null;
-      saveCachedThumb('print', state.print_sig, t);
+      worldThumbSigs.print = pThumbSig;
+      if (pThumbSig) saveCachedThumb('print', pThumbSig, t);
     }
   }
 
@@ -2765,8 +2771,10 @@ async function loadPrintWorld(st, plateKey, { showUi = true, forceMesh = false, 
       if (wantMeshNow) {
         const prePrintThumb = printView.captureThumbDataUrl(true);
         if (prePrintThumb) {
+          const pThumbSig = buildPrintThumbSig(st);
           worldThumbs.print = prePrintThumb;
-          saveCachedThumb('print', sig, prePrintThumb);
+          worldThumbSigs.print = pThumbSig;
+          if (pThumbSig) saveCachedThumb('print', pThumbSig, prePrintThumb);
         }
       }
     }
@@ -2817,6 +2825,7 @@ function onActivePrinterChanged(st) {
   const prevId = lastActivePrinterId;
   lastActivePrinterId = st.selected_printer_id;
   if (!prevId || prevId === st.selected_printer_id) return false;
+  filamentStudio.closeAmsEditor?.();
   filamentStudio.loadFilaments(st.selected_printer_id).catch(() => {});
   if (st.bed_mm || st.exclude_mm || st.plate_family) {
     printView.setBedDimensions?.(st.bed_mm, st.exclude_mm, st.plate_family);
@@ -2834,6 +2843,8 @@ function onActivePrinterChanged(st) {
     if (printMeta) printMeta.prime_tower = st.prime_tower;
     printView.setPrimeTower?.(st.prime_tower);
   }
+  const matchedPr = (Array.isArray(sidebarPrintersOverview) ? sidebarPrintersOverview : [])
+    .find((p) => p && p.id === st.selected_printer_id) || null;
   printUI?.onActivePrinterChanged?.({
     id: st.selected_printer_id,
     model: st.selected_printer_model,
@@ -2841,10 +2852,8 @@ function onActivePrinterChanged(st) {
     max_z_mm: st.max_z_mm,
     exclude_mm: st.exclude_mm,
     plate_family: st.plate_family,
+    capabilities: matchedPr?.capabilities || null,
   });
-  if (filamentStudio?.loadFilaments) {
-    filamentStudio.loadFilaments().catch(() => {});
-  }
   renderSidebarPrinters();
   refreshSidebarPrinters();
   return true;
@@ -2931,7 +2940,7 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
     settingsUI?.onWorkspaceStateChanged?.(printerChanged);
     if (printerChanged && st.world === 'print') {
       if (st.plate_view === '3d_model' && printView.partMeshes.size > 0) {
-        platesUI?.evaluateLiveViolations?.();
+        platesUI?.evaluateLiveViolations?.({ clearCli: true });
       }
       refreshActivePlateViolations(st.active_plate_id);
     }
@@ -2943,14 +2952,15 @@ async function handleLoaded(st, { silent = false, nonBlocking = false, forceAcce
     const needPrint = st.has_print_world && (plateKey !== loadedPlateKey || needSliceHydrate);
     const targetWorld = st.world || (st.has_assembly_world ? 'assembly' : 'print');
 
-    // Keep portal thumbnails strictly scoped to the current project's assembly_sig & print_sig
+    // Keep portal thumbnails strictly scoped to the current project's assembly_sig & printer-scoped print thumb sig
     if (st.assembly_sig !== worldThumbSigs.assembly) {
       worldThumbSigs.assembly = st.assembly_sig || null;
       worldThumbs.assembly = st.assembly_sig ? (loadCachedThumb('assembly', st.assembly_sig) || null) : null;
     }
-    if (st.print_sig !== worldThumbSigs.print) {
-      worldThumbSigs.print = st.print_sig || null;
-      worldThumbs.print = st.print_sig ? (loadCachedThumb('print', st.print_sig) || null) : null;
+    const nextPrintThumbSig = buildPrintThumbSig(st);
+    if (nextPrintThumbSig !== worldThumbSigs.print) {
+      worldThumbSigs.print = nextPrintThumbSig;
+      worldThumbs.print = nextPrintThumbSig ? (loadCachedThumb('print', nextPrintThumbSig) || null) : null;
     }
 
     if (!st.has_assembly_world) {
@@ -3194,7 +3204,7 @@ async function applyRemoteState(st) {
     if ((printerChanged || prevPrinterId !== st.selected_printer_id || prevBedKey !== nextBedKey) && state.world === 'print') {
       const actPl = (st.plates || []).find((p) => p.id === st.active_plate_id);
       if (state.plate_view === '3d_model' && printView.partMeshes.size > 0) {
-        platesUI?.evaluateLiveViolations?.();
+        platesUI?.evaluateLiveViolations?.({ clearCli: true });
       } else if (state.plate_view === '3d_sliced' && !st.has_slice && Array.isArray(actPl?.violations) && actPl.violations.some((v) => v && v.blocking !== false)) {
         bumpToModelOnBlockingViolations(actPl.violations, { sync: true, focus: false });
       }
@@ -4077,7 +4087,11 @@ settingsUI = createSettingsUI({
   onStartSlice: async (plId) => {
     if (!plId) return;
     try {
-      await apiPost('/api/slice/run', { plate_id: plId, priority: true });
+      await apiPost('/api/slice/run', {
+        plate_id: plId,
+        printer_id: state?.selected_printer_id || undefined,
+        priority: true,
+      });
       toast('Re-slicing plate…', 1500);
     } catch (err) {
       toast(`Slice failed: ${err.message}`, 2400);
@@ -4451,8 +4465,10 @@ const dashboardUI = createDashboardUI({
     printUI?.openPrintersList?.({ mode: 'select', openAddForm: true });
   },
   onStatusChange: () => { refreshSidebarPrinters(); },
-  onAmsUpdated: () => {
+  onAmsUpdated: (prId) => {
+    printUI?.invalidatePrinterCache?.(prId || state?.selected_printer_id || null);
     if (printUI?.isDrawerOpen()) printUI.refreshContext?.().catch(() => {});
+    filamentStudio?.loadFilaments?.(state?.selected_printer_id || null).catch(() => {});
   },
   onNavStateChange: (nav) => persistUiNav(nav),
   onClose: () => {
@@ -4586,6 +4602,10 @@ printUI = createPrintUI({
   toast,
   onOpenDashboard: (prId) => dashboardUI.open(prId),
   onPrintersChanged: () => { refreshSidebarPrinters(); },
+  onAmsUpdated: (prId) => {
+    filamentStudio?.loadFilaments?.(prId || state?.selected_printer_id || null).catch(() => {});
+    if (dashboardUI?.isOpen?.()) dashboardUI.refresh?.();
+  },
   onNavStateChange: (nav) => persistUiNav(nav),
   isHistorySlicerActive: () => Boolean(historySlicerCtx),
   onExitHistorySlicer: () => exitHistorySlicerIfNeeded(),

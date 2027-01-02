@@ -48,6 +48,8 @@ export function createFilamentStudio(ctx) {
   let amsEditState = null;
   let amsEditProfiles = [];
   let amsEditLoading = false;
+  let filReqSeq = 0;
+  let lastFilPrinterId = null;
 
   function currentWorld() {
     return getState()?.world === 'print' ? 'print' : 'assembly';
@@ -455,13 +457,16 @@ export function createFilamentStudio(ctx) {
   async function openAmsSlotEditor(spool) {
     const slot = spool?.ams_slot || spool?.slot;
     if (!slot) return;
+    const st = getState();
+    const printerId = st?.selected_printer_id || null;
+    const printerModel = st?.selected_printer_model || null;
     amsEditState = createAmsEditState(spool, slot);
     amsEditProfiles = [];
     amsEditLoading = true;
     renderAmsEditor();
     try {
-      const list = await loadFilamentProfiles(amsEditState.material);
-      if (amsEditState && amsEditState.slot === slot) {
+      const list = await loadFilamentProfiles(amsEditState.material, { printerId, printerModel });
+      if (amsEditState && amsEditState.slot === slot && (getState()?.selected_printer_id || null) === printerId) {
         amsEditProfiles = list;
         amsEditLoading = false;
         renderAmsEditor();
@@ -493,8 +498,10 @@ export function createFilamentStudio(ctx) {
     });
     const st = getState();
     const printerId = st?.selected_printer_id || null;
+    const printerModel = st?.selected_printer_model || null;
     bindAmsSlotEditorEvents(host, {
       printerId,
+      printerModel,
       editState: amsEditState,
       profiles: amsEditProfiles,
       onProfilesLoaded: (list) => { amsEditProfiles = list; amsEditLoading = false; },
@@ -504,7 +511,7 @@ export function createFilamentStudio(ctx) {
       onSaved: async () => {
         closeAmsEditor();
         await loadFilaments(printerId);
-        onAmsUpdated?.();
+        onAmsUpdated?.(printerId);
       },
       toast,
     });
@@ -944,10 +951,17 @@ export function createFilamentStudio(ctx) {
 
   async function loadFilaments(printerId = null) {
     const pid = printerId || getState()?.selected_printer_id || '';
+    if (lastFilPrinterId !== null && pid !== lastFilPrinterId) {
+      closeAmsEditor();
+    }
+    lastFilPrinterId = pid;
+    const mySeq = ++filReqSeq;
     const qs = pid ? `?printer_id=${encodeURIComponent(pid)}` : '';
     const r = await fetch(`/api/filaments${qs}`);
-    if (!r.ok) return;
-    filData = await r.json();
+    if (!r.ok || mySeq !== filReqSeq) return;
+    const nextData = await r.json();
+    if (mySeq !== filReqSeq) return;
+    filData = nextData;
     if (filData.catalog?.finish_presets) {
       asmView.finishPresets = filData.catalog.finish_presets;
       printView.finishPresets = filData.catalog.finish_presets;
@@ -1063,6 +1077,7 @@ export function createFilamentStudio(ctx) {
     applyFilamentToIds,
     openPopover,
     closePopover,
+    closeAmsEditor,
     renderColorGroups,
     renderPartList,
     renderSelectedPartControls,

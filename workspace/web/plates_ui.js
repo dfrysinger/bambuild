@@ -42,7 +42,13 @@ export function createPlatesUI(ctx) {
   const collapsedProjectIds = new Set(); // projectId -> collapsed state
   let openProjectMenuId = null;
   const platePartsCache = new Map(); // plateId -> { sig, objs } (instant revisit preview while server switches active plate)
-  const liveViolationsByPlate = new Map(); // plateId -> { sig, list } (0ms live client-checked blocking violations)
+  const liveViolationsByPlate = new Map(); // `${printerId}::${plateId}` -> { sig, list } (0ms live client-checked blocking violations)
+
+  function liveViolKey(plateId, printerId = null) {
+    const pid = plateId || '';
+    const prId = printerId ?? getState()?.selected_printer_id ?? '';
+    return `${prId}::${pid}`;
+  }
   const SKEL_WIDTHS = [62, 48, 74, 54, 68, 44, 58, 70];
   let dragPayload = null;
   let plateOpBusy = false;
@@ -73,10 +79,11 @@ export function createPlatesUI(ctx) {
   function recordLiveViolations(blocking) {
     const pid = activePlateId();
     if (!pid) return;
+    const key = liveViolKey(pid);
     const nextSig = violationListSig(blocking);
-    const prev = liveViolationsByPlate.get(pid);
+    const prev = liveViolationsByPlate.get(key);
     if (!prev || prev.sig !== nextSig) {
-      liveViolationsByPlate.set(pid, { sig: nextSig, list: blocking });
+      liveViolationsByPlate.set(key, { sig: nextSig, list: blocking });
       renderPlatesDrawer();
     }
   }
@@ -654,8 +661,9 @@ export function createPlatesUI(ctx) {
       }
     }
     const violationsForPlate = (pl) => {
-      if (pl.id === effectiveActiveId && liveViolationsByPlate.has(pl.id)) {
-        return liveViolationsByPlate.get(pl.id).list || [];
+      const vKey = liveViolKey(pl.id, st.selected_printer_id || '');
+      if (pl.id === effectiveActiveId && liveViolationsByPlate.has(vKey)) {
+        return liveViolationsByPlate.get(vKey).list || [];
       }
       return Array.isArray(pl.violations) ? pl.violations.filter((v) => v && v.blocking !== false) : [];
     };

@@ -26,7 +26,7 @@ import uuid
 
 from bambu_core import platform_paths
 from bambu_core.printer_specs import BUSY_STATES
-from workspace.auto_power import _load_automation_store, update_automation_store
+from workspace.auto_power import _load_automation_store, delete_automation_subkey, update_automation_store
 
 _DEFAULT_VIDEOS_DIR = os.path.join(platform_paths.bambuild_state_dir(), "videos")
 DEFAULT_VIDEOS_DIR = _DEFAULT_VIDEOS_DIR
@@ -173,13 +173,27 @@ class VideoRecorderManager:
             "plate_family": None,
         }
 
-    def _save_modes_locked(self):
-        persisted = {
-            pid: mode
-            for pid, mode in self._modes.items()
-            if pid not in self._auto_off_no_ffmpeg
-        }
-        update_automation_store("video_mode", persisted, path=self.config_path)
+    def _save_modes_locked(self, printer_id=None):
+        if printer_id is not None:
+            pid = str(printer_id)
+            if pid not in self._auto_off_no_ffmpeg and pid in self._modes:
+                update_automation_store("video_mode", self._modes[pid], path=self.config_path, subkey=pid)
+            return
+        for pid, mode in self._modes.items():
+            if pid not in self._auto_off_no_ffmpeg:
+                update_automation_store("video_mode", mode, path=self.config_path, subkey=str(pid))
+
+    def remove_printer_state(self, printer_id):
+        """Drop in-memory mode/recording state and persisted video_mode entry for a deleted printer."""
+        pid = str(printer_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            self._modes.pop(pid, None)
+            self._auto_off_no_ffmpeg.discard(pid)
+            self._state.pop(pid, None)
+            self._last_tele_err_at.pop(pid, None)
+        delete_automation_subkey("video_mode", pid, path=self.config_path)
 
     def _printer_dir(self, printer_id):
         return os.path.join(self.videos_dir, _safe_id(printer_id))
@@ -206,7 +220,7 @@ class VideoRecorderManager:
         with self._lock:
             self._modes[printer_id] = m
             self._auto_off_no_ffmpeg.discard(printer_id)
-            self._save_modes_locked()
+            self._save_modes_locked(printer_id)
             st = self._state.setdefault(printer_id, self._new_printer_state())
             if m == "off":
                 st["recording"] = False

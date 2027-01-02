@@ -207,6 +207,15 @@ export async function cachedBuffer(cacheKey, url, ver = '', signal = null) {
   return null;
 }
 
+export function buildPrintThumbSig(st) {
+  if (!st?.print_sig) return null;
+  const prId = st.selected_printer_id || '';
+  const bedKey = Array.isArray(st.bed_mm) && st.bed_mm.length >= 2
+    ? `${Math.round(Number(st.bed_mm[0]) || 0)}x${Math.round(Number(st.bed_mm[1]) || 0)}`
+    : '';
+  return `${st.print_sig}|${prId}|${bedKey}`;
+}
+
 export function loadCachedThumb(kind, sig) {
   if (!sig) return null;
   try {

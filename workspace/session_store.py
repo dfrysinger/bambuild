@@ -261,12 +261,19 @@ def restore_session(hub):
             if isinstance(data.get("manual_ams_picks"), dict):
                 valid_pids = {x["id"] for x in hub.plates}
                 restored_picks = {}
-                for raw_pid, slot_map in data["manual_ams_picks"].items():
+                for raw_key, slot_map in data["manual_ams_picks"].items():
                     if not isinstance(slot_map, dict):
                         continue
-                    mapped_pid = old_plate_id_map.get(str(raw_pid), str(raw_pid))
-                    if mapped_pid in valid_pids:
-                        restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
+                    key_s = str(raw_key)
+                    if "::" in key_s:
+                        raw_pl, raw_pr = key_s.split("::", 1)
+                        mapped_pl = old_plate_id_map.get(raw_pl, raw_pl)
+                        if mapped_pl in valid_pids and raw_pr:
+                            restored_picks[f"{mapped_pl}::{raw_pr}"] = {str(k): str(v).upper() for k, v in slot_map.items()}
+                    else:
+                        mapped_pid = old_plate_id_map.get(key_s, key_s)
+                        if mapped_pid in valid_pids:
+                            restored_picks[mapped_pid] = {str(k): str(v).upper() for k, v in slot_map.items()}
                 hub.manual_ams_picks = restored_picks
             hub.enforce_nav_invariants_locked()
             hub.sync_active_world_fields()

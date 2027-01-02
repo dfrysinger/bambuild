@@ -3881,6 +3881,35 @@ import { bindHoldRepeat } from '../workspace/web/scrubbers.js';
       printMod.resolvePrintCtaTitle({ resolvedTransport: 'lan_ftps', isRemote: false, amsOffline: true, printerName: 'P1S' }),
       'Print via External Spool',
     );
+
+    // Round 9 Slice 1: ams_editor.js model-scoped profile cache + blob_cache.js buildPrintThumbSig
+    const amsEditorMod = await import('../workspace/web/ams_editor.js');
+    const blobCacheMod = await import('../workspace/web/blob_cache.js');
+    amsEditorMod.clearFilamentProfilesCache();
+    const profUrls = [];
+    globalThis.fetch = async (url) => {
+      profUrls.push(String(url));
+      const model = new URL(`http://localhost${url}`).searchParams.get('printer_model') || 'ANY';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, profiles: [{ id: `prof-${model}`, name: `PLA @ ${model}`, material: 'PLA' }] }),
+      };
+    };
+    const p1sProfs = await amsEditorMod.loadFilamentProfiles('PLA', { printerModel: 'P1S' });
+    const h2dProfs = await amsEditorMod.loadFilamentProfiles('PLA', { printerModel: 'H2D' });
+    const p1sProfsCached = await amsEditorMod.loadFilamentProfiles('PLA', { printerModel: 'P1S' });
+    assert.equal(profUrls.length, 2, 'Different printer models must fetch separate filament profile lists');
+    assert.match(profUrls[0], /printer_model=P1S/);
+    assert.match(profUrls[1], /printer_model=H2D/);
+    assert.equal(p1sProfs[0].id, 'prof-P1S');
+    assert.equal(h2dProfs[0].id, 'prof-H2D');
+    assert.equal(p1sProfsCached[0].id, 'prof-P1S');
+
+    const ts1 = blobCacheMod.buildPrintThumbSig({ print_sig: 'sigA', selected_printer_id: 'p1s', bed_mm: [256, 256] });
+    const ts2 = blobCacheMod.buildPrintThumbSig({ print_sig: 'sigA', selected_printer_id: 'h2d', bed_mm: [350, 320] });
+    assert.notEqual(ts1, ts2, 'buildPrintThumbSig must change when printer_id or bed_mm changes');
+    assert.equal(blobCacheMod.buildPrintThumbSig({ print_sig: '' }), null);
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;

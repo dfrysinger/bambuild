@@ -277,6 +277,11 @@ class CalibrationHttpAndUiContractTests(unittest.TestCase):
                 self.printer_mgr = pm
                 self.calib_store = cs
                 self.auto_power = auto_power.AutoPowerManager(pm, config_path=cs.config_path)
+                from workspace import video_recorder
+                self.video_mgr = video_recorder.VideoRecorderManager(
+                    pm, videos_dir=os.path.join(os.path.dirname(cs.config_path), "vids"),
+                    config_path=cs.config_path,
+                )
 
         self.hub = _MiniHub(self.pm, self.calib_store)
         self.old_hub = server.HUB
@@ -349,6 +354,108 @@ class CalibrationHttpAndUiContractTests(unittest.TestCase):
         self.assertEqual(st_re, 200)
         self.assertEqual(re_p3c["calib"]["flow_calibration_mode"], "on")
         self.assertFalse(re_p3c["calib"]["nozzle_offset_calibration"])
+
+        # Unknown printer -> 404 on /auto-power (GET & POST) and /video/config (POST)
+        st_ap_get, _ = self._req("GET", "/api/printers/ghost/auto-power")
+        self.assertEqual(st_ap_get, 404)
+        st_ap_post, _ = self._req("POST", "/api/printers/ghost/auto-power", {"enabled": True})
+        self.assertEqual(st_ap_post, 404)
+        st_vc_post, _ = self._req("POST", "/api/printers/ghost/video/config", {"mode": "hifps"})
+        self.assertEqual(st_vc_post, 404)
+
+    def test_start_print_job_dry_run_does_not_persist_and_real_run_persists_M1_killer(self):
+        """Kill Mutation M1: WorkspaceHub.start_print_job with dry_run=True MUST leave automation.json
+        (calibration AND video_mode) untouched; dry_run=False persists both under resolved pr['id'] (never 'None')."""
+        from unittest import mock
+        import zipfile
+        from workspace import video_recorder
+
+        # Create a minimal valid 3MF cube file
+        m3mf = os.path.join(self.td.name, "m1_plate.3mf")
+        model_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+            '<resources><object id="1" type="model"><mesh>'
+            '<vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/>'
+            '<vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/></vertices>'
+            '<triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="0" v2="1" v3="3"/>'
+            '<triangle v1="1" v2="2" v3="3"/><triangle v1="2" v2="0" v3="3"/></triangles>'
+            '</mesh></object></resources>'
+            '<build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 128 128 0"/></build>'
+            '</model>'
+        )
+        with zipfile.ZipFile(m3mf, "w") as zf:
+            zf.writestr("3D/3dmodel.model", model_xml)
+
+        auto_cfg = os.path.join(self.td.name, "hub_automation.json")
+        printers_cfg = os.path.join(self.td.name, "hub_printers.json")
+        with open(printers_cfg, "w", encoding="utf-8") as fh:
+            json.dump({
+                "printers": [
+                    {"id": "p3c-m1", "name": "P3C M1", "model": "P3C", "serial": "SER_M1_P3C"},
+                    {"id": "p1s-m1", "name": "P1S M1", "model": "P1S", "serial": "SER_M1_P1S"},
+                ]
+            }, fh)
+
+        with mock.patch.dict(os.environ, {
+            "BAM_PRINTERS_CONFIG": printers_cfg,
+            "BAM_AUTOMATION_CONFIG": auto_cfg,
+            "BAM_AMS_CACHE": os.path.join(self.td.name, "hub_ams_cache.json"),
+        }):
+            hub = server.WorkspaceHub()
+            hub.video_mgr = video_recorder.VideoRecorderManager(
+                hub.printer_mgr,
+                videos_dir=os.path.join(self.td.name, "hub_vids"),
+                config_path=auto_cfg,
+            )
+            hub.video_mgr.ffmpeg = "/usr/bin/ffmpeg"
+            hub.calib_store = calibration_prefs.PrinterCalibrationStore(
+                lambda: hub.printer_mgr, config_path=auto_cfg,
+            )
+            hub.open_file(m3mf, world="print")
+            plate_id = hub.state["active_plate_id"]
+            # Clear selected_printer_id to also verify printer_id=None resolves via pr["id"] (never "None")
+            hub.orchestrator.selected_printer_id = None
+
+            started_reqs = []
+
+            def _fake_start_print(req, can_record_video=None):
+                started_reqs.append(dict(req))
+                return {"ok": True, "job_id": "job_test", "state": "booting", "job": {"printer_id": req["printer_id"]}}
+
+            with mock.patch.object(hub.orchestrator, "start_print", side_effect=_fake_start_print):
+                # 1. dry_run=True MUST NOT persist calibration OR video_mode to automation.json
+                res_dry = hub.start_print_job({
+                    "plate_id": plate_id,
+                    "dry_run": True,
+                    "mapping": [{"slot": "A1", "expected_material": "PLA"}],
+                    "options": {
+                        "calib": {"flow_calibration_mode": "off"},
+                        "video": {"mode": "hifps_fail"},
+                    },
+                })
+                self.assertTrue(res_dry["ok"])
+                self.assertEqual(started_reqs[-1]["printer_id"], "p3c-m1")
+                disk_after_dry = auto_power._load_automation_store(auto_cfg)
+                self.assertEqual(disk_after_dry, {}, f"dry_run=True must not mutate automation.json, got: {disk_after_dry}")
+                self.assertEqual(hub.calib_store.get("p3c-m1")["flow_calibration_mode"], "auto")
+
+                # 2. dry_run=False persists BOTH calibration AND video_mode under resolved pr['id'] (never 'None')
+                res_real = hub.start_print_job({
+                    "plate_id": plate_id,
+                    "dry_run": False,
+                    "mapping": [{"slot": "A1", "expected_material": "PLA"}],
+                    "options": {
+                        "calib": {"flow_calibration_mode": "off"},
+                        "video": {"mode": "hifps_fail"},
+                    },
+                })
+                self.assertTrue(res_real["ok"])
+                disk_after_real = auto_power._load_automation_store(auto_cfg)
+                self.assertNotIn("None", disk_after_real.get("calibration") or {})
+                self.assertNotIn("None", disk_after_real.get("video_mode") or {})
+                self.assertEqual(disk_after_real["calibration"]["p3c-m1"]["flow_calibration_mode"], "off")
+                self.assertEqual(disk_after_real["video_mode"]["p3c-m1"], "hifps_fail")
 
     def test_frontend_schema_driven_summary_and_panel_contract(self):
         node = shutil.which("node")

@@ -654,7 +654,10 @@ def remove_plates(hub, plate_ids):
         was_active_removed = hub.state.get("active_plate_id") in rem_set
         hub.plates = [pl for pl in hub.plates if pl["id"] not in rem_set]
         for pid in rem_set:
-            hub.manual_ams_picks.pop(pid, None)
+            if hasattr(hub, "purge_manual_ams_picks_for_plate_locked"):
+                hub.purge_manual_ams_picks_for_plate_locked(pid)
+            else:
+                hub.manual_ams_picks.pop(pid, None)
         hub.state["pins"] = [
             pin for pin in (hub.state.get("pins") or [])
             if not (pin.get("mode") in ("print", "slice") and pin.get("plate_id") in rem_set)
@@ -967,7 +970,10 @@ def close_project(hub, project_id=None):
         was_active = hub.state.get("active_plate_id") in plate_ids
         hub.plates = [pl for pl in hub.plates if pl["id"] not in plate_ids]
         for pl_id in plate_ids:
-            hub.manual_ams_picks.pop(pl_id, None)
+            if hasattr(hub, "purge_manual_ams_picks_for_plate_locked"):
+                hub.purge_manual_ams_picks_for_plate_locked(pl_id)
+            else:
+                hub.manual_ams_picks.pop(pl_id, None)
 
         if was_active or (hub.state.get("active_plate_id") and not any(x["id"] == hub.state.get("active_plate_id") for x in hub.plates)):
             hub.select_seq += 1

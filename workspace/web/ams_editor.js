@@ -6,20 +6,30 @@ import { apiGet, apiPost } from './shared/api.js';
 export const QUICK_SWATCHES = ['#1C2026', '#5A6578', '#E8EDF5', '#E86A24', '#D93838', '#F2C94C', '#38A169', '#2D7DD2'];
 export const MATERIAL_FILTERS = ['ALL', 'PLA', 'PETG', 'ASA', 'ABS', 'TPU', 'PA', 'PC', 'Support'];
 
-const _profilesByMat = new Map(); // material -> profiles[]
+const _profilesByMat = new Map(); // `${modelOrId}::${material}` -> profiles[]
 
 export function amsSpoolLabel(t, fallback = '') {
   if (!t) return fallback;
   return t.profile_name || t.display_profile || t.detected_profile || t.name || fallback;
 }
 
-export async function loadFilamentProfiles(material = 'ALL', { force = false } = {}) {
-  const key = String(material || 'ALL').toUpperCase();
-  if (!force && _profilesByMat.has(key)) return _profilesByMat.get(key);
-  const res = await apiGet(`/api/filaments/profiles?material=${encodeURIComponent(key)}`);
+export async function loadFilamentProfiles(material = 'ALL', { force = false, printerId = null, printerModel = null } = {}) {
+  const matKey = String(material || 'ALL').toUpperCase();
+  const scopeKey = String(printerModel || printerId || '').trim().toUpperCase();
+  const cacheKey = `${scopeKey}::${matKey}`;
+  if (!force && _profilesByMat.has(cacheKey)) return _profilesByMat.get(cacheKey);
+  const qs = new URLSearchParams();
+  qs.set('material', matKey);
+  if (printerModel) qs.set('printer_model', String(printerModel));
+  else if (printerId) qs.set('printer_id', String(printerId));
+  const res = await apiGet(`/api/filaments/profiles?${qs.toString()}`);
   const list = res.profiles || [];
-  _profilesByMat.set(key, list);
+  _profilesByMat.set(cacheKey, list);
   return list;
+}
+
+export function clearFilamentProfilesCache() {
+  _profilesByMat.clear();
 }
 
 export function createAmsEditState(tray, slot) {
@@ -154,6 +164,7 @@ export function renderAmsSlotEditorHtml(editState, profiles, {
 
 export function bindAmsSlotEditorEvents(el, {
   printerId,
+  printerModel = null,
   editState,
   profiles,
   onMaterialChange,
@@ -197,7 +208,7 @@ export function bindAmsSlotEditorEvents(el, {
       }
       onRender?.();
       try {
-        const nextProfiles = await loadFilamentProfiles(reqMat);
+        const nextProfiles = await loadFilamentProfiles(reqMat, { printerId, printerModel });
         if (editState.material !== reqMat) return;
         onProfilesLoaded?.(nextProfiles, reqMat);
         onRender?.();

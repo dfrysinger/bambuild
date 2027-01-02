@@ -243,7 +243,22 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   let animateTempOpt = null;
   let jogStepMm = 1;
   let openDryUnitId = null; // number | 'bed' | null
-  let dryDraft = { temp_c: 55, duration_h: 8, rotate_tray: true };
+  const dryDraftByPrinter = new Map(); // printerId -> { temp_c, duration_h, rotate_tray }
+  function getDryDraft(pid = printerId) {
+    const k = pid || '';
+    let d = dryDraftByPrinter.get(k);
+    if (!d) {
+      d = { temp_c: 55, duration_h: 8, rotate_tray: true };
+      dryDraftByPrinter.set(k, d);
+    }
+    return d;
+  }
+  function setDryDraft(patch, pid = printerId) {
+    const k = pid || '';
+    const next = { ...getDryDraft(k), ...patch };
+    dryDraftByPrinter.set(k, next);
+    return next;
+  }
   let amsSelectUnitKey = null; // null | unit group key (checkbox multi-select for Load / Unload)
   let amsBatchSelected = new Set();
   let manualPullSlots = null; // string[] | null (AMS 3P manual-assist cut-complete banner)
@@ -306,6 +321,14 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       } else if (isOpen) {
         refreshDesktopCaps();
       }
+    });
+    window.addEventListener('bambuild:printer-config-changed', (ev) => {
+      const pid = ev?.detail?.printerId || null;
+      if (!isOpen || !dash || !pid || pid !== printerId) return;
+      let dirty = false;
+      if (ev.detail.auto_power) { dash.auto_power = ev.detail.auto_power; dirty = true; }
+      if (ev.detail.video) { dash.video = ev.detail.video; dirty = true; }
+      if (dirty) render();
     });
   }
 
@@ -869,6 +892,8 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     if (switchingPrinter) {
       dash = null;
       activeCamId = 'liveview';
+      followLive = true;
+      manualLayerIdx = null;
       if (dashView) {
         try { dashView.dispose?.(); } catch (_) {}
         dashView = null;
@@ -1052,11 +1077,12 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
   async function loadAmsEditorProfiles(editRef, reqMat) {
     const reqSeq = openSeq;
     const reqPid = printerId;
+    const reqModel = dash?.printer?.model || null;
     const req = ++amsProfReqSeq;
     amsProfilesLoading = true;
     render();
     try {
-      const loaded = await loadFilamentProfiles(reqMat);
+      const loaded = await loadFilamentProfiles(reqMat, { printerId: reqPid, printerModel: reqModel });
       if (
         !isOpen
         || reqSeq !== openSeq
@@ -1421,7 +1447,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       amsBatchSelected,
       manualPullSlots,
       openDryUnitId,
-      dryDraft,
+      dryDraft: getDryDraft(),
       openDashOpt,
       animateDashOpt,
       autoPowerExpanded,
@@ -1701,10 +1727,11 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     };
 
     const renderDryerPanelHtml = (unit) => {
+      const draft = getDryDraft();
       const maxC = Number(unit.max_dry_temp_c || 65);
       const isDryingNow = Number(unit.dry_time || 0) > 0;
-      const curTemp = Math.max(45, Math.min(maxC, Number(dryDraft.temp_c || 55)));
-      const curHrs = Math.max(1, Math.min(48, Number(dryDraft.duration_h || 8)));
+      const curTemp = Math.max(45, Math.min(maxC, Number(draft.temp_c || 55)));
+      const curHrs = Math.max(1, Math.min(48, Number(draft.duration_h || 8)));
       const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
       return `
         <div class="db-dry-panel">
@@ -1736,7 +1763,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
             </label>
             ${unit.rotates_tray ? `
               <label class="db-check db-dry-rot">
-                <input type="checkbox" id="db-dry-rotate" ${dryDraft.rotate_tray ? 'checked' : ''} />
+                <input type="checkbox" id="db-dry-rotate" ${draft.rotate_tray ? 'checked' : ''} />
                 <span>Rotate</span>
               </label>
             ` : ''}
@@ -1754,9 +1781,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     };
 
     const renderBedDryPanelHtml = () => {
+      const draft = getDryDraft();
       const maxC = Math.min(90, Number(pr.capabilities?.max_bed_temp_c || 100));
-      const curTemp = Math.max(40, Math.min(maxC, Number(dryDraft.temp_c || 55)));
-      const curHrs = Math.max(1, Math.min(24, Number(dryDraft.duration_h || 6)));
+      const curTemp = Math.max(40, Math.min(maxC, Number(draft.temp_c || 55)));
+      const curHrs = Math.max(1, Math.min(24, Number(draft.duration_h || 6)));
       const availPresets = dryPresets.filter((p) => Number(p.temp_c) <= maxC);
       return `
         <div class="db-dry-panel">
@@ -2563,12 +2591,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
         } else {
           openDryUnitId = uid;
           const unit = (dash?.status?.ams_units || []).find((u) => Number(u.id) === uid);
-          const maxC = Number(unit?.max_dry_temp_c || 65);
-          dryDraft = {
-            temp_c: Math.min(maxC, Number(dryDraft.temp_c || 55)),
-            duration_h: Number(dryDraft.duration_h || 8),
-            rotate_tray: Boolean(unit?.rotates_tray),
-          };
+          // Preserve raw per-printer dryDraft without destructive clamping across AMS HT <-> AMS 2 Pro!
+          if (!dryDraftByPrinter.has(printerId || '')) {
+            setDryDraft({ rotate_tray: Boolean(unit?.rotates_tray) });
+          }
         }
         render();
       });
@@ -2577,28 +2603,29 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
     el.querySelectorAll('[data-dry-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const [t, h] = String(btn.dataset.dryPreset || '').split(':');
-        dryDraft = { ...dryDraft, temp_c: Number(t) || 55, duration_h: Number(h) || 8 };
+        setDryDraft({ temp_c: Number(t) || 55, duration_h: Number(h) || 8 });
         render();
       });
     });
 
     el.querySelector('#db-dry-temp')?.addEventListener('change', (e) => {
-      dryDraft = { ...dryDraft, temp_c: Number(e.target.value) || 55 };
+      setDryDraft({ temp_c: Number(e.target.value) || 55 });
     });
     el.querySelector('#db-dry-hours')?.addEventListener('change', (e) => {
-      dryDraft = { ...dryDraft, duration_h: Number(e.target.value) || 8 };
+      setDryDraft({ duration_h: Number(e.target.value) || 8 });
     });
     el.querySelector('#db-dry-rotate')?.addEventListener('change', (e) => {
-      dryDraft = { ...dryDraft, rotate_tray: Boolean(e.target.checked) };
+      setDryDraft({ rotate_tray: Boolean(e.target.checked) });
     });
 
     el.querySelectorAll('[data-dry-start]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const uid = Number(btn.dataset.dryStart);
-        const t = Number(el.querySelector('#db-dry-temp')?.value || dryDraft.temp_c || 55);
-        const h = Number(el.querySelector('#db-dry-hours')?.value || dryDraft.duration_h || 8);
+        const cur = getDryDraft();
+        const t = Number(el.querySelector('#db-dry-temp')?.value || cur.temp_c || 55);
+        const h = Number(el.querySelector('#db-dry-hours')?.value || cur.duration_h || 8);
         const rot = Boolean(el.querySelector('#db-dry-rotate')?.checked);
-        dryDraft = { temp_c: t, duration_h: h, rotate_tray: rot };
+        setDryDraft({ temp_c: t, duration_h: h, rotate_tray: rot });
         runControl('ams_dry', { ams_id: uid, start: true, temp_c: t, duration_h: h, rotate_tray: rot }, `AMS drying started (${t}°C · ${h}h)`);
       });
     });
@@ -2619,9 +2646,10 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
 
     el.querySelectorAll('[data-bed-dry-start]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const t = Number(el.querySelector('#db-dry-temp')?.value || dryDraft.temp_c || 55);
-        const h = Number(el.querySelector('#db-dry-hours')?.value || dryDraft.duration_h || 6);
-        dryDraft = { ...dryDraft, temp_c: t, duration_h: h };
+        const cur = getDryDraft();
+        const t = Number(el.querySelector('#db-dry-temp')?.value || cur.temp_c || 55);
+        const h = Number(el.querySelector('#db-dry-hours')?.value || cur.duration_h || 6);
+        setDryDraft({ temp_c: t, duration_h: h });
         openDryUnitId = null;
         runControl('bed_dry', { start: true, temp_c: t, duration_h: h }, `Bed drying started (${t}°C · ${h}h)`);
       });
@@ -2799,6 +2827,7 @@ export function createDashboardUI({ $, toast, onOpenHistory, onOpenPrintersList,
       });
       bindAmsSlotEditorEvents(amsEditorEl, {
         printerId,
+        printerModel: dash?.printer?.model || null,
         editState: editRef,
         profiles: amsProfiles,
         onMaterialChange: (reqMat) => loadAmsEditorProfiles(editRef, reqMat),

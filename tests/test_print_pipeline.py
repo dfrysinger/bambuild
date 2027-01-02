@@ -1051,6 +1051,117 @@ class TestPrintPipeline(unittest.TestCase):
         self.assertIn("smart plug offline", res.get("wake_error", ""))
         self.assertFalse(res["wake"]["ok"])
 
+    def test_r9_slice1_printer_id_fencing_same_model_summary_profile_hash_and_lru(self):
+        """Round 9 Slice 1: slice_req stamps printer_id, publish_slice_result_if_current fences on
+        selected_printer_id, same-model summary does not bleed across p1s-a -> p1s-b, long profile IDs
+        do not collide on disk, and prune_disk_slice_cache uses max(gcode_mtime, json_mtime)."""
+        from workspace import filaments, server, slice_service
+
+        # 1. start_print stamps printer_id into slice_req passed to slice_runner
+        seen_slice_reqs = []
+
+        def _cap_slicer(req, cb):
+            seen_slice_reqs.append(dict(req))
+            return {"file": self.sliced_path, "summary": {"blocking_errors": [], "warnings": []}}
+
+        orch = print_pipeline.PrintOrchestrator(
+            self.pm, _cap_slicer, clock=self.clock.now, sleeper=self.clock.sleep,
+            poll_interval_s=0.01,
+        )
+        res = orch.start_print({
+            "printer_id": "p1s-b",
+            "plate_id": "pl_test",
+            "plate_num": 1,
+            "print_sig": "sig1",
+            "source_3mf": self.sliced_path,
+            "mapping": [{"slot": "A2", "expected_material": "PLA"}],
+            "dry_run": True,
+        })
+        self.assertTrue(res["ok"])
+        orch.wait_for_job("p1s-b", timeout=5.0)
+        self.assertTrue(seen_slice_reqs)
+        self.assertEqual(seen_slice_reqs[0]["printer_id"], "p1s-b")
+
+        # 2. publish_slice_result_if_current rejects Printer A slice after switching to same-model Printer B
+        printers_cfg = os.path.join(self.td.name, "two_p1s.json")
+        with open(printers_cfg, "w", encoding="utf-8") as fh:
+            json.dump({
+                "printers": [
+                    {"id": "p1s-a", "name": "P1S A", "model": "P1S", "serial": "SER_A"},
+                    {"id": "p1s-b", "name": "P1S B", "model": "P1S", "serial": "SER_B"},
+                ]
+            }, fh)
+        with mock.patch.dict(os.environ, {"BAM_PRINTERS_CONFIG": printers_cfg}):
+            hub = server.WorkspaceHub()
+        hub.plates = [{"id": "pl_1", "file": self.sliced_path, "plate_num": 1, "name": "Plate 1", "has_mesh": True, "has_gcode": False, "view_state": {}}]
+        hub.state["active_plate_id"] = "pl_1"
+        hub.orchestrator.selected_printer_id = "p1s-b"
+        fake_pkg = {
+            "file": self.sliced_path,
+            "_parsed": {"layer_nums": [1], "bbox": [0, 0, 10, 10]},
+            "_lint": {"status": "ready", "findings": []},
+            "summary": {"time_s": 100, "total_g": 12.0, "printer_model": "P1S", "printer_id": "p1s-a"},
+        }
+        pub = slice_service.publish_slice_result_if_current(
+            hub, self.sliced_path, 1, None, None, fake_pkg, plate_id="pl_1", req_printer_id="p1s-a",
+        )
+        self.assertFalse(pub, "Stale slice from p1s-a must be rejected when p1s-b is selected")
+
+        # 3. _get_slice_summary_for_printer_locked rejects same-model p1s-a summary when querying p1s-b
+        hub.slice_summaries[(self.sliced_path, 1)] = {
+            "time_s": 100, "total_g": 12.0, "printer_model": "P1S", "printer_id": "p1s-a",
+        }
+        self.assertIsNone(
+            hub._get_slice_summary_for_printer_locked(self.sliced_path, 1, printer_model="P1S", printer_id="p1s-b")
+        )
+        self.assertIsNotNone(
+            hub._get_slice_summary_for_printer_locked(self.sliced_path, 1, printer_model="P1S", printer_id="p1s-a")
+        )
+
+        # 4. resolve_profile_paths_for_mapping hashes full prof["id"] so >=25-char prefixes never collide
+        long_a = {
+            "id": "system-bambu-pla-basic-matte-edition-bbl-p1s-04",
+            "name": "Bambu PLA Basic Matte Edition @BBL P1S 0.4",
+            "material": "PLA",
+            "resolved": {"filament_type": ["PLA"], "nozzle_temperature": ["220"]},
+        }
+        long_b = {
+            "id": "system-bambu-pla-basic-matte-edition-bbl-h2d-04",
+            "name": "Bambu PLA Basic Matte Edition @BBL H2D 0.4",
+            "material": "PLA",
+            "resolved": {"filament_type": ["PLA"], "nozzle_temperature": ["230"]},
+        }
+        with mock.patch.object(filaments, "load_bambu_profiles", return_value=[long_a, long_b]):
+            pa = slice_service.resolve_profile_paths_for_mapping(
+                hub, [{"slot": "A1", "profile_id": long_a["id"], "model_idx": 0}], "p1s-a",
+            )
+            pb = slice_service.resolve_profile_paths_for_mapping(
+                hub, [{"slot": "A1", "profile_id": long_b["id"], "model_idx": 0}], "p1s-b",
+            )
+        self.assertEqual(len(pa), 1)
+        self.assertEqual(len(pb), 1)
+        self.assertNotEqual(pa[0], pb[0], "Profiles differing only past char 32 must resolve to distinct files")
+
+        # 5. prune_disk_slice_cache respects json_mtime touched on lookup_disk_slice_cache
+        cache_dir = os.path.join(self.td.name, "lru_slice_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        with mock.patch.dict(os.environ, {"BAM_SLICE_CACHE_DIR": cache_dir}):
+            p1 = slice_service.save_disk_slice_cache(("k1",), self.sliced_path, {}, 1)
+            p2 = slice_service.save_disk_slice_cache(("k2",), self.sliced_path, {}, 1)
+            # Make p1's .gcode.3mf older than p2, then touch p1 via lookup (which touches only .json)
+            j1 = p1[:-len(".gcode.3mf")] + ".json"
+            j2 = p2[:-len(".gcode.3mf")] + ".json"
+            os.utime(p1, (1000.0, 1000.0))
+            os.utime(j1, (1000.0, 1000.0))
+            os.utime(p2, (2000.0, 2000.0))
+            os.utime(j2, (2000.0, 2000.0))
+            hit = slice_service.lookup_disk_slice_cache(("k1",))
+            self.assertIsNotNone(hit)
+            # Prune to 1 entry: p1 was touched most recently via json_mtime, so p2 must be evicted, NOT p1!
+            slice_service.prune_disk_slice_cache(max_entries=1)
+            self.assertTrue(os.path.isfile(p1), "Recently hit p1 must survive LRU pruning via json_mtime")
+            self.assertFalse(os.path.isfile(p2), "Unreferenced p2 must be evicted first")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

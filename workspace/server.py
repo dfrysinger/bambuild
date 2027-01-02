@@ -330,15 +330,33 @@ class WorkspaceHub:
     def get_selected_printer_ams_spools(self, printer_id=None):
         """Return Live AMS spools for the active/requested printer (virtual or hardware, with overrides)."""
         pid = str(printer_id or "").strip() or getattr(self.orchestrator, "selected_printer_id", None)
-        trays = []
-        if pid and hasattr(self, "printer_mgr"):
+        pr = None
+        has_printers = False
+        if hasattr(self, "printer_mgr"):
+            pr_snap = (
+                self.printer_mgr.list_printers_snapshot()
+                if hasattr(self.printer_mgr, "list_printers_snapshot")
+                else list(getattr(self.printer_mgr, "printers", ()) or ())
+            )
+            has_printers = bool(pr_snap)
+            if pid:
+                try:
+                    pr = self.printer_mgr.get(pid)
+                except KeyError:
+                    pr = None
+            if pr is None and has_printers and not str(printer_id or "").strip():
+                try:
+                    pr = self.printer_mgr.get(None)
+                except KeyError:
+                    pr = None
+        if pr is not None:
+            trays = []
             try:
-                st = self.printer_mgr.get_status(pid, refresh=False)
+                st = self.printer_mgr.get_status(pr, include_plug=False)
                 if isinstance(st, dict) and isinstance(st.get("trays"), list):
                     trays = st["trays"]
             except Exception:
                 trays = []
-        if trays:
             out = []
             for tr in trays:
                 if not isinstance(tr, dict):
@@ -371,8 +389,9 @@ class WorkspaceHub:
                     "remain_pct": tr.get("remain_pct", tr.get("remain")),
                     "remain_g": tr.get("remain_g"),
                 })
-            if out:
-                return out
+            return out
+        if has_printers:
+            return []
         return filaments.load_ams_spools()
 
     def get_catalog(self, refresh=False):
@@ -566,8 +585,48 @@ class WorkspaceHub:
             self._slice_3d_gz_cache = gz_buf
         return gz_buf
 
+    @staticmethod
+    def _manual_picks_key(plate_id, printer_id=None):
+        pl = str(plate_id or "").strip()
+        pr = str(printer_id or "").strip()
+        if not pl:
+            return ""
+        return f"{pl}::{pr}" if pr else pl
+
+    def get_manual_ams_picks_locked(self, plate_id, printer_id=None):
+        """Return manual AMS picks strictly scoped to `(plate_id, printer_id)` (never bleeding across printers)."""
+        pl = str(plate_id or "").strip()
+        if not pl:
+            return {}
+        eff_pr = str(printer_id or "").strip() or str(getattr(self.orchestrator, "selected_printer_id", "") or "").strip()
+        comp_key = self._manual_picks_key(pl, eff_pr)
+        if comp_key in self._manual_ams_picks:
+            return dict(self._manual_ams_picks[comp_key])
+        if eff_pr:
+            prefix = f"{pl}::"
+            if any(str(k).startswith(prefix) for k in self._manual_ams_picks):
+                return {}
+        legacy = self._manual_ams_picks.get(pl)
+        return dict(legacy) if isinstance(legacy, dict) else {}
+
+    def purge_manual_ams_picks_for_plate_locked(self, plate_id):
+        pl = str(plate_id or "").strip()
+        if not pl:
+            return
+        prefix = f"{pl}::"
+        for k in [k for k in self._manual_ams_picks if k == pl or str(k).startswith(prefix)]:
+            self._manual_ams_picks.pop(k, None)
+
+    def _purge_manual_ams_picks_for_printer_locked(self, printer_id):
+        pr = str(printer_id or "").strip()
+        if not pr:
+            return
+        suffix = f"::{pr}"
+        for k in [k for k in self._manual_ams_picks if str(k).endswith(suffix)]:
+            self._manual_ams_picks.pop(k, None)
+
     def set_manual_ams_pick(self, plate_id, model_idx=None, slot=None, printer_id=None, slot_key=None, filament_id=None):
-        """Record a manual AMS slot override for a plate's model filament and return updated print context."""
+        """Record a manual AMS slot override for a plate's model filament scoped to `(plate_id, printer_id)`."""
         fid, skey, midx = filaments.filament_identity({
             "slot_key": slot_key,
             "filament_id": filament_id,
@@ -575,11 +634,15 @@ class WorkspaceHub:
         })
         with self.lock:
             pl_id = plate_id or self.state.get("active_plate_id") or ""
-            picks = self._manual_ams_picks.setdefault(pl_id, {})
+            eff_pid = str(printer_id or "").strip() or str(getattr(self.orchestrator, "selected_printer_id", "") or "").strip()
+            pick_key = self._manual_picks_key(pl_id, eff_pid)
+            if eff_pid and pl_id in self._manual_ams_picks and pick_key != pl_id:
+                self._manual_ams_picks.pop(pl_id, None)
+            picks = self._manual_ams_picks.setdefault(pick_key, {})
             picks.pop(str(midx), None)
             picks.pop(midx, None)
             picks[skey] = str(slot).upper()
-        return self.get_print_context(plate_id=pl_id, printer_id=printer_id)
+        return self.get_print_context(plate_id=pl_id, printer_id=eff_pid or printer_id)
 
     _PLATE_VIEW_KEYS = (
         "plate_view", "layer", "seg_in_layer", "below_mode", "color_mode",
@@ -821,24 +884,29 @@ class WorkspaceHub:
             return 250.0
 
     def _get_slice_summary_for_printer_locked(self, file_path, plate_num, printer_model=None, printer_id=None):
-        """Return cached slice summary ONLY if it belongs to the target printer model/id (never leak across printers)."""
+        """Return cached slice summary ONLY if it belongs to the target printer id AND model (never leak across printers)."""
         if not file_path:
             return None
         s_sum = self.slice_summaries.get((file_path, plate_num))
         if not isinstance(s_sum, dict):
             return None
+        cur_pid = printer_id or (getattr(self.orchestrator, "selected_printer_id", None) if hasattr(self, "orchestrator") else None)
         cur_model = str(printer_model or "").strip().upper()
-        cur_pid = printer_id
-        if not cur_model and hasattr(self, "printer_mgr") and hasattr(self, "orchestrator"):
-            pr_sel = self.printer_mgr.get(cur_pid or self.orchestrator.selected_printer_id)
-            cur_model = str((pr_sel or {}).get("model") or "").strip().upper()
-            if not cur_pid:
-                cur_pid = (pr_sel or {}).get("id")
+        if (not cur_model or not cur_pid) and hasattr(self, "printer_mgr"):
+            try:
+                pr_sel = self.printer_mgr.get(cur_pid)
+            except KeyError:
+                pr_sel = None
+            if pr_sel:
+                if not cur_model:
+                    cur_model = str(pr_sel.get("model") or "").strip().upper()
+                if not cur_pid:
+                    cur_pid = pr_sel.get("id")
         sum_model = str(s_sum.get("printer_model") or "").strip().upper()
         sum_pid = s_sum.get("printer_id")
-        if sum_model and cur_model and sum_model != cur_model:
+        if sum_pid and cur_pid and str(sum_pid) != str(cur_pid):
             return None
-        if not sum_model and sum_pid and cur_pid and str(sum_pid) != str(cur_pid):
+        if sum_model and cur_model and sum_model != cur_model:
             return None
         return s_sum
 
@@ -863,15 +931,18 @@ class WorkspaceHub:
         if not target_pid or target_pid == self.orchestrator.selected_printer_id:
             return False
         try:
-            prev_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            prev_pid = self.orchestrator.selected_printer_id
+            prev_pr = self.printer_mgr.get(prev_pid)
             prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
             self.orchestrator.select_printer(target_pid, wake_new=False)
-            new_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            new_pid = self.orchestrator.selected_printer_id
+            new_pr = self.printer_mgr.get(new_pid)
             new_model = str((new_pr or {}).get("model") or "").strip().upper()
-            if new_model and new_model != prev_model:
+            printer_changed = bool(new_pid and new_pid != prev_pid) or bool(new_model and new_model != prev_model)
+            if printer_changed:
                 self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
             with self.lock:
-                if new_model and new_model != prev_model:
+                if printer_changed:
                     self.invalidate_slices_for_printer_change_locked(new_model)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
@@ -882,13 +953,15 @@ class WorkspaceHub:
 
     def select_printer(self, pr_id, wake_new=True):
         """Select active printer, record it on the active plate & project, and invalidate mismatched slices."""
-        prev_pr = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+        prev_pid = self.orchestrator.selected_printer_id
+        prev_pr = self.printer_mgr.get(prev_pid)
         prev_model = str((prev_pr or {}).get("model") or "").strip().upper()
         res = self.orchestrator.select_printer(pr_id, wake_new=wake_new)
         new_pid = self.orchestrator.selected_printer_id
         new_pr = self.printer_mgr.get(new_pid)
         new_model = str((new_pr or {}).get("model") or "").strip().upper()
-        if new_model and new_model != prev_model:
+        printer_changed = bool(new_pid and new_pid != prev_pid) or bool(new_model and new_model != prev_model)
+        if printer_changed:
             self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
         with self.lock:
             act_pl = self._active_plate_record_locked()
@@ -897,7 +970,7 @@ class WorkspaceHub:
                 proj_id = self._plate_project_id_locked(act_pl)
                 if proj_id:
                     self.project_printers[proj_id] = new_pid
-            if new_model and new_model != prev_model:
+            if printer_changed:
                 self.invalidate_slices_for_printer_change_locked(new_model)
             self._sync_active_world_fields()
             self._bump_state_rev_locked()
@@ -933,6 +1006,37 @@ class WorkspaceHub:
             "state": snap,
         }
 
+    def _cleanup_deleted_printer_sidecars(self, pid):
+        """Purge orphaned per-printer automation, calibration, AMS override, and pick state on removal."""
+        for mgr, meth in (
+            (getattr(self, "auto_power", None), "remove_printer_state"),
+            (getattr(self, "video_mgr", None), "remove_printer_state"),
+            (getattr(self, "calib_store", None), "remove_printer_state"),
+        ):
+            fn = getattr(mgr, meth, None) if mgr is not None else None
+            if callable(fn):
+                try:
+                    fn(pid)
+                except Exception:
+                    pass
+        try:
+            filaments.delete_ams_overrides_for_printer(pid)
+        except Exception:
+            pass
+        if hasattr(self.printer_mgr, "_delete_ams_cache"):
+            try:
+                self.printer_mgr._delete_ams_cache(pid)
+            except Exception:
+                pass
+        with self.lock:
+            self._purge_manual_ams_picks_for_printer_locked(pid)
+            for proj_id, rem_pid in list(self.project_printers.items()):
+                if rem_pid == pid:
+                    self.project_printers.pop(proj_id, None)
+            for pl in self.plates:
+                if pl.get("printer_id") == pid:
+                    pl.pop("printer_id", None)
+
     def remove_printer(self, printer_id):
         """Remove an idle printer (refusing with PrinterBusyError if busy/printing or locked by orchestrator)."""
         pr = self.printer_mgr.get(printer_id)
@@ -956,6 +1060,7 @@ class WorkspaceHub:
                 self.orchestrator.selected_printer_id = (
                     self.printer_mgr.printers[0]["id"] if self.printer_mgr.printers else None
                 )
+        self._cleanup_deleted_printer_sidecars(pid)
         self.orchestrator.persist()
         with self.lock:
             self._sync_active_world_fields()
@@ -1016,12 +1121,14 @@ class WorkspaceHub:
                 new_sel_id = self.orchestrator.selected_printer_id
             if orch_changed:
                 self.orchestrator._persist()
+            for rm_id in res.get("removed") or ():
+                self._cleanup_deleted_printer_sidecars(rm_id)
             new_model = str((pub_by_id.get(new_sel_id) or {}).get("model") or "").strip().upper()
-            model_changed = bool(new_model and prev_model and new_model != prev_model)
-            if model_changed:
+            printer_changed = bool(new_sel_id and prev_sel_id and new_sel_id != prev_sel_id) or bool(new_model and prev_model and new_model != prev_model)
+            if printer_changed:
                 self.orchestrator.cancel_slice(cancel_all=True, preserve_print_jobs=True)
             with self.lock:
-                if model_changed:
+                if printer_changed:
                     self.invalidate_slices_for_printer_change_locked(new_model)
                 self._sync_active_world_fields()
                 self._bump_state_rev_locked()
@@ -1213,7 +1320,7 @@ class WorkspaceHub:
                 "has_gcode": bool(pl.get("has_gcode")),
                 "has_mesh": bool(pl.get("has_mesh")),
                 "has_thumb": True,
-                "thumb_sig": f"iso3d_v2:{pl['id']}:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}",
+                "thumb_sig": f"iso3d_v2:{pl['id']}:p{pl.get('plate_num') or 1}:{self._file_sig(pl['file'])}:{pl.get('object_count')}:{int(round(bed_mm[0]))}x{int(round(bed_mm[1]))}",
                 "prediction_s": pl.get("prediction_s"),
                 "weight_g": pl.get("weight_g"),
                 "object_count": pl.get("object_count"),
@@ -1416,6 +1523,14 @@ class WorkspaceHub:
         return nav_controller.remove_plates(self, plate_ids)
 
     def plate_thumb(self, plate_id):
+        pr_sel = None
+        if hasattr(self, "printer_mgr") and hasattr(self, "orchestrator"):
+            try:
+                pr_sel = self.printer_mgr.get(self.orchestrator.selected_printer_id)
+            except KeyError:
+                pr_sel = None
+        bed_mm = tuple(round(float(x), 1) for x in ((pr_sel or {}).get("bed_mm") or layout.DEFAULT_BED_MM))
+        pr_model = str((pr_sel or {}).get("model") or "").strip().upper()
         with self.lock:
             pl = next((x for x in self.plates if x["id"] == plate_id), None)
             if not pl:
@@ -1437,7 +1552,8 @@ class WorkspaceHub:
         sess_dirty = bool(pl_sess and pl_sess.is_dirty())
         xml_ov = None
         need_flush = False
-        thumb_sig = fsig
+        bed_tag = f"{int(round(bed_mm[0]))}x{int(round(bed_mm[1]))}:{pr_model}"
+        thumb_sig = f"{fsig}:{bed_tag}"
         if sess_dirty:
             raw_ov, geo_dirty, geo_rev, xsig = pl_sess.get_xml_overrides_and_sig()
             xml_only_keys = {
@@ -1450,7 +1566,7 @@ class WorkspaceHub:
                 need_flush = True
             else:
                 xml_ov = raw_ov
-                thumb_sig = f"{fsig}:g{geo_rev}:x{xsig}"
+                thumb_sig = f"{fsig}:g{geo_rev}:x{xsig}:{bed_tag}"
         if cached and not need_flush and cached_sig == thumb_sig:
             return cached
         if not sess_dirty:
@@ -1469,8 +1585,8 @@ class WorkspaceHub:
             pl_sess.flush_to_disk(wait=True)
             with self.lock:
                 fsig = self._file_sig(fpath)
-                thumb_sig = fsig
-        disk_key = ("plate_thumb_v3", fpath, int(pnum or 1), thumb_sig, obj_cnt)
+                thumb_sig = f"{fsig}:{bed_tag}"
+        disk_key = ("plate_thumb_v3", fpath, int(pnum or 1), thumb_sig, obj_cnt, bed_mm, pr_model)
         disk_png = plate_thumbs.disk_thumb_get(disk_key)
         if disk_png is not None:
             with self.lock:
@@ -1507,7 +1623,7 @@ class WorkspaceHub:
             with self._thumb_render_sem:
                 try:
                     png = plate_thumbs.render_plate_thumb_from_file(
-                        fpath, plate_num=pnum, xml_overrides=xml_ov,
+                        fpath, plate_num=pnum, xml_overrides=xml_ov, bed_mm=bed_mm,
                     )
                 except Exception:
                     png = (
@@ -3499,7 +3615,9 @@ class WorkspaceHub:
             cached_cli = pl.get("_cached_cli_res") if pl else None
             can_undo = bool(sess and sess.undo_stack)
             can_redo = bool(sess and sess.redo_stack)
-            picks = manual_picks if manual_picks is not None else (self._manual_ams_picks.get(pl["id"] if pl else "") or {})
+            picks = manual_picks if manual_picks is not None else self.get_manual_ams_picks_locked(
+                pl["id"] if pl else "", pr["id"] if pr else req_pid,
+            )
 
         bed_mm = tuple((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
         excl_mm = layout.resolve_exclude_mm((pr or {}).get("exclude_mm"))
@@ -4134,10 +4252,11 @@ class WorkspaceHub:
                     print_sig = self._slice_source_sig_locked(f)
                     mesh = pl.get("_loaded_mesh") or self.print_loaded_mesh
                     parts = (mesh or {}).get("parts") or []
-                    printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
-                    if not printer_id and not self.printer_mgr.list_printers_snapshot():
+                    raw_printer_id = body.get("printer_id") or self.orchestrator.selected_printer_id
+                    if not raw_printer_id and not self.printer_mgr.list_printers_snapshot():
                         raise ValueError("No printer configured — sign in to Bambu Cloud or add a LAN printer first.")
-                    pr = self.printer_mgr.get(printer_id)
+                    pr = self.printer_mgr.get(raw_printer_id)
+                    printer_id = pr["id"]
                     bed_mm = tuple(pr.get("bed_mm") or layout.DEFAULT_BED_MM)
                     excl_mm = layout.resolve_exclude_mm(pr.get("exclude_mm"))
                     max_z_mm = self._printer_max_z_mm(pr)
@@ -4203,16 +4322,16 @@ class WorkspaceHub:
         req["resolved_filament_profiles"] = self._resolve_profile_paths_for_mapping(
             prof_args[0], prof_args[1], project_cfg=prof_args[2],
         )
+        is_dry_run = bool(req.get("dry_run"))
         opts = dict(body.get("options") or {})
         vid_opts = opts.get("video")
         can_record_video = bool(self.video_mgr.ffmpeg or pr.get("video_mode_file"))
+        persist_vm = None
         if isinstance(vid_opts, dict) and ("mode" in vid_opts or "hifps" in vid_opts):
             vm, _ = print_pipeline.compute_video_mode(vid_opts, can_record_video)
-            try:
-                self.video_mgr.set_mode(printer_id, vm)
-            except Exception:
-                pass
             eff_vm = vm
+            if not is_dry_run:
+                persist_vm = vm
         else:
             eff_vm = self.video_mgr.get_mode(printer_id)
         merged_vid = dict(vid_opts) if isinstance(vid_opts, dict) else {}
@@ -4224,11 +4343,17 @@ class WorkspaceHub:
         opts["calib"] = self.calib_store.prepare_for_print(printer_id, raw_calib)
         req["options"] = opts
         res = self.orchestrator.start_print(req, can_record_video=can_record_video)
-        if not req.get("dry_run") and isinstance(raw_calib, dict) and raw_calib:
-            try:
-                self.calib_store.configure(printer_id, raw_calib, strict=True)
-            except Exception:
-                pass
+        if not is_dry_run:
+            if persist_vm is not None:
+                try:
+                    self.video_mgr.set_mode(printer_id, persist_vm)
+                except Exception:
+                    pass
+            if isinstance(raw_calib, dict) and raw_calib:
+                try:
+                    self.calib_store.configure(printer_id, raw_calib, strict=True)
+                except Exception:
+                    pass
         return res
 
     # Public service facade aliases (avoid cross-module hub._* private reaches)

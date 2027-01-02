@@ -5212,6 +5212,134 @@ class ArchGuardsTest(unittest.TestCase):
             cb_src = fh.read()
         self.assertIn('"calib": calib_opt', cb_src, "workspace/cli_bridge.py print start must nest options.calib (not top-level keys)")
 
+    # ==================== GUARD 51: BACKEND MULTI-PRINTER SCOPING & SIDECAR ISOLATION ====================
+
+    def test_guard51_backend_multi_printer_scoping_and_sidecars(self):
+        """Guard 51: Enforce backend multi-printer state isolation across server.py, slice_service.py,
+        print_pipeline.py, printers.py, video_recorder.py, and filaments.py."""
+        with open(os.path.join(REPO_ROOT, "workspace", "server.py"), "r", encoding="utf-8") as fh:
+            srv_src = fh.read()
+        srv_tree = ast.parse(srv_src, filename="workspace/server.py")
+
+        # 51a. get_selected_printer_ams_spools must resolve printer and call get_status(pr, include_plug=False),
+        #      never get_status(pid, refresh=False) or silently falling back to load_ams_spools() when printer exists.
+        ams_fn = next(
+            (n for n in ast.walk(srv_tree) if isinstance(n, ast.FunctionDef) and n.name == "get_selected_printer_ams_spools"),
+            None,
+        )
+        self.assertIsNotNone(ams_fn)
+        ams_src = ast.get_source_segment(srv_src, ams_fn) or ""
+        self.assertNotIn("refresh=False", ams_src, "get_selected_printer_ams_spools must not pass invalid refresh=False to get_status")
+        self.assertIn("include_plug=False", ams_src)
+        self.assertIn("if has_printers:", ams_src, "get_selected_printer_ams_spools must not fall back to load_ams_spools() when printers are configured")
+
+        # 51b. start_print_job must resolve pr["id"] and gate video_mgr.set_mode on `not is_dry_run`
+        spj_fn = next(
+            (n for n in ast.walk(srv_tree) if isinstance(n, ast.FunctionDef) and n.name == "start_print_job"),
+            None,
+        )
+        self.assertIsNotNone(spj_fn)
+        spj_src = ast.get_source_segment(srv_src, spj_fn) or ""
+        self.assertIn('printer_id = pr["id"]', spj_src)
+        self.assertIn("if not is_dry_run:", spj_src)
+
+        # 51c. slice_service.py: stamp printer_id in start_background_slice, hash full prof["id"] in
+        #      resolve_profile_paths_for_mapping, route slice_disk_cache_dir through platform_paths.bambuild_cache_dir()
+        with open(os.path.join(REPO_ROOT, "workspace", "slice_service.py"), "r", encoding="utf-8") as fh:
+            ss_src = fh.read()
+        ss_tree = ast.parse(ss_src, filename="workspace/slice_service.py")
+        sbs_fn = next(
+            (n for n in ast.walk(ss_tree) if isinstance(n, ast.FunctionDef) and n.name == "start_background_slice"),
+            None,
+        )
+        self.assertIn('"printer_id": printer_id', ast.get_source_segment(ss_src, sbs_fn) or "")
+
+        rpp_fn = next(
+            (n for n in ast.walk(ss_tree) if isinstance(n, ast.FunctionDef) and n.name == "resolve_profile_paths_for_mapping"),
+            None,
+        )
+        rpp_src = ast.get_source_segment(ss_src, rpp_fn) or ""
+        self.assertNotIn('prof["id"][:32]', rpp_src, "resolve_profile_paths_for_mapping must not truncate prof['id'][:32]")
+        self.assertIn("hashlib.sha256", rpp_src)
+
+        sdc_fn = next(
+            (n for n in ast.walk(ss_tree) if isinstance(n, ast.FunctionDef) and n.name == "slice_disk_cache_dir"),
+            None,
+        )
+        self.assertIn("platform_paths.bambuild_cache_dir()", ast.get_source_segment(ss_src, sdc_fn) or "")
+
+        # 51d. print_pipeline.py: stamp printer_id in start_print slice_req
+        with open(os.path.join(REPO_ROOT, "workspace", "print_pipeline.py"), "r", encoding="utf-8") as fh:
+            pp_src = fh.read()
+        pp_tree = ast.parse(pp_src, filename="workspace/print_pipeline.py")
+        sp_fn = next(
+            (n for n in ast.walk(pp_tree) if isinstance(n, ast.FunctionDef) and n.name == "start_print"),
+            None,
+        )
+        self.assertIn('"printer_id": pr["id"]', ast.get_source_segment(pp_src, sp_fn) or "")
+
+        # 51e. printers.py: printer-scoped active_print_cache filename + pruning
+        with open(os.path.join(REPO_ROOT, "workspace", "printers.py"), "r", encoding="utf-8") as fh:
+            pr_src = fh.read()
+        self.assertIn("archive_%s_%s.gcode.3mf", pr_src)
+        self.assertNotIn('"archive_%s.gcode.3mf"', pr_src)
+        self.assertIn("_prune_active_print_cache", pr_src)
+
+        # 51f. filaments.py: threading locks around ams_overrides.json & my-spools.json RMW
+        with open(os.path.join(REPO_ROOT, "workspace", "filaments.py"), "r", encoding="utf-8") as fh:
+            fil_src = fh.read()
+        self.assertIn("_SPOOLS_LOCK = threading.RLock()", fil_src)
+        self.assertIn("_OVERRIDES_LOCK = threading.RLock()", fil_src)
+        self.assertIn("with _SPOOLS_LOCK:", fil_src)
+        self.assertIn("with _OVERRIDES_LOCK:", fil_src)
+
+    # ==================== GUARD 52: FRONTEND MULTI-PRINTER ISOLATION ====================
+
+    def test_guard52_frontend_multi_printer_isolation(self):
+        """Guard 52: Enforce frontend multi-printer state isolation: no global scalar activeJob/wakingManual,
+        no destructive opts.preheat clamping, model-scoped ams_editor profile cache, and printer-keyed
+        liveViolationsByPlate in plates_ui.js."""
+        with open(os.path.join(REPO_ROOT, "workspace", "web", "print_ui.js"), "r", encoding="utf-8") as fh:
+            pui_clean = _strip_js_comments(fh.read())
+
+        self.assertIsNone(
+            re.search(r"\blet\s+activeJob\b", pui_clean),
+            "workspace/web/print_ui.js must use activeJobByPrinter Map, not global scalar `let activeJob`",
+        )
+        self.assertIsNone(
+            re.search(r"\blet\s+wakingManual\b", pui_clean),
+            "workspace/web/print_ui.js must use wakingPrinters Set, not global boolean `let wakingManual`",
+        )
+        self.assertIsNone(
+            re.search(r"\bopts\.preheat\b", pui_clean),
+            "workspace/web/print_ui.js must use per-printer preheatByPrinter Map, not global `opts.preheat`",
+        )
+        self.assertIsNone(
+            re.search(r"\bfunction\s+clampOptsToPrinterCapabilities\b", pui_clean),
+            "workspace/web/print_ui.js must not destructively clamp preheat opts in place across printers",
+        )
+        for required in ("activeJobByPrinter", "preheatByPrinter", "timelapseByPrinter", "wakingPrinters"):
+            self.assertIn(required, pui_clean, f"workspace/web/print_ui.js must maintain per-printer {required}")
+
+        with open(os.path.join(REPO_ROOT, "workspace", "web", "ams_editor.js"), "r", encoding="utf-8") as fh:
+            ams_clean = _strip_js_comments(fh.read())
+        self.assertIn("printer_model", ams_clean, "workspace/web/ams_editor.js must pass printer_model to /api/filaments/profiles")
+        self.assertIn("printer_id", ams_clean, "workspace/web/ams_editor.js must pass printer_id to /api/filaments/profiles")
+        self.assertRegex(
+            ams_clean,
+            r"`\$\{scopeKey\}::\$\{matKey\}`",
+            "workspace/web/ams_editor.js must key _profilesByMat by `${scopeKey}::${matKey}`",
+        )
+
+        with open(os.path.join(REPO_ROOT, "workspace", "web", "plates_ui.js"), "r", encoding="utf-8") as fh:
+            pl_clean = _strip_js_comments(fh.read())
+        self.assertIn("function liveViolKey(", pl_clean, "workspace/web/plates_ui.js must key liveViolationsByPlate by `${printerId}::${plateId}`")
+        self.assertRegex(
+            pl_clean,
+            r"liveViolationsByPlate\.set\(key,",
+            "workspace/web/plates_ui.js must store live violations under printer-scoped key",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

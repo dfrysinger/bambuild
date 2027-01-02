@@ -1113,6 +1113,7 @@ class PrintOrchestrator:
         slice_req = {
             "plate_id": req.get("plate_id"),
             "plate_label": req.get("plate_label"),
+            "printer_id": pr["id"],
             "slice_key": pinned_key,
             "print_sig": print_sig,
             "plate_num": plate_num,

@@ -1177,6 +1177,161 @@ def test_printers_overview_cached_nonblocking_and_slice_timeout_ssot(tmp_path):
     assert captured_reqs[0]["timeout_s"] == print_pipeline.DEFAULT_SLICE_TIMEOUT_S == 300.0
 
 
+def test_r9_slice1_multi_printer_ams_picks_sidecar_cleanup_and_archive_cache(tmp_path):
+    """Round 9 Slice 1: P0-1 AMS spool isolation, P1-1 printer-scoped manual_ams_picks,
+    P1-6 printer-scoped active_print_cache + pruning, P2-1 locked RMW, and P2-4 orphan cleanup on remove_printer."""
+    from unittest import mock
+    from workspace import auto_power, calibration_prefs, filaments, printers, video_recorder
+
+    model_3mf = _make_cube_3mf(tmp_path / "mp_plate.3mf")
+    printers_cfg = tmp_path / "printers.json"
+    auto_cfg = tmp_path / "automation.json"
+    ov_cfg = tmp_path / "ams_overrides.json"
+    ams_cache = tmp_path / "ams_cache.json"
+    spools_cfg = tmp_path / "my_spools.json"
+    sess_path = tmp_path / "session.json"
+    printers_cfg.write_text(json.dumps({
+        "printers": [
+            {"id": "p1s-a", "name": "P1S A", "model": "P1S", "serial": "SER_A", "gateway_url": "http://127.0.0.1:9999"},
+            {"id": "p1s-b", "name": "P1S B", "model": "P1S", "serial": "SER_B", "gateway_url": "http://127.0.0.1:9998"},
+        ]
+    }), encoding="utf-8")
+
+    with mock.patch.dict(os.environ, {
+        "BAM_PRINTERS_CONFIG": str(printers_cfg),
+        "BAM_AUTOMATION_CONFIG": str(auto_cfg),
+        "BAM_AMS_OVERRIDES": str(ov_cfg),
+        "BAM_AMS_CACHE": str(ams_cache),
+        "BAMBUILD_SPOOLS": str(spools_cfg),
+    }):
+        hub = ws_server.WorkspaceHub(persist_path=str(sess_path))
+        hub.video_mgr = video_recorder.VideoRecorderManager(
+            hub.printer_mgr, videos_dir=str(tmp_path / "vids"), config_path=str(auto_cfg),
+        )
+        hub.auto_power = auto_power.AutoPowerManager(
+            hub.printer_mgr, video_mgr=hub.video_mgr, config_path=str(auto_cfg),
+        )
+        hub.calib_store = calibration_prefs.PrinterCalibrationStore(
+            lambda: hub.printer_mgr, config_path=str(auto_cfg),
+        )
+        hub.open_file(model_3mf, world="print")
+        pid = hub.state["active_plate_id"]
+
+        # 1. P0-1: get_selected_printer_ams_spools resolves pr and calls get_status(pr, include_plug=False);
+        #    returns per-printer trays AND [] when empty (NEVER falls back to legacy load_ams_spools()).
+        status_by_id = {
+            "p1s-a": {"connected": True, "state": "IDLE", "busy": False, "trays": [{"slot": "A1", "material": "PLA", "color_hex": "#FF0000", "name": "Red"}]},
+            "p1s-b": {"connected": True, "state": "IDLE", "busy": False, "trays": []},
+        }
+
+        def _fake_get_status(pr, include_plug=True):
+            assert isinstance(pr, dict), f"get_status must receive printer dict, got {type(pr)}"
+            assert include_plug is False
+            return dict(status_by_id[pr["id"]])
+
+        with mock.patch.object(hub.printer_mgr, "get_status", side_effect=_fake_get_status), \
+             mock.patch.object(filaments, "load_ams_spools", side_effect=AssertionError("must not fall back to load_ams_spools")):
+            spools_a = hub.get_selected_printer_ams_spools("p1s-a")
+            assert len(spools_a) == 1 and spools_a[0]["slot"] == "A1" and spools_a[0]["color_hex"] == "#FF0000"
+            spools_b = hub.get_selected_printer_ams_spools("p1s-b")
+            assert spools_b == []
+
+        # 2. P1-1: manual_ams_picks keyed by (plate_id, printer_id) — never bleeds across printers!
+        with mock.patch.object(hub.printer_mgr, "get_status_cached", side_effect=lambda pr: status_by_id[pr["id"]]):
+            hub.set_manual_ams_pick(pid, model_idx=0, slot="A2", printer_id="p1s-a", slot_key="fil_1")
+            hub.set_manual_ams_pick(pid, model_idx=0, slot="B4", printer_id="p1s-b", slot_key="fil_1")
+        assert hub.get_manual_ams_picks_locked(pid, "p1s-a") == {"fil_1": "A2"}
+        assert hub.get_manual_ams_picks_locked(pid, "p1s-b") == {"fil_1": "B4"}
+
+        # Session save/restore preserves composite keys
+        hub.save_session(strict=True)
+        hub2 = ws_server.WorkspaceHub(persist_path=str(sess_path))
+        assert hub2.restore_session() is True
+        assert hub2.get_manual_ams_picks_locked(pid, "p1s-a") == {"fil_1": "A2"}
+        assert hub2.get_manual_ams_picks_locked(pid, "p1s-b") == {"fil_1": "B4"}
+
+        # 3. P2-4: remove_printer cleans up auto_power, video_mode, calibration, ams_overrides, ams_cache, manual_ams_picks
+        hub.auto_power.configure("p1s-b", {"enabled": True, "delay_min": 25})
+        hub.video_mgr.set_mode("p1s-b", "hifps_fail")
+        hub.calib_store.configure("p1s-b", {"bed_leveling": False})
+        filaments.save_ams_override("p1s-b", "A1", {"profile_name": "Bambu PETG", "material": "PETG"})
+        hub.printer_mgr._save_ams_cache("p1s-b", [{"slot": "A1", "material": "PETG"}])
+
+        with mock.patch.object(hub.printer_mgr, "get_status", return_value={"connected": False, "state": "IDLE", "busy": False}):
+            hub.remove_printer("p1s-b")
+
+        disk_auto = auto_power._load_automation_store(str(auto_cfg))
+        assert "p1s-b" not in (disk_auto.get("auto_power") or {})
+        assert "p1s-b" not in (disk_auto.get("video_mode") or {})
+        assert "p1s-b" not in (disk_auto.get("calibration") or {})
+        assert "p1s-b" not in filaments.load_ams_overrides(str(ov_cfg))
+        assert "p1s-b" not in hub.printer_mgr._load_ams_cache()
+        assert hub.get_manual_ams_picks_locked(pid, "p1s-b") == {}
+        assert hub.get_manual_ams_picks_locked(pid, "p1s-a") == {"fil_1": "A2"}
+
+        # 4. P1-6: fetch_archive_source scopes by printer ID & prunes oldest beyond 25
+        arch_dir = str(tmp_path / "active_print_cache")
+        os.makedirs(arch_dir, exist_ok=True)
+        payload = b"PK\x03\x04" + b"X" * 2048
+
+        class _FakeResp:
+            def __init__(self, data):
+                self._buf = data
+                self._pos = 0
+            def getcode(self):
+                return 200
+            def read(self, n=-1):
+                if self._pos >= len(self._buf):
+                    return b""
+                chunk = self._buf[self._pos:] if n < 0 else self._buf[self._pos:self._pos + n]
+                self._pos += len(chunk)
+                return chunk
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        pr_a = {"id": "p1s-a", "gateway_url": "http://127.0.0.1:9999"}
+        pr_b = {"id": "p1s-b", "gateway_url": "http://127.0.0.1:9998"}
+        with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **kw: _FakeResp(payload)):
+            pa = hub.printer_mgr.fetch_archive_source(pr_a, "42", arch_dir)
+            pb = hub.printer_mgr.fetch_archive_source(pr_b, "42", arch_dir)
+            assert pa and pb and pa != pb
+            assert os.path.basename(pa) == "archive_p1s-a_42.gcode.3mf"
+            assert os.path.basename(pb) == "archive_p1s-b_42.gcode.3mf"
+            for i in range(28):
+                hub.printer_mgr.fetch_archive_source(pr_a, str(100 + i), arch_dir)
+        cached_files = [f for f in os.listdir(arch_dir) if f.endswith(".gcode.3mf")]
+        assert len(cached_files) <= 25, f"Expected active_print_cache pruned to <=25 files, got {len(cached_files)}"
+
+        # 5. P2-1: Concurrent RMW on ams_overrides.json & my-spools.json loses zero updates
+        errs = []
+        def _ov_worker(idx):
+            try:
+                filaments.save_ams_override(f"pr_{idx}", "A1", {"material": "PLA", "name": f"Spool {idx}"}, path=str(ov_cfg))
+            except Exception as e:
+                errs.append(e)
+        def _sp_worker(idx):
+            try:
+                filaments.update_my_spools("add", {"id": f"sp-{idx}", "brand": "Bambu", "material": "PLA", "color": f"C{idx}", "color_hex": "#112233"}, path=str(spools_cfg))
+            except Exception as e:
+                errs.append(e)
+        threads = [threading.Thread(target=_ov_worker, args=(i,)) for i in range(8)] + [
+            threading.Thread(target=_sp_worker, args=(i,)) for i in range(8)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errs, f"Concurrent filament RMW errors: {errs}"
+        final_ov = filaments.load_ams_overrides(str(ov_cfg))
+        for i in range(8):
+            assert f"pr_{i}" in final_ov
+        final_sp = {s["id"] for s in filaments.load_my_spools(str(spools_cfg))}
+        for i in range(8):
+            assert f"sp-{i}" in final_sp
+
+
 if __name__ == "__main__":
     import pathlib, tempfile
     for fn in (
@@ -1194,6 +1349,7 @@ if __name__ == "__main__":
         test_s3d_schema_version_and_interior_features_ssot,
         test_bambu_cli_arrange_rejects_closed_project_and_route_guards,
         test_printers_overview_cached_nonblocking_and_slice_timeout_ssot,
+        test_r9_slice1_multi_printer_ams_picks_sidecar_cleanup_and_archive_cache,
     ):
         with tempfile.TemporaryDirectory() as td:
             fn(pathlib.Path(td))

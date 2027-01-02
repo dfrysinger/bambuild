@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from bambu_core import slicer_engines
+from bambu_core import platform_paths, slicer_engines
 from gcode_inspect import lint as gc_lint, parser as gc_parser
 from gui import slicer as gui_slicer
 from workspace import (
@@ -59,27 +59,30 @@ def schedule_background_lint(hub, pl, parsed, summary_ctx=None):
                 broadcast_needed = True
             hub.sync_active_world_fields()
             if summary_ctx is not None:
-                try:
-                    updated_sum = slice_summary.summarize_slice(
-                        parsed,
-                        result_json=summary_ctx.get("cli_res"),
-                        plate_parts=summary_ctx.get("plate_parts") or [],
-                        source_path=summary_ctx.get("out_path") or cur_pl["file"],
-                        plate_num=cur_pl["plate_num"],
-                        bed_mm=summary_ctx.get("bed_mm") or layout.DEFAULT_BED_MM,
-                        exclude_mm=layout.resolve_exclude_mm(summary_ctx.get("exclude_mm")),
-                        lint_report=rep,
-                        max_z_mm=summary_ctx.get("max_z_mm"),
-                        printer_model=summary_ctx.get("printer_model"),
-                    )
-                    updated_sum["lint_status"] = rep.get("status", "ready")
-                    if summary_ctx.get("printer_model"):
-                        updated_sum["printer_model"] = summary_ctx["printer_model"]
-                    if summary_ctx.get("printer_id"):
-                        updated_sum["printer_id"] = summary_ctx["printer_id"]
-                    hub.slice_summaries[(cur_pl["file"], cur_pl["plate_num"])] = updated_sum
-                except Exception:
-                    pass
+                ctx_pid = summary_ctx.get("printer_id")
+                cur_sel_pid = hub.orchestrator.selected_printer_id
+                if not ctx_pid or not cur_sel_pid or str(ctx_pid) == str(cur_sel_pid):
+                    try:
+                        updated_sum = slice_summary.summarize_slice(
+                            parsed,
+                            result_json=summary_ctx.get("cli_res"),
+                            plate_parts=summary_ctx.get("plate_parts") or [],
+                            source_path=summary_ctx.get("out_path") or cur_pl["file"],
+                            plate_num=cur_pl["plate_num"],
+                            bed_mm=summary_ctx.get("bed_mm") or layout.DEFAULT_BED_MM,
+                            exclude_mm=layout.resolve_exclude_mm(summary_ctx.get("exclude_mm")),
+                            lint_report=rep,
+                            max_z_mm=summary_ctx.get("max_z_mm"),
+                            printer_model=summary_ctx.get("printer_model"),
+                        )
+                        updated_sum["lint_status"] = rep.get("status", "ready")
+                        if summary_ctx.get("printer_model"):
+                            updated_sum["printer_model"] = summary_ctx["printer_model"]
+                        if ctx_pid:
+                            updated_sum["printer_id"] = ctx_pid
+                        hub.slice_summaries[(cur_pl["file"], cur_pl["plate_num"])] = updated_sum
+                    except Exception:
+                        pass
         if broadcast_needed:
             hub.broadcast("lint_ready", {
                 "plate_id": target_pid,
@@ -99,7 +102,7 @@ def slice_disk_cache_dir():
     st_dir = os.environ.get("BAM_STATE_DIR")
     if st_dir:
         return os.path.join(st_dir, "slice-cache")
-    return os.path.join(os.path.expanduser("~"), ".cache", "bambuild", "slice-cache")
+    return os.path.join(platform_paths.bambuild_cache_dir(), "slice-cache")
 
 
 def slice_key_hash(skey):
@@ -123,7 +126,13 @@ def prune_disk_slice_cache(max_entries=12, max_bytes=600 * 1024 * 1024, keep_pat
                 st = os.stat(fp)
             except OSError:
                 continue
-            entries.append((st.st_mtime, st.st_size, fp, fp[:-len(".gcode.3mf")] + ".json"))
+            jp = fp[:-len(".gcode.3mf")] + ".json"
+            try:
+                j_mtime = os.stat(jp).st_mtime
+            except OSError:
+                j_mtime = 0.0
+            lru_mtime = max(st.st_mtime, j_mtime)
+            entries.append((lru_mtime, st.st_size, fp, jp))
             total_bytes += st.st_size
     except OSError:
         return
@@ -574,11 +583,14 @@ def resolve_profile_paths_for_mapping(hub, mapping, printer_id, project_cfg=None
             else:
                 proj_idx = idx
             slot_ov = _extract_slot_overrides(proj_idx)
+            prof_id_str = str(prof["id"])
+            prof_hash = hashlib.sha256(prof_id_str.encode("utf-8")).hexdigest()[:12]
+            prof_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", prof_id_str[:24]).strip("_") or "prof"
             if slot_ov:
                 ov_sig = hashlib.sha256(json.dumps(slot_ov, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-                out_fp = os.path.join(out_dir, "fil_%s_%d_%s.json" % (prof["id"][:32], proj_idx, ov_sig))
+                out_fp = os.path.join(out_dir, "fil_%s_%s_%d_%s.json" % (prof_slug, prof_hash, proj_idx, ov_sig))
             else:
-                out_fp = os.path.join(out_dir, "fil_%s_%d.json" % (prof["id"][:32], proj_idx))
+                out_fp = os.path.join(out_dir, "fil_%s_%s_%d.json" % (prof_slug, prof_hash, proj_idx))
             filaments.write_resolved_filament_json(prof, out_fp, extra_overrides=slot_ov or None)
             paths.append(out_fp)
         else:
@@ -694,7 +706,8 @@ def execute_slice_request(hub, slice_req, progress_cb):
             with hub.lock:
                 pl_c = next((x for x in hub.plates if x["file"] == live_src and x["plate_num"] == plate_num), None)
                 mesh_c = pl_c.get("_loaded_mesh") if pl_c else None
-                pr_c = hub.printer_mgr.get(hub.orchestrator.selected_printer_id)
+                pr_id_c = slice_req.get("printer_id") or hub.orchestrator.selected_printer_id
+                pr_c = hub.printer_mgr.get(pr_id_c)
                 bed_c = tuple(pr_c.get("bed_mm") or layout.DEFAULT_BED_MM)
                 model_c = str(slice_req.get("printer_model") or (pr_c or {}).get("model") or "").strip().upper()
                 pt_c = hub.prime_tower_for_plate_locked(pl_c, mesh_c, bed_mm=bed_c) if pl_c else None
@@ -857,10 +870,12 @@ def execute_slice_request(hub, slice_req, progress_cb):
     summary["printer_model"] = pr_model_for_slice
     summary["printer_id"] = pr.get("id")
 
-    # Publish to active plate/workspace ONLY if geometry sig AND active slice_key still match (§5.3 / §6)!
+    # Publish to active plate/workspace ONLY if geometry sig, printer_id, AND active slice_key still match (§5.3 / §6)!
     result_pkg = {"file": out_path, "cli": cli_res, "summary": summary, "_parsed": parsed, "_lint": lint_rep}
     published = publish_slice_result_if_current(
-        hub, live_src, plate_num, req_sig, req_key, result_pkg, plate_id=slice_req.get("plate_id")
+        hub, live_src, plate_num, req_sig, req_key, result_pkg,
+        plate_id=slice_req.get("plate_id"),
+        req_printer_id=slice_req.get("printer_id") or pr.get("id"),
     )
     if published:
         snap = hub.snapshot_state()
@@ -883,13 +898,16 @@ def execute_slice_request(hub, slice_req, progress_cb):
     return result_pkg
 
 
-def publish_slice_result_if_current(hub, live_src, plate_num, req_sig, req_key, result_pkg, plate_id=None):
-    """Attach parsed slice + summary to active plate ONLY if geometry sig and slice_key still match."""
+def publish_slice_result_if_current(
+    hub, live_src, plate_num, req_sig, req_key, result_pkg, plate_id=None, req_printer_id=None,
+):
+    """Attach parsed slice + summary to active plate ONLY if geometry sig, printer_id, and slice_key still match."""
     parsed = result_pkg.get("_parsed")
     lint_rep = result_pkg.get("_lint")
     summary = result_pkg.get("summary")
     if not parsed or not summary:
         return False
+    eff_req_pid = req_printer_id or (summary.get("printer_id") if isinstance(summary, dict) else None)
     with hub.lock:
         with hub.orchestrator.lock:
             cur_sig = slice_source_sig_locked(hub, live_src)
@@ -905,9 +923,12 @@ def publish_slice_result_if_current(hub, live_src, plate_num, req_sig, req_key, 
                     if isinstance(item, str) and item.startswith("eng:"):
                         req_engine = item[4:] or slicer_engines.DEFAULT_ENGINE_ID
                         break
+            cur_pid = hub.orchestrator.selected_printer_id
+            printer_matches = (not eff_req_pid or not cur_pid or str(eff_req_pid) == str(cur_pid))
             still_current = (
                 (not req_sig or cur_sig == req_sig)
                 and cur_engine == req_engine
+                and printer_matches
                 and hub.orchestrator.is_active_slice_key(scope_key, req_key, fallback_scope=plate_num)
             )
             if not still_current:
@@ -1025,7 +1046,10 @@ def derive_canonical_mapping(hub, pl, parts, printer_id, status=None, mesh=None)
         pr = hub.printer_mgr.get(printer_id)
         status = hub.printer_mgr.get_status_cached(pr)
     with hub.lock:
-        picks = dict(hub.manual_ams_picks.get(pl["id"] if pl else "") or {})
+        if hasattr(hub, "get_manual_ams_picks_locked"):
+            picks = hub.get_manual_ams_picks_locked(pl["id"] if pl else "", printer_id)
+        else:
+            picks = dict(hub.manual_ams_picks.get(pl["id"] if pl else "") or {})
         if mesh is None and pl is not None:
             mesh = pl.get("_loaded_mesh") or (hub.print_loaded_mesh if hub.state.get("active_plate_id") == pl.get("id") else None)
     model_fils = extract_mesh_model_filaments(mesh, parts)
@@ -1082,8 +1106,9 @@ def start_background_slice(hub, body):
                         proj_cfg = None
                 print_sig = slice_source_sig_locked(hub, f)
                 file_sig0 = hub.file_sig(f)
-                printer_id = body.get("printer_id") or hub.orchestrator.selected_printer_id
-                pr = hub.printer_mgr.get(printer_id)
+                raw_printer_id = body.get("printer_id") or hub.orchestrator.selected_printer_id
+                pr = hub.printer_mgr.get(raw_printer_id)
+                printer_id = pr["id"] if pr else raw_printer_id
                 printer_model = str((pr or {}).get("model") or "").strip().upper()
                 bed_mm = list((pr or {}).get("bed_mm") or layout.DEFAULT_BED_MM)
                 excl_mm = list(layout.resolve_exclude_mm((pr or {}).get("exclude_mm")))
@@ -1127,6 +1152,7 @@ def start_background_slice(hub, body):
     req = {
         "plate_id": pl_id,
         "plate_label": pl_label,
+        "printer_id": printer_id,
         "slice_key": skey,
         "print_sig": print_sig,
         "plate_num": pn,
@@ -1151,6 +1177,8 @@ def start_background_slice(hub, body):
     if res.get("state") == "done" and res.get("cached"):
         cached_pkg = hub.orchestrator.get_cached_slice(skey)
         if cached_pkg:
-            if publish_slice_result_if_current(hub, f, pn, print_sig, skey, cached_pkg, plate_id=pl_id):
+            if publish_slice_result_if_current(
+                hub, f, pn, print_sig, skey, cached_pkg, plate_id=pl_id, req_printer_id=printer_id,
+            ):
                 hub.broadcast("loaded", hub.snapshot_state())
     return res
