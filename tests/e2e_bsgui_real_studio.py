@@ -80,10 +80,17 @@ def assert_isolated_telemetry_paths(bambuild_home: Path, cloud_status_path: Path
 
 
 def check_macos_tcc(wid=None):
-    """Verify Accessibility and Screen Recording permissions in-process; return (ok, detail)."""
+    """Wake display (if asleep), verify Accessibility & Screen Recording permissions in-process; return (ok, detail)."""
     if sys.platform != "darwin":
         return False, "Real Bambu Studio GUI tests require macOS"
     problems = []
+    # Wake an asleep display via BamBuild's SSOT helper (caffeinate -u) and fail clearly if password-locked.
+    try:
+        bsapp.wake_display(hold_s=180)
+        bsapp.ensure_unlocked()
+    except Exception as e:
+        problems.append(f"Display wake/unlock preflight failed ({e})")
+
     try:
         from ApplicationServices import AXIsProcessTrusted
         if not AXIsProcessTrusted():
@@ -94,7 +101,18 @@ def check_macos_tcc(wid=None):
     except Exception as e:
         problems.append(f"Accessibility check unavailable: {e}")
 
-    if wid is not None:
+    try:
+        import Quartz
+        if hasattr(Quartz, "CGPreflightScreenCaptureAccess") and not Quartz.CGPreflightScreenCaptureAccess():
+            problems.append(
+                "Screen Recording permission missing for this process "
+                "(CGPreflightScreenCaptureAccess=False; grant in System Settings -> Privacy & Security -> "
+                "Screen & System Audio Recording)"
+            )
+    except Exception:
+        pass
+
+    if wid is not None and not problems:
         try:
             im = bsapp.capture(wid)
             if im is None or im.width < 100 or im.height < 100:
