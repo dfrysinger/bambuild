@@ -77,17 +77,19 @@ try {
   const chipTexts = await page.locator('.ph-chip').allTextContents();
   assert.ok(chipTexts.some((t) => t.includes('All') && t.includes('5')), `expected All 5 chip, got ${JSON.stringify(chipTexts)}`);
 
-  // Verify AC-5: tooltip hidden at rest, pops on hover & Pin
+  // Verify AC-5: tooltip hidden at rest, pops on hover over chart stage (no Pin button)
+  assert.equal(await page.locator('#ph-docked-readout [data-act="toggle-pin"]').count(), 0, 'Pin button should be removed');
   const ttRestOpacity = await page.$eval('#ph-chart-tooltip', (el) => getComputedStyle(el).opacity);
   assert.equal(Number(ttRestOpacity), 0, 'tooltip should be hidden at rest');
-  await page.click('#ph-docked-readout [data-act="toggle-pin"]');
+  const stageBox = await page.locator('#ph-chart-stage').boundingBox();
+  assert.ok(stageBox && stageBox.width > 100, 'chart stage must be visible');
+  await page.mouse.move(stageBox.x + stageBox.width * 0.5, stageBox.y + stageBox.height * 0.5);
   await page.waitForTimeout(180);
-  assert.ok(await page.$eval('#ph-chart-stage', (el) => el.classList.contains('show-tt')), 'Pin must show tooltip');
+  assert.ok(await page.$eval('#ph-chart-stage', (el) => el.classList.contains('show-tt')), 'hover must show tooltip');
   const ttText = await page.textContent('#ph-chart-tooltip');
   assert.ok(ttText.includes('AMS') && ttText.includes('Nozzle'), `tooltip should include AMS & Nozzle, got ${ttText}`);
   await page.screenshot({ path: path.join(SHOT_DIR, 'desktop-history-normal.png') });
-  // Unpin for clean rest state
-  await page.click('#ph-docked-readout [data-act="toggle-pin"]');
+  await page.mouse.move(5, 5);
   await page.waitForTimeout(120);
 
   // Verify Split/Stack header toggle

@@ -83,7 +83,6 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
   let rafId = null;
   let draggingChart = false;
   let stageLayout = prefs.layout === 'stack' ? 'stack' : 'split';
-  let pinnedTooltip = Boolean(prefs.pinnedTooltip);
   let hiddenSeries = new Set(prefs.hiddenSeries || []);
   let playbackSpeed = 1;
   let pendingResumeTime = null;
@@ -104,7 +103,6 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
   function persistPrefs() {
     writeHistoryPrefs({
       layout: stageLayout,
-      pinnedTooltip,
       hiddenSeries: Array.from(hiddenSeries),
     });
   }
@@ -371,6 +369,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
   function close({ clearNav = true } = {}) {
     if (!isOpen) return;
     isOpen = false;
+    listReqSeq += 1;
     detailReqSeq += 1;
     stopSyncLoop();
     detachVideo();
@@ -643,16 +642,18 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
       return s.ams.map((u) => {
         const lbl = u.id >= 128 ? `HT${u.id - 127}` : (u.id === 32 ? 'AMS 3H' : (u.id === 33 ? 'AMS 3P' : `AMS${u.id + 1}`));
         const bits = [];
-        if (u.t != null) bits.push(`${Math.round(u.t)}°`);
-        if (u.h != null) bits.push(`${Math.round(u.h)}%`);
+        if (u.t != null && Number(u.t) > 0) bits.push(`${Math.round(u.t)}°`);
+        if (u.h != null && Number(u.h) > 0) bits.push(`${Math.round(u.h)}%`);
         if (u.d > 0) bits.push(`Dry ${u.d}m`);
         return bits.length ? `${lbl} ${bits.join('/')}` : '';
       }).filter(Boolean).join(' · ');
     }
-    if (s.at != null || s.ah != null) {
+    const hasT = s.at != null && Number(s.at) > 0;
+    const hasH = s.ah != null && Number(s.ah) > 0;
+    if (hasT || hasH) {
       const bits = [];
-      if (s.at != null) bits.push(`${Math.round(s.at)}°`);
-      if (s.ah != null) bits.push(`${Math.round(s.ah)}%`);
+      if (hasT) bits.push(`${Math.round(s.at)}°`);
+      if (hasH) bits.push(`${Math.round(s.ah)}%`);
       return `AMS ${bits.join(' · ')}`;
     }
     return '';
@@ -667,7 +668,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     const leftParts = [];
     if (s.t != null) leftParts.push(esc(fmtDuration(s.t)));
     if (s.l != null) leftParts.push(`L${s.l}${totL ? `/${totL}` : ''}`);
-    const pctBit = s.p != null ? `<span class="ph-dr-pct"> · (${Math.round(s.p)}%)</span>` : '';
+    const pctBit = s.p != null ? `<span class="ph-dr-pct"> (${Math.round(s.p)}%)</span>` : '';
     const dotVals = [];
     if (s.n != null) dotVals.push(`<span><i style="background:#fb923c"></i>${Math.round(s.n)}°</span>`);
     if (s.n2 != null) dotVals.push(`<span><i style="background:#f43f5e"></i>${Math.round(s.n2)}°</span>`);
@@ -681,23 +682,12 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     if (s.sp != null) extras.push(`${Math.round(s.sp)}% spd`);
 
     dockedEl.innerHTML = `
-      <div class="ph-dr-left">
-        <span class="ph-dr-time">${leftParts.join(' · ') || '—'}${pctBit}</span>
+      <span class="ph-dr-time">${leftParts.join(' · ') || '—'}${pctBit}</span>
+      <div class="ph-dr-right">
         <div class="ph-dr-vals">${dotVals.join('')}</div>
         ${extras.length ? `<span class="ph-dr-extra">· ${extras.join(' · ')}</span>` : ''}
       </div>
-      <button type="button" class="ph-dr-pin ${pinnedTooltip ? 'on' : ''}" data-act="toggle-pin">${pinnedTooltip ? 'Pinned' : 'Pin'}</button>
     `;
-    const pinBtn = dockedEl.querySelector('[data-act="toggle-pin"]');
-    if (pinBtn) {
-      pinBtn.onclick = () => {
-        pinnedTooltip = !pinnedTooltip;
-        persistPrefs();
-        const stEl = $('ph-chart-stage');
-        if (stEl) stEl.classList.toggle('show-tt', pinnedTooltip);
-        updateReadout();
-      };
-    }
   }
 
   function updateTooltipHtml(tooltipEl, s, px, cw) {
@@ -705,15 +695,20 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     const samples = samplesList();
     const totL = activeDetail?.total_layers || '';
     const isMob = cw < 420;
-    const ttW = isMob ? 214 : 242;
-    const leftPx = Math.round(px + 14 + ttW < cw - 6 ? px + 12 : Math.max(6, px - ttW - 12));
+    const ttW = isMob ? Math.min(246, Math.max(210, Math.floor(cw - 12))) : 254;
+    tooltipEl.style.width = `${ttW}px`;
+    const leftPx = Math.round(
+      px + 14 + ttW < cw - 6
+        ? px + 12
+        : Math.max(6, Math.min(cw - ttW - 6, px - ttW - 12)),
+    );
     tooltipEl.style.left = `${leftPx}px`;
 
-    const headLeft = [
+    const headMain = [
       s.t != null ? fmtDuration(s.t) : '',
       s.l != null ? `L${s.l}${totL ? `/${totL}` : ''}` : '',
-      s.p != null ? `(${Math.round(s.p)}%)` : '',
-    ].filter(Boolean).join(' · ') || 'Sample';
+    ].filter(Boolean).join(' · ');
+    const headLeft = `${headMain}${s.p != null ? `${headMain ? ' ' : ''}(${Math.round(s.p)}%)` : ''}` || 'Sample';
     const stageStr = s.st || (activeDetail?.kind === 'failure' ? 'Failed' : '');
     const isErrStage = /fail|err|hms|pause/i.test(stageStr);
 
@@ -884,27 +879,51 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
     ctx.textAlign = 'right';
     ctx.fillText(fmtDuration(tEnd), cw - padR, ch - 6);
 
-    // Draw Fan curves (dashed + light area fill) on right axis
+    // Draw Fan curves (dashed + light area fill) on right axis.
+    // When sample density exceeds ~1.5 samples/px, bucket-average by ~2px bins so 1-step
+    // 0..15 tachometer quantization jitter (e.g. 93.3% <-> 100%) draws as a crisp line instead
+    // of a solid fuzz band, while exact raw values remain shown on scrub/tooltip.
+    const fanBucketCount = samples.length > plotW * 1.5 ? Math.max(24, Math.floor(plotW / 2)) : 0;
     for (const fs of activeFans) {
       ctx.save();
       ctx.beginPath();
       let started = false;
       let firstX = null;
       let lastX = null;
-      for (let i = 0; i < samples.length; i += 1) {
-        const v = samples[i][fs.key];
-        if (v == null) { started = false; continue; }
-        const x = xOf(i);
-        const y = yP(v);
-        if (firstX == null) firstX = x;
-        lastX = x;
-        if (!started) { ctx.moveTo(x, y); started = true; }
-        else ctx.lineTo(x, y);
+      if (fanBucketCount > 0) {
+        for (let b = 0; b < fanBucketCount; b += 1) {
+          const i0 = Math.floor((b / fanBucketCount) * samples.length);
+          const i1 = Math.max(i0 + 1, Math.floor(((b + 1) / fanBucketCount) * samples.length));
+          let sum = 0;
+          let cnt = 0;
+          for (let i = i0; i < i1 && i < samples.length; i += 1) {
+            const v = samples[i][fs.key];
+            if (v != null) { sum += v; cnt += 1; }
+          }
+          if (!cnt) { started = false; continue; }
+          const x = padL + (fanBucketCount > 1 ? (b / (fanBucketCount - 1)) * plotW : plotW * 0.5);
+          const y = yP(sum / cnt);
+          if (firstX == null) firstX = x;
+          lastX = x;
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else ctx.lineTo(x, y);
+        }
+      } else {
+        for (let i = 0; i < samples.length; i += 1) {
+          const v = samples[i][fs.key];
+          if (v == null) { started = false; continue; }
+          const x = xOf(i);
+          const y = yP(v);
+          if (firstX == null) firstX = x;
+          lastX = x;
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else ctx.lineTo(x, y);
+        }
       }
       ctx.setLineDash([4, 3]);
       ctx.strokeStyle = fs.color;
-      ctx.globalAlpha = 0.76;
-      ctx.lineWidth = 1.35;
+      ctx.globalAlpha = 0.78;
+      ctx.lineWidth = 1.4;
       ctx.stroke();
       if (firstX != null && lastX != null) {
         ctx.setLineDash([]);
@@ -1275,14 +1294,14 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
                     </button>
                   `).join('')}
                   ${fans.map((fs) => `
-                    <button type="button" class="ph-ser-chip fan ${hiddenSeries.has(fs.key) ? 'muted' : ''}" data-ser="${fs.key}">
-                      <span class="ph-ser-sw" style="background:${fs.color}"></span>${esc(fs.label)}
+                    <button type="button" class="ph-ser-chip fan ${hiddenSeries.has(fs.key) ? 'muted' : ''}" data-ser="${fs.key}" title="${esc(fs.label)}">
+                      <span class="ph-ser-sw" style="background:${fs.color}"></span>${esc(fs.shortLabel || fs.label)}
                     </button>
                   `).join('')}
                 </div>
               </div>
               <div id="ph-docked-readout" class="ph-docked-readout"></div>
-              <div id="ph-chart-stage" class="ph-chart-stage ${pinnedTooltip ? 'show-tt' : ''}">
+              <div id="ph-chart-stage" class="ph-chart-stage">
                 <canvas id="ph-chart-canvas" class="ph-chart-canvas"></canvas>
                 <div id="ph-chart-tooltip" class="ph-chart-tooltip"></div>
               </div>
@@ -1581,7 +1600,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
           draggingChart = false;
           emitNavState({ force: true });
         }
-        if (!pinnedTooltip) stage.classList.remove('show-tt');
+        stage.classList.remove('show-tt');
       };
       stage.addEventListener('pointerup', endDrag);
       stage.addEventListener('pointercancel', endDrag);
@@ -1590,7 +1609,7 @@ export function createHistoryUI({ $, toast, onOpenDashboard, onOpenInSlicer, onN
           hoverIdx = null;
           drawChart();
         }
-        if (!draggingChart && !pinnedTooltip) stage.classList.remove('show-tt');
+        if (!draggingChart) stage.classList.remove('show-tt');
       });
     }
   }
