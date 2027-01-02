@@ -507,7 +507,7 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
         self.assertEqual(rec_key[7], "eng:orca_slicer")
         self.assertEqual(started_slices[0]["slice_key"], pinned)
 
-        # Also verify start_print itself persists all 8 elements of pinned_key (including eng:orca_slicer)
+        # Also verify start_print itself persists all 9 elements of pinned_key (including eng:orca_slicer and pid:p1s-1)
         orch2 = print_pipeline.PrintOrchestrator(_FakePM(), slice_runner=lambda req, cb: {})
         with mock.patch.object(orch2, "start_slice"), mock.patch.object(orch2, "_run_job"):
             orch2.start_print({
@@ -525,8 +525,9 @@ class SlicerEnginesRegistryTest(unittest.TestCase):
             for t in list(orch2._workers.values()):
                 t.join(timeout=2.0)
         persisted_sk = orch2.export_persisted_state()["jobs"]["p1s-1"]["resume_req"]["slice_req"]["slice_key"]
-        self.assertEqual(len(persisted_sk), 8)
+        self.assertEqual(len(persisted_sk), 9)
         self.assertEqual(persisted_sk[7], "eng:orca_slicer")
+        self.assertEqual(persisted_sk[8], "pid:p1s-1")
 
     def test_corrupt_slicers_json_not_wiped_and_orca_tmp_cleaned_on_error(self):
         reg_p = slicer_engines.registry_path()
